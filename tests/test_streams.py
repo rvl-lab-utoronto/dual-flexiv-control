@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import uuid
 
 import numpy as np
@@ -62,6 +63,21 @@ def test_writer_reader_roundtrip(tmp_path):
             assert np.all(np.diff(s.t_ns) >= 0)
         finally:
             reader.close()
+    finally:
+        writer.close()
+        writer.unlink()
+
+
+def test_reader_rejects_manifest_that_disagrees_with_ring(tmp_path):
+    run_id = _run_id()
+    registry = StreamRegistry(tmp_path, run_id)
+    writer = StreamWriter.create(
+        StreamSpec(name="left/q", dim=7, capacity=8), run_id, registry
+    )
+    try:
+        entry = registry.get("left/q")
+        with pytest.raises(ValueError, match="shared memory contains"):
+            StreamReader.attach(replace(entry, dim=6, sample_shape=(6,)))
     finally:
         writer.close()
         writer.unlink()

@@ -7,10 +7,10 @@ A view's frame is read **live** from the running system's shared-memory stream
 when something is producing it — the dashboard attaches a short-lived
 :class:`~dual_flexiv_control.streams.StreamReader` to the newest run in
 ``runtime_dir`` that publishes the key, pulls the latest sample, and reshapes it
-with the camera's known shape. When nothing is producing (the system isn't up, or
-a camera failed to open), the frame reads as **missing** — nothing is fabricated,
-so the dashboard surfaces the gap as an error rather than disguising a dead camera
-with a synthetic feed.
+from the producer-published stream metadata. When nothing is producing (the
+system isn't up, or a camera failed to open), the frame reads as **missing** —
+nothing is fabricated, so the dashboard surfaces the gap as an error rather than
+disguising a dead camera with a synthetic feed.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from ..cameras import reshape_stream_frame
 
 # ---------------------------------------------------------------------------
 # Discovery
@@ -173,7 +175,7 @@ def _read_live_frame(view: CameraView, runtime_dir: str | None) -> np.ndarray | 
             try:
                 samples = reader.latest()
                 if samples.n > 0:
-                    return np.asarray(samples.newest).reshape(view.shape).copy()
+                    return reshape_stream_frame(samples.newest, entry).copy()
             finally:
                 reader.close()
         except Exception:  # noqa: BLE001 - dead run / lapped buffer -> try next
@@ -293,7 +295,7 @@ def depth_point_cloud(
 
 def _to_display(frame: np.ndarray, view: CameraView) -> np.ndarray:
     """Coerce a raw frame to a uint8 array Streamlit can show directly."""
-    if view.channels == 1:  # depth (float32 metres) -> normalized grayscale
+    if view.view == "depth":  # float32 metres -> normalized grayscale
         finite = np.nan_to_num(frame.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         hi = float(finite.max()) or 1.0
         return np.clip(finite / hi * 255.0, 0, 255).astype(np.uint8)

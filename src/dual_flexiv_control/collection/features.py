@@ -1,7 +1,7 @@
 """LeRobot feature schema + per-tick frame assembly (pure, hardware-free).
 
-The collection loop records one LeRobot *frame* per tick. This module turns the
-run's config (arms, cameras, which proprio signals form the state) into:
+The collection loop records one LeRobot *frame* per tick. This module combines
+config-selected stream membership with attached producer metadata to build:
 
 * a LeRobot ``features`` dict (``LeRobotDataset.create(features=...)``), and
 * a :class:`FrameBuilder` that maps a stream observation snapshot + the tick's
@@ -17,8 +17,8 @@ Conventions (LeRobot standard):
   reshaped ``(H, W, 3)`` uint8. Depth views are not exported (non-standard as
   video); a warning is logged once if any are configured.
 
-Keeping this pure (numpy + config, no SDK, no lerobot import) makes the schema
-and frame packing unit-testable without hardware or the lerobot dependency.
+Keeping this pure (numpy + metadata/config, no SDK, no lerobot import) makes the
+schema and frame packing unit-testable without hardware or the lerobot dependency.
 """
 
 from __future__ import annotations

@@ -83,6 +83,14 @@ class StreamReader:
     @classmethod
     def attach(cls, entry: RegistryEntry) -> "StreamReader":
         ring = SharedRingBuffer.attach(entry.shm_name)
+        actual = (ring.capacity, ring.dim, ring.dtype.name)
+        declared = (int(entry.capacity), int(entry.dim), str(entry.dtype))
+        if actual != declared:
+            ring.close()
+            raise ValueError(
+                f"stream manifest for {entry.name!r} declares "
+                f"capacity/dim/dtype={declared}, but shared memory contains {actual}"
+            )
         return cls(ring, entry)
 
     @property

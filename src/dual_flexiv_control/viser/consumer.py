@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..cameras import reshape_stream_frame
 from ..process import ProcessNode
 from ..process import run_node
 from ..session import read_state
@@ -151,7 +152,9 @@ class ViserConsumer(ProcessNode):
                         continue
                     last_seq[name] = seq
                     value, t_ns = np.asarray(samples.newest).copy(), int(samples.newest_t_ns)
-                    newest[name] = value, t_ns
+                    # Keep the producer contract beside the value. Rendering
+                    # must never recover dimensions from this process's rig config.
+                    newest[name] = value, t_ns, reader.entry
                     if route.kind == "horizon" and route.signal == "q_horizon":
                         horizon_paths[route.side] = self._latest_timestamp_group(reader)
 
@@ -176,19 +179,20 @@ class ViserConsumer(ProcessNode):
         for side in schema.SIDES:
             q = newest.get(f"{side}/q")
             if q is not None:
-                follower_q[side] = q[0][:7]
+                follower_q[side] = q[0]
             eef = newest.get(f"{side}/eef")
             if eef is not None:
                 follower_eef[side] = eef[0][:3]
             leader = newest.get(f"factr/{side}")
             if leader is not None and now_ns - leader[1] <= self.factr_max_age_s * 1e9:
-                command_q[side] = leader[0][:7]
+                # FACTR's producer contract is arm joints followed by gripper.
+                command_q[side] = leader[0][:-1]
             model = newest.get(f"factr/telemetry/{side}/model_q_rad")
             if model is not None and now_ns - model[1] <= self.factr_max_age_s * 1e9:
-                factr_q[side] = model[0][:7]
+                factr_q[side] = model[0]
             horizon = newest.get(f"eval/{side}/q_horizon")
             if horizon is not None:
-                target_q[side] = horizon[0][:7]
+                target_q[side] = horizon[0]
             eef_horizon = newest.get(f"eval/{side}/eef_horizon")
             if eef_horizon is not None:
                 target_eef[side] = eef_horizon[0][:3]
@@ -213,23 +217,31 @@ class ViserConsumer(ProcessNode):
             if rgb is None or depth is None:
                 continue
             try:
-                image = np.asarray(rgb[0], dtype=np.uint8).reshape(
-                    int(cam.height), int(cam.width), 3
+                image = reshape_stream_frame(rgb[0], rgb[2]).astype(
+                    np.uint8, copy=False
                 )
-                z_image = np.asarray(depth[0], dtype=np.float32).reshape(
-                    int(cam.height), int(cam.width)
+                z_image = reshape_stream_frame(depth[0], depth[2]).astype(
+                    np.float32, copy=False
                 )
+                if (
+                    image.ndim != 3 or image.shape[-1] != 3
+                    or z_image.ndim != 2 or image.shape[:2] != z_image.shape
+                ):
+                    raise ValueError(
+                        f"incompatible RGB-D shapes {image.shape} and {z_image.shape}"
+                    )
             except (TypeError, ValueError):
                 continue
+            height, width = z_image.shape
             stride = 4
             z = z_image[::stride, ::stride]
             colors = image[::stride, ::stride]
-            vs, us = np.mgrid[0:int(cam.height):stride, 0:int(cam.width):stride]
+            vs, us = np.mgrid[0:height:stride, 0:width:stride]
             valid = np.isfinite(z) & (z > 0.2) & (z <= 5.0)
             if not valid.any():
                 continue
-            fx = (float(cam.width) / 2.0) / np.tan(np.deg2rad(float(cam.hfov_deg)) / 2.0)
-            cx, cy = float(cam.width) / 2.0, float(cam.height) / 2.0
+            fx = (width / 2.0) / np.tan(np.deg2rad(float(cam.hfov_deg)) / 2.0)
+            cx, cy = width / 2.0, height / 2.0
             zv = z[valid]
             points = np.stack(
                 ((us[valid] - cx) * zv / fx, (vs[valid] - cy) * zv / fx, zv), axis=1

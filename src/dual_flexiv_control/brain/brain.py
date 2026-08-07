@@ -226,6 +226,8 @@ class BrainNode(ProcessNode):
         self._brain: Brain | None = None
         #: control-enabled arms whose setpoints this node posts each tick.
         self._teleop: dict[str, ArmCfg] = {}
+        #: Joint payload width from each attached FACTR producer contract.
+        self._leader_joint_dims: dict[str, int] = {}
         self._warned_kinds: set[str] = set()
 
     def run(self, stop_event) -> None:
@@ -254,6 +256,17 @@ class BrainNode(ProcessNode):
             if not arm.control_enabled:
                 continue
             specs = control_specs(side, arm.control)
+            if arm.control.kind == "qpos":
+                entry = brain.stream_metadata.get(f"factr/{side}")
+                if entry is not None:
+                    joint_dim = int(entry.dim) - 1  # trailing gripper scalar
+                    expected = int(arm.control.command["q_d"])
+                    if joint_dim <= 0 or joint_dim != expected:
+                        raise RuntimeError(
+                            f"FACTR {side} stream publishes {joint_dim} arm joints, "
+                            f"but the {side} qpos control contract expects {expected}"
+                        )
+                    self._leader_joint_dims[side] = joint_dim
             if arm.gripper.enabled:
                 specs[GRIPPER] = gripper_spec(side, arm.control.channel)
             specs_by_side[side] = specs
@@ -310,14 +323,14 @@ class BrainNode(ProcessNode):
                 continue
             # FACTR interface already publishes arm joints in the canonical DFC/Rizon
             # convention; ingestion is the only raw-leader conversion boundary.
-            q_d = np.asarray(q_leader, dtype=np.float64).ravel()[:arm.dof]
+            leader = np.asarray(q_leader, dtype=np.float64).ravel()
+            joint_dim = self._leader_joint_dims[side]
+            q_d = leader[:joint_dim]
             setpoint = pack_streamed(ctrl, {"q_d": q_d, "dq_d": np.zeros_like(q_d)})
             self._brain.command(side, setpoint)
             # Gripper rides its own latest-wins mailbox. FACTR ingestion already
             # normalized the trailing value using the leader-owned convention.
-            q_leader = np.asarray(q_leader, dtype=np.float64).ravel()
-            if q_leader.size:
-                self._brain.command_gripper(side, float(q_leader[-1]))
+            self._brain.command_gripper(side, float(leader[joint_dim]))
 
     def _heartbeat(self, observation: dict[str, Samples]) -> None:
         fresh = sum(1 for s in observation.values() if s.n > 0)

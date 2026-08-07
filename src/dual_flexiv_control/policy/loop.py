@@ -49,6 +49,8 @@ from ..configs import CameraCfg
 from ..configs import PolicyCfg
 from ..configs import RuntimeCfg
 from ..configs import TaskCfg
+from ..control import action_dim
+from ..control import action_field
 from ..control import action_hold_fields
 from ..control import control_specs
 from ..control import estimate_chunk_trajectory
@@ -74,6 +76,41 @@ log = logging.getLogger(__name__)
 #: TCP pose (the arm's ``eef`` stream). Only fields in
 #: :data:`~dual_flexiv_control.control.channel._ABSOLUTE_FIELDS` appear here.
 _HOLD_SIGNAL = {"pose_d": "eef", "q_d": "q"}
+
+# Producer stream whose payload defines the width of each policy action field.
+# Control config chooses the semantic field/kind; the attached arm stream owns
+# its actual dimension.
+_ACTION_SIGNAL = {
+    "q_d": "q",
+    "dq_d": "dq",
+    "pose_d": "eef",
+    "twist_d": "eef_vel",
+    "wrench_d": "wrench",
+}
+
+
+def _action_stream_name(side: str, ctrl_cfg) -> str:
+    return f"{side}/{_ACTION_SIGNAL[action_field(ctrl_cfg)]}"
+
+
+def _layout_from_stream_metadata(arms, state_signals, action_sides, metadata):
+    """Build the policy layout from attached arm producer contracts."""
+    state_dims = {
+        (side, signal): int(metadata[f"{side}/{signal}"].dim)
+        for side in arms
+        for signal in state_signals
+    }
+    action_dims = {
+        side: int(metadata[_action_stream_name(side, arms[side].control)].dim)
+        for side in action_sides
+    }
+    return DFCStateActionLayout.from_arms(
+        arms,
+        state_signals,
+        action_sides,
+        state_dims=state_dims,
+        action_dims=action_dims,
+    )
 
 
 def hold_stream_names(side: str, ctrl_cfg) -> list[str]:
@@ -368,7 +405,13 @@ class EvalNode(ProcessNode):
             f"{side}/{sig}" for side in layout.sides
             for sig in horizon_signals(self.arms[side].control)
         ]
-        subscribe = list(dict.fromkeys([*observer.stream_names, *hold_streams, *viz_streams]))
+        action_streams = [
+            _action_stream_name(side, self.arms[side].control)
+            for side in layout.sides
+        ]
+        subscribe = list(dict.fromkeys([
+            *observer.stream_names, *hold_streams, *viz_streams, *action_streams,
+        ]))
 
         registry = StreamRegistry(self.runtime.runtime_dir, self.run_id)
         brain = Brain(registry, subscribe, self.brain_cfg.attach_timeout_s)
@@ -378,7 +421,20 @@ class EvalNode(ProcessNode):
             log.info("eval attach aborted by shutdown")
             brain.close()
             return
-        observer.bind_stream_metadata(brain.stream_metadata)
+        metadata = brain.stream_metadata
+        observer.bind_stream_metadata(metadata)
+        layout = _layout_from_stream_metadata(
+            self.arms, self.task.state_signals, action_sides, metadata
+        )
+        for side in control_sides:
+            configured = action_dim(self.arms[side].control)
+            actual = layout.action_dof(side)
+            if actual != configured:
+                raise RuntimeError(
+                    f"{side} action stream publishes dimension {actual}, "
+                    f"but its {self.arms[side].control.kind} control contract "
+                    f"expects {configured}"
+                )
 
         control_registry = StreamRegistry(
             self.runtime.runtime_dir, self.run_id, sub="control"
@@ -402,7 +458,7 @@ class EvalNode(ProcessNode):
             writer = StreamWriter.create(
                 StreamSpec(
                     name=name,
-                    dim=int(self.arms[side].dof) if hk == "q" else 3,
+                    dim=layout.action_dof(side) if hk == "q" else 3,
                     capacity=4096 if hk == "q" else 64,
                     dtype="float64",
                     rate_hz=self.task.eval.frequency_hz,

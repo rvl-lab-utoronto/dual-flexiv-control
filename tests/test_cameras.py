@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -9,6 +11,7 @@ from dual_flexiv_control.cameras import camera_stream_name
 from dual_flexiv_control.cameras import camera_stream_names
 from dual_flexiv_control.cameras import camera_streams_to_specs
 from dual_flexiv_control.cameras import reshape_frame
+from dual_flexiv_control.cameras import reshape_stream_frame
 from dual_flexiv_control.cameras import view_channels
 from dual_flexiv_control.cameras import view_dtype
 from dual_flexiv_control.configs import CameraCfg
@@ -103,6 +106,24 @@ def test_reshape_frame_roundtrips_flattened_sample():
     flat_depth = np.ascontiguousarray(frames["depth"]).reshape(-1)
     np.testing.assert_array_equal(reshape_frame(flat_depth, cam, "depth"), frames["depth"])
     src.close()
+
+
+def test_consumed_frame_reshape_uses_stream_metadata_not_camera_config():
+    entry = SimpleNamespace(
+        name="cam/static/left", dim=4 * 5 * 3, sample_shape=(4, 5, 3)
+    )
+    flat = np.arange(entry.dim, dtype=np.uint8)
+
+    frame = reshape_stream_frame(flat, entry)
+
+    assert frame.shape == (4, 5, 3)
+    with pytest.raises(ValueError, match="invalid sample shape"):
+        reshape_stream_frame(
+            flat,
+            SimpleNamespace(
+                name=entry.name, dim=entry.dim, sample_shape=(6, 5, 3)
+            ),
+        )
 
 
 def test_fake_realsense_color_depth_shapes_and_dtypes():

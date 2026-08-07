@@ -73,7 +73,17 @@ def parse_stream_name(name: str) -> StreamRoute:
 def entry_matches(route: StreamRoute, entry) -> bool:
     """Whether registry metadata satisfies the routed visualization contract."""
     if route.kind == "camera":
-        return entry.dim > 0
+        shape = tuple(int(x) for x in entry.sample_shape)
+        if not shape or any(x <= 0 for x in shape):
+            return False
+        size = 1
+        for extent in shape:
+            size *= extent
+        if size != entry.dim:
+            return False
+        if route.signal == "depth":
+            return entry.dtype == "float32" and len(shape) == 2
+        return entry.dtype == "uint8" and len(shape) == 3 and shape[-1] == 3
     if entry.dtype not in ("float32", "float64") or entry.dim <= 0:
         return False
     if route.kind == "proprio" and route.signal == "eef":

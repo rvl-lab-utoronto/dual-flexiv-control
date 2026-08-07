@@ -122,3 +122,24 @@ def reshape_frame(vec: np.ndarray, cam, view: str) -> np.ndarray:
     ``(H, W)`` for depth.
     """
     return np.asarray(vec).reshape(view_shape(cam, view))
+
+
+def reshape_stream_frame(vec: np.ndarray, metadata) -> np.ndarray:
+    """Reshape a consumed sample using its producer-published stream metadata.
+
+    Runtime consumers must use this helper instead of recomputing a shape from
+    their local camera config.  ``reshape_frame`` remains the producer-side
+    config helper used while constructing/testing a camera stream contract.
+    """
+    shape = tuple(int(x) for x in metadata.sample_shape)
+    dim = int(metadata.dim)
+    if not shape or any(x <= 0 for x in shape) or int(np.prod(shape)) != dim:
+        raise ValueError(
+            f"stream {metadata.name!r} has invalid sample shape {shape} for dim {dim}"
+        )
+    sample = np.asarray(vec)
+    if sample.size != dim:
+        raise ValueError(
+            f"stream {metadata.name!r} sample has {sample.size} values; expected {dim}"
+        )
+    return sample.reshape(shape)
