@@ -280,6 +280,9 @@ class CollectionNode(ProcessNode):
             log.info("collection attach aborted by shutdown")
             brain.close()
             return
+        # Membership/order comes from the task+rig selection, but all dimensions
+        # and logical sample shapes come from the producer manifests we attached.
+        builder.bind_stream_metadata(brain.stream_metadata)
         # Launch-time teleop preflight: every configured leader must be streaming
         # fresh data before we start recording (the producer publishes its streams
         # immediately, so the attach above proves existence, not data). A missing

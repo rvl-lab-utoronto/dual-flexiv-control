@@ -378,6 +378,7 @@ class EvalNode(ProcessNode):
             log.info("eval attach aborted by shutdown")
             brain.close()
             return
+        observer.bind_stream_metadata(brain.stream_metadata)
 
         control_registry = StreamRegistry(
             self.runtime.runtime_dir, self.run_id, sub="control"

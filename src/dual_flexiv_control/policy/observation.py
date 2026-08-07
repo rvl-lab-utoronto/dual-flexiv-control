@@ -9,10 +9,11 @@ no teleop sides. The canonical observation IS the LeRobot frame::
     observation.images.<cam>[_<view>]     uint8   (H, W, 3)     one per RGB camera view
     task                                  str                   language instruction
 
-built from the same config inputs (arms, cameras, ``state_signals``,
-instruction) as collection — identical layout by construction, not by
-convention. Endpoint adapters (:mod:`.adapter`) then map this canonical dict onto
-each policy server's wire format.
+built from the same selected streams and producer-published metadata as
+collection — identical layout by construction, not by convention. Configuration
+still selects membership, state signals, and instruction. Endpoint adapters
+(:mod:`.adapter`) then map this canonical dict onto each policy server's wire
+format.
 """
 
 from __future__ import annotations
@@ -49,6 +50,11 @@ class ObservationBuilder:
     def image_keys(self) -> list[str]:
         """Canonical image keys, e.g. ``observation.images.wrist_left``."""
         return self._frames.image_keys
+
+    def bind_stream_metadata(self, metadata: dict) -> None:
+        """Derive observation dimensions from attached producer manifests."""
+        self._frames.bind_stream_metadata(metadata)
+        self.layout = self._frames.layout
 
     def state_slice(self, side: str, signal: str) -> slice:
         """Where ``(side, signal)`` lands inside ``observation.state``."""

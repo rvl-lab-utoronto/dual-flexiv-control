@@ -8,6 +8,8 @@ msgpack round-trip test skips if ``msgpack`` is absent).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from hydra import compose
@@ -15,6 +17,7 @@ from hydra import initialize_config_module
 from omegaconf import OmegaConf
 
 from dual_flexiv_control.collection import FrameBuilder
+from dual_flexiv_control.cameras import view_shape
 from dual_flexiv_control.configs import register_configs
 from dual_flexiv_control.policy import DFCStateActionLayout
 from dual_flexiv_control.policy import EvalLoop
@@ -48,10 +51,25 @@ def _empty_samples(dtype=np.float64) -> Samples:
 
 
 def _observer(cfg) -> ObservationBuilder:
-    return ObservationBuilder(
+    observer = ObservationBuilder(
         cfg.arms, cfg.cameras,
         cfg.task.language_instruction, cfg.task.state_signals,
     )
+    metadata = {}
+    for name in observer.stream_names:
+        parts = name.split("/")
+        if parts[0] == "cam":
+            shape = view_shape(cfg.cameras[parts[1]], parts[2])
+            dim, dtype = int(np.prod(shape)), "uint8"
+        else:
+            stream_cfg = cfg.arms[parts[0]].streams[parts[1]]
+            dim, dtype = int(stream_cfg.dim), stream_cfg.dtype
+            shape = (dim,)
+        metadata[name] = SimpleNamespace(
+            dim=dim, dtype=dtype, sample_shape=shape
+        )
+    observer.bind_stream_metadata(metadata)
+    return observer
 
 
 def _layout(cfg, sides) -> DFCStateActionLayout:

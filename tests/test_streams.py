@@ -25,6 +25,8 @@ def test_spec_validation():
         StreamSpec(name="x", dim=0, capacity=8)
     with pytest.raises(ValueError):
         StreamSpec(name="x", dim=3, capacity=8, dtype="int32")
+    with pytest.raises(ValueError, match="expected dim=3"):
+        StreamSpec(name="x", dim=3, capacity=8, sample_shape=(2, 2))
     # Image dtypes are allowed (camera frames flatten to uint8 vectors).
     StreamSpec(name="x", dim=3, capacity=8, dtype="uint8")
     StreamSpec(name="x", dim=3, capacity=8, dtype="uint16")
@@ -46,6 +48,7 @@ def test_writer_reader_roundtrip(tmp_path):
         entry = reg.get("right/tau")
         assert entry is not None
         assert entry.dim == 7
+        assert entry.sample_shape == (7,)
         assert entry.shm_name == shm_name_for(run_id, "right/tau")
 
         reader = StreamReader.attach(entry)
@@ -69,13 +72,18 @@ def test_uint8_image_stream_roundtrip(tmp_path):
     run_id = _run_id()
     reg = StreamRegistry(tmp_path, run_id)
     h, w, c = 4, 5, 3
-    spec = StreamSpec(name="cam/test/left", dim=h * w * c, capacity=8, dtype="uint8", rate_hz=30)
+    spec = StreamSpec(
+        name="cam/test/left", dim=h * w * c, capacity=8, dtype="uint8",
+        rate_hz=30, sample_shape=(h, w, c),
+    )
     writer = StreamWriter.create(spec, run_id, reg)
     try:
         frame = (np.arange(h * w * c) % 256).astype(np.uint8)
         writer.write(frame)
 
-        reader = StreamReader.attach(reg.get("cam/test/left"))
+        entry = reg.get("cam/test/left")
+        assert entry.sample_shape == (h, w, c)
+        reader = StreamReader.attach(entry)
         try:
             s = reader.latest()
             assert s.n == 1

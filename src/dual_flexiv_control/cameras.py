@@ -4,10 +4,9 @@ Cameras are stream producers exactly like the Flexiv arms — this module is the
 camera analogue of :mod:`dual_flexiv_control.proprio`. Each camera runs one
 process and publishes one shared-memory stream per *view*. A frame is stored
 flattened: the ring buffer holds fixed-dimension vectors, so an ``H×W×C`` frame
-travels as an ``(H*W*C,)`` vector and the consumer reshapes it back with
-:func:`reshape_frame`. (Self-describing per-sample shapes would be a ring/spec
-schema change; flattening keeps the substrate unchanged, matching the existing
-convention that consumers know a stream's shape out-of-band, from config.)
+travels as an ``(H*W*C,)`` vector. The producer publishes the logical H×W×C
+sample shape in its stream manifest, allowing generic consumers such as dataset
+writers to recover it without reading camera rig configuration.
 
 Four canonical views, mapped onto the camera SDKs:
 
@@ -89,14 +88,15 @@ def camera_streams_to_specs(name: str, cam) -> list[StreamSpec]:
     """
     specs: list[StreamSpec] = []
     for view in cam.views:
-        h, w, c = int(cam.height), int(cam.width), view_channels(view)
+        shape = view_shape(cam, view)
         specs.append(
             StreamSpec(
                 name=camera_stream_name(name, view),
-                dim=h * w * c,
+                dim=int(np.prod(shape)),
                 capacity=int(cam.capacity),
                 dtype=view_dtype(view),
                 rate_hz=cam.fps,
+                sample_shape=shape,
             )
         )
     return specs

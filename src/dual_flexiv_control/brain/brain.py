@@ -91,6 +91,13 @@ class Brain:
     def stream_names(self) -> list[str]:
         return list(self._readers) or list(self._stream_names)
 
+    @property
+    def stream_metadata(self) -> dict:
+        """Attached producer metadata, keyed by logical stream name."""
+        if not self._readers:
+            raise RuntimeError("stream metadata is unavailable before Brain.attach()")
+        return {name: reader.entry for name, reader in self._readers.items()}
+
     def last(self, name: str, k: int) -> Samples:
         """Last ``k`` samples of one stream, oldest -> newest."""
         return self._readers[name].last(k)

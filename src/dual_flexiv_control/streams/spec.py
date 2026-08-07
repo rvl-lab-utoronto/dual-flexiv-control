@@ -1,8 +1,8 @@
 """Declarative description of a single data stream.
 
-A :class:`StreamSpec` is the *contract* for a stream: its logical name, the
-fixed dimensionality of each sample, the numeric dtype, the ring-buffer
-capacity (how many samples are retained), and an informational nominal rate.
+A :class:`StreamSpec` is the *contract* for a stream: its logical name, flat
+transport dimension, logical sample shape, numeric dtype, ring-buffer capacity
+(how many samples are retained), and an informational nominal rate.
 Producers create shared memory from a spec; consumers attach to it. The spec is
 plain data and is safe to pickle / send across processes (spawn start method).
 """
@@ -10,6 +10,7 @@ plain data and is safe to pickle / send across processes (spawn start method).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -40,6 +41,15 @@ class StreamSpec:
     rate_hz: float | None = None
     """Nominal production rate in Hz. Informational only (used for diagnostics)."""
 
+    sample_shape: tuple[int, ...] | None = None
+    """Logical shape of one sample before transport flattening.
+
+    Shared memory always stores a flat ``(dim,)`` vector.  This shape is
+    published with the stream so consumers such as dataset writers can recover
+    the producer's real sample shape without consulting the producer's rig
+    configuration.  Vector streams default to ``(dim,)``.
+    """
+
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("StreamSpec.name must be a non-empty string")
@@ -51,6 +61,15 @@ class StreamSpec:
             raise ValueError(
                 f"StreamSpec.dtype must be one of {ALLOWED_DTYPES}, got {self.dtype!r}"
             )
+        shape = (self.dim,) if self.sample_shape is None else tuple(self.sample_shape)
+        if not shape or any(int(x) <= 0 for x in shape):
+            raise ValueError(f"StreamSpec.sample_shape must be positive, got {shape!r}")
+        if math.prod(shape) != self.dim:
+            raise ValueError(
+                f"StreamSpec.sample_shape {shape!r} has {math.prod(shape)} values, "
+                f"expected dim={self.dim}"
+            )
+        object.__setattr__(self, "sample_shape", tuple(int(x) for x in shape))
 
     @property
     def np_dtype(self) -> np.dtype:

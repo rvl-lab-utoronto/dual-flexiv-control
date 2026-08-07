@@ -29,7 +29,6 @@ import numpy as np
 
 from ..cameras import RGB_VIEWS
 from ..cameras import camera_stream_name
-from ..cameras import view_shape
 from ..interfaces.factr.interface import factr_stream_name
 from ..interfaces.factr.interface import raw_factr_stream_name
 from ..layout import DFCStateActionLayout
@@ -70,14 +69,17 @@ class FrameBuilder:
         self.state_dim = self.layout.state_dim
         self.action_names = self.layout.action_names
         self.action_dim = self.layout.action_dim
+        self._stream_metadata: dict | None = None
+        self._image_shapes: dict[str, tuple[int, ...]] = {}
         self._factr_streams = [
             name for side in self._action_sides
             for name in (factr_stream_name(side), raw_factr_stream_name(side))
         ]
 
         # -- image layout: one RGB view per camera stream ----------------------
-        # (name, view, feature_key, stream_name, shape)
-        self._images: list[tuple[str, str, str, str, tuple[int, ...]]] = []
+        # (name, view, feature_key, stream_name). The producer-published stream
+        # metadata supplies shape; camera config only selects recording membership.
+        self._images: list[tuple[str, str, str, str]] = []
         for name, cam in cameras.items():
             rgb = [v for v in cam.views if v in RGB_VIEWS]
             depth = [v for v in cam.views if v not in RGB_VIEWS]
@@ -91,8 +93,74 @@ class FrameBuilder:
                 suffix = "" if len(rgb) == 1 else f"_{view}"
                 key = f"observation.images.{name}{suffix}"
                 self._images.append(
-                    (name, view, key, camera_stream_name(name, view), view_shape(cam, view))
+                    (name, view, key, camera_stream_name(name, view))
                 )
+
+    def bind_stream_metadata(self, metadata: dict) -> None:
+        """Bind producer-published contracts and derive every writer dimension.
+
+        Configuration selects the semantic members and ordering of a recording;
+        the attached streams are authoritative for dimensions and logical image
+        shapes. This split prevents a stale rig config from silently defining a
+        writer schema that disagrees with the bytes producers actually publish.
+        """
+        missing = [name for name in self.stream_names if name not in metadata]
+        if missing:
+            raise ValueError(f"recording stream metadata missing for {missing}")
+
+        state_dims = {
+            (side, signal): int(metadata[f"{side}/{signal}"].dim)
+            for side in self._state_sides
+            for signal in self.state_signals
+        }
+        action_dims: dict[str, int] = {}
+        for side in self._action_sides:
+            converted = metadata[factr_stream_name(side)]
+            raw = metadata[raw_factr_stream_name(side)]
+            if converted.dim != raw.dim:
+                raise ValueError(
+                    f"FACTR {side} converted/raw dimensions disagree: "
+                    f"{converted.dim} != {raw.dim}"
+                )
+            if int(converted.dim) < 2:
+                raise ValueError(
+                    f"FACTR {side} stream must contain arm joints plus gripper"
+                )
+            action_dims[side] = int(converted.dim) - 1
+
+        self.layout = DFCStateActionLayout.from_arms(
+            self.arms,
+            self.state_signals,
+            self._action_sides,
+            state_dims=state_dims,
+            action_dims=action_dims,
+        )
+        self._state_reads = self.layout.state_stream_names
+        self.state_names = self.layout.state_names
+        self.state_dim = self.layout.state_dim
+        self.action_names = self.layout.action_names
+        self.action_dim = self.layout.action_dim
+
+        image_shapes: dict[str, tuple[int, ...]] = {}
+        for _name, _view, _key, stream in self._images:
+            entry = metadata[stream]
+            shape = tuple(int(x) for x in entry.sample_shape)
+            if int(np.prod(shape)) != int(entry.dim):
+                raise ValueError(
+                    f"stream {stream} shape {shape} disagrees with dim {entry.dim}"
+                )
+            if len(shape) != 3 or shape[-1] != 3:
+                raise ValueError(f"recorded RGB stream {stream} has invalid shape {shape}")
+            image_shapes[stream] = shape
+
+        self._image_shapes = image_shapes
+        self._stream_metadata = {name: metadata[name] for name in self.stream_names}
+
+    def _require_stream_metadata(self) -> None:
+        if self._stream_metadata is None:
+            raise RuntimeError(
+                "FrameBuilder requires attached stream metadata before schema or frame assembly"
+            )
 
     # -- layout accessors -----------------------------------------------------
 
@@ -134,7 +202,8 @@ class FrameBuilder:
     # -- LeRobot features spec ------------------------------------------------
 
     def features(self) -> dict:
-        """The ``features`` dict for ``LeRobotDataset.create``."""
+        """The producer-metadata-derived spec for ``LeRobotDataset.create``."""
+        self._require_stream_metadata()
         feats: dict = {
             "observation.state": {
                 "dtype": "float32",
@@ -148,7 +217,7 @@ class FrameBuilder:
             },
         }
         for side in self._action_sides:
-            dim = int(self.arms[side].dof) + 1
+            dim = int(self._stream_metadata[factr_stream_name(side)].dim)
             names = [f"{side}.joint.{j}" for j in range(dim - 1)] + [f"{side}.gripper"]
             feats[f"observation.factr.{side}"] = {
                 "dtype": "float32", "shape": (dim,), "names": names,
@@ -156,7 +225,8 @@ class FrameBuilder:
             feats[f"observation.factr_raw.{side}"] = {
                 "dtype": "float32", "shape": (dim,), "names": names,
             }
-        for _name, _view, key, _stream, shape in self._images:
+        for _name, _view, key, stream in self._images:
+            shape = self._image_shapes[stream]
             feats[key] = {
                 "dtype": _IMAGE_DTYPE[self.video],
                 "shape": tuple(int(x) for x in shape),
@@ -175,6 +245,7 @@ class FrameBuilder:
         calibration owned by the FACTR leader YAML. ``conventions`` is accepted only
         for compatibility with older callers and is ignored.
         """
+        self._require_stream_metadata()
         q_d: dict = {}
         grip: dict = {}
         for side in self._action_sides:
@@ -196,6 +267,7 @@ class FrameBuilder:
         :meth:`actions_from_leaders`). Returns ``None`` when any required proprio,
         action, or camera frame is not yet available (the caller skips the tick).
         """
+        self._require_stream_metadata()
         # observation.state
         state_values: dict[tuple[str, str], np.ndarray] = {}
         for side in self._state_sides:
@@ -232,11 +304,13 @@ class FrameBuilder:
             ).ravel()
 
         # camera images (software-synchronised: newest of each at this tick)
-        for _name, _view, key, stream, shape in self._images:
+        for _name, _view, key, stream in self._images:
             samples = observation.get(stream)
             newest = samples.newest if samples is not None else None
             if newest is None:
                 return None
-            frame[key] = np.asarray(newest, dtype=np.uint8).reshape(shape)
+            frame[key] = np.asarray(newest, dtype=np.uint8).reshape(
+                self._image_shapes[stream]
+            )
 
         return frame

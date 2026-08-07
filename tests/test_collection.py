@@ -7,6 +7,8 @@ and no ``lerobot`` dependency are needed.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from hydra import compose
@@ -16,6 +18,7 @@ from omegaconf import OmegaConf
 from dual_flexiv_control.collection import CollectionLoop
 from dual_flexiv_control.collection import FrameBuilder
 from dual_flexiv_control.collection import keyboard
+from dual_flexiv_control.cameras import view_shape
 from dual_flexiv_control.configs import register_configs
 from dual_flexiv_control.streams.ring import Samples
 
@@ -44,11 +47,32 @@ def _empty_samples(dtype=np.float64) -> Samples:
 
 
 def _builder(cfg, teleop_sides=("left",)):
-    return FrameBuilder(
+    builder = FrameBuilder(
         cfg.arms, list(teleop_sides), cfg.cameras,
         cfg.task.language_instruction, cfg.task.state_signals,
         video=cfg.recording.video,
     )
+    metadata = {}
+    for name in builder.stream_names:
+        parts = name.split("/")
+        if parts[0] == "factr":
+            side = parts[-1]
+            dim = int(cfg.factr.servers[side].dof)
+            shape, dtype = (dim,), "float64"
+        elif parts[0] == "cam":
+            cam_name, view = parts[1], parts[2]
+            shape = view_shape(cfg.cameras[cam_name], view)
+            dim, dtype = int(np.prod(shape)), "uint8"
+        else:
+            side, signal = parts
+            stream_cfg = cfg.arms[side].streams[signal]
+            dim, dtype = int(stream_cfg.dim), stream_cfg.dtype
+            shape = (dim,)
+        metadata[name] = SimpleNamespace(
+            dim=dim, dtype=dtype, sample_shape=shape
+        )
+    builder.bind_stream_metadata(metadata)
+    return builder
 
 
 # --------------------------------------------------------------------------- #
@@ -66,6 +90,33 @@ def test_features_state_and_action_dims():
     assert feats["observation.state"]["dtype"] == "float32"
     assert b.state_names[:2] == ["left.q.0", "left.q.1"]
     assert "left.gripper" in b.action_names and "right.gripper" in b.action_names
+
+
+def test_features_require_and_follow_attached_stream_metadata():
+    cfg = _config()
+    builder = FrameBuilder(
+        cfg.arms, ["left"], {}, cfg.task.language_instruction,
+        cfg.task.state_signals, video=False,
+    )
+    with pytest.raises(RuntimeError, match="attached stream metadata"):
+        builder.features()
+
+    # Deliberately disagree with rig dimensions. These producer contracts must
+    # be authoritative for the writer: state 3+5, FACTR 5 joints + gripper.
+    metadata = {
+        "left/q": SimpleNamespace(dim=3, dtype="float64", sample_shape=(3,)),
+        "right/q": SimpleNamespace(dim=5, dtype="float64", sample_shape=(5,)),
+        "factr/left": SimpleNamespace(dim=6, dtype="float64", sample_shape=(6,)),
+        "factr/raw/left": SimpleNamespace(
+            dim=6, dtype="float64", sample_shape=(6,)
+        ),
+    }
+    builder.bind_stream_metadata(metadata)
+    features = builder.features()
+
+    assert features["observation.state"]["shape"] == (8,)
+    assert features["action"]["shape"] == (6,)
+    assert features["observation.factr.left"]["shape"] == (6,)
 
 
 def test_features_image_keys_per_camera_view():

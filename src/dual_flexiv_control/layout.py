@@ -32,7 +32,15 @@ class _StateBlock:
 class DFCStateActionLayout:
     """Names, dimensions, slices, and packing for canonical DFC vectors."""
 
-    def __init__(self, arms: dict, state_signals, action_sides) -> None:
+    def __init__(
+        self,
+        arms: dict,
+        state_signals,
+        action_sides,
+        *,
+        state_dims: dict[tuple[str, str], int] | None = None,
+        action_dims: dict[str, int] | None = None,
+    ) -> None:
         unknown = [side for side in action_sides if side not in arms]
         if unknown:
             raise ValueError(f"unknown action side(s) {unknown}; arms: {sorted(arms)}")
@@ -57,7 +65,10 @@ class DFCStateActionLayout:
                         f"state signal {signal!r} not among {side} arm streams "
                         f"{sorted(arm.streams)}"
                     )
-                dim = int(arm.streams[signal].dim)
+                dim = int(
+                    state_dims[(side, signal)]
+                    if state_dims is not None else arm.streams[signal].dim
+                )
                 vector_slice = slice(offset, offset + dim)
                 self._state[(side, signal)] = vector_slice
                 self._state_blocks.append(
@@ -71,7 +82,9 @@ class DFCStateActionLayout:
         for side in self.sides:
             control = arms[side].control
             field = action_field(control)
-            dim = action_dim(control)
+            dim = int(
+                action_dims[side] if action_dims is not None else action_dim(control)
+            )
             self._field[side] = field
             self._primary[side] = slice(offset, offset + dim)
             self._gripper[side] = offset + dim
@@ -84,8 +97,13 @@ class DFCStateActionLayout:
         self.dim = self.action_dim
 
     @classmethod
-    def from_arms(cls, arms: dict, state_signals, action_sides):
-        return cls(arms, state_signals, action_sides)
+    def from_arms(
+        cls, arms: dict, state_signals, action_sides, *, state_dims=None, action_dims=None
+    ):
+        return cls(
+            arms, state_signals, action_sides,
+            state_dims=state_dims, action_dims=action_dims,
+        )
 
     @classmethod
     def bimanual_qpos(cls) -> "DFCStateActionLayout":

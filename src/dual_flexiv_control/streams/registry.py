@@ -3,7 +3,8 @@
 Producers and consumers live in different processes (spawned, not forked), so a
 consumer cannot be handed Python objects describing the streams — it must
 *discover* them. The registry is a directory of tiny JSON manifest files, one
-per stream, under ``<runtime_dir>/<run_id>/streams/``.
+per stream, under ``<runtime_dir>/<run_id>/streams/``. Each manifest carries the
+flat transport dimension and logical sample shape as producer-owned metadata.
 
 Why one file per stream (instead of a single shared manifest): each producer
 writes only its own files, so there is never write contention and never a need
@@ -53,6 +54,7 @@ class RegistryEntry:
     dtype: str
     rate_hz: float | None
     pid: int
+    sample_shape: tuple[int, ...]
 
     def to_json(self) -> dict:
         return {
@@ -63,18 +65,23 @@ class RegistryEntry:
             "dtype": self.dtype,
             "rate_hz": self.rate_hz,
             "pid": self.pid,
+            "sample_shape": list(self.sample_shape),
         }
 
     @classmethod
     def from_json(cls, d: dict) -> "RegistryEntry":
+        dim = int(d["dim"])
         return cls(
             name=d["name"],
             shm_name=d["shm_name"],
-            dim=int(d["dim"]),
+            dim=dim,
             capacity=int(d["capacity"]),
             dtype=d["dtype"],
             rate_hz=d["rate_hz"],
             pid=int(d["pid"]),
+            # Backward-compatible discovery of manifests from older producers:
+            # vectors were the only representable logical shape.
+            sample_shape=tuple(int(x) for x in d.get("sample_shape", [dim])),
         )
 
 
@@ -111,6 +118,7 @@ class StreamRegistry:
             dtype=spec.dtype,
             rate_hz=spec.rate_hz,
             pid=os.getpid(),
+            sample_shape=spec.sample_shape,
         )
         path = self.dir / f"{sanitize(spec.name)}.json"
         tmp = path.with_suffix(".json.tmp")
