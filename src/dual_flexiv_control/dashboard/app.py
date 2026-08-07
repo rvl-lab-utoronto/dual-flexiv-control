@@ -862,28 +862,38 @@ def _launch(
 
 
 def _show_run_alert() -> None:
-    """Surface a finished run once: a modal popup for errors, a toast for success.
+    """Surface a finished run once: a large log dialog or a success toast.
 
     The status fragment stashes the registry's one-shot alert in session state and
     triggers a full rerun; this (main flow) pops and renders it. Popping at render
     time means the next interaction dismisses it naturally — and a dialog closed
-    via ✕ does not reopen.
+    via ✕ does not reopen. ``factr_control_alert`` is also consumed here as a
+    migration path for an alert stashed by an older dashboard process.
     """
     alert = st.session_state.pop("run_alert", None)
+    if alert is None:
+        alert = st.session_state.pop("factr_control_alert", None)
     if not alert:
         return
     if alert.get("kind") == "info":
         st.toast(alert["detail"], icon="✅")
         return
 
-    @st.dialog("⚠️ Collection stopped abnormally", width="large")
+    phase = str(alert.get("phase") or "run").replace("_", " ").title()
+
+    @st.dialog(f"{phase} failed", width="large", icon="🚨")
     def _popup() -> None:
-        st.error(alert["detail"])
+        st.error(alert["detail"], icon="⚠️")
         tail = alert.get("tail")
         if tail:
-            st.caption("Last lines from the recording system's log:")
-            st.code(tail, language="text")
-        if st.button("OK", use_container_width=True):
+            st.caption("Recording-system log (newest lines at the bottom)")
+            st.code(
+                tail,
+                language="text",
+                wrap_lines=True,
+                height=520,
+            )
+        if st.button("Close", use_container_width=True):
             st.rerun()
 
     _popup()
@@ -899,12 +909,10 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
     """
     alert = registry.take_alert()
     if alert is not None:
-        key = (
-            "factr_control_alert"
-            if alert.get("kind") == "error" and alert.get("phase") == "collection"
-            else "run_alert"
-        )
-        st.session_state[key] = alert
+        # Run failures belong to a wide, scrollable modal. Routing every
+        # collection failure into the narrow Leaders card hid long tracebacks
+        # off-screen and incorrectly labelled recorder/schema errors as FACTR.
+        st.session_state["run_alert"] = alert
         st.rerun(scope="app")
     view = registry.session_view()
     # The launch buttons/rig lock live OUTSIDE this fragment; when the session's
@@ -1066,15 +1074,6 @@ def _render_status(registry: _runner.RunRegistry) -> None:
             _reset_services_button(registry, key="reset_factr_services")
         if view.message and _service_message_section(view.message) == "factr":
             st.info(view.message)
-        alert = st.session_state.get("factr_control_alert")
-        if alert:
-            st.error(f"Collection control error: {alert['detail']}", icon="⚠️")
-            if alert.get("tail"):
-                with st.expander("Control log (tail)"):
-                    st.code(alert["tail"], language="text")
-            if st.button("Dismiss", key="dismiss_factr_control_alert"):
-                st.session_state.pop("factr_control_alert", None)
-                st.rerun()
         _leader_status_rows(registry)
         _render_factr_section(registry)
     with st.container(border=True):

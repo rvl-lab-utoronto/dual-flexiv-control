@@ -61,8 +61,10 @@ PHASES = ("collection", "eval", "skill")
 
 #: Deprecated Rerun compatibility mirror rate. Primary Viser uses the same rate.
 _MIRROR_HZ = 3.0
-#: Trailing daemon-log lines surfaced in the UI when a run errors out.
-_ERROR_TAIL_LINES = 25
+#: Trailing daemon-log lines surfaced in the UI when a run errors out. The
+#: dashboard renders these in a tall scrollable dialog, so retain enough context
+#: for multi-line tracebacks and schema diagnostics instead of only their tail.
+_ERROR_TAIL_LINES = 200
 
 #: Outcomes that read as success (toast) vs failure (modal popup with a log tail).
 _OK_OUTCOMES = frozenset({"saved", "finished", "stopped"})
