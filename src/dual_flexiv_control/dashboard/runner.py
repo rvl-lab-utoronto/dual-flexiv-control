@@ -155,7 +155,7 @@ class RunRegistry:
                 "running", beat or "recording — the episode saves when you press Stop."
             )
         if view.state == "eval":
-            return CollectionStatus("running", "policy rollout in progress.")
+            return CollectionStatus("running", "policy rollout recording in progress.")
         if view.state == "skill":
             return CollectionStatus("running", "skill replay in progress.")
         return None
@@ -227,6 +227,7 @@ class RunRegistry:
     def launch(
         self, task: TaskInfo, phase: str, rig: str = "bimanual",
         policy: str | None = None, host: str | None = None, port: int | None = None,
+        control_enabled: dict[str, bool] | None = None,
         switch: bool = False,
     ) -> None:
         """Ask the daemon to start ``phase`` for ``task``; raises on a refusal.
@@ -237,15 +238,19 @@ class RunRegistry:
         session needs a restart (surfaced, not silently absorbed). ``policy`` /
         ``host`` / ``port`` (eval only) override the ``policy`` group selection
         and ``policy.host`` / ``policy.port`` for this run; None keeps the
-        task's policy config. ``switch`` sends an atomic switch instead: the
-        daemon stops any active run (its episode saves) and starts this one the
-        moment the session is idle.
+        task's policy config. ``control_enabled`` overrides each selected arm's
+        configured control flag for this run only. ``switch`` sends an atomic
+        switch instead: the daemon stops any active run (its episode saves) and
+        starts this one the moment the session is idle.
         """
         if phase not in PHASES:
             raise ValueError(f"unknown phase {phase!r} (expected one of {PHASES})")
         self._check_launchable(rig, switching=switch)
         send = self.manager.switch_run if switch else self.manager.start_run
-        if not send(phase, task.name, policy=policy, host=host, port=port):
+        if not send(
+            phase, task.name, policy=policy, host=host, port=port,
+            control_enabled=control_enabled,
+        ):
             raise RuntimeError("could not reach the session daemon — see the Logs tab")
         detail = ""
         if policy is not None or host is not None or port is not None:
@@ -253,6 +258,9 @@ class RunRegistry:
                 f" · policy {policy or 'config-type'}"
                 f" @ {host or 'config-host'}:{port or 'config-port'}"
             )
+        if control_enabled is not None:
+            controlled = [side for side, enabled in control_enabled.items() if enabled]
+            detail += f" · control {', '.join(controlled) if controlled else 'none'}"
         verb = "switch to" if switch else "launch"
         _log_event(f"{verb} {phase} · task={task.name} · rig={rig}{detail}")
 
@@ -301,32 +309,43 @@ class RunRegistry:
             _log_event("FACTR server stop requested")
         return ok
 
-    def enable_grav_comp(self) -> bool:
-        """Ask the daemon to ramp every leader's grav-comp gain up (0→1 over ~1s)."""
-        ok = self.manager.enable_grav_comp()
+    def restart_factr_servers(self) -> bool:
+        """Ask the daemon to gracefully replace only the FACTR services."""
+        ok = self.manager.restart_factr()
         if ok:
-            _log_event("grav comp enable requested (leaders energizing)")
+            _log_event("FACTR-only restart requested")
         return ok
 
-    def disable_grav_comp(self) -> bool:
-        """Ask the daemon to ramp every leader's grav-comp gain down (1→0 over ~1s)."""
-        ok = self.manager.disable_grav_comp()
+    def enable_grav_comp(self, side: str | None = None) -> bool:
+        """Ask the daemon to energize one or every FACTR leader."""
+        ok = self.manager.enable_grav_comp(side)
         if ok:
-            _log_event("grav comp disable requested (leaders de-energizing)")
+            target = side or "all"
+            _log_event(f"leader torque enable requested · {target}")
         return ok
 
-    def enable_force_feedback(self) -> bool:
-        """Ask the daemon to enable force feedback on every FACTR leader."""
-        ok = self.manager.enable_force_feedback()
+    def disable_grav_comp(self, side: str | None = None) -> bool:
+        """Ask the daemon to de-energize one or every FACTR leader."""
+        ok = self.manager.disable_grav_comp(side)
         if ok:
-            _log_event("force feedback enable requested")
+            target = side or "all"
+            _log_event(f"leader torque disable requested · {target}")
         return ok
 
-    def disable_force_feedback(self) -> bool:
-        """Ask the daemon to disable force feedback on every FACTR leader."""
-        ok = self.manager.disable_force_feedback()
+    def enable_force_feedback(self, side: str | None = None) -> bool:
+        """Ask the daemon to enable force feedback on one or every leader."""
+        ok = self.manager.enable_force_feedback(side)
         if ok:
-            _log_event("force feedback disable requested")
+            target = side or "all"
+            _log_event(f"force feedback enable requested · {target}")
+        return ok
+
+    def disable_force_feedback(self, side: str | None = None) -> bool:
+        """Ask the daemon to disable force feedback on one or every leader."""
+        ok = self.manager.disable_force_feedback(side)
+        if ok:
+            target = side or "all"
+            _log_event(f"force feedback disable requested · {target}")
         return ok
 
     def reset(self) -> None:
@@ -374,7 +393,9 @@ _MODE_READMES = {
         "the 3D scene stream with no control of any kind._"
     ),
     "collection": "_**Collection** — teleop demo recording; live mirror of the run._",
-    "eval": "_**Eval** — policy rollout; purple ghost = the policy's horizon target._",
+    "eval": (
+        "_**Eval** — recorded policy rollout; purple ghost = the policy's horizon target._"
+    ),
     "skill": "_**Skill** — teach-and-repeat replay; purple ghost = the skill's end pose._",
     "saving": "_**Saving** — finalizing the episode's video encode…_",
 }
@@ -611,6 +632,7 @@ _VIEW_STREAMS = (
     ("dq", "dq", None),
     ("tau", "tau", None),
     ("tau_ext", "tau_ext", None),
+    ("ft_sensor_raw", "ft_sensor_raw", None),
     ("wrench", "wrench", None),
     ("eef_vel", "eef_vel", None),
     ("eef", "eef_pos", 3),  # pose [x y z qw qx qy qz] -> position row

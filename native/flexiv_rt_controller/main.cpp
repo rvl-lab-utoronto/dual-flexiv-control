@@ -1,5 +1,6 @@
 #include <flexiv/rdk/gripper.hpp>
 #include <flexiv/rdk/robot.hpp>
+#include <flexiv/rdk/tool.hpp>
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <pthread.h>
 #include <sched.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -247,6 +249,7 @@ struct Telemetry
     Ring dq;
     Ring tau;
     Ring tau_ext;
+    Ring ft_sensor_raw;
     Ring wrench;
     Ring eef;
     Ring eef_vel;
@@ -258,6 +261,7 @@ struct Telemetry
     , dq(args.get("--dq-shm"))
     , tau(args.get("--tau-shm"))
     , tau_ext(args.get("--tau-ext-shm"))
+    , ft_sensor_raw(args.get("--ft-sensor-raw-shm"))
     , wrench(args.get("--wrench-shm"))
     , eef(args.get("--eef-shm"))
     , eef_vel(args.get("--eef-vel-shm"))
@@ -273,6 +277,7 @@ struct Telemetry
         dq.Append(states.dq, now_ns);
         tau.Append(states.tau, now_ns);
         tau_ext.Append(states.tau_ext, now_ns);
+        ft_sensor_raw.Append(states.ft_sensor_raw, now_ns);
         wrench.Append(world_wrench ? states.ext_wrench_in_world : states.ext_wrench_in_tcp, now_ns);
         eef.Append(states.tcp_pose, now_ns);
         eef_vel.Append(states.tcp_vel, now_ns);
@@ -298,6 +303,9 @@ public:
             return;
         }
         ring_ = std::make_unique<Ring>(args.get("--gripper-shm"));
+        if (args.has("--gripper-state-shm")) {
+            state_ring_ = std::make_unique<Ring>(args.get("--gripper-state-shm"));
+        }
         gripper_ = std::make_unique<flexiv::rdk::Gripper>(robot);
         gripper_->Enable(args.get("--gripper-name"));
         if (args.boolean("--gripper-init", true)) {
@@ -315,6 +323,9 @@ public:
         deadband_ = args.number("--gripper-deadband", 0.02);
         const auto rate = std::max(0.001, args.number("--gripper-rate", 15.0));
         min_period_ns_ = static_cast<std::int64_t>(1e9 / rate);
+        const auto state_rate = std::max(
+            0.001, args.number("--gripper-state-rate", 20.0));
+        state_period_ns_ = static_cast<std::int64_t>(1e9 / state_rate);
         thread_ = std::thread([this] { Run(); });
     }
 
@@ -360,11 +371,27 @@ private:
                     }
                 }
             }
+            if (state_ring_ && now - last_state_ns_ >= state_period_ns_) {
+                try {
+                    const auto state = gripper_->states();
+                    const std::array<double, 3> value{
+                        state.width,
+                        state.force,
+                        state.is_moving ? 1.0 : 0.0,
+                    };
+                    state_ring_->Append(value, now);
+                    last_state_ns_ = now;
+                } catch (const std::exception& error) {
+                    std::cerr << "gripper state unavailable: " << error.what() << '\n';
+                    last_state_ns_ = now;
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
 
     std::unique_ptr<Ring> ring_;
+    std::unique_ptr<Ring> state_ring_;
     std::unique_ptr<flexiv::rdk::Gripper> gripper_;
     std::thread thread_;
     std::atomic<bool> local_stop_{false};
@@ -374,7 +401,9 @@ private:
     double force_{0};
     double deadband_{0};
     std::int64_t min_period_ns_{0};
+    std::int64_t state_period_ns_{0};
     std::int64_t last_send_ns_{0};
+    std::int64_t last_state_ns_{0};
     std::optional<double> last_value_;
 };
 
@@ -402,6 +431,66 @@ private:
     flexiv::rdk::Robot& robot_;
     bool armed_{true};
 };
+
+template <typename Container>
+std::string ValuesString(const Container& values)
+{
+    std::ostringstream out;
+    out << '[';
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) {
+            out << ", ";
+        }
+        out << values[i];
+    }
+    out << ']';
+    return out.str();
+}
+
+void EnsureConfiguredTool(flexiv::rdk::Robot& robot, const Args& args)
+{
+    const auto requested = args.get("--tool-name", "");
+    if (requested.empty()) {
+        return;
+    }
+
+    flexiv::rdk::Tool tool(robot);
+    if (robot.mode() != flexiv::rdk::Mode::IDLE) {
+        std::cout << "entering IDLE before tool verification\n";
+        robot.SwitchMode(flexiv::rdk::Mode::IDLE);
+    }
+    const auto previous = tool.name();
+    auto active = previous;
+    if (previous != requested) {
+        if (!tool.exist(requested)) {
+            throw std::runtime_error("configured tool '" + requested
+                + "' does not exist; available tools: " + ValuesString(tool.list()));
+        }
+        std::cout << "switching active tool '" << previous << "' -> '" << requested << "'\n";
+        tool.Switch(requested);
+        active = tool.name();
+    }
+    if (active != requested) {
+        throw std::runtime_error("tool verification failed: requested '" + requested
+            + "', robot reports '" + active + "'");
+    }
+
+    const auto params = tool.params();
+    const auto finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(),
+            [](double value) { return std::isfinite(value); });
+    };
+    if (!std::isfinite(params.mass) || params.mass < 0.0 || !finite(params.CoM)
+        || !finite(params.inertia) || !finite(params.tcp_location)) {
+        throw std::runtime_error(
+            "active tool '" + requested + "' has invalid payload/TCP parameters");
+    }
+    std::cout << "active tool '" << active << "' verified ("
+              << (previous == requested ? "unchanged" : "switched")
+              << "; mass=" << params.mass << " kg, CoM=" << ValuesString(params.CoM)
+              << ", inertia=" << ValuesString(params.inertia)
+              << ", TCP=" << ValuesString(params.tcp_location) << ")\n";
+}
 
 void TryRealtimeScheduling(int priority)
 {
@@ -440,6 +529,36 @@ bool ReachedTarget(flexiv::rdk::Robot& robot)
     const auto it = states.find("reachedTarget");
     return it != states.end() && std::holds_alternative<int>(it->second)
         && std::get<int>(it->second) == 1;
+}
+
+std::vector<double> ResolveAndClipJointTarget(const std::vector<double>& desired_q,
+    const std::vector<double>& reference_q, const std::vector<double>& q_min,
+    const std::vector<double>& q_max)
+{
+    if (desired_q.size() != reference_q.size() || desired_q.size() != q_min.size()
+        || desired_q.size() != q_max.size()) {
+        throw std::invalid_argument("joint target, reference, and limit sizes must match");
+    }
+    std::vector<double> resolved(desired_q.size());
+    constexpr double two_pi = 2.0 * M_PI;
+    for (std::size_t i = 0; i < desired_q.size(); ++i) {
+        if (!std::isfinite(desired_q[i]) || !std::isfinite(reference_q[i])
+            || !std::isfinite(q_min[i]) || !std::isfinite(q_max[i])) {
+            throw std::invalid_argument("joint target, reference, and limits must be finite");
+        }
+        if (q_min[i] > q_max[i]) {
+            throw std::invalid_argument("joint lower limit exceeds upper limit");
+        }
+        double turns = 0.0;
+        if (std::abs(desired_q[i]) <= M_PI) {
+            const auto turn_delta = (reference_q[i] - desired_q[i]) / two_pi;
+            // Pick the strictly nearer branch, keeping the input branch on an exact tie.
+            turns = std::copysign(std::ceil(std::abs(turn_delta) - 0.5), turn_delta);
+        }
+        const auto nearest_branch = desired_q[i] + turns * two_pi;
+        resolved[i] = std::clamp(nearest_branch, q_min[i], q_max[i]);
+    }
+    return resolved;
 }
 
 void AdvanceTrajectory(const std::vector<double>& desired_q, std::vector<double>& target_q,
@@ -493,6 +612,26 @@ int ValidateTrajectory()
     return 0;
 }
 
+int ValidateJointClipping()
+{
+    const std::vector<double> q_min{-3.0543};
+    const std::vector<double> q_max{3.0543};
+    const auto positive_limit = ResolveAndClipJointTarget(
+        {-3.08636934522591}, {2.9137985706329346}, q_min, q_max);
+    const auto negative_limit = ResolveAndClipJointTarget(
+        {3.08636934522591}, {-2.9137985706329346}, q_min, q_max);
+    const auto direct_clip = ResolveAndClipJointTarget({4.0}, {0.0}, q_min, q_max);
+    const auto half_turn = ResolveAndClipJointTarget({M_PI}, {0.0}, q_min, q_max);
+    if (std::abs(positive_limit[0] - q_max[0]) > 1e-12
+        || std::abs(negative_limit[0] - q_min[0]) > 1e-12
+        || std::abs(direct_clip[0] - q_max[0]) > 1e-12
+        || std::abs(half_turn[0] - q_max[0]) > 1e-12) {
+        throw std::runtime_error("joint clipping self-test selected the wrong branch");
+    }
+    std::cout << "ok joint clipping\n";
+    return 0;
+}
+
 int ValidateRing(const Args& args)
 {
     Ring ring(args.get("--validate-ring"));
@@ -525,8 +664,12 @@ int Run(const Args& args)
 
     flexiv::rdk::Robot robot(args.get("--serial"), {}, args.boolean("--verbose", false));
     RobotStopGuard stop_guard(robot);
-    if (robot.info().DoF != dof) {
+    const auto robot_info = robot.info();
+    if (robot_info.DoF != dof) {
         throw std::runtime_error("configured DoF does not match connected robot");
+    }
+    if (robot_info.q_min.size() != dof || robot_info.q_max.size() != dof) {
+        throw std::runtime_error("connected robot reported invalid joint-limit dimensions");
     }
     if (robot.fault() && !robot.ClearFault()) {
         throw std::runtime_error("failed to clear robot fault");
@@ -543,6 +686,10 @@ int Run(const Args& args)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    // Deterministic payload/TCP selection happens once, while stationary in
+    // IDLE, before reading the first target or issuing any motion command.
+    EnsureConfiguredTool(robot, args);
+
     std::vector<double> setpoint;
     std::int64_t setpoint_time = 0;
     if (!setpoints.Latest(setpoint, setpoint_time)) {
@@ -550,6 +697,8 @@ int Run(const Args& args)
     }
     setpoint.resize(dof);
     auto measured = robot.states();
+    setpoint = ResolveAndClipJointTarget(
+        setpoint, measured.q, robot_info.q_min, robot_info.q_max);
     if (args.boolean("--safety-check", true)) {
         double worst = 0;
         for (std::size_t i = 0; i < dof; ++i) {
@@ -628,7 +777,9 @@ int Run(const Args& args)
         }
         if (!newest.empty()) {
             if (age <= soft_deadman_ns && newest.size() >= dof) {
-                std::copy_n(newest.begin(), dof, desired_q.begin());
+                newest.resize(dof);
+                desired_q = ResolveAndClipJointTarget(
+                    newest, target_q, robot_info.q_min, robot_info.q_max);
             }
         }
 
@@ -673,6 +824,9 @@ int main(int argc, char** argv)
         const Args args(argc, argv);
         if (args.has("--validate-trajectory")) {
             return ValidateTrajectory();
+        }
+        if (args.has("--validate-joint-clipping")) {
+            return ValidateJointClipping();
         }
         if (args.has("--validate-ring")) {
             return ValidateRing(args);

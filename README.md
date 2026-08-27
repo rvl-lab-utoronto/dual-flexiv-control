@@ -147,6 +147,13 @@ dual-flexiv-control rig=bench runtime.phase=collection   # dummy arm + real ZED,
 dual-flexiv-control rig=right_only runtime.phase=collection  # right follower + right leader only
 ```
 
+Each live arm's `tool_name` identifies an existing Flexiv Elements tool profile
+(payload and TCP), independently of `gripper.name` (the device identifier). At
+control-session startup DFC enters IDLE, verifies the profile exists, switches
+only when it is not already active, and confirms/logs the active parameters.
+Failure aborts control startup instead of moving with an unknown payload model;
+an empty `tool_name` deliberately leaves the Elements-selected tool unchanged.
+
 Cameras compose just like arms: `camera@cameras.<name>: <template>` places a
 template at `cameras.<name>`, with per-camera `serial`/`placement` set in the rig
 file. Override resolution/fps/views from the CLI, e.g.
@@ -157,11 +164,20 @@ subscription (proprio only); subscribe to them explicitly, e.g.
 `'brain.subscribe=[left/q, cam/static/left]'`.
 
 Each **task** carries the `language_instruction` and `state_signals` shared by
-both phases, its LeRobot dataset (`collection.repo_id` — required, so tasks never
-silently share one), plus the counts unique to each phase —
+both phases, its demonstration dataset (`collection.repo_id` — required, so tasks
+never silently share one), plus the counts unique to each phase —
 `collection.num_episodes` (demos to teleoperate) and `eval.num_timesteps` (rollout
-horizon). Add a task by copying `task/default.yaml`; select it with `task=<name>`
+horizon). Evals are recorded to `eval.repo_id`, or to
+`<collection.repo_id>_eval` when it is omitted. Add a task by copying
+`task/default.yaml`; select it with `task=<name>`
 and tune fields inline, e.g. `task=handover task.eval.num_timesteps=800`.
+Before a controlled eval, DFC randomly selects one committed episode from that
+task's demonstration dataset, reads the measured `<side>.q.*` values from its
+first frame, feeds them through the normal q-position control channel, and waits
+for every arm to converge before the first policy inference. The chosen episode
+is logged and retained in the eval metadata. This reuses the arm's guarded MoveJ
+bootstrap and is enabled by `task.eval.move_to_demo_start=true`; the tolerance,
+timeout, and settle window are configured under `task.eval.demo_start_*`.
 
 Each stream's schema (`dim`, `dtype`, `capacity`, `rate_hz`) lives under its path,
 e.g. `arms.left.streams.tau` → stream `left/tau`. The **control configs** lay out
@@ -224,15 +240,25 @@ updates `raw_to_dfc`, and atomically saves it. For managed FACTR processes, the
 DFC supervisor injects the leader object at launch; FACTR derives its private
 inverse-dynamics model calibration rather than storing a second copy. DFC owns every
 arm direction: FACTR composes `raw_to_dfc` and `dfc_to_factr` signs for model state
-and motor torque. FACTR's hardware config retains only its gripper direction. The
+and motor torque. The DFC-owned `joint_torque_gain` vector scales FACTR's final
+command per arm joint from `0.0` to `1.0`; a zero entry commands zero torque.
+`control_gains.static_friction_comp.gain` is likewise ordered J1 through J7,
+but its seven non-negative entries scale the static-friction term independently
+for each joint. FACTR still broadcasts a scalar value received from an older
+launch contract for backward compatibility.
+FACTR's hardware config retains only its gripper direction. The
 affine zero offset is derived from `home_q_rad` and FACTR's authoritative
 `model_home_q_rad` at every launch.
 
 Each leader WebSocket carries two outbound frame types: `reading` (raw encoder
 packet) and `telemetry` (live FACTR model/control state). DFC publishes telemetry
 as individual `factr/telemetry/<side>/<field>` streams: raw/model position,
-model velocity, home error, model offsets/signs, limit/null/gravity/friction/
-force-feedback/applied torque, and the gravity/feedback gain values and targets.
+model velocity, home error, model offsets/signs, null-space target/gain,
+limit/null/gravity/friction/
+force-feedback torque, the calculated torque, exact post-limit command, measured
+Present Current, current-derived torque estimate, and the gravity/feedback gain
+values and targets. The current-derived value is an actuator-model estimate, not
+a direct joint torque-sensor measurement.
 
 With `arm.control_enabled=true`, the brain posts the already-converted FACTR pose as
 the Rizon qpos setpoint. A hardware-free run:
@@ -269,8 +295,9 @@ dual-flexiv-control --cfg job        # print the fully composed config and exit
 
 ## Dashboard
 
-A dark-mode experiment dashboard using [Viser](https://viser.studio) for 3D and
-[Plotly Dash](https://dash.plotly.com/) for live plots, coupled to a long-lived
+A dark-mode experiment dashboard using [Viser](https://viser.studio) for live 3D,
+[Plotly Dash](https://dash.plotly.com/) for live plots, and
+[Rerun](https://rerun.io/) for recorded-episode replay, coupled to a long-lived
 **session daemon** (`dfc-session`, `session.py`) that holds the rig
 for the dashboard's whole lifespan and runs a three-mode state machine:
 
@@ -278,7 +305,8 @@ for the dashboard's whole lifespan and runs a three-mode state machine:
   streaming; live status (operation mode, E-stop), proprio plots, and the 3D
   scene all work with **no control of any kind**.
 * **COLLECTION** — FACTR teleop + LeRobot recording (the real `CollectionNode`).
-* **EVAL** — a real policy rollout (the real `EvalNode`).
+* **EVAL** — a real policy rollout recorded as a LeRobot evaluation episode
+  (the real `EvalNode`).
 
 The dashboard spawns the daemon on startup and talks to it over JSON lines on
 stdin (`start`/`stop`/`shutdown`; stdin EOF = shutdown, so a dead dashboard can
@@ -291,6 +319,15 @@ Supervision: an **arm** node dying is session-fatal; a **camera** node dying is
 not — it reads as down (launches are gated until every rig camera streams) and
 is respawned periodically, so a replugged/recovered camera rejoins on its own.
 
+The dashboard's top status bar tracks the reusable SSH connection to the
+training cluster (default `jross02@killarney.alliancecan.ca`). **Connect** opens
+a local terminal for the password/2FA ceremony, then OpenSSH backgrounds a
+`ControlMaster`; subsequent dashboard features reuse its protected Unix socket
+without re-authenticating. **Disconnect** explicitly closes it. Override the
+endpoint with `DFC_CLUSTER_USER`, `DFC_CLUSTER_HOST`, or `DFC_CLUSTER_SOCKET`.
+The workstation defaults to `~/.ssh/id_ed25519_claude`; override that with
+`DFC_CLUSTER_IDENTITY` when the cluster account uses a different key.
+
 The **left column** drives experiments — pick a **rig** (`conf/rig`) and a
 **task** (`conf/task`), ✏️ open either YAML in VSCode, then launch **Collection**
 or **Eval**. Switching the rig restarts the session onto that hardware set (and
@@ -299,30 +336,46 @@ is tabbed: **📊 Viewer** embeds a live Viser web viewer (live in every mode,
 including VIEWING) topped by the teach-and-repeat bar (pick a taught skill,
 **▶ Repeat**, ✏️ rename, 🗑 delete); **📷 Camera** shows a live view of any camera stream
 (`cam/<camera>/<view>`, streaming continuously while the session is up);
-**💾 Storage** lists recorded episodes with direct per-camera MP4 downloads,
-replay, teach, and (bulk) delete. Downloads stream the finalized files from disk
-instead of buffering copies in the dashboard process.
+**💾 Storage** lists demonstration and evaluation episodes with direct per-camera
+MP4 downloads, replay, and (bulk) delete. Eval rows retain the policy identity,
+rollout status, and a metrics object for success/reward annotations; teaching is
+available only for demonstrations. **Policy Learning** is a separate workspace
+with its own dataset selector, a π0/π0.5 base checkpoint, LoRA or full
+fine-tuning, a local GPU request, and per-camera masks. Jobs run detached, and a
+persistent history below the launch form records their state, configuration,
+artifacts, and logs across dashboard restarts. Downloads stream finalized files
+from disk instead of buffering copies in the dashboard process.
 
 ```bash
-pip install -e ".[dashboard]"     # adds Viser + Plotly Dash + Streamlit
+pip install -e ".[dashboard]"     # adds Viser + Plotly Dash + Rerun + Streamlit
 dfc-dashboard                      # streamlit run; open the URL it prints
-# 3D: DFC_VISER_PORT (9090); plots: DFC_PLOTLY_PORT (9094); replay: 9093
+# 3D: DFC_VISER_PORT (9090); plots: DFC_PLOTLY_PORT (9094)
+# replay: DFC_REPLAY_WEB_PORT (9093) + DFC_REPLAY_GRPC_PORT (9880)
 # MP4 downloads: DFC_DOWNLOAD_PORT (default 9092)
 ```
 
 The live view uses two isolated, read-only stream consumers. Viser polls only
 scene inputs and owns the robot scene; Plotly Dash polls plot inputs and owns the
-Leader/Follower/Policy tabs. Both poll newest shared-memory values at **3 Hz**.
+Leader/Follower/Policy tabs. Viser polls newest shared-memory values at **3 Hz**;
+Plotly Dash drains every pending shared-memory sample and publishes the complete
+batch to the browser at **3 Hz**.
+While a configured follower gripper is active, its measured RDK state is published
+as `<side>/gripper = [width_m, force_N, is_moving]` and shown as three separate
+Follower plots so their units remain readable.
 Dash sends incremental trace extensions to the browser instead of retransmitting
-full histories. Both viewers are deliberately lossy and non-authoritative:
-control and recording remain at their producer/native rates. Multiple readers
-attach independently to producer-owned rings, so the plotting consumer adds no
-producer backpressure. Streamlit embeds both URLs and sends only low-rate scene
-commands such as calibration targets. Episode replay uses Viser on port 9093.
+full histories. Its live graphs retain a contiguous 1,024-point rolling window,
+while disk history receives every drained sample; no time-based sampling is
+applied to live batches. The viewers remain non-authoritative: control and
+recording run independently at their producer/native rates. Multiple readers
+attach to producer-owned rings, so visualization adds no producer backpressure.
+Streamlit embeds both URLs and sends only low-rate scene commands such as
+calibration targets. Episode replay lazily starts its own Rerun
+web viewer on port 9093 and gives each selected episode a fresh, synchronized
+recording containing the 3D arms, camera video, state, and action timelines.
 
-The former Rerun implementation is retained but detached and deprecated. Install
-`.[rerun]` and launch `dfc-rerun` explicitly if it is needed during migration;
-the normal dashboard neither imports nor starts it.
+The former Rerun *live-stream* implementation is retained but detached and
+deprecated. Launch `dfc-rerun` explicitly if that compatibility view is needed;
+the normal dashboard uses Rerun only for Storage-tab episode replay.
 
 ```
  ┌──────────────┬─[ 📊 Viewer ]──[ 📷 Camera ]─[ 💾 Storage ]─┐
@@ -391,11 +444,11 @@ src/dual_flexiv_control/
     factr/      backend.py (black-box skeleton) · interface.py
   brain/        brain.py (Brain + BrainNode)
   visualization/ backend-neutral typed viewer schema + robot geometry/FK
-  viser/        3 Hz scene consumer + live 3D scene + episode replay
-  plotly_dash/  3 Hz plot consumer + incremental Plotly Dash application
-  rerun/        deprecated detached stream-viewer compatibility service
+  viser/        3 Hz scene consumer + live 3D scene
+  plotly_dash/  3 Hz full-stream batching + incremental Plotly Dash application
+  rerun/        deprecated detached live-stream compatibility service
   dashboard/    Streamlit controls + session facade + viewer embedding:
-                app.py · tasks.py · runner.py · session.py · launch.py
+                app.py · replay.py · tasks.py · runner.py · session.py · launch.py
   process.py    RateLimiter · ProcessNode · StreamProducerNode · run_node
   configs.py    structured config schema (StreamCfg, ArmCfg, CameraCfg, ControlCfg, …)
   conf/         Hydra YAML tree (rig/task/recording/runtime/brain/factr/arm/camera/control)

@@ -38,6 +38,8 @@ from pathlib import Path
 import numpy as np
 import rerun as rr
 
+from ..visualization import theme
+
 log = logging.getLogger(__name__)
 
 _ASSETS = Path(__file__).resolve().parent / "assets" / "robot"
@@ -78,7 +80,14 @@ FACTR_LIVE_DISPLAY_SCALE = 2.0
 # _MOUNTS itself is defined below the quaternion helpers it needs.
 
 #: Skeleton styling (per arm), matching the metrics 3D-track colours.
-_ARM_COLOR = {"left": [80, 160, 255], "right": [255, 140, 80]}
+_ARM_COLOR = {
+    side: list(color)
+    for side, color in getattr(
+        theme,
+        "ARM_COLORS",
+        {"left": (80, 160, 255), "right": (255, 140, 80)},
+    ).items()
+}
 #: Solid-arm colour when there is NO live measured ``q`` for that arm (control boxes
 #: off / no system publishing ``<side>/q``): a muted red so it reads as "stale, not
 #: tracking". The arm also stops moving (see :func:`~.runner._emit_collection_view`).
@@ -371,11 +380,17 @@ def factr_urdf_path(side: str) -> Path:
     workdir = Path(str(factr.launch.workdir)).expanduser().resolve()
     package = workdir / "src" / "factr_teleop" / "factr_teleop"
     config_path = package / "configs" / f"factr_rizon_{side}.yaml"
-    with config_path.open(encoding="utf-8") as stream:
-        config = yaml.safe_load(stream) or {}
-    name = config.get("arm_teleop", {}).get("leader_urdf")
+    leaders = getattr(factr, "leaders", None) or {}
+    leader = leaders.get(side)
+    name = getattr(leader, "leader_urdf", None)
     if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"{config_path} has no arm_teleop.leader_urdf")
+        with config_path.open(encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+        name = config.get("arm_teleop", {}).get("leader_urdf")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(
+            f"neither the DFC rig nor {config_path} selects a leader URDF"
+        )
     path = (package / "urdf" / name).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"FACTR {side} URDF does not exist: {path}")
@@ -882,10 +897,14 @@ def log_scene(
     rec,
     joint_angles: dict[str, np.ndarray] | None = None,
     *,
-    scale_factr_leaders: bool = False,
     show_follower_grippers: bool = False,
 ) -> None:
-    """Log the scene with optional live-only leader scale and follower grippers."""
+    """Log the follower scene and its commanded-position ghosts.
+
+    The native green FACTR leader model is intentionally excluded: Rerun should
+    show the measured follower and its commanded follower position, not a second
+    rendering of the physical leader mechanism.
+    """
     rec.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
 
     if PEDESTAL_GLB.exists():
@@ -907,28 +926,11 @@ def log_scene(
         if show_follower_grippers:
             _log_follower_gripper(rec, side, chain, ghost=False)
         _log_arm_pose(rec, side, chain, q, ghost=False, static=False)
-        # Previous leader visualization: Rizon/Flexiv geometry in DFC coordinates.
+        # Commanded follower position: Rizon/Flexiv ghost in DFC coordinates.
         _log_arm_geometry(rec, side, chain, ghost=True)
         if show_follower_grippers:
             _log_follower_gripper(rec, side, chain, ghost=True)
         _log_arm_pose(rec, side, chain, q, ghost=True, static=False)
-        # Current leader visualization: the per-side URDF selected by FACTR.
-        leader_chain = _factr_chain(side)
-        _log_factr_geometry(
-            rec,
-            side,
-            leader_chain,
-            display_scale=FACTR_LIVE_DISPLAY_SCALE if scale_factr_leaders else 1.0,
-        )
-        _log_arm_pose(
-            rec,
-            side,
-            leader_chain,
-            None,
-            ghost=True,
-            static=False,
-            root=_factr_root(side),
-        )
 
 
 #: Last-known measured-``q`` presence, so the solid arm is recoloured only when its
@@ -1414,9 +1416,9 @@ def attach(rec=None):
             return _REC
         rec = rec if rec is not None else rr.get_global_data_recording()
         if rec is not None:
-            # Live viewer only: replay calls log_scene() directly, keeps leaders
-            # at 1x, and does not receive the physical follower gripper overlay.
-            log_scene(rec, scale_factr_leaders=True, show_follower_grippers=True)
+            # Replay calls log_scene() directly without the physical follower
+            # gripper overlay; neither Rerun surface includes the green leader.
+            log_scene(rec, show_follower_grippers=True)
         _REC = rec
         return _REC
 

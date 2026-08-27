@@ -91,7 +91,7 @@ def _validate_rig(rig: str) -> None:
 
 
 def _prebind_visual_services() -> None:
-    """Start both isolated 3 Hz visualization consumers before Streamlit."""
+    """Start both isolated visualization consumers before Streamlit."""
     from dual_flexiv_control.plotly_dash.service import start_service as start_plots
     from dual_flexiv_control.viser.service import start_service
 

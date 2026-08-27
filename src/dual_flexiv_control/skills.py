@@ -40,13 +40,16 @@ from pathlib import Path
 
 import numpy as np
 
+from .action_execution import ActionExecutor
 from .brain import Brain
 from .configs import ArmCfg
 from .configs import BrainCfg
 from .configs import RuntimeCfg
 from .configs import SkillCfg
+from .control import GRIPPER
 from .control import control_specs
-from .control import pack_action
+from .control import gripper_spec
+from .layout import DFCStateActionLayout
 from .process import ProcessNode
 from .process import RateLimiter
 from .streams.registry import AttachAborted
@@ -108,8 +111,8 @@ class Skill:
     fps: float
     #: ``{side: (frames, dof) float64}`` — the joint trajectory to retrace.
     q: dict[str, np.ndarray]
-    #: ``{side: (frames,) float64}`` — recorded gripper command (kept for when
-    #: gripper actuation lands; not actuated yet, same as collection/eval).
+    #: ``{side: (frames,) float64}`` — recorded normalized gripper command,
+    #: replayed alongside the joint trajectory when that arm enables a gripper.
     gripper: dict[str, np.ndarray] = field(default_factory=dict)
     #: Where this skill came from (teach provenance, e.g. dataset + episode).
     source: dict = field(default_factory=dict)
@@ -409,6 +412,8 @@ class SkillLoop:
         skill: Skill,
         control_arms: dict[str, ArmCfg],
         frequency_hz: float | None = None,
+        action_ema_beta: float = 0.97,
+        gripper_closed_threshold: float = 0.65,
         start_tolerance: float = 0.1,
         start_timeout_s: float = 60.0,
         settle_s: float = 1.0,
@@ -423,16 +428,59 @@ class SkillLoop:
         self.fps = float(frequency_hz or skill.fps)
         if self.fps <= 0:
             raise ValueError(f"replay rate must be positive, got {self.fps}")
+        self.action_ema_beta = float(action_ema_beta)
+        self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.start_tolerance = float(start_tolerance)
         self.start_timeout_s = float(start_timeout_s)
         self.settle_s = float(settle_s)
         self.frames_posted = 0
 
+        # Repeat defines the ground-truth control behavior. Its recorded q/gripper
+        # rows are packed into the same canonical action layout as eval, then sent
+        # through the one shared executor used by both modes.
+        self.layout = DFCStateActionLayout.from_arms(
+            self.control_arms, [], list(self.control_arms)
+        )
+        self._gripper_sides = {
+            side for side, values in self.skill.gripper.items()
+            if side in self.control_arms and np.asarray(values).size
+        }
+        self.action_executor = ActionExecutor(
+            brain,
+            self.layout,
+            self.control_arms,
+            action_ema_beta=self.action_ema_beta,
+            gripper_closed_threshold=self.gripper_closed_threshold,
+            gripper_sides=self._gripper_sides,
+        )
+        self._last_processed_index = -1
+
+    def _action(self, index: int) -> np.ndarray:
+        return self.layout.pack_action(
+            {side: self.skill.q[side][index] for side in self.control_arms},
+            {
+                side: float(self.skill.gripper[side][index])
+                for side in self._gripper_sides
+            },
+            dtype=np.float64,
+        )
+
     def _post(self, index: int) -> None:
-        for side, arm in self.control_arms.items():
-            traj = self.skill.q[side]
-            q_d = traj[min(index, traj.shape[0] - 1)]
-            self.brain.command(side, pack_action(arm.control, q_d))
+        index = min(int(index), self.skill.frames - 1)
+        if index < self._last_processed_index:
+            raise ValueError(
+                f"skill action index moved backward from "
+                f"{self._last_processed_index} to {index}"
+            )
+        if index == self._last_processed_index:
+            self.action_executor.repost()
+            return
+
+        # Advance across every recorded frame so an elapsed-time skip cannot alter
+        # EMA semantics. Only the newest target is posted to the hardware.
+        for frame in range(self._last_processed_index + 1, index + 1):
+            self.action_executor.step(self._action(frame), post=frame == index)
+        self._last_processed_index = index
 
     def _far_sides(self, index: int) -> list[str]:
         """Driven sides whose measured ``q`` is missing or > tolerance from frame
@@ -478,8 +526,10 @@ class SkillLoop:
             return False
 
         log.info(
-            "skill %r: start pose reached; replaying %d frames at %.1f fps (%.1fs)",
-            self.skill.name, n, self.fps, n / self.fps,
+            "skill %r: start pose reached; replaying %d frames at %.1f fps "
+            "(%.1fs, action_ema_beta=%.3f, gripper=%s, gripper_threshold=%.3f)",
+            self.skill.name, n, self.fps, n / self.fps, self.action_ema_beta,
+            sorted(self._gripper_sides) or "none", self.gripper_closed_threshold,
         )
         end_t = (n - 1) / self.fps + self.settle_s
         t0 = time.monotonic()
@@ -520,6 +570,8 @@ class SkillNode(ProcessNode):
         run_id: str,
         arms: dict[str, ArmCfg],
         skill: Skill,
+        action_ema_beta: float = 0.97,
+        gripper_closed_threshold: float = 0.65,
     ) -> None:
         self.name = "skill"
         self.skill_cfg = skill_cfg
@@ -528,6 +580,8 @@ class SkillNode(ProcessNode):
         self.run_id = run_id
         self.arms = arms
         self.skill = skill
+        self.action_ema_beta = float(action_ema_beta)
+        self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.drive_sides = [
             side for side in skill.sides
             if side in arms and arms[side].control_enabled
@@ -561,10 +615,14 @@ class SkillNode(ProcessNode):
             return
 
         control_registry = StreamRegistry(self.runtime.runtime_dir, self.run_id, sub="control")
-        brain.open_control(
-            control_registry,
-            {side: control_specs(side, self.arms[side].control) for side in self.drive_sides},
-        )
+        specs_by_side = {}
+        for side in self.drive_sides:
+            arm = self.arms[side]
+            specs = control_specs(side, arm.control)
+            if arm.gripper.enabled and side in self.skill.gripper:
+                specs[GRIPPER] = gripper_spec(side, arm.control.channel)
+            specs_by_side[side] = specs
+        brain.open_control(control_registry, specs_by_side)
 
         # Destination ghost: the skill's end configuration per driven side, on the
         # same stream the eval horizon uses (the dashboard mirror already poses a
@@ -589,6 +647,15 @@ class SkillNode(ProcessNode):
                 self.skill,
                 {side: self.arms[side] for side in self.drive_sides},
                 frequency_hz=self.skill_cfg.frequency_hz,
+                # A session daemon may have been started just before this field
+                # was added; spawned consumers import current code but unpickle
+                # the daemon-built node. Keep that in-flight upgrade safe.
+                action_ema_beta=getattr(self, "action_ema_beta", 0.97),
+                gripper_closed_threshold=getattr(
+                    self,
+                    "gripper_closed_threshold",
+                    getattr(self.skill_cfg, "gripper_closed_threshold", 0.65),
+                ),
                 start_tolerance=self.skill_cfg.start_tolerance,
                 start_timeout_s=self.skill_cfg.start_timeout_s,
                 settle_s=self.skill_cfg.settle_s,

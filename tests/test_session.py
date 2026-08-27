@@ -141,6 +141,24 @@ def test_force_feedback_command_fans_out_to_every_factr_leader(monkeypatch):
     ]
     assert daemon.state.message == "force feedback disabled — leader(s) left, right"
 
+    requests.clear()
+    daemon._handle_force_feedback(enable=True, side="right")
+    assert requests == [
+        ("leader-b", 5001, 0.7, "POST", "/enable_force_feedback_right")
+    ]
+
+    requests.clear()
+    daemon.run = None
+    daemon._handle_grav_comp(enable=True, side="left")
+    assert requests == [
+        ("leader-a", 5000, 0.5, "POST", "/enable_grav_comp_left")
+    ]
+
+    requests.clear()
+    daemon._handle_grav_comp(enable=True, side="middle")
+    assert requests == []
+    assert "unknown leader side" in daemon.state.message
+
 
 # ---------------------------------------------------------------------------
 # End-to-end (sim): the daemon's whole state machine
@@ -579,10 +597,23 @@ def test_preflight_refusal_blocks_start_before_entercontrol(tmp_path, monkeypatc
                f"recording.root={tmp_path}/datasets"],
     )
     daemon = sess.SessionDaemon(config, overrides)
-    monkeypatch.setattr(sess, "preflight_run", lambda cfg, phase: "start refused — test gate")
-    daemon._handle_start({"cmd": "start", "phase": "collection", "task": "default"})
+    composed = []
+
+    def refuse(run_config, _phase):
+        composed.append(run_config)
+        return "start refused — test gate"
+
+    monkeypatch.setattr(sess, "preflight_run", refuse)
+    daemon._handle_start({
+        "cmd": "start",
+        "phase": "collection",
+        "task": "default",
+        "control_enabled": {"left": True, "right": False},
+    })
     assert daemon.run is None
     assert daemon.state.message == "start refused — test gate"
+    assert composed[0].arms["left"].control_enabled is True
+    assert composed[0].arms["right"].control_enabled is False
     assert daemon.session_qs["left"].empty(), "EnterControl must not fire on a refused start"
 
 
@@ -650,6 +681,10 @@ def test_validate_start_matrix():
     v = SessionDaemon._validate_start
     assert v({"cmd": "start", "phase": "collection", "task": "t"}) is None
     assert v({"cmd": "switch", "phase": "eval", "task": "t", "port": 8000}) is None
+    assert v({
+        "cmd": "start", "phase": "eval", "task": "t",
+        "control_enabled": {"left": True, "right": False},
+    }) is None
     assert v({"cmd": "start", "phase": "skill", "skill": "s1"}) is None  # task defaults
     assert "bad start" in v({"cmd": "start", "phase": "bogus", "task": "t"})
     assert "bad start" in v({"cmd": "start", "phase": "collection"})  # no task
@@ -657,6 +692,10 @@ def test_validate_start_matrix():
     assert "port" in v({"cmd": "start", "phase": "eval", "task": "t", "port": 99999})
     assert "host" in v({"cmd": "start", "phase": "eval", "task": "t", "host": "bad host"})
     assert "policy" in v({"cmd": "start", "phase": "eval", "task": "t", "policy": "../x"})
+    assert "control_enabled" in v({
+        "cmd": "start", "phase": "eval", "task": "t",
+        "control_enabled": {"left": 1},
+    })
 
 
 def test_switch_and_pending_lifecycle(tmp_path, monkeypatch):

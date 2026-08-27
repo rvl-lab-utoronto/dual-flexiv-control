@@ -17,7 +17,8 @@ dependencies:
       - numpy>=2.0
       - flexivrdk==1.8.0
       - dynamixel-sdk>=3.7
-      # Install this package with the dashboard extra (Viser + Streamlit),
+      # Install this package with the dashboard extra (Viser + Plotly + Rerun replay
+      # + Streamlit),
       # the policy extra (msgpack for eval rollouts; websockets is core), and the dev
       # extra (pytest) so the full system + tests run from a fresh env.
       - -e .[dashboard,policy,dev]

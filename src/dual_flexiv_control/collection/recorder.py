@@ -1,4 +1,4 @@
-"""LeRobot dataset recorder — the collection loop's sink (lazy ``lerobot`` import).
+"""LeRobot dataset recorder — collection/eval sink (lazy ``lerobot`` import).
 
 The loop is decoupled from LeRobot behind the tiny :class:`Recorder` protocol
 (``add_frame`` / ``save_episode`` / ``discard_episode`` / ``finalize``), so it is
@@ -20,6 +20,10 @@ import logging
 import os
 import shutil
 from typing import Protocol
+
+from .dataset_metadata import add_episode_metadata
+from .dataset_metadata import initialize_dataset_metadata
+from .dataset_metadata import read_dataset_metadata
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +91,9 @@ def _schema_mismatches(existing: dict, expected: dict) -> list[str]:
               and list(have["names"]) != list(spec["names"])):
             diffs.append(f"{key}: same shape but a different layout (names differ)")
     for key in existing:
-        if key.startswith("observation.") and key not in expected:
+        if (
+            key == "action" or key.startswith("observation.") or key.startswith("eval.")
+        ) and key not in expected:
             diffs.append(f"{key}: in the existing dataset but not produced by this run")
     return diffs
 
@@ -113,7 +119,7 @@ class Recorder(Protocol):
     """What the collection loop needs from a recording sink."""
 
     def add_frame(self, frame: dict) -> None: ...
-    def save_episode(self) -> None: ...
+    def save_episode(self, metadata: dict | None = None) -> None: ...
     def discard_episode(self) -> None: ...
     def finalize(self) -> None: ...
 
@@ -121,7 +127,8 @@ class Recorder(Protocol):
 class LeRobotRecorder:
     """Real sink: appends frames/episodes to a LeRobot dataset on disk.
 
-    ``cfg`` (:class:`~dual_flexiv_control.configs.CollectionCfg`) carries the
+    ``cfg`` (:class:`~dual_flexiv_control.configs.CollectionCfg` or
+    :class:`~dual_flexiv_control.configs.EvalCfg`) carries the
     dataset *identity* (``repo_id``, ``frequency_hz`` → fps); ``recording``
     (:class:`~dual_flexiv_control.configs.RecordingCfg`) the export *machinery*
     (root, encoders, writer threading). ``features`` is the spec from
@@ -132,12 +139,35 @@ class LeRobotRecorder:
     :class:`RecorderUnavailable` (and is never overwritten).
     """
 
-    def __init__(self, cfg, recording, features: dict, robot_type: str = "dual_flexiv") -> None:
+    def __init__(
+        self,
+        cfg,
+        recording,
+        features: dict,
+        robot_type: str = "dual_flexiv",
+        *,
+        dataset_kind: str | None = None,
+        dataset_metadata: dict | None = None,
+    ) -> None:
         LeRobotDataset = _import_lerobot()
         self._cfg = cfg
         self._recording = recording
         root = os.path.abspath(recording.root)
         dataset_dir = os.path.join(root, cfg.repo_id)
+        self._dataset_dir = dataset_dir
+        if dataset_kind is not None:
+            try:
+                existing_metadata = read_dataset_metadata(dataset_dir)
+            except ValueError as exc:
+                raise RecorderUnavailable(
+                    f"existing dataset at {dataset_dir} has unreadable DFC metadata: {exc}"
+                ) from exc
+            existing_kind = existing_metadata.get("kind") if existing_metadata else None
+            if existing_kind is not None and existing_kind != dataset_kind:
+                raise RecorderUnavailable(
+                    f"existing dataset at {dataset_dir} is {existing_kind!r}, not "
+                    f"{dataset_kind!r}; refusing to mix dataset kinds"
+                )
         fps = int(round(cfg.frequency_hz))
 
         create_kwargs = dict(
@@ -166,7 +196,8 @@ class LeRobotRecorder:
                     + "\nThis usually means the rig / cameras / state signals "
                     "changed since it was recorded (e.g. single-arm vs bimanual). "
                     "Record to a fresh dataset with e.g. "
-                    "task.collection.repo_id=<namespace>/<name>, or move the "
+                    f"task.{dataset_kind or 'collection'}.repo_id="
+                    "<namespace>/<name>, or move the "
                     "existing folder away."
                 )
             log.info("resuming LeRobot dataset at %s", dataset_dir)
@@ -182,7 +213,8 @@ class LeRobotRecorder:
                     f"a complete dataset already exists at {dataset_dir} and "
                     "recording.resume is disabled — refusing to delete recorded "
                     "episodes. Re-enable resume to append, record elsewhere via "
-                    "task.collection.repo_id=<namespace>/<name>, or move the "
+                    f"task.{dataset_kind or 'collection'}.repo_id="
+                    "<namespace>/<name>, or move the "
                     "existing folder away."
                 )
             # A leftover half-written dataset (meta/ present but not resumable — e.g. a
@@ -204,6 +236,17 @@ class LeRobotRecorder:
                     use_videos=bool(recording.video),
                     **create_kwargs,
                 )
+        self._dataset_kind = dataset_kind
+        if dataset_kind is not None:
+            try:
+                initialize_dataset_metadata(
+                    dataset_dir, kind=dataset_kind, dataset=dataset_metadata
+                )
+            except ValueError as exc:
+                raise RecorderUnavailable(
+                    f"existing dataset at {dataset_dir} has incompatible DFC "
+                    f"metadata: {exc}"
+                ) from exc
         self._episodes = 0
 
     @property
@@ -214,11 +257,22 @@ class LeRobotRecorder:
     def episodes_saved(self) -> int:
         return self._episodes
 
+    @property
+    def dataset_dir(self) -> str:
+        return self._dataset_dir
+
     def add_frame(self, frame: dict) -> None:
         self._ds.add_frame(frame)
 
-    def save_episode(self) -> None:
+    def save_episode(self, metadata: dict | None = None) -> None:
+        episode_index = int(getattr(self._ds.meta, "total_episodes", 0))
         self._ds.save_episode()
+        if metadata is not None:
+            if self._dataset_kind is None:
+                raise RuntimeError(
+                    "episode metadata requires dataset_kind when constructing the recorder"
+                )
+            add_episode_metadata(self._dataset_dir, episode_index, metadata)
         self._episodes += 1
         if getattr(self._recording, "push_to_hub", False):
             try:
@@ -256,8 +310,9 @@ def _import_lerobot():
         return LeRobotDataset
     except ImportError as exc:
         raise RecorderUnavailable(
-            "collection requires the 'lerobot' package to write datasets. "
+            "collection and eval recording require the 'lerobot' package. "
             "Install it with:  pip install 'dual-flexiv-control[collection]'  "
+            "or  pip install 'dual-flexiv-control[policy]'  "
             "(or  pip install lerobot)."
         ) from exc
 

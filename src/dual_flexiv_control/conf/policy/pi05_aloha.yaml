@@ -5,6 +5,7 @@ defaults:
 # Stock OpenPI ALOHA endpoint for pi0.5-base. The Python adapter knows only
 # OpenPI request/response conventions. Every embodiment-specific index copy is
 # explicit here.
+name: pi05_aloha
 kind: remote
 adapter: openpi
 transport: websocket

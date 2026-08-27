@@ -28,18 +28,41 @@ class DFCDataConfig(training_config.DataConfigFactory):
     """OpenPI data pipeline for 14 joint observations and 16 DFC actions."""
 
     repo_id: str = "dfc/handover_bimanual_v2"
+    camera_keys: tuple[str, ...] = ("static_left",)
+    assets: training_config.AssetsConfig = dataclasses.field(
+        default_factory=lambda: training_config.AssetsConfig(asset_id="dual_flexiv")
+    )
 
     def create(self, assets_dirs: Path, model_config) -> training_config.DataConfig:
-        del assets_dirs
-        return training_config.DataConfig(
-            repo_id=self.repo_id,
-            asset_id="dual_flexiv",
+        base = self.create_base_config(assets_dirs, model_config)
+        supported = {"static_left", "wrist_left", "wrist_right"}
+        unknown = set(self.camera_keys) - supported
+        if unknown:
+            raise ValueError(f"unsupported DFC training cameras: {sorted(unknown)}")
+        if not self.camera_keys:
+            raise ValueError("at least one DFC training camera must be enabled")
+        repack = {
+            "observation/state": "observation.state",
+            "actions": "action",
+            "prompt": "prompt",
+        }
+        for camera in self.camera_keys:
+            repack[f"observation/images/{camera}"] = f"observation.images.{camera}"
+        return dataclasses.replace(
+            base,
+            repack_transforms=transforms.Group(
+                inputs=[
+                    transforms.RepackTransform(repack)
+                ]
+            ),
             data_transforms=transforms.Group(
                 inputs=[OpenPIInputs(), OpenPIActionDeltas()],
                 outputs=[OpenPIActionDeltas(inverse=True), OpenPIOutputs()],
             ),
             model_transforms=training_config.ModelTransformFactory()(model_config),
             use_quantile_norm=True,
+            action_sequence_keys=("action",),
+            prompt_from_task=True,
         )
 
 

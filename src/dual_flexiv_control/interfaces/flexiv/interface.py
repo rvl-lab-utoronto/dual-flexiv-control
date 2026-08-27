@@ -51,18 +51,21 @@ from ...control import gripper_channel_name
 from ...control import slice_streamed
 from ...process import RateLimiter
 from ...process import StreamProducerNode
+from ...proprio import GRIPPER_STATE_DIM
+from ...proprio import GRIPPER_STATE_RATE_HZ
+from ...proprio import GRIPPER_STATE_SIGNAL
+from ...proprio import streams_to_specs
 from ...streams.registry import StreamRegistry
 from ...streams.stream import StreamReader
 from ...streams.stream import StreamWriter
-from ...proprio import streams_to_specs
 from ...streams.spec import StreamSpec
+from .native_rt import controller_args
+from .native_rt import find_controller
+from .native_rt import run_controller
 from .source import FakeFlexivSource
 from .source import FlexivSource
 from .source import SafetyHalt
 from .states import map_states
-from .native_rt import controller_args
-from .native_rt import find_controller
-from .native_rt import run_controller
 
 log = logging.getLogger(__name__)
 
@@ -140,6 +143,7 @@ class FlexivInterface(StreamProducerNode):
         #: status read is throttled to ``STATUS_RATE_HZ`` (see :meth:`_status_signal`).
         self._status_cache: np.ndarray | None = None
         self._status_next_ns: int = 0
+        self._gripper_state_next_ns: int = 0
         #: True while inside a control session; published as the status stream's
         #: third element (see :data:`STATUS_DIM`).
         self._control_active = False
@@ -158,7 +162,28 @@ class FlexivInterface(StreamProducerNode):
                 rate_hz=STATUS_RATE_HZ,
             )
         )
+        if self.arm.gripper.enabled:
+            specs.append(
+                StreamSpec(
+                    name=f"{self.side}/{GRIPPER_STATE_SIGNAL}",
+                    dim=GRIPPER_STATE_DIM,
+                    capacity=1024,
+                    dtype="float64",
+                    rate_hz=GRIPPER_STATE_RATE_HZ,
+                )
+            )
         return specs
+
+    def _gripper_state_signal(self, now_ns: int) -> np.ndarray | None:
+        """Read measured gripper state at display rate without risking arm control."""
+        if not self.arm.gripper.enabled or now_ns < self._gripper_state_next_ns:
+            return None
+        self._gripper_state_next_ns = now_ns + int(1e9 / GRIPPER_STATE_RATE_HZ)
+        try:
+            return self._source.read_gripper_state()
+        except Exception:  # noqa: BLE001 - gripper monitoring must not stop arm motion
+            log.debug("[%s] gripper state read failed", self.name, exc_info=True)
+            return None
 
     def _status_signal(self, now_ns: int) -> np.ndarray:
         """Operational/E-stop/control/servo/mode vector for the status stream.
@@ -215,7 +240,11 @@ class FlexivInterface(StreamProducerNode):
         # map_states emits float64; each writer casts to its stream's dtype.
         signals = map_states(rs, self.arm.wrench_frame)
         out = {f"{self.side}/{sig}": vec for sig, vec in signals.items()}
-        out[f"{self.side}/{STATUS_SIGNAL}"] = self._status_signal(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        out[f"{self.side}/{STATUS_SIGNAL}"] = self._status_signal(now_ns)
+        gripper = self._gripper_state_signal(now_ns)
+        if gripper is not None:
+            out[f"{self.side}/{GRIPPER_STATE_SIGNAL}"] = gripper
         return out
 
     def close_source(self) -> None:
@@ -297,6 +326,9 @@ class FlexivInterface(StreamProducerNode):
         for sig, vec in map_states(rs, self.arm.wrench_frame).items():
             self._writers[f"{self.side}/{sig}"].write(vec, t_ns)
         self._writers[f"{self.side}/{STATUS_SIGNAL}"].write(self._status_signal(t_ns), t_ns)
+        gripper = self._gripper_state_signal(t_ns)
+        if gripper is not None:
+            self._writers[f"{self.side}/{GRIPPER_STATE_SIGNAL}"].write(gripper, t_ns)
         return rs
 
     def _control_session(
@@ -346,9 +378,9 @@ class FlexivInterface(StreamProducerNode):
             sp_reader = StreamReader.attach(entries[sp_name])
             cmd_cursor = CommandCursor(StreamReader.attach(entries[cmd_name]))
             # Optional gripper mailbox: attach it if this arm has a gripper AND the
-            # brain published the channel for this session (teleop does; a policy
-            # eval run does not). The brain creates it *before* setpoint/command, so
-            # by now it is registered if it exists at all — a single lookup suffices.
+            # brain published the channel for this session (teleop and policy eval
+            # both do). The brain creates it *before* setpoint/command, so by now it
+            # is registered if it exists at all — a single lookup suffices.
             if self.arm.gripper.enabled:
                 grip_entry = control_reg.get(gripper_channel_name(self.side))
                 if grip_entry is not None:
@@ -356,8 +388,8 @@ class FlexivInterface(StreamProducerNode):
                         grip_reader = StreamReader.attach(grip_entry)
                 else:
                     log.info(
-                        "[%s] gripper enabled but no gripper channel this session "
-                        "(non-teleop run?); gripper not actuated", self.name,
+                        "[%s] gripper enabled but no gripper channel this session; "
+                        "gripper not actuated", self.name,
                     )
 
             # 2. Enable servos (unless already eagerly enabled above), wait for the
@@ -383,6 +415,12 @@ class FlexivInterface(StreamProducerNode):
 
             if not self.arm.control_eager_enable:
                 self._source.enter_control()
+
+            # Tool selection is a one-shot control-start preflight, never part of
+            # the hot loop. It enters IDLE, validates the Elements profile, skips
+            # an unnecessary switch when already active, and fails closed on any
+            # mismatch. The native RT path performs the same preflight itself.
+            self._source.ensure_tool(self.arm.tool_name)
 
             def abort() -> bool:
                 self._write_telemetry(time.monotonic_ns())
@@ -537,6 +575,10 @@ class FlexivInterface(StreamProducerNode):
             signal: self._writers[f"{self.side}/{signal}"].shm_name
             for signal in (*self.arm.streams.keys(), STATUS_SIGNAL)
         }
+        if self.arm.gripper.enabled:
+            telemetry_shm[GRIPPER_STATE_SIGNAL] = self._writers[
+                f"{self.side}/{GRIPPER_STATE_SIGNAL}"
+            ].shm_name
         args = controller_args(
             executable,
             side=self.side,

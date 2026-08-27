@@ -45,8 +45,11 @@ def _viewer_metadata():
         package = workdir / "src" / "factr_teleop" / "factr_teleop"
         for side in cfg.factr.servers:
             config_path = package / "configs" / f"factr_rizon_{side}.yaml"
-            payload = yaml.safe_load(config_path.read_text()) or {}
-            name = payload.get("arm_teleop", {}).get("leader_urdf")
+            leader = cfg.factr.leaders.get(side)
+            name = getattr(leader, "leader_urdf", None)
+            if not isinstance(name, str) or not name.strip():
+                payload = yaml.safe_load(config_path.read_text()) or {}
+                name = payload.get("arm_teleop", {}).get("leader_urdf")
             path = (package / "urdf" / str(name)).resolve()
             if name and path.is_file():
                 factr_urdfs[side] = path

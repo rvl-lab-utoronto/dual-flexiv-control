@@ -7,7 +7,7 @@ so every node receives plain, picklable dataclasses across the spawn boundary.
 
 The hierarchy mirrors the stream paths discussed for the system:
 
-    arms.left.streams.{q,dq,tau,tau_ext,wrench,eef,eef_vel} -> "left/<sig>"
+    arms.left.streams.{q,dq,tau,tau_ext,ft_sensor_raw,wrench,eef,eef_vel} -> "left/<sig>"
     arms.right.streams.{...}                           -> streams "right/<sig>"
     factr.servers.{left,right}                         -> streams "factr/<side>"
     policy.control                                     -> policy action/controller semantics
@@ -308,11 +308,12 @@ class CollectionCfg:
     """Collection-phase template: teleoperated demonstration gathering.
 
     Demos are variable-length (the operator ends each one), so collection is
-    bounded by a count of episodes, not a timestep horizon. The collection loop
+    bounded by a count of episodes, not a timestep horizon. The recording loop
     (:mod:`dual_flexiv_control.collection`) runs at :attr:`frequency_hz`: each
-    tick it reads the FACTR leaders + the follower proprio streams, posts the
-    converted joint setpoints (commanding the arms), samples every camera's
-    latest frame (software-synchronised), and records one LeRobot frame.
+    tick it reads the FACTR leaders + follower proprio, samples every camera's
+    latest frame (software-synchronised), and records one LeRobot frame. Follower
+    setpoints are posted independently at :attr:`BrainCfg.rate_hz` so recording
+    and video work cannot throttle teleoperation.
     The dataset-export machinery lives in :class:`RecordingCfg`.
     """
 
@@ -328,7 +329,7 @@ class CollectionCfg:
     lives on the selected policy controller."""
 
     frequency_hz: float = 15.0
-    """Collection loop rate: command + record cadence (also the dataset ``fps``)."""
+    """Collection recording cadence (also the dataset ``fps``)."""
 
 
 @dataclass
@@ -344,6 +345,35 @@ class EvalCfg:
 
     num_timesteps: int = MISSING
     """Rollout horizon — max timesteps before an eval episode is cut off."""
+
+    repo_id: Optional[str] = None
+    """LeRobot dataset id for recorded evaluations. When omitted, evals are
+    stored beside the task's demonstration dataset with an ``_eval`` suffix.
+    Keeping this independently overrideable lets a changed eval schema start a
+    fresh dataset without moving demonstrations."""
+
+    move_to_demo_start: bool = True
+    """Before policy inference, move each controlled arm to the measured joint
+    pose in frame 0 of a randomly selected episode from
+    :attr:`CollectionCfg.repo_id`. Disable only for observation-only/debug evals
+    or controllers that cannot accept joint targets."""
+
+    demo_start_tolerance: float = 0.05
+    """[rad] L-inf convergence tolerance for the demonstration start pose."""
+
+    demo_start_timeout_s: float = 60.0
+    """Maximum time allowed for all controlled arms to reach the start pose."""
+
+    demo_start_settle_s: float = 0.5
+    """Time the converged pose is continuously re-posted before inference begins."""
+
+    def __post_init__(self) -> None:
+        if self.demo_start_tolerance <= 0.0:
+            raise ValueError("demo_start_tolerance must be positive")
+        if self.demo_start_timeout_s <= 0.0:
+            raise ValueError("demo_start_timeout_s must be positive")
+        if self.demo_start_settle_s < 0.0:
+            raise ValueError("demo_start_settle_s cannot be negative")
 
     coeffs: ControlCoeffsCfg = field(default_factory=stiff_coeffs)
     """Controller coefficients during eval; baseline stiffness and faster limits.
@@ -417,11 +447,109 @@ class FactrTransformCfg:
 
 
 @dataclass
+class FactrPDGainsCfg:
+    """Proportional/derivative gains for one FACTR controller term."""
+
+    kp: float = 0.0
+    kd: float = 0.0
+
+
+@dataclass
+class FactrScalarGainCfg:
+    """One physical FACTR torque multiplier."""
+
+    gain: float = 0.0
+
+
+@dataclass
+class FactrPerJointGainCfg:
+    """One physical FACTR torque multiplier per arm joint (J1 through J7)."""
+
+    gain: List[float] = field(default_factory=lambda: [0.0] * 7)
+
+
+@dataclass
+class FactrForceFeedbackGainsCfg:
+    """Follower-torque reflection coefficients used by a FACTR leader."""
+
+    gain: float = 0.0
+    damping: float = 0.0
+    motor_scalar: float = 94.5652173913
+
+
+@dataclass
+class FactrGripperFeedbackGainsCfg:
+    """Follower finger-force reflection coefficients used by a FACTR trigger."""
+
+    gain_nm_per_n: float = 0.0
+    """Signed-force magnitude gain from Flexiv finger force [N] to trigger torque [Nm]."""
+
+    ema_beta: float = 0.95
+    """Per-sample EMA coefficient applied to the signed Flexiv force measurement."""
+
+    timeout_s: float = 0.5
+    """Age after which a missing follower-gripper sample contributes zero torque."""
+
+
+@dataclass
+class FactrControlGainsCfg:
+    """DFC-owned gain contract injected into one FACTR leader at launch.
+
+    FACTR's local YAML keeps hardware topology and controller enable flags, but
+    no longer owns torque strengths.  Keeping every physical gain here prevents
+    a stale external checkout from silently overriding DFC's selected tuning.
+    Runtime activation remains independent: the dashboard ramps gravity and
+    follower feedback between zero and these configured strengths.
+    """
+
+    grav_comp_gain_ramp_time: float = 3.0
+    force_feedback_gain_ramp_time: float = 1.0
+    null_space_gain_ramp_time: float = 1.0
+    gravity_comp: FactrScalarGainCfg = field(default_factory=FactrScalarGainCfg)
+    torque_feedback: FactrForceFeedbackGainsCfg = field(
+        default_factory=FactrForceFeedbackGainsCfg
+    )
+    static_friction_comp: FactrPerJointGainCfg = field(
+        default_factory=FactrPerJointGainCfg
+    )
+    joint_limit_barrier: FactrPDGainsCfg = field(default_factory=FactrPDGainsCfg)
+    null_space_regulation: FactrPDGainsCfg = field(default_factory=FactrPDGainsCfg)
+    joint_position_control: FactrPDGainsCfg = field(
+        default_factory=lambda: FactrPDGainsCfg(
+            kp=1.03561658022, kd=0.04315069084
+        )
+    )
+    gripper_feedback: FactrGripperFeedbackGainsCfg = field(
+        default_factory=FactrGripperFeedbackGainsCfg
+    )
+
+
+@dataclass
 class FactrLeaderCfg:
-    """All arm calibration and direction ownership for one FACTR leader."""
+    """All calibration, direction, and control-gain ownership for one leader."""
 
     dynamixel_id_start: int = 1
     """First physical Dynamixel ID for this eight-servo leader (1 or 9)."""
+
+    leader_urdf: Optional[str] = None
+    """Optional FACTR dynamics-URDF basename selected by this DFC rig profile.
+
+    ``None`` retains the leader hardware profile's normal model. This permits a
+    scoped experimental model without changing every rig that uses that leader.
+    """
+
+    connected_joint_indices: Optional[List[int]] = None
+    """Zero-based arm joints physically present on a partial FACTR leader.
+
+    ``None`` means all seven arm motors plus the gripper are connected. When a
+    list is supplied, FACTR talks only to those arm-motor IDs and synthesizes
+    every absent joint at its configured home position with zero effort.
+    """
+
+    joint_torque_gain: List[float] = field(
+        default_factory=lambda: [1.0] * 7
+    )
+    """Per-arm-joint final FACTR torque gains in canonical joint order (0..1)."""
 
     raw_to_dfc: JointConventionCfg = field(default_factory=JointConventionCfg)
     home_q_rad: List[float] = field(default_factory=list)
@@ -430,19 +558,21 @@ class FactrLeaderCfg:
     dfc_to_factr: FactrTransformCfg = field(default_factory=FactrTransformCfg)
     """Conversion used for FACTR's runtime model state and motor torque."""
 
+    control_gains: FactrControlGainsCfg = field(default_factory=FactrControlGainsCfg)
+    """Physical torque gains passed to FACTR in the launch contract."""
+
 
 @dataclass
 class GripperCfg:
-    """Follower end-effector gripper actuation (opt-in; teleoperated from FACTR).
+    """Follower end-effector gripper actuation (opt-in).
 
     Off by default (``enabled=False``): a rig with no gripper, or an arm whose
     gripper should not move, is completely unaffected — no gripper channel is
     opened and the arm never touches ``flexivrdk.Gripper``. When enabled, the
-    brain posts the leader's normalized trigger (0=open, 1=closed — see
-    :func:`~dual_flexiv_control.control.normalize_gripper`, calibrated via the
-    convention's ``gripper_open``/``gripper_closed``) on a dedicated latest-wins
+    brain posts a normalized target (0=open, 1=closed) on a dedicated latest-wins
     channel (``cmd/<side>/gripper``), and the arm maps it to a physical width and
-    drives the gripper with ``Gripper.Move``.
+    drives the gripper with ``Gripper.Move``. Collection gets that target from the
+    calibrated FACTR trigger; policy eval gets it from the action's gripper scalar.
 
     ``name`` is the gripper's device name as registered in Flexiv Elements Studio
     — the argument to ``Gripper.Enable(name)``; it is deployment-specific, so it
@@ -453,7 +583,7 @@ class GripperCfg:
     """
 
     enabled: bool = False
-    """Master switch: actuate the follower gripper from the leader trigger."""
+    """Master switch for follower gripper actuation."""
 
     name: str = ""
     """``Gripper.Enable(name)`` device name (from Flexiv Elements Studio). Required
@@ -493,6 +623,13 @@ class ArmCfg:
 
     serial: str = MISSING
     name: str = ""                       # display name (e.g. dashboard); "" => the side
+    tool_name: str = ""
+    """Existing Flexiv Elements tool to make active at each control-session start.
+
+    Selection is verified while the robot is stationary in IDLE before motion;
+    an empty name leaves the Elements-selected tool unchanged. This is distinct
+    from :attr:`gripper.name`, which identifies the gripper device to enable.
+    """
     dof: int = 7
     wrench_frame: str = "local"          # local (TCP) | world
     require_operational: bool = False
@@ -767,6 +904,11 @@ class PolicyCfg:
     selects qvel here; an absolute-joint policy selects qpos. Collection recording
     remains controller-independent."""
 
+    name: str = "unnamed"
+    """Stable policy identity recorded with every evaluation episode. Policy
+    YAMLs set this to their Hydra selection name; it is intentionally separate
+    from transport/adapter so results can be grouped by the selected policy."""
+
     kind: str = "remote"
     """``remote`` — a live policy server; ``hold`` — no server: repeat the measured
     joint positions (stand still), an end-to-end smoke test of the eval path."""
@@ -799,6 +941,21 @@ class PolicyCfg:
     replan_steps: int = 0
     """Actions executed from each returned chunk before re-inferring (receding
     horizon); 0 executes the full chunk (open-loop within a chunk)."""
+
+    action_ema_beta: float = 0.97
+    """EMA weight on the previously executed canonical action.
+
+    At each policy timestep, ``filtered = beta * previous + (1-beta) * new``.
+    The first action initializes the filter unchanged, and one filter state spans
+    all chunks/replans in a rollout. Set to 0 to disable smoothing.
+    """
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.action_ema_beta < 1.0:
+            raise ValueError(
+                "action_ema_beta must satisfy 0 <= beta < 1, got "
+                f"{self.action_ema_beta}"
+            )
 
     # -- OpenPI endpoint protocol and declarative embodiment projection ----------
     openpi: OpenPIEndpointCfg = field(default_factory=OpenPIEndpointCfg)
@@ -853,13 +1010,19 @@ class SkillCfg:
     """The skill to repeat (its file stem). Required for a skill run: set per run
     with ``skill.name=<name>`` (the dashboard's Repeat button does this)."""
 
-    coeffs: ControlCoeffsCfg = field(default_factory=default_coeffs)
-    """Controller coefficients during a skill replay; the moderate preset by
-    default (tracking a known-good demonstrated path). Swap with
+    coeffs: ControlCoeffsCfg = field(default_factory=compliant_coeffs)
+    """Controller coefficients during a skill replay; the compliant preset by
+    default, matching collection and eval so a taught trajectory is replayed
+    under the same follower dynamics. Swap with
     ``+control_coeffs@skill.coeffs=<preset>``."""
 
     frequency_hz: Optional[float] = None
     """Replay rate override; ``None`` replays at the fps the skill was taught at."""
+
+    gripper_closed_threshold: float = 0.65
+    """Shared repeat/eval gripper binarization threshold, owned by repeat as the
+    ground-truth control behavior. A filtered command strictly above this value is
+    sent as closed (1.0); the boundary and everything below it are open (0.0)."""
 
     start_tolerance: float = 0.1
     """[rad] L-inf gate: the replay holds the first target until every driven

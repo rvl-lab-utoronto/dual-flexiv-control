@@ -168,7 +168,7 @@ class Brain:
 
     @property
     def gripper_sides(self) -> list[str]:
-        """Controlled arms with an open gripper channel (posted by the teleop loop)."""
+        """Controlled arms with an open gripper channel."""
         return list(self._gripper_writers)
 
     @property

@@ -30,9 +30,18 @@ class ObservationBuilder:
     construction.
     """
 
-    def __init__(self, arms: dict, cameras: dict, instruction: str, state_signals) -> None:
+    def __init__(
+        self,
+        arms: dict,
+        cameras: dict,
+        instruction: str,
+        state_signals,
+        video: bool = True,
+    ) -> None:
         # No teleop sides: the frame has an empty action, which build() drops.
-        self._frames = FrameBuilder(arms, [], cameras, instruction, list(state_signals))
+        self._frames = FrameBuilder(
+            arms, [], cameras, instruction, list(state_signals), video=video
+        )
         self.layout = self._frames.layout
 
     # -- canonical layout -------------------------------------------------------
@@ -50,6 +59,22 @@ class ObservationBuilder:
     def image_keys(self) -> list[str]:
         """Canonical image keys, e.g. ``observation.images.wrist_left``."""
         return self._frames.image_keys
+
+    @property
+    def state_names(self) -> list[str]:
+        """Semantic labels for the canonical state vector."""
+        return list(self._frames.state_names)
+
+    def recording_features(self) -> dict:
+        """Observation/image portion of a LeRobot recording schema.
+
+        The wrapped collection builder includes a zero-width placeholder action
+        because eval observations have no teleop input. Eval recording replaces
+        that placeholder with the policy action layout.
+        """
+        features = self._frames.features()
+        features.pop("action", None)
+        return features
 
     def bind_stream_metadata(self, metadata: dict) -> None:
         """Derive observation dimensions from attached producer manifests."""

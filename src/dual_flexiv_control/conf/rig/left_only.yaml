@@ -18,6 +18,8 @@ arms:
     control: ${policy.control}
     name: "Lauer"
     serial: Rizon4s-062841
+    # Elements tool profile (payload + TCP), not the gripper device identifier.
+    tool_name: "Flexiv-GN01"
     control_enabled: true
     gripper:
       enabled: true

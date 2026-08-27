@@ -1,8 +1,9 @@
 """Teleoperated data collection: read FACTR + proprio, command the arms, record.
 
-The collection loop runs at :attr:`CollectionCfg.frequency_hz` (default 15 Hz),
-posts FACTR-derived joint setpoints to every control-enabled arm, samples all
-cameras software-synchronised, and exports demonstrations in the LeRobot format.
+FACTR-derived follower commands run at :attr:`BrainCfg.rate_hz` (default 100 Hz),
+independently from the :attr:`CollectionCfg.frequency_hz` recording loop (default
+15 Hz), which samples cameras software-synchronised and exports demonstrations in
+the LeRobot format.
 
 * :class:`FrameBuilder` — config -> LeRobot ``features`` + per-tick frame packing.
 * :class:`CollectionLoop` — the reusable teleop+record core (testable in-process).
@@ -10,6 +11,9 @@ cameras software-synchronised, and exports demonstrations in the LeRobot format.
 * :class:`LeRobotRecorder` — the LeRobot dataset sink (lazy ``lerobot`` import).
 """
 
+from .dataset_metadata import add_episode_metadata
+from .dataset_metadata import read_dataset_metadata
+from .dataset_metadata import write_dataset_metadata
 from .features import FrameBuilder
 from .loop import CollectionLoop
 from .loop import CollectionNode
@@ -18,10 +22,13 @@ from .recorder import Recorder
 from .recorder import RecorderUnavailable
 
 __all__ = [
-    "FrameBuilder",
+    "add_episode_metadata",
     "CollectionLoop",
     "CollectionNode",
+    "FrameBuilder",
     "LeRobotRecorder",
     "Recorder",
     "RecorderUnavailable",
+    "read_dataset_metadata",
+    "write_dataset_metadata",
 ]

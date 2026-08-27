@@ -288,21 +288,28 @@ class SessionManager:
         self, phase: str, task: str, policy: str | None = None,
         host: str | None = None, port: int | None = None,
         skill: str | None = None,
+        control_enabled: dict[str, bool] | None = None,
     ) -> bool:
-        return self._send_run_cmd("start", phase, task, policy, host, port, skill)
+        return self._send_run_cmd(
+            "start", phase, task, policy, host, port, skill, control_enabled
+        )
 
     def switch_run(
         self, phase: str, task: str, policy: str | None = None,
         host: str | None = None, port: int | None = None,
         skill: str | None = None,
+        control_enabled: dict[str, bool] | None = None,
     ) -> bool:
         """Atomic mode switch: the daemon stops any active run (episode saves),
         then starts this one the moment the session is idle — no polling."""
-        return self._send_run_cmd("switch", phase, task, policy, host, port, skill)
+        return self._send_run_cmd(
+            "switch", phase, task, policy, host, port, skill, control_enabled
+        )
 
     def _send_run_cmd(
         self, kind: str, phase: str, task: str, policy: str | None,
         host: str | None, port: int | None, skill: str | None,
+        control_enabled: dict[str, bool] | None,
     ) -> bool:
         cmd = {"cmd": kind, "phase": phase, "task": task}
         if policy is not None:
@@ -313,6 +320,11 @@ class SessionManager:
             cmd["port"] = port
         if skill is not None:
             cmd["skill"] = skill
+        if control_enabled is not None:
+            cmd["control_enabled"] = {
+                str(side): bool(enabled)
+                for side, enabled in control_enabled.items()
+            }
         return self.send(cmd)
 
     def stop_run(self) -> bool:
@@ -334,21 +346,31 @@ class SessionManager:
         """Stop the FACTR-Server processes (SIGINT — the leaders de-energize)."""
         return self.send({"cmd": "stop_factr"})
 
-    def enable_grav_comp(self) -> bool:
-        """Ramp every leader's independent grav-comp gain up (0→1 over ~1s)."""
-        return self.send({"cmd": "enable_grav_comp"})
+    def restart_factr(self) -> bool:
+        """Gracefully replace only the FACTR-Server processes."""
+        return self.send({"cmd": "restart_factr"})
 
-    def disable_grav_comp(self) -> bool:
-        """Ramp every leader's independent grav-comp gain down (1→0 over ~1s)."""
-        return self.send({"cmd": "disable_grav_comp"})
+    def enable_grav_comp(self, side: str | None = None) -> bool:
+        """Energize one leader, or every leader when ``side`` is omitted."""
+        return self._send_factr_control("enable_grav_comp", side)
 
-    def enable_force_feedback(self) -> bool:
-        """Enable follower-force feedback on every FACTR leader."""
-        return self.send({"cmd": "enable_force_feedback"})
+    def disable_grav_comp(self, side: str | None = None) -> bool:
+        """De-energize one leader, or every leader when ``side`` is omitted."""
+        return self._send_factr_control("disable_grav_comp", side)
 
-    def disable_force_feedback(self) -> bool:
-        """Disable follower-force feedback on every FACTR leader."""
-        return self.send({"cmd": "disable_force_feedback"})
+    def enable_force_feedback(self, side: str | None = None) -> bool:
+        """Enable follower-force feedback for one or every FACTR leader."""
+        return self._send_factr_control("enable_force_feedback", side)
+
+    def disable_force_feedback(self, side: str | None = None) -> bool:
+        """Disable follower-force feedback for one or every FACTR leader."""
+        return self._send_factr_control("disable_force_feedback", side)
+
+    def _send_factr_control(self, command: str, side: str | None) -> bool:
+        payload = {"cmd": command}
+        if side is not None:
+            payload["side"] = side
+        return self.send(payload)
 
     # -- state -------------------------------------------------------------------
 

@@ -10,6 +10,10 @@ html, body, #react-entry-point {
   background: #0e1117;
 }
 
+body.plot-fullscreen-active {
+  overflow: hidden;
+}
+
 .plot-app {
   position: relative;
   box-sizing: border-box;
@@ -18,14 +22,102 @@ html, body, #react-entry-point {
   background: #0e1117;
 }
 
+.plot-toolbar {
+  position: sticky;
+  z-index: 5;
+  top: 0;
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) 74px auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 48px;
+  padding: 0 10px;
+  background: rgb(14 17 23 / 96%);
+  border-bottom: 1px solid #202a39;
+  backdrop-filter: blur(8px);
+}
+
 .stream-status {
-  position: absolute;
-  z-index: 4;
-  top: 11px;
-  right: 14px;
   color: #8794a8;
   font-size: 11px;
+  text-align: right;
   pointer-events: none;
+}
+
+.scrub-live-label {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: #d6deea;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scrub-live-input {
+  accent-color: #4ea1ff;
+}
+
+.scrub-slider {
+  min-width: 0;
+  padding: 0 8px 2px;
+  color: #ffffff;
+}
+
+.scrub-slider .dash-slider-range,
+.scrub-slider .dash-slider-root[data-disabled] .dash-slider-range,
+.scrub-slider .rc-slider-track {
+  background-color: #78c7ff !important;
+}
+
+.scrub-slider .dash-slider-track,
+.scrub-slider .rc-slider-rail {
+  background-color: #344258;
+}
+
+.scrub-slider .dash-slider-thumb,
+.scrub-slider .rc-slider-handle {
+  border-color: #4ea1ff;
+  background-color: #e9eef6;
+}
+
+.scrub-slider .dash-slider-mark,
+.scrub-slider .dash-slider-root[data-disabled] .dash-slider-mark,
+.scrub-slider .rc-slider-mark-text,
+.scrub-slider .rc-slider-mark-text-active,
+.scrub-slider .rc-slider-disabled .rc-slider-mark-text {
+  color: #ffffff !important;
+  font-size: 9px;
+}
+
+.scrub-slider .dash-slider-tooltip,
+.scrub-slider .dash-slider-tooltip *,
+.scrub-slider .rc-slider-tooltip-inner {
+  color: #ffffff !important;
+}
+
+.scrub-slider .dash-slider-root[data-disabled] {
+  opacity: 1;
+}
+
+.scrub-slider .dash-slider-root[data-disabled] .dash-slider-track,
+.scrub-slider .dash-slider-root[data-disabled] .dash-slider-thumb {
+  opacity: 0.65;
+}
+
+.scrub-slider .dash-range-slider-input {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+  background: #111722 !important;
+  border-color: #344258 !important;
+  opacity: 1 !important;
+}
+
+.scrub-time-label {
+  color: #ffffff;
+  font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-align: right;
+  white-space: nowrap;
 }
 
 .plot-tabs-parent {
@@ -55,12 +147,85 @@ html, body, #react-entry-point {
   border-bottom-color: #4ea1ff !important;
 }
 
+.plot-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.plot-section {
+  overflow: hidden;
+  background: #0d131d;
+  border: 1px solid #263244;
+  border-radius: 7px;
+}
+
+.plot-section-summary {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto 18px;
+  gap: 8px;
+  align-items: center;
+  min-height: 39px;
+  padding: 0 11px;
+  color: #d6deea;
+  background: #151d29;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.plot-section-summary::-webkit-details-marker {
+  display: none;
+}
+
+.plot-section-summary:hover {
+  background: #192333;
+}
+
+.plot-section-hamburger {
+  color: #7f8da2;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.plot-section-title {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plot-section-count {
+  color: #7f8da2;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.plot-section-chevron {
+  color: #aab5c4;
+  font-size: 16px;
+  line-height: 1;
+  text-align: center;
+  transform: rotate(-90deg);
+  transition: transform 120ms ease;
+}
+
+.plot-section[open] > .plot-section-summary {
+  border-bottom: 1px solid #263244;
+}
+
+.plot-section[open] > .plot-section-summary .plot-section-chevron {
+  transform: rotate(0deg);
+}
+
 .plot-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   align-items: start;
-  padding-top: 8px;
+  padding: 8px;
 }
 
 .tab-empty-state {
@@ -78,19 +243,97 @@ html, body, #react-entry-point {
 }
 
 .plot-card {
-  height: 270px;
+  display: flex;
+  flex-direction: column;
+  height: 217px;
   min-width: 0;
   overflow: hidden;
   border: 1px solid #202a39;
   border-radius: 7px;
   background: #111722;
+  cursor: zoom-in;
+}
+
+.plot-graph {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.plot-current-value {
+  box-sizing: border-box;
+  flex: 0 0 28px;
+  height: 28px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 7px 9px 5px;
+  color: #c8d2df;
+  background: #0d131d;
+  border-top: 1px solid #202a39;
+  font: 500 10px/15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+  cursor: text;
+  scrollbar-width: none;
+}
+
+.plot-current-value::-webkit-scrollbar {
+  display: none;
+}
+
+.plot-card.plot-card-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 10000;
+  box-sizing: border-box;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  cursor: zoom-out;
+}
+
+.plot-card.plot-card-fullscreen .js-plotly-plot,
+.plot-card.plot-card-fullscreen .plot-container,
+.plot-card.plot-card-fullscreen .svg-container {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.plot-card.plot-card-fullscreen .plot-graph {
+  flex: 1 1 auto;
+  height: calc(100vh - 28px) !important;
+  min-height: 0;
+}
+
+.plot-card.plot-card-fullscreen::after {
+  content: "Double-click or Esc to close";
+  position: fixed;
+  z-index: 10001;
+  top: 10px;
+  right: 14px;
+  padding: 5px 8px;
+  color: #aab5c4;
+  background: rgb(14 17 23 / 85%);
+  border: 1px solid #344258;
+  border-radius: 5px;
+  font-size: 11px;
+  pointer-events: none;
 }
 
 /* The dashboard intentionally gives plots the wider side of a split viewer.
    Preserve the established left/right plot pairing there; only collapse to a
    single plot column on genuinely narrow/mobile embeds. */
 @media (max-width: 600px) {
+  .plot-toolbar {
+    grid-template-columns: auto minmax(100px, 1fr) 68px;
+    gap: 6px;
+    padding: 0 6px;
+  }
   .stream-status { display: none; }
   .plot-grid { grid-template-columns: 1fr; }
   .plot-tab { max-width: none; }
+  .plot-section-count { display: none; }
+  .plot-section-summary { grid-template-columns: 20px minmax(0, 1fr) 18px; }
 }

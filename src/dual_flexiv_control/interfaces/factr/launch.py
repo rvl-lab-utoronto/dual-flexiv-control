@@ -139,6 +139,11 @@ class FactrServerSupervisor:
         #: …and its wall-clock twin for the dashboard's live countdown.
         self._countdown_ends_ts: float | None = None
         self._terminated = False  # SIGTERM already sent while stopping
+        # A dashboard restart is a graceful stop followed by an immediate
+        # respawn.  Keep that intent in the supervisor so it survives the
+        # asynchronous SIGINT/de-energize interval without involving any other
+        # session service.
+        self._restart_requested = False
 
     # -- commands ---------------------------------------------------------------
 
@@ -191,6 +196,27 @@ class FactrServerSupervisor:
         log.info("FACTR servers stopping (SIGINT sent; leaders de-energizing)…")
         return True, "FACTR servers stopping — the leader arms are de-energizing"
 
+    def request_restart(self) -> tuple[bool, str]:
+        """Gracefully replace only the managed FACTR processes.
+
+        Running leaders must finish their SIGINT de-energize path before new
+        processes are spawned.  ``tend`` completes the deferred start once the
+        old group reaches ``OFF``.
+        """
+        if self.state == STOPPING:
+            self._restart_requested = True
+            return True, "FACTR restart queued — waiting for leaders to de-energize"
+        if self.state == COUNTDOWN:
+            self._to_off()
+            return self.start_now()
+        if self.state == OFF:
+            return self.start_now()
+        ok, detail = self.request_stop()
+        if not ok:
+            return False, detail
+        self._restart_requested = True
+        return True, "FACTR services restarting — leaders are de-energizing first"
+
     # -- supervision ------------------------------------------------------------
 
     def tend(self) -> None:
@@ -205,6 +231,9 @@ class FactrServerSupervisor:
             return
         if self.state == STOPPING:
             self._tend_stopping(now)
+            if self.state == OFF and self._restart_requested:
+                self._restart_requested = False
+                self.start_now()
 
     def _tend_running(self, now: float) -> None:
         for unit in self.units:
@@ -260,6 +289,8 @@ class FactrServerSupervisor:
 
     def shutdown(self) -> None:
         """Blocking stop for daemon teardown: SIGINT, wait out the grace, escalate."""
+        # Daemon shutdown always wins over an earlier dashboard restart request.
+        self._restart_requested = False
         if self.state == COUNTDOWN:
             self._to_off()
             return
@@ -287,6 +318,7 @@ class FactrServerSupervisor:
                 self._countdown_ends_ts if self.state == COUNTDOWN else None
             ),
             "countdown_total_s": float(max(0.0, self.cfg.calib_delay_s)),
+            "restart_pending": self._restart_requested,
             "units": {unit.name: self._unit_state(unit) for unit in self.units},
             "down": sorted(
                 unit.name for unit in self.units

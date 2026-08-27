@@ -1,0 +1,10 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Unplug the charger block and plug it into the middle outlet."
+collection:
+  repo_id: dfc/replug
+  num_episodes: 50
+eval:
+  num_timesteps: 2000

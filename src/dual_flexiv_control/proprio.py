@@ -1,6 +1,6 @@
 """Canonical proprioception signal definitions for a Flexiv arm.
 
-These are the seven per-arm signals the brain observes, mapped one-to-one onto
+These are the eight per-arm signals the brain observes, mapped one-to-one onto
 Flexiv RDK 1.8 ``RobotStates`` fields (see ``interfaces.flexiv.states``). Each
 becomes its own stream, named ``"<side>/<signal>"`` (e.g. ``"right/tau"``).
 
@@ -24,6 +24,13 @@ CART_DOF = 6
 #: Pose size: 3 position + 4 quaternion (``kPoseSize``).
 POSE_SIZE = 7
 
+#: Optional measured follower-gripper telemetry.  Unlike ``PROPRIO_SIGNALS``,
+#: this is not a ``RobotStates`` field and is not part of the policy observation.
+#: The stream payload is ``[width_m, force_N, is_moving]``.
+GRIPPER_STATE_SIGNAL = "gripper"
+GRIPPER_STATE_DIM = 3
+GRIPPER_STATE_RATE_HZ = 20.0
+
 
 class Side(str, Enum):
     """Which arm of the bimanual setup a stream belongs to."""
@@ -34,7 +41,7 @@ class Side(str, Enum):
 
 #: Stable ordering / canonical set of the proprio signals.
 PROPRIO_SIGNALS: tuple[str, ...] = (
-    "q", "dq", "tau", "tau_ext", "wrench", "eef", "eef_vel",
+    "q", "dq", "tau", "tau_ext", "ft_sensor_raw", "wrench", "eef", "eef_vel",
 )
 
 

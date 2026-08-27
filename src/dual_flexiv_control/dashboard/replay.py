@@ -1,6 +1,4 @@
-"""Deprecated Rerun replay implementation retained for compatibility tests/tools.
-
-The dashboard uses :mod:`dual_flexiv_control.viser.replay`.
+"""Rerun episode replay for the dashboard's Storage workspace.
 
 "Show everything" for one demo on a single scrubbable timeline:
 
@@ -23,20 +21,18 @@ show the previous episode's tail. The per-arm ``q`` / action split is read from 
 dataset's **stored column names**, so replay reflects exactly what was recorded
 (robust to later config/control-kind changes), not the current config.
 
-Replay has its **own gRPC data server** (so its recordings stay isolated from the
-live metrics stream) but **no web viewer of its own** — it is embedded in the single
-shared web-viewer host that :mod:`~.viewer` binds for the metrics tab, just pointed
-at this server via the iframe's ``?url=``. That deliberately avoids a second
-``serve_web_viewer``: rerun's web viewer cannot be stopped or rebound in-process, and
-binding a second one is what used to wedge on a rapid restart (black viewer needing a
-full process restart). The gRPC data server, by contrast, is torn down cleanly by
-:func:`~.viewer.teardown` and re-served on demand.
+Replay owns a **dedicated gRPC data server and web viewer**. The live dashboard
+remains on Viser/Plotly, so replay is the only Rerun surface started by the normal
+dashboard and is loaded lazily on the first ▶ click. The web host binds once for
+the Streamlit process (Rerun cannot stop/rebind it), while the replaceable gRPC
+store is disconnected and re-served for each episode.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import threading
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -48,21 +44,29 @@ import rerun.blueprint as rrb
 from . import robot_view
 from .robot_view import _POSE_TIMELINE  # shared timeline so arms + images + plots scrub together
 from .storage import _hub_offline
+from .viewer import _await_port
+from .viewer import _port_listening
 from .viewer import serve_grpc_checked
 
 log = logging.getLogger(__name__)
 
 REPLAY_APP_ID = "dual-flexiv-replay"
+DEFAULT_REPLAY_WEB_PORT = 9093
 DEFAULT_REPLAY_GRPC_PORT = 9880
-#: Bound the one active episode below the web viewer's practical Wasm ceiling.
+#: Keep the one active replay episode bounded; JPEG-encoding every RGB sample
+#: below lets the complete camera timeline fit in this budget for normal runs.
 #: Override for unusually long/high-resolution episodes.
-DEFAULT_REPLAY_MEMORY_LIMIT = os.environ.get("DFC_REPLAY_MEMORY_LIMIT", "256MiB")
+DEFAULT_REPLAY_MEMORY_LIMIT = os.environ.get("DFC_REPLAY_MEMORY_LIMIT", "512MiB")
+REPLAY_JPEG_QUALITY = 90
 
 #: Canonical camera-image key prefix in a LeRobot frame.
 _IMAGE_PREFIX = "observation.images."
 
 _LOCK = threading.Lock()
 _VIEWER: "ReplayViewer | None" = None
+#: The Rerun web app cannot be stopped in-process. Keep its bound port across
+#: replay resets and only replace the gRPC recording/store behind it.
+_WEB_VIEWER_PORT: int | None = None
 #: The recording that currently owns the replay gRPC server. It starts as an
 #: empty placeholder and is replaced by the selected episode.
 _HOST = None
@@ -208,10 +212,12 @@ def log_episode(ds_info, episode_index: int) -> int:
         recording_id = f"ep-{ds_info.repo_id}-{episode_index}-{_GEN}"
         rec = rr.RecordingStream(REPLAY_APP_ID, recording_id=recording_id)
         gp = _SERVER_PORT
+        # Rerun 0.33.1 can deadlock inside serve_grpc when a default blueprint
+        # is supplied. Start the server without one; _log_frames sends and
+        # activates the episode-specific blueprint after the listener is live.
         _SERVER_URI = serve_grpc_checked(
             lambda: rec.serve_grpc(
                 grpc_port=gp,
-                default_blueprint=replay_blueprint(cam_names),
                 server_memory_limit=DEFAULT_REPLAY_MEMORY_LIMIT,
                 cors_allow_origin=["*"],
             ),
@@ -239,15 +245,21 @@ def _log_frames(rec, frames, cam_names) -> None:
     except Exception:                          # noqa: BLE001 - missing URDF must not kill replay
         log.exception("replay: arm scene unavailable; showing cameras + plots only")
 
+    # Normalize every episode explicitly. LeRobot normally stores episode-local
+    # timestamps, but older/imported datasets may carry a non-zero offset.
+    t0 = frames[0]["t"] if frames else 0.0
     for fr in frames:
-        t = fr["t"]
+        t = max(0.0, float(fr["t"]) - float(t0))
         try:
             robot_view.update_poses(rec, fr["real_q"], fr["ghost_q"], t)
         except Exception:                      # noqa: BLE001
             log.debug("replay: arm pose update failed at t=%s", t, exc_info=True)
         rec.set_time(_POSE_TIMELINE, duration=t)
         for name, img in fr["images"].items():
-            rec.log(f"replay/cam/{name}", rr.Image(img))
+            rec.log(
+                f"replay/cam/{name}",
+                rr.Image(img).compress(jpeg_quality=REPLAY_JPEG_QUALITY),
+            )
         for side, q in fr["real_q"].items():
             rec.log(f"replay/state/{side}/q", rr.Scalars(np.asarray(q).tolist()))
         for side, blk in fr["action"].items():
@@ -291,8 +303,7 @@ def replay_blueprint(cam_names) -> rrb.Blueprint:
 
 @dataclass(frozen=True)
 class ReplayViewer:
-    #: The SHARED metrics web-viewer port (:mod:`~.viewer`); replay has no web host
-    #: of its own, it just embeds that viewer pointed at ``grpc_uri`` below.
+    #: Dedicated Rerun web-viewer port.
     web_port: int
     #: Replay's own gRPC data server, keeping its recordings isolated from metrics.
     grpc_uri: str
@@ -310,48 +321,102 @@ def grpc_port_from_env() -> int:
     return int(os.environ.get("DFC_REPLAY_GRPC_PORT", DEFAULT_REPLAY_GRPC_PORT))
 
 
-def start_replay_viewer(web_port: int, grpc_port: int | None = None) -> ReplayViewer:
-    """Bring up the replay gRPC data server, embedded in the SHARED web viewer.
+def web_port_from_env() -> int:
+    """Replay web port, with the former Viser variable retained as a fallback."""
+    return int(
+        os.environ.get(
+            "DFC_REPLAY_WEB_PORT",
+            os.environ.get("DFC_VISER_REPLAY_PORT", DEFAULT_REPLAY_WEB_PORT),
+        )
+    )
 
-    ``web_port`` is the metrics web-viewer port (from :func:`~.viewer.start_servers`)
-    — replay reuses that single HTTP viewer host and serves only its own gRPC data
-    server here, so episodes stay isolated on their own recordings without a second
-    ``serve_web_viewer``. Idempotent while up; after :func:`reset` (paired with
-    :func:`~.viewer.teardown`) the next call re-serves a fresh gRPC server. A host
-    placeholder recording initially owns the server. Each :func:`log_episode`
-    replaces that server/store on the same port, so the endpoint exposes exactly
-    one episode and cannot accumulate background recordings.
+
+def _kill_web_port_owner(port: int) -> None:
+    """Kill the stale process listening on the dedicated replay web port."""
+    try:
+        subprocess.run(
+            ["fuser", "-k", f"{port}/tcp"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            f"port {port} is already in use and fuser could not be run"
+        ) from exc
+    if not _await_port(port, listening=False):
+        raise RuntimeError(
+            f"port {port} is already in use and its process could not be stopped"
+        )
+
+
+def start_replay_viewer(
+    web_port: int | None = None, grpc_port: int | None = None
+) -> ReplayViewer:
+    """Bring up the dashboard's lazy, dedicated Rerun replay surface.
+
+    The web app binds once and survives :func:`reset`; the placeholder gRPC
+    recording is replaceable. Each :func:`log_episode` then replaces that store
+    on the same port, so the endpoint exposes exactly one episode and cannot
+    accumulate background recordings.
     """
-    global _VIEWER, _HOST, _SERVER_URI, _SERVER_PORT
+    global _VIEWER, _WEB_VIEWER_PORT, _HOST, _SERVER_URI, _SERVER_PORT
     with _LOCK:
         if _VIEWER is not None:
             return _VIEWER
         gp = grpc_port or grpc_port_from_env()
+        wp = web_port or web_port_from_env()
+        if _WEB_VIEWER_PORT is None and _port_listening(wp):
+            _kill_web_port_owner(wp)
         _SERVER_PORT = gp
         _HOST = rr.RecordingStream(REPLAY_APP_ID, recording_id="replay-host")
+        # Do not install a default blueprint here: Rerun 0.33.1 can bind the
+        # gRPC port and then deadlock before returning. The placeholder needs no
+        # layout; the selected episode sends its active blueprint in _log_frames.
         _SERVER_URI = serve_grpc_checked(
             lambda: _HOST.serve_grpc(
                 grpc_port=gp,
-                default_blueprint=replay_blueprint([]),
                 server_memory_limit=DEFAULT_REPLAY_MEMORY_LIMIT,
                 cors_allow_origin=["*"],
             ),
             gp,
             what="replay",
         )
-        _VIEWER = ReplayViewer(web_port=web_port, grpc_uri=_SERVER_URI)
+        if _WEB_VIEWER_PORT is None:
+            rr.serve_web_viewer(
+                web_port=wp, open_browser=False, connect_to=_SERVER_URI
+            )
+            if not _await_port(wp, listening=True):
+                _HOST.disconnect()
+                _HOST = None
+                _SERVER_URI = None
+                _SERVER_PORT = None
+                raise RuntimeError(
+                    f"the Rerun replay viewer did not come up on port {wp}"
+                )
+            _WEB_VIEWER_PORT = wp
+        elif _WEB_VIEWER_PORT != wp:
+            _HOST.disconnect()
+            _HOST = None
+            _SERVER_URI = None
+            _SERVER_PORT = None
+            raise RuntimeError(
+                "the Rerun replay web viewer is already bound on port "
+                f"{_WEB_VIEWER_PORT}; restart the dashboard to change it to {wp}"
+            )
+        _VIEWER = ReplayViewer(web_port=_WEB_VIEWER_PORT, grpc_uri=_SERVER_URI)
         return _VIEWER
 
 
 def reset() -> None:
-    """Drop the replay viewer singletons so the next replay re-serves its gRPC.
-
-    Paired with :func:`~.viewer.teardown` — that global ``rerun_shutdown`` releases
-    this gRPC port too, so after a *Reset services* the next ▶ rebinds a fresh replay
-    server (reusing the same shared web viewer).
-    """
+    """Disconnect the replay gRPC store; keep the process-lifetime web host."""
     global _VIEWER, _HOST, _SERVER_URI, _SERVER_PORT, _LAST_REC
     with _LOCK:
+        if _HOST is not None:
+            try:
+                _HOST.disconnect()
+            except Exception:  # noqa: BLE001 - reset remains best-effort cleanup
+                log.exception("replay: failed to disconnect the Rerun recording")
         _VIEWER = None
         _HOST = None
         _SERVER_URI = None

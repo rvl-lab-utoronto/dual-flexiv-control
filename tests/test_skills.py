@@ -16,10 +16,12 @@ import numpy as np
 import pytest
 
 from dual_flexiv_control import skills
+from dual_flexiv_control.action_execution import ActionExecutor
 from dual_flexiv_control.configs import ArmCfg
 from dual_flexiv_control.configs import ControlCfg
 from dual_flexiv_control.skills import Skill
 from dual_flexiv_control.skills import SkillLoop
+from dual_flexiv_control.policy import EvalLoop
 from dual_flexiv_control.streams.ring import Samples
 
 
@@ -206,6 +208,7 @@ class FakeBrain:
         self.q = dict(q)          # side -> measured q returned by latest()
         self.track = track        # measured q instantly follows the last command
         self.commands: list[tuple[str, np.ndarray]] = []
+        self.gripper_commands: list[tuple[str, float]] = []
 
     def latest(self, name: str) -> Samples:
         side = name.split("/")[0]
@@ -223,6 +226,16 @@ class FakeBrain:
         if self.track:  # like the sim arm: snap onto the commanded q_d
             self.q[side] = np.asarray(setpoint, dtype=np.float64)[:7]
 
+    def command_gripper(self, side: str, value: float) -> None:
+        self.gripper_commands.append((side, float(value)))
+
+
+def _ema(values, beta=0.97):
+    out = np.asarray(values, dtype=np.float64).copy()
+    for index in range(1, out.shape[0]):
+        out[index] = beta * out[index - 1] + (1.0 - beta) * out[index]
+    return out
+
 
 def test_skill_loop_replays_to_completion():
     skill = _skill(frames=5, fps=200.0)
@@ -232,9 +245,115 @@ def test_skill_loop_replays_to_completion():
     # Every posted setpoint is a full [q_d, dq_d] vector with zero feedforward.
     assert all(sp.shape == (14,) for _side, sp in brain.commands)
     assert all(np.all(sp[7:] == 0.0) for _side, sp in brain.commands)
-    # The final frame's target was reached.
-    np.testing.assert_allclose(brain.commands[-1][1][:7], skill.q["left"][-1])
+    # Joints and gripper use the same per-recorded-timestep EMA as eval.
+    np.testing.assert_allclose(brain.commands[-1][1][:7], _ema(skill.q["left"])[-1])
+    assert brain.gripper_commands
+    assert brain.gripper_commands[-1][0] == "left"
+    expected_gripper = 1.0 if _ema(skill.gripper["left"])[-1] > 0.65 else 0.0
+    assert brain.gripper_commands[-1][1] == expected_gripper
     assert loop.frames_posted >= skill.frames - 1
+
+
+def test_skill_loop_beta_zero_replays_raw_joints_and_gripper():
+    skill = _skill(frames=5, fps=200.0)
+    brain = FakeBrain({"left": skill.q["left"][0].copy()})
+    loop = SkillLoop(
+        brain, skill, {"left": _qpos_arm()}, action_ema_beta=0.0, settle_s=0.0
+    )
+
+    assert loop.run(threading.Event()) is True
+    np.testing.assert_allclose(brain.commands[-1][1][:7], skill.q["left"][-1])
+    assert brain.gripper_commands[-1][0] == "left"
+    assert brain.gripper_commands[-1][1] == pytest.approx(
+        1.0
+    )
+
+
+def test_skill_loop_binarizes_filtered_gripper_strictly_above_threshold():
+    skill = _skill(frames=2, fps=15.0)
+    skill.gripper["left"] = np.array([0.65, 0.650001])
+    brain = FakeBrain({"left": skill.q["left"][0].copy()})
+    loop = SkillLoop(
+        brain, skill, {"left": _qpos_arm()}, action_ema_beta=0.0,
+        gripper_closed_threshold=0.65,
+    )
+
+    loop._post(0)
+    loop._post(1)
+
+    assert brain.gripper_commands == [("left", 0.0), ("left", 1.0)]
+
+
+def test_repeat_and_eval_dispatch_identically_through_shared_executor():
+    """Repeat is GT: the same canonical rows must produce identical mailboxes."""
+    skill = _skill(frames=3, fps=15.0)
+    skill.gripper["left"] = np.array([0.0, 1.0, 1.0])
+    arm = _qpos_arm()
+
+    repeat_brain = FakeBrain({"left": skill.q["left"][0].copy()})
+    repeat = SkillLoop(
+        repeat_brain,
+        skill,
+        {"left": arm},
+        action_ema_beta=0.5,
+        gripper_closed_threshold=0.65,
+    )
+    raw_actions = np.stack([repeat._action(index) for index in range(skill.frames)])
+    for index in range(skill.frames):
+        repeat._post(index)
+
+    class EvalBrain(FakeBrain):
+        def observe(self):
+            return {}
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(7), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class Policy:
+        def infer(self, observation):
+            return raw_actions
+
+    eval_brain = EvalBrain({"left": skill.q["left"][0].copy()})
+    evaluation = EvalLoop(
+        eval_brain,
+        Observer(),
+        Policy(),
+        repeat.layout,
+        {"left": arm},
+        num_timesteps=skill.frames,
+        action_ema_beta=0.5,
+        gripper_closed_threshold=0.65,
+        horizon_arms={},
+    )
+    for _ in range(skill.frames):
+        assert evaluation.tick() is True
+
+    assert isinstance(repeat.action_executor, ActionExecutor)
+    assert isinstance(evaluation.action_executor, ActionExecutor)
+    assert [side for side, _ in repeat_brain.commands] == ["left"] * skill.frames
+    assert [side for side, _ in eval_brain.commands] == ["left"] * skill.frames
+    np.testing.assert_allclose(
+        np.stack([command for _, command in repeat_brain.commands]),
+        np.stack([command for _, command in eval_brain.commands]),
+    )
+    assert repeat_brain.gripper_commands == eval_brain.gripper_commands
+    assert [value for _, value in eval_brain.gripper_commands] == [0.0, 0.0, 1.0]
+
+
+def test_skill_loop_rejects_invalid_action_processing_settings():
+    skill = _skill()
+    brain = FakeBrain({"left": skill.q["left"][0].copy()})
+    with pytest.raises(ValueError, match="action_ema_beta"):
+        SkillLoop(brain, skill, {"left": _qpos_arm()}, action_ema_beta=1.0)
+
+    with pytest.raises(ValueError, match="gripper_closed_threshold"):
+        SkillLoop(
+            brain, skill, {"left": _qpos_arm()}, gripper_closed_threshold=1.1
+        )
 
 
 def test_skill_loop_holds_first_target_until_converged():
@@ -328,8 +447,24 @@ def test_skill_phase_coeffs_and_consumer(tmp_path):
     consumer = build_consumer(config, "rid")
     assert isinstance(consumer, SkillNode)
     assert consumer.name == "skill"
+    assert consumer.action_ema_beta == pytest.approx(config.policy.action_ema_beta)
+    assert consumer.gripper_closed_threshold == pytest.approx(
+        config.skill.gripper_closed_threshold
+    )
+    assert config.skill.gripper_closed_threshold == pytest.approx(0.65)
     # Only the taught side that is control-enabled with a qpos kind is driven.
     assert consumer.drive_sides == ["left"]
+
+
+def test_skill_control_matches_collection_and_eval():
+    config = _compose(["rig=bimanual", "task=replug", "runtime.phase=skill"])
+
+    # Replay must use the same qpos impedance controller and phase coefficients
+    # as the trajectory's collection/eval paths, rather than a stiffer skill-only
+    # preset that changes the demonstrated dynamics.
+    assert config.skill.coeffs == config.task.collection.coeffs
+    assert config.skill.coeffs == config.task.eval.coeffs
+    assert config.policy.control.mode == "NRT_JOINT_IMPEDANCE"
 
 
 def test_skill_phase_requires_an_existing_skill(tmp_path):

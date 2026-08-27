@@ -100,6 +100,55 @@ def test_schema_mismatch_on_feature_missing_from_disk():
 pytest.importorskip("lerobot")
 
 
+def test_eval_episode_metadata_roundtrip(tmp_path):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.collection import LeRobotRecorder
+    from dual_flexiv_control.collection import read_dataset_metadata
+    from dual_flexiv_control.dashboard import storage
+
+    cfg = SimpleNamespace(repo_id="dfc/eval", frequency_hz=15)
+    recording = SimpleNamespace(
+        root=str(tmp_path),
+        image_writer_processes=0,
+        image_writer_threads=1,
+        streaming_encoding=False,
+        resume=True,
+        video=False,
+        push_to_hub=False,
+    )
+    features = {
+        "observation.state": {
+            "dtype": "float32", "shape": (1,), "names": ["q"],
+        },
+        "action": {"dtype": "float32", "shape": (1,), "names": ["a"]},
+        "eval.raw_prediction": {
+            "dtype": "float32", "shape": (1,), "names": ["raw_a"],
+        },
+    }
+    recorder = LeRobotRecorder(
+        cfg, recording, features, dataset_kind="eval",
+        dataset_metadata={"task": {"instruction": "test"}},
+    )
+    recorder.add_frame({
+        "observation.state": np.zeros(1, dtype=np.float32),
+        "action": np.ones(1, dtype=np.float32),
+        "eval.raw_prediction": np.full(1, 2, dtype=np.float32),
+        "task": "test",
+    })
+    recorder.save_episode({
+        "policy": {"name": "openpi"}, "metrics": {},
+    })
+    recorder.finalize()
+
+    metadata = read_dataset_metadata(tmp_path / "dfc" / "eval")
+    assert metadata["kind"] == "eval"
+    assert metadata["episodes"]["0"]["policy"]["name"] == "openpi"
+    dataset = storage.discover_datasets(str(tmp_path))[0]
+    assert dataset.kind == "eval"
+    assert storage.list_episodes(dataset)[0].metadata["policy"]["name"] == "openpi"
+
+
 def _cfg_and_features(root, repo_id):
     from hydra import compose, initialize_config_module
     from hydra.core.global_hydra import GlobalHydra

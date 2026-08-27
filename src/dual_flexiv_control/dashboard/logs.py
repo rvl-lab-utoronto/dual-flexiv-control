@@ -1,6 +1,6 @@
 """Discover and read the flexiv control system's log files.
 
-Backs the dashboard's **Logs** tab, which shows two kinds of log:
+Backs the dashboard's **Logs** tab, which shows three kinds of log:
 
 * A run launched straight from the CLI (``dual-flexiv-control``) goes through
   ``@hydra.main`` and writes a ``system.log`` under its run dir
@@ -15,6 +15,9 @@ Backs the dashboard's **Logs** tab, which shows two kinds of log:
   :class:`~.session.SessionManager`) so :func:`discover_logs` lists it once the
   daemon exits; :func:`live_daemon_log` additionally flags the currently-live
   one so the tab can follow it while it grows.
+* Managed FACTR services publish their API-relay and per-leader health-log paths
+  in the session state. :func:`factr_logs` wraps the files that currently exist
+  so they can be swapped into the same bounded, auto-refreshing tail viewer.
 
 Either way, :func:`read_tail` reads the tail of the selected file (bounded, so
 a huge log never blows up the page).
@@ -33,7 +36,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class LogFile:
-    """One flexiv control run's log file (a Hydra job's ``system.log``)."""
+    """One selectable dashboard log source."""
 
     name: str
     """Display label — the run dir's name (e.g. ``2026-07-06_15-09-30``)."""
@@ -46,6 +49,9 @@ class LogFile:
 
     mtime: float
     """Last-modified epoch seconds, used to sort newest-first."""
+
+    source: str = "run"
+    """Source family: ``run``, ``daemon``, or ``factr``."""
 
 
 def outputs_root() -> Path:
@@ -129,7 +135,55 @@ def live_daemon_log(path: str | None) -> LogFile | None:
         stat = p.stat()
     except OSError:
         return None
-    return LogFile(name="live session daemon", path=p, size_bytes=stat.st_size, mtime=stat.st_mtime)
+    return LogFile(
+        name="live session daemon",
+        path=p,
+        size_bytes=stat.st_size,
+        mtime=stat.st_mtime,
+        source="daemon",
+    )
+
+
+def factr_logs(status: object) -> list[LogFile]:
+    """Wrap the managed FACTR logs advertised in ``session.json``.
+
+    The supervisor exposes ``logs`` as ``service name -> absolute path``. Files
+    are included once they exist; a service that has not created its log yet
+    appears after the tab's next refresh. Leader logs sort before the API relay.
+    """
+    if not isinstance(status, dict):
+        return []
+    advertised = status.get("logs") or {}
+    if not isinstance(advertised, dict):
+        return []
+
+    files: list[LogFile] = []
+    names = sorted(advertised, key=lambda name: (name == "api", name))
+    for service in names:
+        raw_path = advertised.get(service)
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        path = Path(raw_path).expanduser()
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if service.startswith("teleop:"):
+            name = f"FACTR leader · {service.removeprefix('teleop:')}"
+        elif service == "api":
+            name = "FACTR API relay"
+        else:
+            name = f"FACTR · {service}"
+        files.append(
+            LogFile(
+                name=name,
+                path=path,
+                size_bytes=stat.st_size,
+                mtime=stat.st_mtime,
+                source="factr",
+            )
+        )
+    return files
 
 
 def human_size(n: int) -> str:

@@ -60,6 +60,23 @@ def test_discover_datasets_reads_info(tmp_path):
     assert pick.size_bytes >= 2048
 
 
+def test_discover_marks_eval_dataset_and_loads_policy_metadata(tmp_path):
+    ds_dir = _write_fake_dataset(tmp_path, "dfc/pick_eval", episodes=1, frames=4)
+    metadata = {
+        "schema_version": 1,
+        "kind": "eval",
+        "dataset": {"task": {"instruction": "pick"}},
+        "episodes": {"0": {"policy": {"name": "openpi"}, "metrics": {}}},
+    }
+    with open(os.path.join(ds_dir, "meta", "dfc.json"), "w") as f:
+        json.dump(metadata, f)
+
+    ds = storage.discover_datasets(str(tmp_path))[0]
+
+    assert ds.kind == "eval"
+    assert ds.metadata["episodes"]["0"]["policy"]["name"] == "openpi"
+
+
 def test_discover_datasets_derives_v3_video_keys_from_features(tmp_path):
     ds_dir = _write_fake_dataset(tmp_path, "dfc/v3", episodes=1, frames=4)
     info_path = os.path.join(ds_dir, "meta", "info.json")

@@ -21,11 +21,11 @@ views: [left, right, depth]
 
 # Dashboard RGB-D overlay: optical frame posed relative to the LEFT arm's URDF
 # base (`mount_left`). This default places the camera 1.2 m in front of the rig
-# (+Y world), 0.6 m above the mount plane, level, looking back at the arms
-# (optical +Z -> world -Y). Tune to the real tripod placement.
+# (+Y world), 0.6 m above the mount plane, level, with depth projecting toward
+# world +Y (optical +Z -> world +Y). Tune to the real tripod placement.
 pose_frame: mount_left
 pose_xyz: [0.3, 1.2, 0.6]
-pose_rpy: [-1.5708, 0.0, 3.1416]
+pose_rpy: [-1.5708, 0.0, 0.0]
 # From this unit's factory calibration (fx=989.7 @ 1280px -> 2*atan(640/989.7)):
 # a narrow-lens (4mm) ZED 2i. The 2.1mm variant would be ~101.
 hfov_deg: 65.8

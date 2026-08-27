@@ -85,41 +85,51 @@ def _digest(files: list[Path], root: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--horizon", type=int, default=50)
-    args = parser.parse_args()
-    if args.horizon < 1:
-        parser.error("--horizon must be positive")
+def compute_norm_stats(
+    dataset: Path, output: Path, *, horizon: int = 50
+) -> None:
+    """Write OpenPI-compatible DFC normalization stats for one local dataset."""
+    dataset = dataset.expanduser().resolve(strict=True)
+    output = output.expanduser().resolve()
+    if horizon < 1:
+        raise ValueError("horizon must be positive")
 
-    state, action, episode, files = _load_dataset(args.dataset)
-    relative_actions = _relative_action_chunks(
-        state, action, episode, args.horizon
-    )
+    state, action, episode, files = _load_dataset(dataset)
+    relative_actions = _relative_action_chunks(state, action, episode, horizon)
     payload = {
         "norm_stats": {
             "state": _stats(state),
             "actions": _stats(relative_actions),
         }
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     metadata = {
-        "dataset": str(args.dataset),
-        "parquet_sha256": _digest(files, args.dataset),
+        "dataset": str(dataset),
+        "parquet_sha256": _digest(files, dataset),
         "episodes": int(np.unique(episode).size),
         "frames": int(episode.size),
-        "action_horizon": args.horizon,
+        "action_horizon": horizon,
         "state_layout": "left.q[7], right.q[7]",
         "action_layout": "left.q[7], left.gripper, right.q[7], right.gripper",
         "joint_action_space": "delta from current observation.state",
         "gripper_action_space": "absolute",
     }
-    args.output.with_suffix(".metadata.json").write_text(
+    output.with_suffix(".metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--horizon", type=int, default=50)
+    args = parser.parse_args()
+    try:
+        compute_norm_stats(args.dataset, args.output, horizon=args.horizon)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

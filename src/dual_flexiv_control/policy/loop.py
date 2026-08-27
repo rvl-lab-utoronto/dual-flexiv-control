@@ -14,8 +14,9 @@ Each tick at :attr:`EvalCfg.frequency_hz` (one policy *timestep*):
 2. if the pending action chunk is empty, build the canonical observation and
    query the policy for a fresh chunk (keeping the first ``replan_steps``
    actions — receding horizon; 0 keeps the whole chunk),
-3. pop one action, split it per side, and post joint-position setpoints on the
-   control channel.
+3. pass one action through the shared repeat/eval executor: rollout-scoped EMA,
+   strict binary gripper thresholding, per-side splitting, controller packing,
+   and posting to the control channels. Repeat is the behavioral ground truth.
 
 A rollout has no operator, so it is bounded by :attr:`EvalCfg.num_timesteps`
 (plus the shared stop event). Incomplete observations and transient policy
@@ -37,45 +38,52 @@ published, but no setpoints are posted.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections import deque
+from dataclasses import replace
 
 import numpy as np
 
+from ..action_execution import ActionExecutor
+from ..action_execution import hold_stream_names
 from ..brain import Brain
+from ..collection import LeRobotRecorder
 from ..configs import ArmCfg
 from ..configs import BrainCfg
 from ..configs import CameraCfg
 from ..configs import PolicyCfg
+from ..configs import RecordingCfg
 from ..configs import RuntimeCfg
 from ..configs import TaskCfg
+from ..control import GRIPPER
 from ..control import action_dim
 from ..control import action_field
-from ..control import action_hold_fields
 from ..control import control_specs
 from ..control import estimate_chunk_trajectory
+from ..control import gripper_spec
 from ..control import horizon_kind
 from ..control import horizon_signals
 from ..control import pack_action
+from ..layout import DFCStateActionLayout
 from ..process import ProcessNode
 from ..process import RateLimiter
 from ..streams.registry import AttachAborted
 from ..streams.registry import StreamRegistry
 from ..streams.spec import StreamSpec
 from ..streams.stream import StreamWriter
-from ..layout import DFCStateActionLayout
 from .client import Policy
 from .client import PolicyError
 from .client import build_policy
 from .observation import ObservationBuilder
+from .recording import EvalFrameBuilder
+from .recording import eval_repo_id
+from .recording import evaluation_metadata
+from .recording import load_demo_initial_joint_positions
 
 log = logging.getLogger(__name__)
 
-#: Proprio signal that supplies each held (absolute, non-primary) control field —
-#: e.g. under ``force`` control the motion-axis ``pose_d`` is held at the measured
-#: TCP pose (the arm's ``eef`` stream). Only fields in
-#: :data:`~dual_flexiv_control.control.channel._ABSOLUTE_FIELDS` appear here.
-_HOLD_SIGNAL = {"pose_d": "eef", "q_d": "q"}
+_MIN_INITIAL_POSE_POST_HZ = 20.0
 
 # Producer stream whose payload defines the width of each policy action field.
 # Control config chooses the semantic field/kind; the attached arm stream owns
@@ -113,11 +121,6 @@ def _layout_from_stream_metadata(arms, state_signals, action_sides, metadata):
     )
 
 
-def hold_stream_names(side: str, ctrl_cfg) -> list[str]:
-    """Proprio streams the eval loop must read to hold ``side``'s absolute fields."""
-    return [f"{side}/{_HOLD_SIGNAL[f]}" for f in action_hold_fields(ctrl_cfg)]
-
-
 def horizon_stream_name(side: str) -> str:
     """Stream carrying ``side``'s joint target at the end of the policy horizon."""
     return f"eval/{side}/q_horizon"
@@ -128,6 +131,16 @@ def eef_horizon_stream_name(side: str) -> str:
     the end of the policy horizon (cartesian control kinds, which have no joint
     target to pose a ghost from)."""
     return f"eval/{side}/eef_horizon"
+
+
+def raw_prediction_stream_name(side: str) -> str:
+    """Stream carrying the policy's untouched per-side horizon-end action.
+
+    The vector is the side's primary action block followed by its gripper value,
+    sliced directly from the validated policy output before horizon estimation,
+    integration, controller packing, or unit-specific visualization.
+    """
+    return f"eval/{side}/raw_prediction"
 
 
 def comm_stream_name() -> str:
@@ -155,9 +168,19 @@ class EvalLoop:
         frequency_hz: float = 15.0,
         num_timesteps: int = 1,
         replan_steps: int = 0,
+        action_ema_beta: float = 0.97,
+        gripper_closed_threshold: float = 0.65,
+        initial_q: dict[str, np.ndarray] | None = None,
+        initial_episode_index: int | None = None,
+        initial_frame_index: int | None = None,
+        initial_pose_tolerance: float = 0.05,
+        initial_pose_timeout_s: float = 60.0,
+        initial_pose_settle_s: float = 0.5,
         max_consecutive_errors: int = 3,
+        on_raw_prediction=None,
         on_chunk=None,
         on_trajectory=None,
+        on_step=None,
         horizon_arms: dict[str, ArmCfg] | None = None,
     ) -> None:
         self.brain = brain
@@ -168,7 +191,45 @@ class EvalLoop:
         self.frequency_hz = frequency_hz
         self.num_timesteps = max(1, int(num_timesteps))
         self.replan_steps = int(replan_steps)
+        self.action_ema_beta = float(action_ema_beta)
+        self.gripper_closed_threshold = float(gripper_closed_threshold)
+        self.initial_q = {
+            side: np.asarray(q, dtype=np.float64).ravel().copy()
+            for side, q in (initial_q or {}).items()
+        }
+        self.initial_episode_index = initial_episode_index
+        self.initial_frame_index = initial_frame_index
+        self.initial_pose_tolerance = float(initial_pose_tolerance)
+        self.initial_pose_timeout_s = float(initial_pose_timeout_s)
+        self.initial_pose_settle_s = float(initial_pose_settle_s)
+        if self.initial_pose_tolerance <= 0.0:
+            raise ValueError("initial_pose_tolerance must be positive")
+        if self.initial_pose_timeout_s <= 0.0:
+            raise ValueError("initial_pose_timeout_s must be positive")
+        if self.initial_pose_settle_s < 0.0:
+            raise ValueError("initial_pose_settle_s cannot be negative")
+        for side, target in self.initial_q.items():
+            arm = self.control_arms.get(side)
+            if arm is None:
+                raise ValueError(f"initial pose includes non-controlled side {side!r}")
+            if arm.control.kind != "qpos":
+                raise ValueError(
+                    f"cannot move {side} to a demonstration joint pose with "
+                    f"{arm.control.kind!r} control; select a qpos policy controller "
+                    "or set task.eval.move_to_demo_start=false"
+                )
+            expected = action_dim(arm.control)
+            if target.shape != (expected,):
+                raise ValueError(
+                    f"demonstration start pose for {side} has shape {target.shape}; "
+                    f"the qpos controller expects ({expected},)"
+                )
+            if not np.all(np.isfinite(target)):
+                raise ValueError(f"demonstration start pose for {side} is not finite")
         self.max_consecutive_errors = max(1, int(max_consecutive_errors))
+        #: callable ``{side: vector} -> None`` receiving the untouched final row
+        #: of each inferred action chunk, split per side only (viz hook).
+        self._on_raw_prediction = on_raw_prediction
         #: callable ``{side: ("q"|"eef", vector)} -> None``, invoked once per
         #: inference with each arm's estimated chunk-end state (viz hook — EvalNode
         #: publishes them on ``eval/<side>/{q,eef}_horizon``). Never fatal.
@@ -176,27 +237,39 @@ class EvalLoop:
         #: callable ``{side: ("q"|"eef", (steps, dim) path)} -> None``. It receives
         #: every integrated/absolute point in the policy chunk for path rendering.
         self._on_trajectory = on_trajectory
+        #: fatal recording hook called once per executed policy timestep with
+        #: (observation, smoothed action row, posted controller commands, raw
+        #: full-chunk endpoint, inference index, chunk step).
+        self._on_step = on_step
         #: arms the horizon estimate covers (viz): every layout side, not just the
         #: driven ones — a dry run still predicts. Defaults to ``control_arms``.
         self.horizon_arms = horizon_arms if horizon_arms is not None else control_arms
         self.timesteps_done = 0
         self.inferences = 0
         self._pending: deque[np.ndarray] = deque()
-        self._warned_kinds: set[str] = set()
         self._holds = 0  # consecutive held ticks, for ~1 Hz hold diagnostics
         self._consecutive_policy_errors = 0
-        #: streamed absolute fields to hold at the measured value, per side (e.g.
-        #: force's pose_d), and the latest measured values captured at inference.
-        self._hold = {s: action_hold_fields(a.control) for s, a in control_arms.items()}
-        self._held: dict[str, dict] = {}
+        self._raw_prediction: np.ndarray | None = None
+        self._chunk_step = 0
+        self.action_executor = ActionExecutor(
+            brain,
+            layout,
+            control_arms,
+            action_ema_beta=self.action_ema_beta,
+            gripper_closed_threshold=self.gripper_closed_threshold,
+        )
 
     def run(self, stop_event) -> None:
+        if not self._move_to_initial_pose(stop_event):
+            return
         rate = RateLimiter(self.frequency_hz)
         rate.reset()
         log.info(
-            "eval rollout: %d timesteps at %.1f Hz; control sides=%s; replan_steps=%s",
+            "eval rollout: %d timesteps at %.1f Hz; control sides=%s; "
+            "replan_steps=%s; action_ema_beta=%.3f; gripper_threshold=%.3f",
             self.num_timesteps, self.frequency_hz, list(self.control_arms),
-            self.replan_steps or "full chunk",
+            self.replan_steps or "full chunk", self.action_ema_beta,
+            self.gripper_closed_threshold,
         )
         while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
             if self.tick():
@@ -207,8 +280,77 @@ class EvalLoop:
             self.timesteps_done, self.num_timesteps, self.inferences,
         )
 
+    def _move_to_initial_pose(self, stop_event) -> bool:
+        """Post and hold the demonstration's first measured joint pose.
+
+        The arm process consumes this as its first qpos setpoint, so its existing
+        guarded MoveJ bootstrap performs the actual motion. A short continuous
+        settle prevents a policy action from replacing the mailbox value before
+        an arm that was already near the target has attached to it.
+        """
+        if not self.initial_q:
+            return True
+        source = (
+            f"episode {self.initial_episode_index} frame {self.initial_frame_index}"
+            if self.initial_episode_index is not None
+            else "the selected demonstration start frame"
+        )
+        log.info(
+            "eval initialization: moving %s to demo %s "
+            "(tol %.3f rad, timeout %.0fs, settle %.2fs)",
+            list(self.initial_q), source, self.initial_pose_tolerance,
+            self.initial_pose_timeout_s, self.initial_pose_settle_s,
+        )
+        rate = RateLimiter(max(self.frequency_hz, _MIN_INITIAL_POSE_POST_HZ))
+        rate.reset()
+        deadline = time.monotonic() + self.initial_pose_timeout_s
+        settled_since = None
+        while not stop_event.is_set():
+            for side, target in self.initial_q.items():
+                self.brain.command(
+                    side, pack_action(self.control_arms[side].control, target)
+                )
+
+            far = []
+            for side, target in self.initial_q.items():
+                samples = self.brain.latest(f"{side}/q")
+                measured = samples.newest if samples.n else None
+                if measured is None:
+                    far.append(side)
+                    continue
+                measured = np.asarray(measured, dtype=np.float64).ravel()
+                if measured.size < target.size or float(
+                    np.max(np.abs(measured[: target.size] - target))
+                ) > self.initial_pose_tolerance:
+                    far.append(side)
+
+            now = time.monotonic()
+            if far:
+                settled_since = None
+            else:
+                settled_since = now if settled_since is None else settled_since
+                if now - settled_since >= self.initial_pose_settle_s:
+                    log.info(
+                        "eval initialization: demonstration start pose reached on %s",
+                        list(self.initial_q),
+                    )
+                    return True
+            if now > deadline:
+                raise RuntimeError(
+                    f"arm(s) {far or list(self.initial_q)} did not settle at the "
+                    "demonstration start pose within "
+                    f"{self.initial_pose_timeout_s:.0f}s (tolerance "
+                    f"{self.initial_pose_tolerance:.3f} rad) — check for an E-stop, "
+                    "fault, or safety halt"
+                )
+            rate.sleep()
+        log.info("eval initialization stopped before the start pose was reached")
+        return False
+
     def tick(self) -> bool:
         """One timestep: (re)infer if needed, execute one action. False = held."""
+        snapshot = None
+        observation = None
         if not self._pending:
             snapshot = self.brain.observe()
             observation = self.observer.build(snapshot)
@@ -222,7 +364,7 @@ class EvalLoop:
                         self.observer.missing(snapshot),
                     )
                 return False
-            self._capture_holds(snapshot)
+            self.action_executor.capture_holds(snapshot)
             try:
                 chunk = self.policy.infer(observation)
             except PolicyError as exc:
@@ -243,12 +385,40 @@ class EvalLoop:
             self._consecutive_policy_errors = 0
             self.inferences += 1
             chunk = self._validate_chunk(chunk)
+            self._raw_prediction = chunk[-1].copy()
+            self._chunk_step = 0
+            self._announce_raw_prediction(chunk)
             self._announce_horizon(chunk, snapshot)
             # Receding horizon: execute only the chunk prefix before re-inferring
             # (0 = the whole chunk, open-loop within it).
             self._pending.extend(chunk[: self.replan_steps] if self.replan_steps > 0 else chunk)
+        elif self._on_step is not None:
+            # Recording is one synchronized frame per executed action, not merely
+            # one frame per policy request. Re-snapshot while consuming a chunk.
+            snapshot = self.brain.observe()
+            observation = self.observer.build(snapshot)
+            if observation is None:
+                self._holds += 1
+                if self._holds % max(1, int(self.frequency_hz)) == 1:
+                    log.warning(
+                        "recording observation incomplete; holding (missing: %s)",
+                        self.observer.missing(snapshot),
+                    )
+                return False
         self._holds = 0
-        self._execute(self._pending.popleft())
+        action, commands = self.action_executor.step(self._pending.popleft())
+        if self._on_step is not None:
+            # A recording failure is fatal: silently continuing would produce an
+            # eval outcome with missing evidence.
+            self._on_step(
+                observation,
+                action,
+                commands,
+                self._raw_prediction,
+                self.inferences,
+                self._chunk_step,
+            )
+        self._chunk_step += 1
         return True
 
     def _validate_chunk(self, chunk) -> np.ndarray:
@@ -266,6 +436,24 @@ class EvalLoop:
                 f"(horizon, {self.layout.dim}) for layout {self.layout.names}"
             )
         return arr
+
+    def _announce_raw_prediction(self, chunk: np.ndarray) -> None:
+        """Surface the horizon-end action before any semantic conversion."""
+        if self._on_raw_prediction is None:
+            return
+        try:
+            endpoint = chunk[-1]
+            predictions = {}
+            for side in self.layout.sides:
+                gripper = self.layout.gripper_index(side)
+                predictions[side] = np.concatenate((
+                    endpoint[self.layout.primary_slice(side)],
+                    endpoint[gripper:gripper + 1],
+                ))
+            if predictions:
+                self._on_raw_prediction(predictions)
+        except Exception:  # noqa: BLE001 - viz hook only
+            log.exception("raw prediction viz hook failed (rollout unaffected)")
 
     def _announce_horizon(self, chunk: np.ndarray, snapshot: dict) -> None:
         """Hand each arm's full chunk trajectory and endpoint to viz hooks.
@@ -306,41 +494,6 @@ class EvalLoop:
         except Exception:  # noqa: BLE001 - viz hook only
             log.exception("horizon viz hook failed (rollout unaffected)")
 
-    def _capture_holds(self, snapshot: dict) -> None:
-        """Latch measured values for any absolute non-primary fields (e.g. force's
-        ``pose_d``). Held across the chunk; if a source stream is momentarily dry we
-        keep the last latch (``_execute`` holds the command if none was ever taken)."""
-        for side, fields in self._hold.items():
-            for f in fields:
-                samples = snapshot.get(f"{side}/{_HOLD_SIGNAL[f]}")
-                newest = samples.newest if samples is not None else None
-                if newest is not None:
-                    self._held.setdefault(side, {})[f] = np.asarray(newest, dtype=np.float64)
-
-    def _execute(self, action: np.ndarray) -> None:
-        """Post one action's setpoints for each arm's control kind.
-
-        The policy's per-side primary field (``q_d``/``dq_d``/``pose_d``/``twist_d``/
-        ``wrench_d``, per the arm's kind) is packed into a full setpoint by
-        :func:`~dual_flexiv_control.control.pack_action` — feedforward fields zeroed,
-        absolute non-primary fields held at the latched measured value. Gripper is
-        decoded in the layout but not yet actuated.
-        """
-        targets = self.layout.split(action)
-        for side, arm in self.control_arms.items():
-            ctrl = arm.control
-            primary = targets[side][self.layout.field(side)]
-            try:
-                setpoint = pack_action(ctrl, primary, self._held.get(side))
-            except ValueError as exc:
-                if side not in self._warned_kinds:
-                    self._warned_kinds.add(side)
-                    log.warning("[%s] cannot build %s setpoint (%s); holding",
-                                side, ctrl.kind, exc)
-                continue
-            self.brain.command(side, setpoint)
-
-
 class EvalNode(ProcessNode):
     """Live-system process node for ``runtime.phase=eval``: policy-driven rollout.
 
@@ -355,18 +508,64 @@ class EvalNode(ProcessNode):
         runtime: RuntimeCfg,
         policy: PolicyCfg,
         brain: BrainCfg,
+        recording: RecordingCfg,
         run_id: str,
         arms: dict[str, ArmCfg],
         cameras: dict[str, CameraCfg],
+        gripper_closed_threshold: float = 0.65,
     ) -> None:
         self.name = "eval"
         self.task = task
         self.runtime = runtime
         self.policy_cfg = policy
         self.brain_cfg = brain
+        self.recording = recording
         self.run_id = run_id
         self.arms = arms
         self.cameras = cameras
+        self.gripper_closed_threshold = float(gripper_closed_threshold)
+        self.initial_q: dict[str, np.ndarray] = {}
+        self.initial_episode_index: int | None = None
+        self.initial_frame_index: int | None = None
+        control_sides = [side for side, arm in arms.items() if arm.control_enabled]
+        if self.task.eval.move_to_demo_start and control_sides:
+            incompatible = [
+                side for side in control_sides if arms[side].control.kind != "qpos"
+            ]
+            if incompatible:
+                kinds = ", ".join(
+                    f"{side}={arms[side].control.kind}" for side in incompatible
+                )
+                raise ValueError(
+                    "demonstration start-pose initialization requires qpos control "
+                    f"({kinds}); select a qpos policy controller or set "
+                    "task.eval.move_to_demo_start=false"
+                )
+            selected = load_demo_initial_joint_positions(
+                self.recording.root, self.task.collection.repo_id
+            )
+            recorded = selected.q
+            missing = [side for side in control_sides if side not in recorded]
+            if missing:
+                raise ValueError(
+                    f"demonstration dataset {self.task.collection.repo_id!r} has no "
+                    f"episode-{selected.episode_index} frame-{selected.frame_index} "
+                    f"joint pose for controlled arm(s) {missing}"
+                )
+            for side in control_sides:
+                expected = action_dim(arms[side].control)
+                if recorded[side].shape != (expected,):
+                    raise ValueError(
+                        f"demonstration dataset {self.task.collection.repo_id!r} "
+                        f"has {recorded[side].size} episode-{selected.episode_index} "
+                        f"frame-{selected.frame_index} joints for {side}; the qpos "
+                        f"controller expects {expected}"
+                    )
+            self.initial_q = {
+                side: recorded[side].copy() for side in control_sides
+            }
+            self.initial_episode_index = selected.episode_index
+            self.initial_frame_index = selected.frame_index
 
     def run(self, stop_event) -> None:
         control_sides = [s for s, arm in self.arms.items() if arm.control_enabled]
@@ -386,6 +585,7 @@ class EvalNode(ProcessNode):
         observer = ObservationBuilder(
             self.arms, self.cameras,
             self.task.language_instruction, self.task.state_signals,
+            video=self.recording.video,
         )
         layout = DFCStateActionLayout.from_arms(
             self.arms, self.task.state_signals, action_sides
@@ -439,11 +639,40 @@ class EvalNode(ProcessNode):
         control_registry = StreamRegistry(
             self.runtime.runtime_dir, self.run_id, sub="control"
         )
-        specs_by_side = {
-            side: control_specs(side, self.arms[side].control) for side in control_sides
-        }
+        specs_by_side = {}
+        for side in control_sides:
+            arm = self.arms[side]
+            specs = control_specs(side, arm.control)
+            if arm.gripper.enabled:
+                specs[GRIPPER] = gripper_spec(side, arm.control.channel)
+            specs_by_side[side] = specs
         brain.open_control(control_registry, specs_by_side)
         control_arms = {side: self.arms[side] for side in control_sides}
+        frame_builder = EvalFrameBuilder(observer, layout, control_arms)
+
+        # Raw policy predictions (viz): one untouched horizon-end action vector
+        # per side, before integration, kinematic projection, or controller packing.
+        raw_prediction_writers: dict[str, tuple[StreamWriter, str]] = {}
+        for side in layout.sides:
+            name = raw_prediction_stream_name(side)
+            writer = StreamWriter.create(
+                StreamSpec(
+                    name=name,
+                    dim=layout.action_dof(side) + 1,  # primary action + gripper
+                    capacity=64,
+                    dtype="float64",
+                    rate_hz=self.task.eval.frequency_hz,
+                ),
+                self.run_id,
+                registry,
+            )
+            raw_prediction_writers[side] = (writer, name)
+
+        def publish_raw_prediction(predictions: dict[str, np.ndarray]) -> None:
+            for side, vector in predictions.items():
+                entry = raw_prediction_writers.get(side)
+                if entry is not None:
+                    entry[0].write(np.ascontiguousarray(vector, dtype=np.float64))
 
         # Horizon streams (viz): joint kinds publish every per-step q trajectory
         # row with one shared timestamp; the newest row remains the chunk endpoint
@@ -514,6 +743,9 @@ class EvalNode(ProcessNode):
             comm_writer.write(np.array([kind, float(seq), elapsed_s], dtype=np.float64))
 
         policy = None
+        recorder = None
+        loop = None
+        recorded_frames = 0
         try:
             # May block up to policy.connect_timeout_s waiting for the server;
             # raises PolicyUnavailable (bringing the system down with a clear
@@ -522,26 +754,123 @@ class EvalNode(ProcessNode):
                 self.policy_cfg, layout, observer, stop_event=stop_event,
                 on_comm=publish_comm,
             )
+            eval_cfg = replace(self.task.eval, repo_id=eval_repo_id(self.task))
+            recorder = LeRobotRecorder(
+                eval_cfg,
+                self.recording,
+                frame_builder.features(),
+                dataset_kind="eval",
+                dataset_metadata={
+                    "task": {
+                        "instruction": self.task.language_instruction,
+                        "collection_repo_id": self.task.collection.repo_id,
+                    },
+                    "metrics": {
+                        "description": "Per-episode result annotations such as success/reward",
+                    },
+                },
+            )
+
+            def record_step(
+                observation,
+                action,
+                commands,
+                raw_prediction,
+                inference_index,
+                chunk_step,
+            ) -> None:
+                nonlocal recorded_frames
+                recorder.add_frame(
+                    frame_builder.build(
+                        observation,
+                        action,
+                        commands,
+                        raw_prediction,
+                        inference_index,
+                        chunk_step,
+                    )
+                )
+                recorded_frames += 1
+
             loop = EvalLoop(
                 brain, observer, policy, layout, control_arms,
                 frequency_hz=self.task.eval.frequency_hz,
                 num_timesteps=self.task.eval.num_timesteps,
                 replan_steps=self.policy_cfg.replan_steps,
+                action_ema_beta=self.policy_cfg.action_ema_beta,
+                gripper_closed_threshold=getattr(
+                    self, "gripper_closed_threshold", 0.65
+                ),
+                initial_q=self.initial_q,
+                initial_episode_index=self.initial_episode_index,
+                initial_frame_index=self.initial_frame_index,
+                initial_pose_tolerance=self.task.eval.demo_start_tolerance,
+                initial_pose_timeout_s=self.task.eval.demo_start_timeout_s,
+                initial_pose_settle_s=self.task.eval.demo_start_settle_s,
                 max_consecutive_errors=self.policy_cfg.max_consecutive_errors,
+                on_raw_prediction=publish_raw_prediction,
                 on_chunk=publish_horizon if horizon_writers else None,
                 on_trajectory=publish_trajectory if horizon_writers else None,
+                on_step=record_step,
                 horizon_arms=horizon_arms,
             )
             loop.run(stop_event)
         finally:
+            error = sys.exc_info()[1]
+            # Release physical control before the potentially long video drain.
+            brain.stop_arms()
             if policy is not None:
-                policy.close()
+                try:
+                    policy.close()
+                except Exception:  # noqa: BLE001 - teardown must reach the recorder
+                    log.exception("error closing the policy client")
+            recording_error = None
+            if recorder is not None:
+                try:
+                    if recorded_frames:
+                        recorder.save_episode(
+                            evaluation_metadata(
+                                task=self.task,
+                                policy_cfg=self.policy_cfg,
+                                policy=policy,
+                                run_id=self.run_id,
+                                control_sides=control_sides,
+                                timesteps=recorded_frames,
+                                inferences=loop.inferences if loop is not None else 0,
+                                completed=(
+                                    loop is not None
+                                    and loop.timesteps_done >= loop.num_timesteps
+                                    and error is None
+                                ),
+                                error=error,
+                                demo_start_episode_index=self.initial_episode_index,
+                                demo_start_frame_index=self.initial_frame_index,
+                                gripper_closed_threshold=(
+                                    getattr(
+                                        self, "gripper_closed_threshold", 0.65
+                                    )
+                                ),
+                            )
+                        )
+                    else:
+                        recorder.discard_episode()
+                except Exception as exc:  # noqa: BLE001 - clean up all IPC before raising
+                    recording_error = exc
+                finally:
+                    recorder.finalize()
             try:
                 comm_writer.close()
                 comm_writer.unlink()
             except Exception:  # noqa: BLE001 - teardown must not raise
                 log.exception("error releasing the policy comm stream")
             registry.remove(comm_stream_name())
+            for side, (writer, name) in raw_prediction_writers.items():
+                try:
+                    writer.close()
+                    writer.unlink()
+                except Exception:  # noqa: BLE001 - teardown must not raise
+                    log.exception("error releasing raw prediction stream for %s", side)
+                registry.remove(name)
             for side, (_hk, writer, name) in horizon_writers.items():
                 try:
                     writer.close()
@@ -549,7 +878,8 @@ class EvalNode(ProcessNode):
                 except Exception:  # noqa: BLE001 - teardown must not raise
                     log.exception("error releasing horizon stream for %s", side)
                 registry.remove(name)
-            # Hand control back cleanly: STOP the arms (they exit their control
-            # session at once instead of riding the deadman), then unlink channels.
-            brain.stop_arms()
+            # Arms were stopped before video finalization; now release subscribed
+            # streams and unlink this node's control channels.
             brain.close()
+            if recording_error is not None:
+                raise recording_error

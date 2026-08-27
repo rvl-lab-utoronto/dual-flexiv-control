@@ -242,6 +242,7 @@ def test_gripper_mailbox_round_trip_drives_fake_gripper(tmp_path):
         g = reader.latest()
         src.send_gripper(float(g.newest[0]))
         assert src.last_gripper == pytest.approx(0.80)
+        np.testing.assert_allclose(src.read_gripper_state(), [0.02, 0.0, 0.0])
         reader.close()
     finally:
         writer.close()
@@ -319,6 +320,94 @@ def test_flexiv_source_setup_gripper_reads_params_and_clamps():
     assert src._gripper_force == pytest.approx(5.0)  # clamped up to min_force
 
 
+def _tool_params():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        mass=0.9,
+        CoM=[0.0, 0.0, 0.08],
+        inertia=[0.01, 0.01, 0.01, 0.0, 0.0, 0.0],
+        tcp_location=[0.0, 0.0, 0.16, 1.0, 0.0, 0.0, 0.0],
+    )
+
+
+def test_flexiv_source_switches_configured_tool_in_idle_and_verifies_it():
+    pytest.importorskip("flexivrdk")
+    from unittest.mock import MagicMock, patch
+
+    import flexivrdk
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    handle = MagicMock()
+    handle.exist.return_value = True
+    handle.name.side_effect = ["CameraMount", "Flexiv-GN01"]
+    handle.params.return_value = _tool_params()
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    src._robot.mode.return_value = flexivrdk.Mode.NRT_JOINT_POSITION
+
+    with patch.object(flexivrdk, "Tool", return_value=handle) as ToolCls:
+        src.ensure_tool("Flexiv-GN01")
+
+    ToolCls.assert_called_once_with(src._robot)
+    src._robot.SwitchMode.assert_called_once_with(flexivrdk.Mode.IDLE)
+    handle.exist.assert_called_once_with("Flexiv-GN01")
+    handle.Switch.assert_called_once_with("Flexiv-GN01")
+    assert handle.name.call_count == 2
+    handle.params.assert_called_once_with()
+
+
+def test_flexiv_source_tool_selection_is_idempotent_when_already_active():
+    pytest.importorskip("flexivrdk")
+    from unittest.mock import MagicMock, patch
+
+    import flexivrdk
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    handle = MagicMock()
+    handle.exist.return_value = True
+    handle.name.return_value = "Flexiv-GN01"
+    handle.params.return_value = _tool_params()
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    src._robot.mode.return_value = flexivrdk.Mode.IDLE
+
+    with patch.object(flexivrdk, "Tool", return_value=handle):
+        src.ensure_tool("Flexiv-GN01")
+
+    src._robot.SwitchMode.assert_not_called()
+    handle.exist.assert_not_called()
+    handle.Switch.assert_not_called()
+    handle.name.assert_called_once_with()
+    handle.params.assert_called_once_with()
+
+
+def test_flexiv_source_missing_configured_tool_fails_closed():
+    pytest.importorskip("flexivrdk")
+    from unittest.mock import MagicMock, patch
+
+    import flexivrdk
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    handle = MagicMock()
+    handle.name.return_value = "Flange"
+    handle.exist.return_value = False
+    handle.list.return_value = ["Flange", "Flexiv-GN01"]
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    src._robot.mode.return_value = flexivrdk.Mode.IDLE
+
+    with patch.object(flexivrdk, "Tool", return_value=handle):
+        with pytest.raises(RuntimeError, match="configured tool 'Missing' does not exist"):
+            src.ensure_tool("Missing")
+
+    handle.Switch.assert_not_called()
+    handle.params.assert_not_called()
+
+
 def test_flexiv_source_setup_gripper_degrades_on_bad_name():
     """A wrong/unconfigured gripper name must NOT crash the arm: Enable raising leaves
     the gripper off (returns False, no handle, send_gripper a no-op)."""
@@ -370,6 +459,21 @@ def test_flexiv_source_send_gripper_throttles_deadbands_and_maps():
     assert handle.Move.call_args[0][0] == pytest.approx(0.00)
     src.send_gripper(9.0, now_ns=3 * period + 3)  # clips to 1.0 (still closed width)
     assert handle.Move.call_args[0][0] == pytest.approx(0.00)
+
+
+def test_flexiv_source_reads_measured_gripper_state():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    src = FlexivSource("sim", dof=7)
+    handle = MagicMock()
+    handle.states.return_value = SimpleNamespace(width=0.043, force=12.5, is_moving=True)
+    src._gripper = handle
+
+    np.testing.assert_allclose(src.read_gripper_state(), [0.043, 12.5, 1.0])
+    handle.states.assert_called_once_with()
 
 
 def test_control_specs_names_and_dims():
@@ -465,6 +569,8 @@ def test_send_control_safety_halt_covers_qpos_and_qvel():
     coeffs = ControlCoeffsCfg()
     rs = SimpleNamespace(q=np.zeros(7))
     src = FlexivSource("sim", dof=7)  # not opened: the gate runs before any robot call
+    src._joint_q_min = np.full(7, -3.1)
+    src._joint_q_max = np.full(7, 3.1)
 
     with pytest.raises(SafetyHalt):  # qpos: commanded q_d far from measured q
         src.send_control(
@@ -493,6 +599,8 @@ def test_start_control_switches_to_the_configured_mode_not_a_hardcoded_one():
 
     src = FlexivSource("sim", dof=7)
     src._robot = MagicMock()
+    src._joint_q_min = np.full(7, -3.1)
+    src._joint_q_max = np.full(7, 3.1)
     rs = SimpleNamespace(q=np.zeros(7), tcp_pose=np.zeros(7))
 
     with patch.object(FlexivSource, "_bootstrap_movej", return_value=True):
@@ -501,6 +609,102 @@ def test_start_control_switches_to_the_configured_mode_not_a_hardcoded_one():
         )
     assert ok is True
     src._robot.SwitchMode.assert_called_once_with(flexivrdk.Mode.NRT_JOINT_IMPEDANCE)
+
+
+def test_joint_target_clipping_resolves_nearest_equivalent_branch_first():
+    """Regression: +167° must saturate at +175°, never traverse to -175°."""
+    from dual_flexiv_control.interfaces.flexiv.source import (
+        resolve_and_clip_joint_target,
+    )
+
+    lower = np.array([-3.0543])
+    upper = np.array([3.0543])
+    target = resolve_and_clip_joint_target(
+        np.array([-3.08636934522591]),
+        np.array([2.9137985706329346]),
+        lower,
+        upper,
+    )
+    np.testing.assert_allclose(target, upper)
+
+    reverse = resolve_and_clip_joint_target(
+        np.array([3.08636934522591]),
+        np.array([-2.9137985706329346]),
+        lower,
+        upper,
+    )
+    np.testing.assert_allclose(reverse, lower)
+
+
+def test_joint_target_clipping_preserves_in_range_target():
+    from dual_flexiv_control.interfaces.flexiv.source import (
+        resolve_and_clip_joint_target,
+    )
+
+    desired = np.array([0.2, 4.0])
+    actual = resolve_and_clip_joint_target(
+        desired,
+        np.array([0.1, 3.9]),
+        np.array([-2.8798, -1.4835]),
+        np.array([2.8798, 4.6251]),
+    )
+    np.testing.assert_allclose(actual, desired)
+
+    # A raw, non-canonical target is a direct command: clip it without wrapping
+    # to the opposite side. Exact half-turn ties likewise retain their sign.
+    direct = resolve_and_clip_joint_target(
+        np.array([4.0, np.pi]),
+        np.zeros(2),
+        np.full(2, -3.0543),
+        np.full(2, 3.0543),
+    )
+    np.testing.assert_allclose(direct, np.full(2, 3.0543))
+
+
+def test_joint_target_chooses_valid_original_when_nearer_branch_is_out_of_range():
+    """A valid recorded pose must not become an unreachable clipped branch."""
+    from dual_flexiv_control.interfaces.flexiv.source import (
+        resolve_and_clip_joint_target,
+    )
+
+    desired = np.array([2.277560234069824])
+    measured = np.array([-2.224604845046997])
+    lower = np.array([-2.9672062397003174])
+    upper = np.array([2.9672062397003174])
+
+    actual = resolve_and_clip_joint_target(desired, measured, lower, upper)
+
+    # The nominally nearer branch is -4.0056 rad, outside the live limits. The
+    # original +2.2776 rad branch is valid and is therefore the only correct target.
+    np.testing.assert_allclose(actual, desired)
+
+
+def test_qvel_saturation_holds_limit_and_blocks_outward_velocity():
+    pytest.importorskip("flexivrdk")
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    src._joint_q_min = np.full(7, -1.0)
+    src._joint_q_max = np.full(7, 1.0)
+    src._control_target = np.array([0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    rs = SimpleNamespace(q=src._control_target.copy())
+
+    src.send_control(
+        _ctrl("qvel"),
+        ControlCoeffsCfg(),
+        {"dq_d": np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])},
+        rs,
+        0.01,
+    )
+
+    np.testing.assert_allclose(src._control_target, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    args = src._robot.SendJointPosition.call_args.args
+    np.testing.assert_allclose(args[0], src._control_target)
+    np.testing.assert_allclose(args[1], np.zeros(7))
 
 
 def test_apply_coeffs_resolves_K_q_fraction_against_live_nominal_stiffness():

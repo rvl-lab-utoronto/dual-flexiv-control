@@ -17,7 +17,8 @@ import threading
 from pathlib import Path
 
 HIDDEN_PANEL_LABEL = "__DFC_HIDE_VISER_CONTROL_PANEL__"
-VISER_VIEW_REVISION = 1
+BACKGROUND_LABEL_PREFIX = "__DFC_VISER_BACKGROUND__"
+VISER_VIEW_REVISION = 5
 _INJECTION_MARKER = "data-dfc-hide-viser-control-panel"
 _PATCH_LOCK = threading.Lock()
 
@@ -25,6 +26,32 @@ _SIDEBAR_HIDER = f"""
 <script {_INJECTION_MARKER}>
 (() => {{
   const sentinel = {HIDDEN_PANEL_LABEL!r};
+  const backgroundPrefix = {BACKGROUND_LABEL_PREFIX!r};
+  const root = document.documentElement;
+  const tagSceneCanvas = () => {{
+    // React Three Fiber puts Viser's `touch-action: none` on the interactive
+    // canvas or its immediate wrapper, depending on its release. Find that
+    // marker without claiming a rendering context from either canvas.
+    for (const element of document.querySelectorAll("[style]")) {{
+      if (element.style.touchAction !== "none") continue;
+      const canvas = element instanceof HTMLCanvasElement
+        ? element
+        : element.querySelector("canvas");
+      if (canvas instanceof HTMLCanvasElement) {{
+        canvas.classList.add("dfc-viser-scene-canvas");
+      }}
+    }}
+  }};
+  const syncBackground = () => {{
+    const marker = Array.from(document.querySelectorAll("div, p")).find(
+      (element) => element.textContent.trim().startsWith(backgroundPrefix),
+    );
+    const color = marker?.textContent.trim().slice(backgroundPrefix.length);
+    if (/^#[0-9a-f]{{6}}$/i.test(color ?? "")) {{
+      root.style.setProperty("--dfc-viser-background", color);
+    }}
+    tagSceneCanvas();
+  }};
   const hideControlPanel = () => {{
     const label = Array.from(document.querySelectorAll("div")).find(
       (element) =>
@@ -58,8 +85,21 @@ _SIDEBAR_HIDER = f"""
     characterData: true,
   }});
   hideControlPanel();
+
+  const backgroundObserver = new MutationObserver(syncBackground);
+  backgroundObserver.observe(document.documentElement, {{
+    childList: true,
+    subtree: true,
+    characterData: true,
+  }});
+  syncBackground();
 }})();
 </script>
+<style {_INJECTION_MARKER}>
+.dfc-viser-scene-canvas {{
+  background-color: var(--dfc-viser-background, #0e1117) !important;
+}}
+</style>
 """.strip()
 
 

@@ -14,6 +14,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from ...proprio import GRIPPER_STATE_RATE_HZ
+
 
 EXECUTABLE = "dfc-flexiv-rt-controller"
 
@@ -59,6 +61,8 @@ def controller_args(
     args = [str(executable)]
     _add(args, "--serial", arm.serial)
     _add(args, "--dof", arm.dof)
+    if arm.tool_name:
+        _add(args, "--tool-name", arm.tool_name)
     _add(args, "--setpoint-shm", setpoint_shm)
     _add(args, "--command-shm", command_shm)
     for signal, flag in (
@@ -66,6 +70,7 @@ def controller_args(
         ("dq", "--dq-shm"),
         ("tau", "--tau-shm"),
         ("tau_ext", "--tau-ext-shm"),
+        ("ft_sensor_raw", "--ft-sensor-raw-shm"),
         ("wrench", "--wrench-shm"),
         ("eef", "--eef-shm"),
         ("eef_vel", "--eef-vel-shm"),
@@ -83,6 +88,8 @@ def controller_args(
     _add(args, "--max-joint-acc", coeffs.max_joint_acc)
     if gripper_shm is not None and arm.gripper.enabled and arm.gripper.name:
         _add(args, "--gripper-shm", gripper_shm)
+        _add(args, "--gripper-state-shm", telemetry_shm["gripper"])
+        _add(args, "--gripper-state-rate", GRIPPER_STATE_RATE_HZ)
         _add(args, "--gripper-name", arm.gripper.name)
         _add(args, "--gripper-velocity", arm.gripper.velocity)
         _add(args, "--gripper-force", arm.gripper.force)

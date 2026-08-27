@@ -57,11 +57,16 @@ def test_build_nodes_wires_per_phase_coeffs(tmp_path):
         assert n.coeffs.max_joint_vel == cfg_c.task.collection.coeffs.max_joint_vel
         assert n.arm.control == cfg_c.policy.control
 
-    cfg_e = _make_config(tmp_path, "runtime.phase=eval")
+    # This construction-only unit has no demonstration dataset. Runtime evals
+    # keep the default and load episode 0/frame 0 before entering control.
+    cfg_e = _make_config(
+        tmp_path, "runtime.phase=eval", "task.eval.move_to_demo_start=false"
+    )
     arms_e = [n for n in build_nodes(cfg_e, make_run_id()) if isinstance(n, FlexivInterface)]
-    for n in arms_e:  # eval -> stiff
+    for n in arms_e:  # eval -> the same compliant follower dynamics as GT replay
         assert n.coeffs.max_joint_vel == cfg_e.task.eval.coeffs.max_joint_vel
-    assert arms_c[0].coeffs.max_joint_vel != arms_e[0].coeffs.max_joint_vel  # phases differ
+    assert cfg_c.task.collection.coeffs == cfg_e.task.eval.coeffs
+    assert arms_c[0].coeffs == arms_e[0].coeffs
 
 
 def test_build_nodes_rejects_bad_phase(tmp_path):
@@ -121,18 +126,32 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     gw = StreamWriter.create(gripper_spec("left", arm.control.channel), run_id, creg)
     sw = StreamWriter.create(specs[SETPOINT], run_id, creg)
     cw = StreamWriter.create(specs[COMMAND], run_id, creg)
+    gripper_state = StreamReader.attach(registry.get("left/gripper"))
     try:
         q_d = np.linspace(0.0, 0.3, 7)
         setpoint = pack_streamed(arm.control, {"q_d": q_d, "dq_d": np.zeros(7)})
         deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and source.last_gripper is None:
+        while time.monotonic() < deadline:
             sw.write(setpoint)                      # keep the setpoint fresh (deadman)
             gw.write(np.array([0.7], dtype=np.float64))
+            measured = gripper_state.latest()
+            if (
+                source.last_gripper == pytest.approx(0.7)
+                and measured.n
+                and np.isclose(measured.newest[0], 0.03)
+            ):
+                break
             time.sleep(0.02)
         assert source.last_gripper == pytest.approx(0.7), "gripper mailbox never actuated"
+        np.testing.assert_allclose(
+            gripper_state.latest().newest,
+            [0.03, 0.0, 0.0],
+            atol=1e-12,
+        )
     finally:
         stop.set()
         th.join(timeout=5.0)
+        gripper_state.close()
         for w in (gw, sw, cw):
             w.close()
             w.unlink()
@@ -166,6 +185,7 @@ def test_flexiv_sim_streams_cross_process(tmp_path):
         assert readers["left/q"].dim == arm.dof
         assert readers["left/q"].last(1).n > 0, "no data produced by sim Flexiv"
         assert readers["left/eef"].latest().newest.shape == (POSE_SIZE,)
+        assert readers["left/ft_sensor_raw"].dim == 6
         assert readers["left/wrench"].dim == 6
         win = readers["left/q"].last(10)
         assert np.all(np.diff(win.t_ns) >= 0)

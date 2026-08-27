@@ -15,6 +15,7 @@ defaults:
 #
 # For a serverless end-to-end smoke test of the eval path (observe -> infer ->
 # command), use the stand-still policy:  policy.kind=hold
+name: openpi
 kind: remote
 adapter: openpi
 host: localhost

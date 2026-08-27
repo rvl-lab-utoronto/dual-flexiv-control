@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from collections import deque
 
+from ..visualization.theme import session_background
+from .client import BACKGROUND_LABEL_PREFIX
 from .client import HIDDEN_PANEL_LABEL
 from .scene import RobotScene
 
@@ -22,6 +24,7 @@ class ViserLiveView:
         self.attached_run = None
         self._events = deque(maxlen=64)
         self._phase_key = None
+        self._background_color = None
 
         server.gui.configure_theme(
             control_layout="fixed", control_width="small", dark_mode=True,
@@ -31,6 +34,7 @@ class ViserLiveView:
         with server.gui.add_folder("Session", expand_by_default=False, order=-1.0):
             self._status = server.gui.add_markdown("")
             self._event_log = server.gui.add_markdown("")
+            self._background_marker = server.gui.add_markdown("")
         self.add_event("Viser 3D stream consumer started; waiting for producers")
         self.update_session(None)
 
@@ -57,6 +61,10 @@ class ViserLiveView:
     def update_session(self, state: dict | None) -> None:
         state = state or {}
         phase = str(state.get("state") or "waiting")
+        background = session_background(phase, state.get("phase"))
+        if background != self._background_color:
+            self._background_color = background
+            self._background_marker.content = BACKGROUND_LABEL_PREFIX + background
         task = state.get("task")
         key = (phase, task, state.get("run_seq"), state.get("pending"))
         if self._phase_key is not None and key[:2] != self._phase_key[:2]:

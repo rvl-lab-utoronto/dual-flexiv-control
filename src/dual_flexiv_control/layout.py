@@ -183,10 +183,16 @@ class DFCStateActionLayout:
             state[vector_slice] = value
         return state
 
-    def pack_action(self, primary: dict, gripper: dict) -> np.ndarray:
-        action = np.zeros(self.action_dim, dtype=np.float32)
+    def pack_action(self, primary: dict, gripper: dict, *, dtype=np.float32) -> np.ndarray:
+        """Pack per-side fields into one canonical action vector.
+
+        Dataset collection keeps the default ``float32`` storage contract. Live
+        control sources may request ``float64`` so packing does not reduce target
+        precision before the shared executor writes its float64 mailboxes.
+        """
+        action = np.zeros(self.action_dim, dtype=dtype)
         for side in self.sides:
-            value = np.asarray(primary[side], dtype=np.float32).ravel()
+            value = np.asarray(primary[side], dtype=dtype).ravel()
             vector_slice = self._primary[side]
             expected = vector_slice.stop - vector_slice.start
             if value.size != expected:

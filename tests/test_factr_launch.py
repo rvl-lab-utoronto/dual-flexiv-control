@@ -169,6 +169,9 @@ def test_spawn_commands_and_logs(tmp_path, spawned):
 def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
     leader = FactrLeaderCfg(
         dynamixel_id_start=9,
+        leader_urdf="experimental-left.urdf",
+        connected_joint_indices=[0, 1, 2],
+        joint_torque_gain=[0.0, 0.25, 0.5, 0.75, 1.0, 0.8, 0.6],
         raw_to_dfc=JointConventionCfg(
             offsets_deg=[1.0] * 7,
             sign_flip_joints=[2],
@@ -188,8 +191,18 @@ def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
     payload = json.loads(teleop.kwargs["env"]["DFC_LEADER_CONFIG"])
     assert payload["side"] == "left"
     assert payload["dynamixel_id_start"] == 9
+    assert payload["leader_urdf"] == "experimental-left.urdf"
+    assert payload["connected_joint_indices"] == [0, 1, 2]
+    assert payload["joint_torque_gain"] == [
+        0.0, 0.25, 0.5, 0.75, 1.0, 0.8, 0.6
+    ]
     assert payload["raw_to_dfc"]["offsets_deg"] == [1.0] * 7
     assert payload["dfc_to_factr"]["signs"][2] == -1.0
+    assert payload["control_gains"]["gravity_comp"]["gain"] == 0.0
+    assert payload["control_gains"]["static_friction_comp"]["gain"] == [0.0] * 7
+    assert payload["control_gains"]["torque_feedback"]["motor_scalar"] == pytest.approx(
+        94.5652173913
+    )
     assert "offset_rad" not in payload["dfc_to_factr"]
     api = next(u for u in sup.units if u.name == "api").proc
     assert "DFC_LEADER_CONFIG" not in api.kwargs["env"]
@@ -253,6 +266,25 @@ def test_stop_sigints_then_reaches_off(tmp_path, spawned):
     assert all(u.proc is None for u in sup.units)
 
 
+def test_restart_deenergizes_then_replaces_only_factr_processes(tmp_path, spawned):
+    sup = _running_supervisor(tmp_path, spawned)
+    original = list(spawned)
+
+    ok, detail = sup.request_restart()
+
+    assert ok and "de-energizing" in detail
+    assert sup.state == fl.STOPPING
+    assert sup.status()["restart_pending"] is True
+    assert all(proc.signals == [signal.SIGINT] for proc in original)
+
+    sup.tend()  # old fakes exited on SIGINT; the deferred restart fires now
+
+    assert sup.state == fl.RUNNING
+    assert sup.status()["restart_pending"] is False
+    assert len(spawned) == 6
+    assert all(unit.proc in spawned[3:] for unit in sup.units)
+
+
 def test_stop_escalates_term_then_kill(tmp_path, spawned, monkeypatch):
     spawned.make_stubborn(2)  # every proc shrugs off SIGINT and SIGTERM
     sup = _running_supervisor(tmp_path, spawned, stop_grace_s=0.05)
@@ -304,6 +336,8 @@ def test_daemon_refuses_unmanaged_factr_commands(tmp_path):
     assert "not managed" in daemon.state.message
     daemon._handle_stop_factr()
     assert "not managed" in daemon.state.message
+    daemon._handle_restart_factr()
+    assert "not managed" in daemon.state.message
 
 
 def test_daemon_gates_launch_on_idle_and_stop_on_collection(tmp_path, spawned):
@@ -340,6 +374,28 @@ def test_daemon_gates_launch_on_idle_and_stop_on_collection(tmp_path, spawned):
     daemon._handle_start_factr()
     assert daemon.factr_servers.state == fl.COUNTDOWN
     assert daemon.state.factr_servers["state"] == "countdown"
+
+
+def test_daemon_factr_restart_is_scoped_and_idle_gated(tmp_path, spawned):
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    daemon = _daemon(tmp_path, managed=True)
+    daemon.factr_servers.start_now()
+    daemon.run = sess._ActiveRun(
+        phase="eval", task="t", proc=None,
+        stop_event=threading.Event(), command_sides=["left"],
+    )
+
+    daemon._handle_restart_factr()
+    assert "during a run" in daemon.state.message
+    assert daemon.factr_servers.state == fl.RUNNING
+
+    daemon.run = None
+    daemon._handle_restart_factr()
+    assert daemon.factr_servers.state == fl.STOPPING
+    assert daemon.state.factr_servers["restart_pending"] is True
 
 
 def test_daemon_tend_syncs_state_and_flags_teleop_death_mid_collection(tmp_path, spawned):

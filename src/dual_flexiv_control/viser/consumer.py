@@ -18,6 +18,7 @@ import numpy as np
 from ..cameras import reshape_stream_frame
 from ..process import ProcessNode
 from ..process import run_node
+from ..process import stop_on_parent_exit
 from ..session import read_state
 from ..streams import RegistryEntry
 from ..streams import StreamReader
@@ -41,6 +42,9 @@ FACTR_MAX_AGE_S = 0.5
 
 
 def _run_isolated(node: ProcessNode, stop_event) -> None:
+    # This service deliberately owns a separate session, so watch the
+    # multiprocessing parent sentinel instead of relying on signal propagation.
+    stop_on_parent_exit(stop_event)
     try:
         os.setsid()
     except (AttributeError, OSError):

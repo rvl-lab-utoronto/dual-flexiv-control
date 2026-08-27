@@ -39,6 +39,7 @@ from ...configs import RuntimeCfg
 from ...control.convention import convert_factr_to_rizon
 from ...control.convention import normalize_gripper
 from ...process import StreamProducerNode
+from ...proprio import GRIPPER_STATE_SIGNAL
 from ...streams.registry import StreamRegistry
 from ...streams.spec import StreamSpec
 from ...streams.stream import StreamReader
@@ -65,15 +66,25 @@ TELEMETRY_VECTOR_FIELDS = (
     "home_error_rad",
     "joint_offsets_rad",
     "model_signs",
+    "null_space_target_rad",
     "limit_torque_nm",
     "null_torque_nm",
     "gravity_torque_nm",
     "friction_torque_nm",
+    "friction_gain",
     "force_feedback_torque_nm",
+    "calculated_torque_nm",
+    "commanded_torque_nm",
+    "present_current_raw",
+    "current_estimated_torque_nm",
     "applied_torque_nm",
 )
 TELEMETRY_SCALAR_FIELDS = (
     "stamp_monotonic_ns",
+    "null_space_gain",
+    "leader_torque_gain",
+    "leader_torque_gain_target",
+    "leader_torque_enabled",
     "grav_comp_gain",
     "grav_comp_gain_target",
     "force_feedback_gain",
@@ -171,6 +182,12 @@ class FactrInterface(StreamProducerNode):
         self._feedback_readers: dict[str, StreamReader] = {}
         self._feedback_last_seq: dict[str, int] = {}
         self._feedback_errored: set[str] = set()
+        #: Read-only views of measured follower-gripper
+        #: ``[width_m, force_N, is_moving]`` streams. Kept separate from arm
+        #: feedback because their sample rates and payloads differ.
+        self._gripper_feedback_readers: dict[str, StreamReader] = {}
+        self._gripper_feedback_last_seq: dict[str, int] = {}
+        self._gripper_feedback_errored: set[str] = set()
         #: sides currently failing, so outages log once (and once on recovery).
         self._errored: set[str] = set()
 
@@ -266,6 +283,7 @@ class FactrInterface(StreamProducerNode):
             sample[factr_stream_name(side)] = converted
             self._append_telemetry(side, sample)
             self._forward_force_feedback(side)
+            self._forward_gripper_feedback(side)
         return sample or None
 
     def _append_telemetry(self, side: str, sample: dict[str, np.ndarray]) -> None:
@@ -356,11 +374,73 @@ class FactrInterface(StreamProducerNode):
             self._feedback_errored.discard(side)
             log.info("[factr] %s follower external-torque feedback recovered", side)
 
+    def _forward_gripper_feedback(self, side: str) -> None:
+        """Send each fresh Flexiv finger-force measurement to its FACTR trigger.
+
+        The source stream is ``[width_m, force_N, is_moving]``. Only the signed
+        force is transported unchanged. Flexiv reports closing force as negative;
+        the calibrated FACTR trigger coordinate increases while closing, so that
+        negative value produces the opening torque that resists the operator's
+        closing motion. Filtering and N-to-Nm conversion belong to FACTR so one
+        leader-side controller owns the haptic law and its stale-data behavior.
+        """
+        if self.sim or self._client is None or self._feedback_registry is None:
+            return
+        stream_name = f"{side}/{GRIPPER_STATE_SIGNAL}"
+        reader = self._gripper_feedback_readers.get(side)
+        if reader is None:
+            entry = self._feedback_registry.get(stream_name)
+            if entry is None:
+                return
+            try:
+                reader = StreamReader.attach(entry)
+            except FileNotFoundError:
+                return
+            self._gripper_feedback_readers[side] = reader
+        try:
+            samples = reader.latest()
+        except (FileNotFoundError, ValueError):
+            reader.close()
+            self._gripper_feedback_readers.pop(side, None)
+            self._gripper_feedback_last_seq.pop(side, None)
+            return
+        if samples.n == 0:
+            return
+        max_age_ns = int(float(self.cfg.max_age_s) * 1e9)
+        if time.monotonic_ns() - samples.newest_t_ns > max_age_ns:
+            return
+        seq = int(samples.seq[-1])
+        if self._gripper_feedback_last_seq.get(side) == seq:
+            return
+        state = np.asarray(samples.newest, dtype=np.float64)
+        if state.shape != (3,) or not np.all(np.isfinite(state)):
+            log.warning("[factr] dropping malformed %s gripper state: %s", side, state)
+            self._gripper_feedback_last_seq[side] = seq
+            return
+        try:
+            self._client.send_gripper_feedback_for(side, float(state[1]))
+        except FactrError as exc:
+            if side not in self._gripper_feedback_errored:
+                self._gripper_feedback_errored.add(side)
+                log.warning(
+                    "[factr] %s follower gripper force could not reach leader: %s",
+                    side, exc,
+                )
+            return
+        self._gripper_feedback_last_seq[side] = seq
+        if side in self._gripper_feedback_errored:
+            self._gripper_feedback_errored.discard(side)
+            log.info("[factr] %s follower gripper feedback recovered", side)
+
     def close_source(self) -> None:
         for reader in self._feedback_readers.values():
             reader.close()
+        for reader in self._gripper_feedback_readers.values():
+            reader.close()
         self._feedback_readers.clear()
         self._feedback_last_seq.clear()
+        self._gripper_feedback_readers.clear()
+        self._gripper_feedback_last_seq.clear()
         self._feedback_registry = None
         if self._client is not None:
             self._client.close()

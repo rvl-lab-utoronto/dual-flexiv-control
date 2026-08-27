@@ -6,14 +6,23 @@
 wraps it in the standard spawned-process shape for the live system, building the
 real Brain, the real :class:`LeRobotRecorder`, and the tty episode control.
 
-Each tick at :attr:`CollectionCfg.frequency_hz` (default 15 Hz):
+Two independent clocks run during collection:
+
+* the FACTR-to-follower command worker runs at :attr:`BrainCfg.rate_hz`
+  (default 100 Hz), and
+* the recording loop runs at :attr:`CollectionCfg.frequency_hz` (default 15 Hz).
+
+Each recording tick:
 
 1. read the FACTR leaders' fresh samples (from their ``factr/<side>`` streams —
    the same ones the dashboard renders) + convert to Rizon joint targets,
-2. post them on the setpoint channel — commanding every control-enabled arm,
-3. snapshot every subscribed stream (proprio + all cameras) at one instant
+2. snapshot every subscribed stream (proprio + all cameras) at one instant
    (software synchronisation — newest frame of each camera at this tick),
-4. record one LeRobot frame (state + action + images).
+3. record one LeRobot frame (state + action + images).
+
+The command worker independently reads the same latest FACTR streams and posts
+setpoints to every control-enabled follower without waiting for camera capture or
+dataset encoding.
 
 Episodes are operator-paced (see :mod:`.keyboard`); without a tty the run
 records a single episode bounded by the shared stop event.
@@ -22,6 +31,7 @@ records a single episode bounded by the shared stop event.
 from __future__ import annotations
 
 import logging
+import threading
 
 import numpy as np
 
@@ -54,7 +64,7 @@ log = logging.getLogger(__name__)
 
 
 class CollectionLoop:
-    """Drives one attached Brain through teleop + recording at a fixed rate."""
+    """Drives one attached Brain through 100 Hz teleop + fixed-rate recording."""
 
     def __init__(
         self,
@@ -65,6 +75,7 @@ class CollectionLoop:
         conventions: dict,
         leaders,
         frequency_hz: float = 15.0,
+        command_frequency_hz: float = 100.0,
         num_episodes: int = 1,
         events=None,
     ) -> None:
@@ -82,6 +93,11 @@ class CollectionLoop:
         #: over the factr/<side> streams; tests pass any callable.
         self._leaders = leaders
         self.frequency_hz = frequency_hz
+        if command_frequency_hz <= 0:
+            raise ValueError(
+                f"command_frequency_hz must be positive, got {command_frequency_hz}"
+            )
+        self.command_frequency_hz = command_frequency_hz
         self.num_episodes = max(1, int(num_episodes))
         #: callable -> list[event]; defaults to no operator events (single episode).
         self._poll = events if events is not None else (lambda: [])
@@ -92,6 +108,12 @@ class CollectionLoop:
         #: filled). Only ever populated from real leader samples.
         self._last_qd: dict = {}
         self._last_grip: dict = {}
+        #: command-side hold state is independent from the 15 Hz recording action
+        #: cache. Only the 100 Hz command worker touches these dictionaries.
+        self._command_last_qd: dict = {}
+        self._command_last_grip: dict = {}
+        self._command_stop = threading.Event()
+        self._command_error: Exception | None = None
         #: streams that blocked the most recent skipped tick (diagnostics).
         self._last_missing: list[str] = []
         self.episodes_done = 0
@@ -101,17 +123,39 @@ class CollectionLoop:
         rate.reset()
         frames_in_ep = 0
         log.info(
-            "collection: %d episode(s) target at %.1f Hz; recording actions for %s, "
-            "commanding %s",
-            self.num_episodes, self.frequency_hz,
-            self.frames.action_sides, list(self.command_arms),
+            "collection: %d episode(s), recording at %.1f Hz for %s; "
+            "commanding %s at %.1f Hz",
+            self.num_episodes,
+            self.frequency_hz,
+            self.frames.action_sides,
+            list(self.command_arms),
+            self.command_frequency_hz,
         )
         ticks = 0
         recorded = 0
         recorded_at_last_beat = 0
         beat_every = max(1, int(self.frequency_hz * 2))  # ~2 s
+        command_thread = None
         try:
-            while not stop_event.is_set() and self.episodes_done < self.num_episodes:
+            self._command_stop.clear()
+            self._command_error = None
+            if self.command_arms:
+                # Post once synchronously so the followers have a real target before
+                # the first camera/recorder tick, then keep that mailbox fresh on the
+                # independent high-rate worker.
+                self.command_tick()
+                command_thread = threading.Thread(
+                    target=self._run_command_worker,
+                    name="collection-teleop-command",
+                    daemon=True,
+                )
+                command_thread.start()
+
+            while (
+                not stop_event.is_set()
+                and self.episodes_done < self.num_episodes
+                and self._command_error is None
+            ):
                 if self.tick():
                     frames_in_ep += 1
                     recorded += 1
@@ -144,6 +188,9 @@ class CollectionLoop:
                         stop_event.set()
                 rate.sleep()
         finally:
+            self._command_stop.set()
+            if command_thread is not None:
+                command_thread.join()
             # Single-episode fallback (no keyboard): the run IS one episode, so
             # save whatever accrued when it stops (duration / Ctrl-C). Operator-
             # paced runs only save on an explicit END keypress — an in-progress
@@ -156,8 +203,56 @@ class CollectionLoop:
             self.recorder.finalize()
             log.info("collection finished: %d episode(s) recorded", self.episodes_done)
 
+        if self._command_error is not None:
+            raise RuntimeError(
+                "FACTR teleop command worker failed"
+            ) from self._command_error
+
+    def _run_command_worker(self) -> None:
+        """Continuously refresh follower mailboxes without blocking recording."""
+        rate = RateLimiter(self.command_frequency_hz)
+        rate.reset()
+        try:
+            while not self._command_stop.is_set():
+                rate.sleep()
+                if self._command_stop.is_set():
+                    break
+                self.command_tick()
+        except Exception as exc:  # noqa: BLE001 - propagate across thread boundary
+            self._command_error = exc
+            self._command_stop.set()
+            log.exception("collection FACTR teleop command worker failed")
+
+    def command_tick(self) -> None:
+        """Read the latest leaders and post one follower command update.
+
+        A side is never commanded before its first real leader sample. After that,
+        the most recent real target is held through a transient dropout, preserving
+        the collection path's existing behavior while refreshing at the brain's
+        native cadence.
+        """
+        leaders = self._leaders()
+        acts = self.frames.actions_from_leaders(leaders)
+        q_d, gripper = acts["q_d"], acts["gripper"]
+
+        for side in self.command_arms:
+            if side in q_d:
+                self._command_last_qd[side] = q_d[side]
+                self._command_last_grip[side] = gripper[side]
+
+        for side, arm in self.command_arms.items():
+            target = self._command_last_qd.get(side)
+            if target is None:
+                continue
+            if arm.control.kind == "qpos":
+                setpoint = pack_streamed(
+                    arm.control, {"q_d": target, "dq_d": np.zeros_like(target)}
+                )
+                self.brain.command(side, setpoint)
+            self.brain.command_gripper(side, self._command_last_grip[side])
+
     def tick(self) -> bool:
-        """Read + command + record one frame. Returns True if a frame was recorded."""
+        """Read and record one 15 Hz frame. Returns True if a frame was recorded."""
         # Fresh leader samples only — a dropped-out side is simply absent this tick.
         leaders = self._leaders()
         acts = self.frames.actions_from_leaders(leaders)
@@ -173,23 +268,6 @@ class CollectionLoop:
             else:
                 q_d[side] = self._last_qd.get(side, np.zeros(self.frames.action_dof(side)))
                 gripper[side] = self._last_grip.get(side, 0.0)
-
-        # Command every control-enabled arm with a REAL target — a fresh reading or
-        # the held last-real one — plus its normalized gripper target (a no-op for an
-        # arm without a gripper channel). A side that has never produced a leader
-        # sample is recorded (zeros, above) but NEVER commanded: fabricating a target
-        # would send the arm somewhere no operator asked for (an all-zeros q_d is the
-        # straight-up home pose). With no setpoint posted, the arm just stays parked
-        # in its first-setpoint wait until real teleop data arrives.
-        for side, arm in self.command_arms.items():
-            if side not in self._last_qd:
-                continue
-            if arm.control.kind == "qpos":
-                setpoint = pack_streamed(
-                    arm.control, {"q_d": q_d[side], "dq_d": np.zeros_like(q_d[side])}
-                )
-                self.brain.command(side, setpoint)
-            self.brain.command_gripper(side, gripper[side])
 
         observation = self.brain.observe()
         frame = self.frames.build(observation, q_d, gripper)
@@ -326,6 +404,7 @@ class CollectionNode(ProcessNode):
                     brain, builder, recorder, command_arms, conventions,
                     leaders=lambda: fresh_leader_positions(brain, self.factr_cfg),
                     frequency_hz=self.cfg.frequency_hz,
+                    command_frequency_hz=self.brain_cfg.rate_hz,
                     num_episodes=self.cfg.num_episodes,
                     events=events,
                 )

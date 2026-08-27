@@ -60,17 +60,25 @@ def _factr_cfg(left_addr, right_addr):
 def _telemetry(side):
     fields = (
         "raw_q_rad", "model_q_rad", "model_dq_rad_s", "home_error_rad",
-        "joint_offsets_rad", "model_signs", "limit_torque_nm", "null_torque_nm",
+        "joint_offsets_rad", "model_signs", "null_space_target_rad",
+        "limit_torque_nm", "null_torque_nm",
         "gravity_torque_nm", "friction_torque_nm",
-        "force_feedback_torque_nm", "applied_torque_nm",
+        "force_feedback_torque_nm", "calculated_torque_nm",
+        "commanded_torque_nm", "present_current_raw",
+        "current_estimated_torque_nm", "applied_torque_nm",
     )
     return {
         "type": "telemetry",
         "side": side,
         **{field: [0.1] * 6 for field in fields},
         "stamp_monotonic_ns": 123,
+        "null_space_gain": 0.4,
+        "leader_torque_gain": 0.2,
+        "leader_torque_gain_target": 1.0,
+        "leader_torque_enabled": 1.0,
         "grav_comp_gain": 0.2,
         "grav_comp_gain_target": 1.0,
+        "friction_gain": [0.1] * 6,
         "force_feedback_gain": 0.3,
         "force_feedback_gain_target": 0.0,
     }
@@ -231,6 +239,23 @@ def test_send_force_feedback_reaches_server():
         server.shutdown()
 
 
+def test_send_gripper_feedback_reaches_server():
+    server = _serve("left", list(range(7)))
+    host, port = _server_address(server)
+    c = _server_client(side="left", host=host, port=port)
+    try:
+        c.send_gripper_feedback(-12.5)
+        deadline = time.monotonic() + 2.0
+        while not server.test_state.received and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.test_state.received == [{
+            "type": "gripper_feedback", "side": "left", "force_n": -12.5,
+        }]
+    finally:
+        c.close()
+        server.shutdown()
+
+
 def test_group_send_force_feedback_routes_by_side():
     left_srv = _serve("left", list(range(7)))
     right_srv = _serve("right", list(range(7)))
@@ -280,9 +305,22 @@ def test_send_force_feedback_rejects_bad_vectors():
     c.close()
 
 
+def test_send_gripper_feedback_rejects_nonfinite_force():
+    c = _server_client()
+    with pytest.raises(FactrError):
+        c.send_gripper_feedback(float("nan"))
+    c.close()
+
+
 def test_sim_send_force_feedback_is_noop():
     c = _server_client(sim=True)
     c.send_force_feedback(np.zeros(7))  # no server, no error
+    c.close()
+
+
+def test_sim_send_gripper_feedback_is_noop():
+    c = _server_client(sim=True)
+    c.send_gripper_feedback(-10.0)
     c.close()
 
 
@@ -376,7 +414,10 @@ def test_factr_interface_declares_pose_and_explicit_telemetry_streams():
     } <= set(specs)
     assert factr_telemetry_stream_name("left", "model_q_rad") in specs
     assert specs[factr_telemetry_stream_name("right", "grav_comp_gain")].dim == 1
+    assert specs[factr_telemetry_stream_name("right", "leader_torque_gain")].dim == 1
     assert specs[factr_telemetry_stream_name("left", "gravity_torque_nm")].dim == 6
+    assert specs[factr_telemetry_stream_name("left", "commanded_torque_nm")].dim == 6
+    assert specs[factr_telemetry_stream_name("left", "present_current_raw")].dim == 6
     assert specs[factr_stream_name("left")].dim == 7  # the fixture's server dof
     assert specs[factr_stream_name("left")].dtype == "float64"
 
@@ -480,17 +521,70 @@ def test_factr_interface_forwards_each_fresh_external_torque_sample_once(tmp_pat
         writer.unlink()
 
 
-def test_flexiv_state_mapping_exposes_external_joint_torque():
+def test_factr_interface_forwards_each_fresh_gripper_force_sample_once(tmp_path):
+    from dual_flexiv_control.interfaces.factr import FactrInterface
+    from dual_flexiv_control.streams.registry import StreamRegistry
+    from dual_flexiv_control.streams.spec import StreamSpec
+    from dual_flexiv_control.streams.stream import StreamWriter
+
+    cfg = _factr_cfg(("localhost", 5000), ("localhost", 5001))
+    run_id = "gripper-feedback-test"
+    node = FactrInterface(
+        cfg, SimpleNamespace(runtime_dir=str(tmp_path), sim=False), run_id
+    )
+
+    class Client:
+        def __init__(self):
+            self.sent = []
+
+        def send_gripper_feedback_for(self, side, force_n):
+            self.sent.append((side, force_n))
+
+        def close(self):
+            pass
+
+    client = Client()
+    node._client = client
+    registry = StreamRegistry(str(tmp_path), run_id)
+    node._feedback_registry = registry
+    writer = StreamWriter.create(
+        StreamSpec("right/gripper", dim=3, capacity=8, dtype="float64"),
+        run_id,
+        registry,
+    )
+    try:
+        writer.write([0.03, -12.5, 0.0])
+        node._forward_gripper_feedback("right")
+        assert client.sent == [("right", -12.5)]
+
+        node._forward_gripper_feedback("right")
+        assert len(client.sent) == 1
+
+        writer.write(
+            [0.02, -20.0, 0.0], time.monotonic_ns() - int(2e9)
+        )
+        node._forward_gripper_feedback("right")
+        assert len(client.sent) == 1
+    finally:
+        node.close_source()
+        writer.close()
+        writer.unlink()
+
+
+def test_flexiv_state_mapping_exposes_external_joint_torque_and_raw_ft_sensor():
     from dual_flexiv_control.interfaces.flexiv.states import map_states
 
     tau_ext = np.linspace(-3.0, 3.0, 7)
+    ft_sensor_raw = np.linspace(-6.0, 6.0, 6)
     states = SimpleNamespace(
         q=np.zeros(7), dq=np.zeros(7), tau=np.ones(7), tau_ext=tau_ext,
+        ft_sensor_raw=ft_sensor_raw,
         ext_wrench_in_tcp=np.zeros(6), ext_wrench_in_world=np.zeros(6),
         tcp_pose=np.zeros(7), tcp_vel=np.zeros(6),
     )
     mapped = map_states(states, "local")
     np.testing.assert_allclose(mapped["tau_ext"], tau_ext)
+    np.testing.assert_allclose(mapped["ft_sensor_raw"], ft_sensor_raw)
     assert not np.shares_memory(mapped["tau_ext"], mapped["tau"])
 
 

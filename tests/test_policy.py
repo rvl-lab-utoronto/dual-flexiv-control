@@ -21,10 +21,14 @@ from dual_flexiv_control.cameras import view_shape
 from dual_flexiv_control.configs import register_configs
 from dual_flexiv_control.policy import DFCStateActionLayout
 from dual_flexiv_control.policy import EvalLoop
+from dual_flexiv_control.policy import EvalNode
+from dual_flexiv_control.policy import EvalFrameBuilder
 from dual_flexiv_control.policy import ObservationBuilder
 from dual_flexiv_control.policy import PolicyError
 from dual_flexiv_control.policy import build_policy
 from dual_flexiv_control.policy import build_adapter
+from dual_flexiv_control.policy import eval_repo_id
+from dual_flexiv_control.policy import load_demo_initial_joint_positions
 from dual_flexiv_control.streams.ring import Samples
 
 
@@ -81,7 +85,7 @@ def _full_observation(cfg):
     obs = {"left/q": _samples(np.arange(7.0)), "right/q": _samples(np.arange(7.0) + 10)}
     for name, cam in cfg.cameras.items():
         for view in cam.views:
-            dim = cam.height * cam.width * (3 if view in ("left", "right") else 1)
+            dim = int(np.prod(view_shape(cam, view)))
             obs[f"cam/{name}/{view}"] = _samples(np.zeros(dim, np.uint8), dtype=np.uint8)
     return obs
 
@@ -444,12 +448,16 @@ class _FakeBrain:
     def __init__(self, cfg):
         self._cfg = cfg
         self.commands = []
+        self.gripper_commands = []
 
     def observe(self):
         return _full_observation(self._cfg)
 
     def command(self, side, setpoint):
         self.commands.append((side, np.asarray(setpoint)))
+
+    def command_gripper(self, side, value):
+        self.gripper_commands.append((side, float(value)))
 
 
 class _ScriptedPolicy:
@@ -485,6 +493,331 @@ class _StopAfter:
         self._n = 0
 
 
+def test_eval_loop_records_every_executed_chunk_step():
+    """Recording snapshots each executed action, including open-loop chunk rows."""
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Brain:
+        def __init__(self):
+            self.observations = 0
+
+        def observe(self):
+            self.observations += 1
+            return {"sequence": self.observations}
+
+        def command(self, side, setpoint):
+            raise AssertionError("dry-run loop must not command an arm")
+
+    class Observer:
+        def build(self, snapshot):
+            return {
+                "observation.state": np.zeros(14, dtype=np.float32),
+                "task": "test",
+                "sequence": snapshot["sequence"],
+            }
+
+        def missing(self, snapshot):
+            return []
+
+    brain = Brain()
+    policy = _ScriptedPolicy(layout.dim, horizon=3)
+    recorded = []
+    loop = EvalLoop(
+        brain,
+        Observer(),
+        policy,
+        layout,
+        control_arms={},
+        frequency_hz=1000,
+        num_timesteps=4,
+        on_step=lambda *values: recorded.append(values),
+        horizon_arms={},
+    )
+
+    loop.run(_StopAfter(100))
+
+    assert brain.observations == len(recorded) == 4
+    assert [values[5] for values in recorded] == [0, 1, 2, 0]
+    assert [values[4] for values in recorded] == [1, 1, 1, 2]
+    np.testing.assert_array_equal(recorded[0][3], np.arange(layout.dim))
+
+
+def test_eval_loop_smooths_actions_across_chunks_with_rollout_scoped_ema():
+    """The first action seeds the EMA; later rows and replans share its state.
+
+    Raw chunk endpoints remain untouched for prediction inspection, while the
+    action handed to execution/recording is the filtered canonical row.
+    """
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Brain:
+        def __init__(self):
+            self.commands = []
+            self.gripper_commands = []
+
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            self.commands.append((side, setpoint.copy()))
+
+        def command_gripper(self, side, value):
+            self.gripper_commands.append((side, float(value)))
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class ChunkPolicy:
+        def __init__(self):
+            self.chunks = [
+                np.vstack((np.zeros(layout.dim), np.full(layout.dim, 10.0))),
+                np.full((1, layout.dim), -10.0),
+            ]
+
+        def infer(self, observation):
+            return self.chunks.pop(0)
+
+    brain = Brain()
+    recorded = []
+    qpos_control = SimpleNamespace(
+        kind="qpos",
+        command={"q_d": 7, "dq_d": 7},
+        streamed=["q_d", "dq_d"],
+    )
+    loop = EvalLoop(
+        brain,
+        Observer(),
+        ChunkPolicy(),
+        layout,
+        control_arms={"left": SimpleNamespace(control=qpos_control)},
+        horizon_arms={},
+        frequency_hz=1000.0,
+        num_timesteps=3,
+        action_ema_beta=0.95,
+        on_step=lambda *values: recorded.append(values),
+    )
+
+    loop.run(_StopAfter(100))
+
+    executed = np.stack([values[1] for values in recorded])
+    gripper_indices = [layout.gripper_index(side) for side in layout.sides]
+    primary_indices = [i for i in range(layout.dim) if i not in gripper_indices]
+    np.testing.assert_allclose(executed[0], 0.0)
+    np.testing.assert_allclose(executed[1, primary_indices], 0.5)
+    np.testing.assert_allclose(executed[2, primary_indices], -0.025)
+    # Repeat is the execution ground truth: grippers are thresholded after the
+    # continuous EMA, and eval records the canonical action actually dispatched.
+    np.testing.assert_allclose(executed[:, gripper_indices], 0.0)
+    np.testing.assert_allclose(recorded[0][3], 10.0)  # raw first-chunk endpoint
+    np.testing.assert_allclose(recorded[2][3], -10.0)  # raw second-chunk endpoint
+    assert [side for side, _command in brain.commands] == ["left"] * 3
+    assert [side for side, _value in brain.gripper_commands] == ["left"] * 3
+    np.testing.assert_allclose(
+        [value for _side, value in brain.gripper_commands],
+        [0.0, 0.0, 0.0],
+    )
+    np.testing.assert_allclose(
+        np.stack([command[:7] for _side, command in brain.commands]),
+        np.array([[0.0] * 7, [0.5] * 7, [-0.025] * 7]),
+    )
+
+
+def test_eval_moves_to_demo_start_before_first_policy_inference():
+    layout = DFCStateActionLayout.bimanual_qpos()
+    target = np.linspace(-0.3, 0.3, 7)
+    events = []
+
+    class Brain:
+        def __init__(self):
+            self.q = np.zeros(7)
+            self.commands = []
+
+        def latest(self, name):
+            assert name == "left/q"
+            return _samples(self.q)
+
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            command = np.asarray(setpoint).copy()
+            events.append(("command", command))
+            self.commands.append((side, command))
+            self.q = command[:7].copy()  # simulated follower reaches each target
+
+        def command_gripper(self, side, value):
+            pass
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class Policy:
+        def infer(self, observation):
+            events.append(("infer", None))
+            return np.zeros((1, layout.dim))
+
+    control = SimpleNamespace(
+        kind="qpos",
+        command={"q_d": 7, "dq_d": 7},
+        streamed=["q_d", "dq_d"],
+    )
+    brain = Brain()
+    loop = EvalLoop(
+        brain,
+        Observer(),
+        Policy(),
+        layout,
+        control_arms={"left": SimpleNamespace(control=control)},
+        horizon_arms={},
+        frequency_hz=1000.0,
+        num_timesteps=1,
+        initial_q={"left": target},
+        initial_pose_settle_s=0.0,
+    )
+
+    loop.run(_StopAfter(100))
+
+    assert [kind for kind, _value in events[:2]] == ["command", "infer"]
+    np.testing.assert_allclose(events[0][1][:7], target)
+    assert loop.timesteps_done == 1
+
+
+def test_load_demo_initial_joint_positions_selects_random_episode_first_frame(tmp_path):
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    repo_id = "dfc/start_pose"
+    dataset = tmp_path / "dfc" / "start_pose"
+    (dataset / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
+    (dataset / "data" / "chunk-000").mkdir(parents=True)
+    names = [
+        *(f"left.q.{joint}" for joint in range(7)),
+        *(f"right.q.{joint}" for joint in range(7)),
+    ]
+    (dataset / "meta" / "info.json").write_text(json.dumps({
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "features": {
+            "observation.state": {
+                "dtype": "float32", "shape": [14], "names": names,
+            },
+        },
+    }))
+    pq.write_table(
+        pa.table({
+            "episode_index": [1, 0],
+            "data/chunk_index": [0, 0],
+            "data/file_index": [3, 7],
+        }),
+        dataset / "meta" / "episodes" / "chunk-000" / "file-000.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "observation.state": [np.full(14, 50.0).tolist()],
+            "episode_index": [1],
+            "frame_index": [0],
+        }),
+        dataset / "data" / "chunk-000" / "file-003.parquet",
+    )
+    first = np.r_[np.arange(7.0), np.arange(7.0) + 10.0]
+    pq.write_table(
+        pa.table({
+            # Deliberately store frame 1 first: selection must use frame_index.
+            "observation.state": [(first + 100.0).tolist(), first.tolist()],
+            "episode_index": [0, 0],
+            "frame_index": [1, 0],
+        }),
+        dataset / "data" / "chunk-000" / "file-007.parquet",
+    )
+
+    class SelectEpisode:
+        def __init__(self, episode_index):
+            self.episode_index = episode_index
+
+        def choice(self, episodes):
+            return next(
+                row for row in episodes
+                if int(row["episode_index"]) == self.episode_index
+            )
+
+    selected0 = load_demo_initial_joint_positions(
+        str(tmp_path), repo_id, rng=SelectEpisode(0)
+    )
+    selected1 = load_demo_initial_joint_positions(
+        str(tmp_path), repo_id, rng=SelectEpisode(1)
+    )
+
+    assert (selected0.episode_index, selected0.frame_index) == (0, 0)
+    np.testing.assert_array_equal(selected0.q["left"], np.arange(7.0))
+    np.testing.assert_array_equal(selected0.q["right"], np.arange(7.0) + 10.0)
+    assert (selected1.episode_index, selected1.frame_index) == (1, 0)
+    np.testing.assert_array_equal(selected1.q["left"], np.full(7, 50.0))
+
+    cfg = _config()
+    cfg.recording.root = str(tmp_path)
+    cfg.task.collection.repo_id = repo_id
+    node = EvalNode(
+        cfg.task, cfg.runtime, cfg.policy, cfg.brain, cfg.recording,
+        "run", cfg.arms, cfg.cameras,
+    )
+    assert node.gripper_closed_threshold == pytest.approx(
+        cfg.skill.gripper_closed_threshold
+    )
+    assert node.initial_episode_index in (0, 1)
+    expected = np.arange(7.0) if node.initial_episode_index == 0 else np.full(7, 50.0)
+    np.testing.assert_array_equal(node.initial_q["left"], expected)
+
+
+def test_eval_frame_keeps_raw_prediction_and_posted_controller_action():
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Observer:
+        def recording_features(self):
+            return {
+                "observation.state": {
+                    "dtype": "float32",
+                    "shape": (14,),
+                    "names": layout.state_names,
+                }
+            }
+
+    control = SimpleNamespace(
+        command={"q_d": 7, "dq_d": 7}, streamed=["q_d", "dq_d"]
+    )
+    builder = EvalFrameBuilder(
+        Observer(), layout, {"left": SimpleNamespace(control=control)}
+    )
+    features = builder.features()
+    action = np.arange(layout.dim, dtype=float)
+    raw = action + 100
+    controller = np.arange(14, dtype=float) + 200
+
+    frame = builder.build(
+        {"observation.state": np.zeros(14), "task": "test"},
+        action,
+        {"left": controller},
+        raw,
+        inference_index=3,
+        chunk_step=2,
+    )
+
+    assert features["eval.raw_prediction"]["shape"] == (layout.dim,)
+    assert features["eval.controller_action.left"]["shape"] == (14,)
+    np.testing.assert_array_equal(frame["action"], action)
+    np.testing.assert_array_equal(frame["eval.raw_prediction"], raw)
+    np.testing.assert_array_equal(frame["eval.controller_action.left"], controller)
+    assert frame["eval.commanded.left"][0] == 1
+
+
 def _loop(cfg, brain, policy, layout, num_timesteps, replan_steps=0):
     return EvalLoop(
         brain, _observer(cfg), policy, layout,
@@ -503,6 +836,7 @@ def test_loop_executes_chunk_and_replans():
     assert loop.timesteps_done == 6
     assert policy.calls == 3          # 2 executed actions per inference
     assert len(brain.commands) == 6
+    assert brain.gripper_commands == [("left", 1.0)] * 6
     side, setpoint = brain.commands[0]
     assert side == "left"
     assert setpoint.shape == (14,)    # qpos: q_d(7) + dq_d(7)
@@ -659,6 +993,28 @@ def test_loop_announces_horizon_end_target_per_inference():
     np.testing.assert_allclose(vec, np.arange(7.0))
 
 
+def test_loop_announces_raw_horizon_endpoint_before_conversion():
+    layout = DFCStateActionLayout.bimanual_qpos()
+    announced = []
+    loop = object.__new__(EvalLoop)
+    loop.layout = layout
+    loop._on_raw_prediction = announced.append
+    chunk = np.vstack((
+        np.arange(layout.dim, dtype=float),
+        np.arange(layout.dim, dtype=float) + 100.0,
+    ))
+
+    loop._announce_raw_prediction(chunk)
+
+    assert len(announced) == 1
+    np.testing.assert_array_equal(
+        announced[0]["left"], np.r_[np.arange(100.0, 107.0), 107.0]
+    )
+    np.testing.assert_array_equal(
+        announced[0]["right"], np.r_[np.arange(108.0, 115.0), 115.0]
+    )
+
+
 def test_loop_announces_integrated_horizon_for_qvel():
     """qvel has no joint target in the chunk: the horizon estimate integrates the
     velocity actions forward from the measured q (Euler, one step per action)."""
@@ -787,13 +1143,39 @@ def test_loop_rejects_wrong_action_dim():
 
 def test_policy_config_composes():
     cfg = _config()
+    assert cfg.policy.name == "openpi"
     assert cfg.policy.kind == "remote"
     assert cfg.policy.adapter == "openpi"
     assert cfg.policy.port == 8000
+    assert cfg.policy.action_ema_beta == pytest.approx(0.97)
+    assert cfg.task.eval.move_to_demo_start is True
+    assert cfg.task.eval.demo_start_tolerance == pytest.approx(0.05)
     assert cfg.task.eval.frequency_hz == pytest.approx(15.0)
 
-    cfg2 = _config("policy.kind=hold", "policy.replan_steps=8", "policy.host=jeju")
-    assert (cfg2.policy.kind, cfg2.policy.replan_steps, cfg2.policy.host) == ("hold", 8, "jeju")
+    cfg2 = _config(
+        "policy.kind=hold", "policy.replan_steps=8", "policy.host=jeju",
+        "policy.action_ema_beta=0",
+    )
+    assert (
+        cfg2.policy.kind,
+        cfg2.policy.replan_steps,
+        cfg2.policy.host,
+        cfg2.policy.action_ema_beta,
+    ) == ("hold", 8, "jeju", 0.0)
+
+
+def test_policy_config_rejects_invalid_action_ema_beta():
+    from dual_flexiv_control.configs import PolicyCfg
+
+    with pytest.raises(ValueError, match="0 <= beta < 1"):
+        PolicyCfg(action_ema_beta=1.0)
+
+
+def test_eval_repo_defaults_beside_demo_and_can_be_overridden():
+    cfg = _config()
+    assert eval_repo_id(cfg.task) == f"{cfg.task.collection.repo_id}_eval"
+    cfg.task.eval.repo_id = "dfc/custom_evals"
+    assert eval_repo_id(cfg.task) == "dfc/custom_evals"
 
 
 def test_pi05_aloha_policy_config_composes():

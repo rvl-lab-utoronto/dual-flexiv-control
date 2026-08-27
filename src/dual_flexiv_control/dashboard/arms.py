@@ -82,6 +82,7 @@ class ArmInfo:
     name: str  # display name from config
     serial: str = ""  # robot serial (used by the read-only eval dq probe)
     dof: int = 7
+    control_enabled: bool = False  # configured default for the next run
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,10 @@ class LeaderStatus:
     dof: int  # arm joints (trailing gripper dropped), when reachable
     gripper: float | None  # raw trailing gripper reading, when reachable
     sim: bool  # runtime.sim -> the reading is synthetic, not real hardware
+    leader_torque_state: str | None = None
+    leader_torque_enabled: bool | None = None
+    leader_torque_gain: float | None = None
+    leader_torque_gain_target: float | None = None
     grav_comp_enabled: bool | None = None  # None = status endpoint unavailable
     grav_comp_gain: float | None = None
     grav_comp_gain_target: float | None = None
@@ -276,6 +281,7 @@ def _compose_uncached() -> tuple[tuple[ArmInfo, ...], bool, object, dict]:
                 name=name,
                 serial=str(getattr(arm, "serial", "") or ""),
                 dof=int(getattr(arm, "dof", 7)),
+                control_enabled=bool(getattr(arm, "control_enabled", False)),
             )
         )
     sim = bool(getattr(cfg.runtime, "sim", False))
@@ -364,12 +370,20 @@ def read_leader_status(side: str) -> LeaderStatus:
     jp = np.asarray(jp, dtype=float).ravel()
     grip = float(jp[-1]) if jp.size else None
     enabled = None
+    leader_torque_state = None
+    leader_torque_enabled = None
+    leader_torque_gain = None
+    leader_torque_gain_target = None
     grav_gain = None
     grav_gain_target = None
     feedback_enabled = None
     feedback_gain = None
     feedback_gain_target = None
     if sim:
+        leader_torque_state = "disabled"
+        leader_torque_enabled = False
+        leader_torque_gain = 0.0
+        leader_torque_gain_target = 0.0
         enabled = False
         grav_gain = 0.0
         grav_gain_target = 0.0
@@ -379,6 +393,20 @@ def read_leader_status(side: str) -> LeaderStatus:
     else:
         payload = read_leader_grav_comp_status(side)
         if payload is not None:
+            if payload.get("leader_torque_state") in {
+                "disabled", "disabling", "enabling", "enabled",
+            }:
+                leader_torque_state = payload["leader_torque_state"]
+            if isinstance(payload.get("leader_torque_enabled"), bool):
+                leader_torque_enabled = payload["leader_torque_enabled"]
+            try:
+                leader_torque_gain = float(payload["leader_torque_gain"])
+                leader_torque_gain_target = float(
+                    payload.get("leader_torque_gain_target", leader_torque_gain)
+                )
+            except (KeyError, TypeError, ValueError):
+                leader_torque_gain = None
+                leader_torque_gain_target = None
             try:
                 enabled = bool(payload["grav_comp_enabled"])
                 grav_gain = float(payload["grav_comp_gain"])
@@ -401,6 +429,10 @@ def read_leader_status(side: str) -> LeaderStatus:
                 feedback_gain_target = None
     return LeaderStatus(
         side, name, reachable=True, dof=max(0, jp.size - 1), gripper=grip, sim=sim,
+        leader_torque_state=leader_torque_state,
+        leader_torque_enabled=leader_torque_enabled,
+        leader_torque_gain=leader_torque_gain,
+        leader_torque_gain_target=leader_torque_gain_target,
         grav_comp_enabled=enabled,
         grav_comp_gain=grav_gain,
         grav_comp_gain_target=grav_gain_target,
@@ -427,13 +459,16 @@ def read_leader_grav_comp_status(side: str) -> dict | None:
 
 
 def grav_comp_state(status: dict | None) -> str:
-    """Classify a leader's live gain state: enabled/enabling/disabling/disabled/unknown.
+    """Classify the master leader-torque state, with legacy grav-gain fallback.
 
     Shared by the status label and the dashboard's G-hotkey action so the two
     cannot drift apart.
     """
     if status is None:
         return "unknown"
+    leader_state = status.get("leader_torque_state")
+    if leader_state in {"enabled", "enabling", "disabling", "disabled"}:
+        return leader_state
     try:
         gain = float(status["grav_comp_gain"])
         target = float(status["grav_comp_gain_target"])
@@ -450,18 +485,21 @@ def grav_comp_state(status: dict | None) -> str:
 
 
 def grav_comp_display(status: dict | None) -> tuple[str, str]:
-    """Return the dashboard icon and label for a leader's actual output gain."""
+    """Return the dashboard icon and label for the leader's master torque gate."""
     state = grav_comp_state(status)
     if state == "unknown":
-        return "🟡", ":gray[grav comp unknown]"
-    gain = float(status["grav_comp_gain"])
+        return "🟡", ":gray[leader torque unknown]"
+    gain_value = status.get("leader_torque_gain")
+    if gain_value is None:
+        gain_value = status["grav_comp_gain"]
+    gain = float(gain_value)
     if state == "enabled":
-        return "🟢", f":green[grav comp enabled] · gain `{gain:.2f}`"
+        return "🟢", f":green[leader torque enabled] · gain `{gain:.2f}`"
     if state == "enabling":
-        return "🟡", f":orange[enabling grav comp] · gain `{gain:.2f}`"
+        return "🟡", f":orange[enabling leader torque] · gain `{gain:.2f}`"
     if state == "disabling":
-        return "🟡", f":orange[disabling grav comp] · gain `{gain:.2f}`"
-    return "⚫", f"gain `{gain:.2f}`"
+        return "🟡", f":orange[disabling leader torque] · gain `{gain:.2f}`"
+    return "⚫", f"torque off · gain `{gain:.2f}`"
 
 
 def force_feedback_state(status: dict | None) -> str:

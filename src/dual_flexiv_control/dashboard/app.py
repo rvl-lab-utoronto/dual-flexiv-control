@@ -3,21 +3,24 @@
 Run via the ``dfc-dashboard`` console script (which wraps ``streamlit run`` — see
 :mod:`~.launch`), not ``python app.py``.
 
-The left column switches between Experiment and Calibration controls. The right
-column independently switches between Viewer, Cameras, Storage, and Logs. Both
-control modes keep the same experiment viewer visible.
+The left column switches between Run and Calibrate controls. The right column
+independently switches between Viewer, Cameras, Storage, Policy Learning, and
+Logs. Both control modes keep the same experiment viewer visible.
 
 Streamlit reruns this module top-to-bottom on every interaction, so the Viser,
 Plotly Dash, and run-registry services are created once behind
-``st.cache_resource``. Both embedded viewers are isolated 3 Hz consumer
-processes and update directly from shared-memory streams.
+``st.cache_resource``. The embedded viewers are isolated consumer processes:
+Viser samples at 3 Hz and Plotly Dash at 20 Hz directly from shared-memory
+streams.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import subprocess
 import time
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -28,12 +31,14 @@ import streamlit.components.v1 as components
 from dual_flexiv_control.dashboard import arms as _arms
 from dual_flexiv_control.dashboard import calibration as _calibration
 from dual_flexiv_control.dashboard import cameras as _cameras
+from dual_flexiv_control.dashboard import cluster as _cluster
 from dual_flexiv_control.dashboard import downloads as _downloads
 from dual_flexiv_control.dashboard import factr_servers as _factr_srv
 from dual_flexiv_control.dashboard import logs as _logs
 from dual_flexiv_control.dashboard import runner as _runner
 from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
+from dual_flexiv_control.dashboard import training as _training
 from dual_flexiv_control.dashboard.arms import ArmStatus
 from dual_flexiv_control.dashboard.arms import LeaderStatus
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
@@ -58,21 +63,40 @@ from dual_flexiv_control.dashboard.tasks import discover_tasks
 from dual_flexiv_control.plotly_dash.service import PlotlyDashService
 from dual_flexiv_control.plotly_dash.service import start_service as start_plot_service
 from dual_flexiv_control.plotly_dash.service import stop_service as stop_plot_service
-from dual_flexiv_control.viser import replay as _replay
-from dual_flexiv_control.viser.client import VISER_VIEW_REVISION
 from dual_flexiv_control.viser.service import ViserService
 from dual_flexiv_control.viser.service import start_service
 from dual_flexiv_control.viser.service import stop_service
 from dual_flexiv_control.visualization import geometry as _geometry
+from dual_flexiv_control.visualization import theme as _theme
+from dual_flexiv_control.visualization.theme import MODE_BACKGROUNDS as _MODE_BG
+
+# Streamlit source-reruns this script without reloading modules imported earlier
+# in the process. During a live upgrade, the cached theme module may predate the
+# shared arm palette; retain the established viewer colours as a compatibility
+# fallback so the dashboard can hot-reload instead of crashing on import.
+_ARM_COLORS = getattr(
+    _theme,
+    "ARM_COLORS",
+    {"left": (80, 160, 255), "right": (255, 140, 80)},
+)
+_ARM_COLOR_HEX = {
+    side: "#" + "".join(f"{channel:02x}" for channel in color)
+    for side, color in _ARM_COLORS.items()
+}
 
 VIEWER_HEIGHT_PX = 1400
-LIVE_VIEWER_HEIGHT_PX = 1400
-CONTROL_MODES = ("Experiment", "Calibration")
-CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Logs")
+CONTROL_MODES = ("Run", "Calibrate")
+CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Logs")
+#: Shared sidebar grid: label, selector, launch action, edit, trailing action.
+CONTROL_ROW_COLUMNS = (0.55, 2.45, 1.1, 0.55, 0.55)
+#: Eval uses the same label share, followed by policy, host, port, and launch.
+EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1)
 #: Camera-view refresh cadence (live shm reads pace themselves; missing → error tile).
 CAMERA_REFRESH = "0.15s"
 #: Logs-view tail cadence while "Follow" is on (a running system logs a beat every ~2s).
 LOG_REFRESH = "2s"
+#: Full platform restart target used by the GNOME Desktop launcher.
+_PLATFORM_RESTART_SCRIPT = Path.home() / "bin" / "launch-dfc-platform.sh"
 
 
 class _ViewerOverlays:
@@ -98,6 +122,46 @@ _PAGE_CSS = """
 <style>
 [data-testid="stMainBlockContainer"], .block-container {
     padding-top: 1.5rem !important;
+    padding-bottom: 1.5rem !important;
+    min-height: 100vh;
+    min-height: 100dvh;
+}
+/* Keep the dashboard's three outer work surfaces on one viewport-height row.
+   Streamlit's stretch-height containers carry this constraint through the
+   left pane, Viewer row, Viser, Plotly, and finally their iframes. */
+.st-key-dashboard_outer_columns {
+    box-sizing: border-box;
+    height: calc(100vh - 3rem) !important;
+    height: calc(100dvh - 3rem) !important;
+    min-height: calc(100vh - 3rem) !important;
+    min-height: calc(100dvh - 3rem) !important;
+}
+.st-key-dashboard_left_column,
+.st-key-dashboard_right_column {
+    height: calc(100vh - 3rem) !important;
+    height: calc(100dvh - 3rem) !important;
+    min-height: calc(100vh - 3rem) !important;
+    min-height: calc(100dvh - 3rem) !important;
+}
+/* A stretch iframe has a very small intrinsic fallback when any intermediate
+   Streamlit flex wrapper cannot resolve 100%. Give the Viewer row the concrete
+   remainder after page padding (3rem), the workspace selector (3.5rem), and
+   their gap (1rem), then propagate that floor through both viewer columns. */
+.st-key-viewer_outer_columns,
+.st-key-viser_outer_column,
+.st-key-plotly_outer_column {
+    height: calc(100vh - 7.5rem) !important;
+    height: calc(100dvh - 7.5rem) !important;
+    min-height: calc(100vh - 7.5rem) !important;
+    min-height: calc(100dvh - 7.5rem) !important;
+}
+.st-key-viser_outer_column iframe,
+.st-key-plotly_outer_column iframe {
+    display: block;
+    height: calc(100vh - 7.5rem) !important;
+    height: calc(100dvh - 7.5rem) !important;
+    min-height: calc(100vh - 7.5rem) !important;
+    min-height: calc(100dvh - 7.5rem) !important;
 }
 /* Make the two workspace selectors prominent and easy to hit. Streamlit adds
    each widget key as a stable st-key-* wrapper, so this stays scoped to the
@@ -109,6 +173,12 @@ _PAGE_CSS = """
     font-size: 1.35rem !important;
     font-weight: 650 !important;
 }
+.st-key-control_workspace {
+    margin-bottom: 2.4rem;
+}
+.st-key-next_run_control_section {
+    margin-bottom: 2.4rem;
+}
 .st-key-control_workspace button div,
 .st-key-content_workspace button div,
 .st-key-control_workspace button p,
@@ -118,14 +188,68 @@ _PAGE_CSS = """
     font-size: inherit !important;
     font-weight: inherit !important;
 }
+.st-key-rig_status_card,
+.st-key-platform_restart_card,
+.st-key-cluster_status_bar {
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 0.6rem;
+    background: rgba(15, 23, 42, 0.45);
+    padding: 0.8rem 1rem;
+    margin-bottom: 0.75rem;
+}
+.st-key-rig_status_card [data-testid="stHorizontalBlock"],
+.st-key-platform_restart_card [data-testid="stHorizontalBlock"],
+.st-key-cluster_status_bar [data-testid="stHorizontalBlock"] {
+    align-items: center;
+}
+.st-key-cluster_status_bar {
+    width: 100% !important;
+    max-width: none !important;
+}
+.st-key-cluster_status_bar [data-testid="stMarkdownContainer"],
+.st-key-cluster_status_bar [data-testid="stMarkdownContainer"] p {
+    white-space: nowrap !important;
+}
+.st-key-sidebar_platform_controls,
+.st-key-sidebar_platform_controls [data-testid="stHorizontalBlock"] {
+    flex-wrap: nowrap !important;
+}
+.st-key-platform_restart_card button {
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    font-size: 4rem !important;
+    line-height: 1 !important;
+}
+.st-key-platform_restart_card button p,
+.st-key-platform_restart_card button span {
+    font-size: inherit !important;
+    line-height: inherit !important;
+}
+.dfc-inline-control-label {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 2.5rem;
+    margin: 0 !important;
+    padding: 0 !important;
+    line-height: 1 !important;
+    transform: translateY(-9px);
+}
+.st-key-eval_control_row {
+    padding-block: 0.35rem;
+}
+.st-key-factr_leader_control_section {
+    margin-top: 0.75rem;
+}
 .st-key-collection_launch button {
-    background-color: #2563eb !important;
-    border-color: #2563eb !important;
+    background-color: #16a34a !important;
+    border-color: #16a34a !important;
     color: white !important;
 }
 .st-key-collection_launch button:hover {
-    background-color: #1d4ed8 !important;
-    border-color: #1d4ed8 !important;
+    background-color: #15803d !important;
+    border-color: #15803d !important;
 }
 .st-key-eval_launch button,
 .st-key-repeat_launch button {
@@ -138,12 +262,44 @@ _PAGE_CSS = """
     background-color: #15803d !important;
     border-color: #15803d !important;
 }
+.st-key-collection_stop button:not(:disabled),
+.st-key-run_stop button:not(:disabled) {
+    background-color: #dc2626 !important;
+    border-color: #dc2626 !important;
+    color: white !important;
+}
+.st-key-collection_stop button:not(:disabled):hover,
+.st-key-run_stop button:not(:disabled):hover {
+    background-color: #b91c1c !important;
+    border-color: #b91c1c !important;
+}
 .st-key-stor_rows .stButton button p { font-size: 1.35rem; }
-/* Give the policy-server details a compact circled-i trigger. */
-.st-key-policy_server_details [data-testid="stTooltipIcon"] svg {
+/* Browser-rendered status dots: deliberately flat, with no platform emoji
+   shading, gradients, highlights, or shadows. */
+.dfc-status-dot {
+    display: inline-block;
+    width: 0.72rem;
+    height: 0.72rem;
+    margin-right: 0.18rem;
+    border-radius: 50%;
+    vertical-align: 0.01rem;
+    background: #6b7280;
+}
+.dfc-status-dot-green { background: #22c55e; }
+.dfc-status-dot-orange { background: #f59e0b; }
+.dfc-status-dot-red { background: #ef4444; }
+.dfc-status-dot-gray { background: #6b7280; }
+.dfc-status-label-green { color: #22c55e; }
+.dfc-status-label-orange { color: #f59e0b; }
+.dfc-status-label-red { color: #ef4444; }
+.dfc-status-label-gray { color: #9ca3af; }
+/* Give the dense detail hovers a compact circled-i trigger. */
+.st-key-policy_server_details [data-testid="stTooltipIcon"] svg,
+[class*="st-key-factr_torque_details_"] [data-testid="stTooltipIcon"] svg {
     display: none;
 }
-.st-key-policy_server_details [data-testid="stTooltipIcon"] button::before {
+.st-key-policy_server_details [data-testid="stTooltipIcon"] button::before,
+[class*="st-key-factr_torque_details_"] [data-testid="stTooltipIcon"] button::before {
     content: "i";
     display: inline-flex;
     align-items: center;
@@ -164,6 +320,12 @@ body:has(.st-key-policy_server_details [data-testid="stTooltipHoverTarget"]:hove
 body:has(.st-key-policy_server_details [data-testid="stTooltipHoverTarget"]:focus-within)
     [data-testid="stTooltipContent"],
 body:has(.st-key-policy_server_details [aria-describedby])
+    [data-testid="stTooltipContent"],
+body:has([class*="st-key-factr_torque_details_"] [data-testid="stTooltipHoverTarget"]:hover)
+    [data-testid="stTooltipContent"],
+body:has([class*="st-key-factr_torque_details_"] [data-testid="stTooltipHoverTarget"]:focus-within)
+    [data-testid="stTooltipContent"],
+body:has([class*="st-key-factr_torque_details_"] [aria-describedby])
     [data-testid="stTooltipContent"] {
     box-sizing: border-box;
     width: min(640px, calc(100vw - 3rem)) !important;
@@ -175,13 +337,124 @@ body:has(.st-key-policy_server_details [aria-describedby])
 </style>
 """
 
+# Give each arm control its own persistent, side-coloured surface.
+_PAGE_CSS += """
+<style>
+.st-key-next_run_control_card_left { --dfc-arm-control-color: %s; }
+.st-key-next_run_control_card_right { --dfc-arm-control-color: %s; }
+.st-key-factr_leader_control_card_left { --dfc-arm-control-color: %s; }
+.st-key-factr_leader_control_card_right { --dfc-arm-control-color: %s; }
+.st-key-factr_leader_control_card_left,
+.st-key-factr_leader_control_card_right {
+    border: 2px solid var(--dfc-arm-control-color);
+    border-radius: 0.75rem;
+    padding: 0.8rem 1rem 0.7rem;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 8%%, transparent
+    );
+}
+.st-key-factr_leader_control_card_left,
+.st-key-factr_leader_control_card_right {
+    border-color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 60%%, transparent
+    );
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 7%%, transparent
+    );
+}
+.st-key-next_run_control_card_left,
+.st-key-next_run_control_card_right {
+    padding: 0;
+    background: transparent;
+}
+.st-key-next_run_control_card_left button,
+.st-key-next_run_control_card_right button {
+    min-height: 4.6rem;
+    border: 2px solid;
+    border-radius: 0.75rem;
+    font-size: 1.2rem !important;
+    font-weight: 650 !important;
+    line-height: 1.35 !important;
+    transition: border-color 140ms ease, background-color 140ms ease,
+        color 140ms ease, box-shadow 140ms ease;
+}
+.st-key-next_run_control_card_left button p,
+.st-key-next_run_control_card_right button p {
+    color: inherit !important;
+    font-size: inherit !important;
+    font-weight: inherit !important;
+}
+.st-key-next_run_control_button_left_enabled button,
+.st-key-next_run_control_button_right_enabled button {
+    border-color: var(--dfc-arm-control-color) !important;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 24%%, transparent
+    ) !important;
+    color: var(--dfc-arm-control-color) !important;
+    box-shadow: inset 0 0 0 1px color-mix(
+        in srgb, var(--dfc-arm-control-color) 18%%, transparent
+    );
+}
+.st-key-next_run_control_button_left_disabled button,
+.st-key-next_run_control_button_right_disabled button {
+    border-color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 32%%, #020617
+    ) !important;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 4%%, #0b1120
+    ) !important;
+    color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 48%%, #64748b
+    ) !important;
+}
+.st-key-next_run_control_button_left_enabled button:hover,
+.st-key-next_run_control_button_right_enabled button:hover {
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 32%%, transparent
+    ) !important;
+}
+.st-key-next_run_control_button_left_disabled button:hover,
+.st-key-next_run_control_button_right_disabled button:hover {
+    border-color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 55%%, #020617
+    ) !important;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 9%%, #0b1120
+    ) !important;
+}
+</style>
+""" % (
+    _ARM_COLOR_HEX["left"],
+    _ARM_COLOR_HEX["right"],
+    _ARM_COLOR_HEX["left"],
+    _ARM_COLOR_HEX["right"],
+)
+
+
+def _status_dot(color: str, label: str | None = None) -> str:
+    """A flat CSS status dot, avoiding OS-dependent shaded circle emoji."""
+    color = color if color in {"green", "orange", "red", "gray"} else "gray"
+    label = label or {
+        "green": "working",
+        "orange": "booting",
+        "red": "error",
+        "gray": "not accessible",
+    }[color]
+    return (
+        f'<span class="dfc-status-dot dfc-status-dot-{color}" role="img" '
+        f'aria-label="{label}" title="{label}"></span>'
+    )
+
+
+def _status_label(color: str, text: str) -> str:
+    """Flat status text using the same palette as :func:`_status_dot`."""
+    color = color if color in {"green", "orange", "red", "gray"} else "gray"
+    return f'<span class="dfc-status-label-{color}">{text}</span>'
+
 #: Page background per session mode. VIEWING keeps the theme default (#0e1117,
 #: hsv 220° 39% 9%); COLLECTION is the same hue one value step up (~15%); EVAL is
 #: collection's value/saturation with the hue shifted purple (~280°); SKILL
 #: (teach-and-repeat replay) shifts it green (~150°) instead.
-_MODE_BG = {"collection": "#181d27", "eval": "#211627", "skill": "#16271d"}
-
-
 def _apply_mode_background(view) -> None:
     """Tint the whole page by session mode so the active mode reads at a glance.
 
@@ -225,7 +498,9 @@ def _servers() -> ViserService:
     service = start_service()
     # Roll only the display-only Viser child when its web-client layout is
     # stale.  The robot session and Plotly consumer are independent and stay up.
-    expected_revision = VISER_VIEW_REVISION
+    # Keep this literal so a Streamlit source rerun can roll an already-imported
+    # Viser service whose client module still carries the previous revision.
+    expected_revision = 5
     if getattr(service, "view_revision", 0) < expected_revision:
         stop_service()
         service = start_service()
@@ -242,7 +517,7 @@ def _plot_server() -> PlotlyDashService:
     # revision is stale; the robot session and Viser remain untouched.
     # Keep this literal in the Streamlit script: source reruns reload this file
     # while already-imported service modules remain cached in the parent.
-    expected_revision = 4
+    expected_revision = 20
     if getattr(service, "view_revision", 0) < expected_revision:
         stop_plot_service()
         service = start_plot_service()
@@ -253,9 +528,25 @@ def _plot_server() -> PlotlyDashService:
 
 
 @st.cache_resource
-def _replay_viewer() -> _replay.ReplayViewer:
-    """Start the separate Viser episode-replay viewer lazily."""
-    return _replay.start_replay_viewer()
+def _replay_viewer():
+    """Start the dedicated Rerun episode viewer on first replay."""
+    return _rerun_replay().start_replay_viewer()
+
+
+def _rerun_replay():
+    """Import the replay backend only when an episode is actually opened."""
+    from dual_flexiv_control.dashboard import replay
+
+    return replay
+
+
+def _reset_replay_if_loaded() -> None:
+    """Reset replay without turning an unused dashboard session into a Rerun user."""
+    import sys
+
+    replay = sys.modules.get("dual_flexiv_control.dashboard.replay")
+    if replay is not None:
+        replay.reset()
 
 
 @st.cache_resource
@@ -269,6 +560,176 @@ def _registry() -> _runner.RunRegistry:
     return _runner.RunRegistry()
 
 
+@st.cache_resource
+def _cluster_connection() -> _cluster.ClusterSocketManager:
+    """One SSH control-socket manager shared by every Streamlit rerun."""
+    return _cluster.ClusterSocketManager()
+
+
+def _render_rig_status_card(rig: RigInfo | None) -> None:
+    """Always-visible identity for the hardware profile pinned at launch."""
+    with st.container(
+        key="rig_status_card",
+        width="content",
+        horizontal=True,
+        horizontal_alignment="right",
+        vertical_alignment="center",
+    ):
+        if rig is None:
+            st.markdown(
+                f"{_status_dot('red', 'rig unavailable')} **Rig unavailable**",
+                unsafe_allow_html=True,
+            )
+            return
+
+        st.markdown(
+            f"🤖 **Rig** · `{rig.name}`",
+            help=(
+                "Hardware setup from conf/rig — arms, cameras, FACTR leaders, "
+                "and serials. Fixed for this dashboard's lifetime; relaunch with "
+                "`dfc-dashboard --rig <name>` (or a VSCode dashboard task) to switch."
+            ),
+        )
+        if st.button(
+            "✏️",
+            key="edit_rig_yaml",
+            width="content",
+            help=f"Open conf/rig/{rig.path.name} in VSCode on this machine.",
+        ):
+            result = open_in_vscode(rig.path)
+            st.toast(result.message, icon="📝") if result.ok else st.warning(result.message)
+
+
+@st.fragment(run_every="5s")
+def _render_cluster_status_bar() -> None:
+    """Always-visible cluster connectivity plus explicit connect/disconnect."""
+    manager = _cluster_connection()
+    status = manager.status()
+    dot = {
+        "connected": _status_dot("green", "connected"),
+        "connecting": _status_dot("orange", "connecting"),
+        "disconnected": _status_dot("gray", "disconnected"),
+        "error": _status_dot("red", "connection error"),
+    }.get(status.state, _status_dot("red", "connection error"))
+    with st.container(
+        key="cluster_status_bar",
+        width="stretch",
+        horizontal=True,
+        horizontal_alignment="distribute",
+        vertical_alignment="center",
+    ):
+        st.markdown(
+            f"{dot} **Cluster** · `{status.target}`",
+            unsafe_allow_html=True,
+        )
+        if status.connected:
+            clicked = st.button(
+                "Disconnect",
+                key="cluster_disconnect",
+                width="content",
+            )
+            operation = manager.disconnect if clicked else None
+        elif status.state == "connecting":
+            st.button(
+                "Waiting for 2FA…",
+                key="cluster_connecting",
+                width="content",
+                disabled=True,
+            )
+            operation = None
+        else:
+            clicked = st.button(
+                "Connect",
+                key="cluster_connect",
+                width="content",
+                help="Open a local SSH login window and keep its authenticated socket.",
+            )
+            operation = manager.connect if clicked else None
+
+    if operation is not None:
+        try:
+            result = operation()
+        except Exception as exc:  # noqa: BLE001 - keep auth failures visible
+            st.error(f"Cluster connection action failed: {exc}", icon="🛑")
+        else:
+            if result.ok:
+                st.toast(result.message, icon="🔐")
+                st.rerun(scope="fragment")
+            else:
+                st.error(result.message, icon="🛑")
+
+
+def _restart_platform_from_desktop() -> None:
+    """Hand the Desktop launcher's full restart script to the user service manager.
+
+    The script terminates the current dashboard process tree. Running it as a
+    direct child of Streamlit would make it terminate itself with that tree, so
+    a transient user unit owns it before the restart begins.
+    """
+    script = _PLATFORM_RESTART_SCRIPT
+    if not script.is_file() or not os.access(script, os.X_OK):
+        raise RuntimeError(f"Desktop restart script is not executable: {script}")
+    unit = f"dfc-platform-restart-{os.getpid()}-{time.time_ns()}"
+    result = subprocess.run(
+        [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--collect",
+            f"--unit={unit}",
+            str(script),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
+        raise RuntimeError(f"Could not launch Desktop restart script: {detail}")
+
+
+def _render_platform_restart_card() -> None:
+    """Hard restart control for the complete Desktop platform."""
+    with st.container(
+        key="platform_restart_card",
+        width="content",
+        horizontal=True,
+        horizontal_alignment="right",
+        vertical_alignment="center",
+    ):
+        clicked = st.button(
+            "⏻",
+            key="restart_platform_from_desktop",
+            width="content",
+            help=(
+                "Restart the complete Dual Flexiv Platform using the Desktop "
+                "launcher script. This terminates the current dashboard and "
+                "any active run."
+            ),
+        )
+    if clicked:
+        try:
+            _restart_platform_from_desktop()
+        except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
+            st.error(str(exc), icon="🛑")
+        else:
+            st.toast("Restarting the complete platform…", icon="⏻")
+
+
+def _render_sidebar_platform_controls(rig: RigInfo | None) -> None:
+    """Full-width Rig/Cluster/Power row above the hardware statuses."""
+    with st.container(
+        key="sidebar_platform_controls",
+        horizontal=True,
+        horizontal_alignment="distribute",
+        vertical_alignment="center",
+        gap="small",
+    ):
+        _render_rig_status_card(rig)
+        _render_cluster_status_bar()
+        _render_platform_restart_card()
+
+
 def _reset_services(registry: _runner.RunRegistry) -> bool:
     """Restart the dashboard's live services: session daemon + viewers, from scratch.
 
@@ -280,8 +741,10 @@ def _reset_services(registry: _runner.RunRegistry) -> bool:
        both live visualization consumers.
     3. Drop the cached Hydra composes so arms + cameras re-read ``conf`` (and any
        changed ``runtime.sim``) on next use.
-    4. Stop Viser, Plotly Dash, and replay; clear their cached handles.
-    5. Re-spawn both 3 Hz consumers and the session daemon. Replay remains lazy.
+    4. Stop Viser, Plotly Dash, and the Rerun replay stream; clear their
+       cached handles.
+    5. Re-spawn both visualization consumers and the session daemon. Replay
+       remains lazy.
     """
     if registry.session_view().run_active:
         return False
@@ -293,7 +756,7 @@ def _reset_services(registry: _runner.RunRegistry) -> bool:
     _skills.reset()
     stop_service()
     stop_plot_service()
-    _replay.reset()
+    _reset_replay_if_loaded()
     _calibration.reset()         # close the cached leader client
     _servers.clear()             # st.cache_resource: re-run start_servers on next call
     _plot_server.clear()
@@ -319,6 +782,41 @@ def _eval_launchable(view) -> bool:
     return view.state == "viewing" and not view.cameras_down and not view.arms_down
 
 
+def _toggle_next_run_arm_control(state_key: str) -> None:
+    """Flip one persisted next-run arm selection before its fragment reruns."""
+    st.session_state[state_key] = not bool(st.session_state[state_key])
+
+
+@st.fragment
+def _render_next_run_arm_controls() -> dict[str, bool]:
+    """Render side-by-side arm toggle buttons and return their current values."""
+    arms = discover_arms()
+    if not arms:
+        return {}
+    columns = st.columns(len(arms))
+    selected: dict[str, bool] = {}
+    for column, arm in zip(columns, arms, strict=True):
+        state_key = f"next_run_control_selected_{arm.side}"
+        if state_key not in st.session_state:
+            st.session_state[state_key] = bool(arm.control_enabled)
+        enabled = bool(st.session_state[state_key])
+        state = "enabled" if enabled else "disabled"
+        card = column.container(key=f"next_run_control_card_{arm.side}")
+        card.button(
+            f"Control {arm.name} ({arm.side})",
+            key=f"next_run_control_button_{arm.side}_{state}",
+            use_container_width=True,
+            on_click=_toggle_next_run_arm_control,
+            args=(state_key,),
+            help=(
+                f"{arm.side.title()} arm control is {state} for the coming run. "
+                f"Click to {'disable' if enabled else 'enable'} it."
+            ),
+        )
+        selected[arm.side] = enabled
+    return selected
+
+
 @st.cache_data(ttl=15, show_spinner=False)
 def _inspect_policy_server(policy: str, host: str, port: int) -> PolicyServerInfo:
     """Briefly inspect one explicit Eval endpoint; cache across dashboard reruns."""
@@ -327,7 +825,10 @@ def _inspect_policy_server(policy: str, host: str, port: int) -> PolicyServerInf
 
 def _render_policy_server_info(info: PolicyServerInfo) -> None:
     """Compact server/checkpoint summary with full metadata on hover."""
-    dot = "🟢" if info.reachable else "🔴"
+    dot = _status_dot(
+        "green" if info.reachable else "red",
+        "reachable" if info.reachable else "unavailable",
+    )
     transport = "WebSocket" if info.transport == "websocket" else info.transport.upper()
     checkpoint = f" · checkpoint `{info.checkpoint}`" if info.checkpoint else ""
     state = "" if info.reachable else " · unavailable"
@@ -336,6 +837,7 @@ def _render_policy_server_info(info: PolicyServerInfo) -> None:
             f"{dot} **{info.display_type} · {transport}** · `{info.endpoint}`"
             f"{checkpoint}{state}",
             help=policy_server_help(info),
+            unsafe_allow_html=True,
         )
 
 
@@ -355,41 +857,10 @@ def _render_controls(
 
     view = registry.session_view()
 
-    # Two orthogonal axes: the rig (what hardware exists — conf/rig) and the task
-    # (what is demonstrated/evaluated — conf/task). The rig is fixed at launch
-    # (``dfc-dashboard --rig <name>``) — switching it means restarting the session
-    # daemon, which is too destructive to offer as a live control.
-    rig_cols = st.columns([4, 1], vertical_alignment="center")
-    rig_cols[0].markdown(
-        f"Rig: **`{rig.name}`**",
-        help=(
-            "Hardware setup from conf/rig — arms, cameras, FACTR leaders, serials. "
-            "Fixed for this dashboard's lifetime; relaunch with "
-            "`dfc-dashboard --rig <name>` (or the VSCode dashboard tasks) to switch."
-        ),
-    )
-    if rig_cols[1].button(
-        "✏️ Rig YAML", use_container_width=True,
-        help=f"Open conf/rig/{rig.path.name} in VSCode on this machine.",
-    ):
-        result = open_in_vscode(rig.path)
-        st.toast(result.message, icon="📝") if result.ok else st.warning(result.message)
-    if rig.description:
-        st.caption(rig.description)
-
-    by_name = {t.name: t for t in tasks}
-    task_cols = st.columns([4, 1], vertical_alignment="bottom")
-    selected = task_cols[0].selectbox(
-        "Task", list(by_name),
-        help="Manipulation task from conf/task — instruction, dataset, episode counts.",
-    )
-    task = by_name[selected]
-    if task_cols[1].button(
-        "✏️ Task YAML", use_container_width=True,
-        help=f"Open conf/task/{task.path.name} in VSCode on this machine.",
-    ):
-        result = open_in_vscode(task.path)
-        st.toast(result.message, icon="📝") if result.ok else st.warning(result.message)
+    # Arm command intent applies to every launch choice, so keep it above the
+    # Task and Skill rows it governs.
+    with st.container(key="next_run_control_section"):
+        control_enabled = _render_next_run_arm_controls()
 
     # Collection is launchable only from VIEWING with every rig camera streaming
     # and every follower arm publishing (the daemon additionally checks its
@@ -397,28 +868,68 @@ def _render_controls(
     collection_launchable = (
         view.state == "viewing" and not view.cameras_down and not view.arms_down
     )
-    # During a run the same buttons become atomic ⇄ switches: one click stops
-    # the current run (its episode saves) and starts the new mode once idle.
+    # During a run the same button becomes an atomic ⇄ switch: one click stops
+    # the current run (its episode saves) and starts collection once idle.
     switching = view.run_active
 
-    if st.button(
-        "⇄ Collection" if switching else "▶ Collection [C]",
+    # The rig (what hardware exists) is pinned at launch and displayed in the
+    # platform controls below this workspace. The task controls what is
+    # demonstrated/evaluated here.
+    by_name = {t.name: t for t in tasks}
+    task_cols = st.columns(
+        CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+    )
+    task_cols[0].markdown(
+        '<h4 class="dfc-inline-control-label">Task</h4>',
+        unsafe_allow_html=True,
+    )
+    selected = task_cols[1].selectbox(
+        "Task", list(by_name), key="task_sel_optional", index=None,
+        placeholder="Select a task…",
+        label_visibility="collapsed",
+        help="Manipulation task from conf/task — instruction, dataset, episode counts.",
+    )
+    task = by_name.get(selected)
+    collect_clicked = task_cols[2].button(
+        "⇄ Collect" if switching else "▶ Collect",
         key="collection_launch",
         use_container_width=True,
-        disabled=not (collection_launchable or switching),
+        disabled=task is None or not (collection_launchable or switching),
         help=(
-            "Teleoperated demonstration gathering (real recording run). While "
+            "Teleoperated demonstration gathering (keyboard shortcut: C). While "
             "a run is active this switches to it: the current run stops (its "
             "episode saves), then collection starts — no manual retries."
         ),
-    ):
-        _launch(registry, task, "collection", rig.name, switch=switching)
+    )
+    if task is not None:
+        if task_cols[3].button(
+            "✏️", use_container_width=True,
+            help=f"Open conf/task/{task.path.name} in VSCode on this machine.",
+        ):
+            result = open_in_vscode(task.path)
+            st.toast(result.message, icon="📝") if result.ok else st.warning(result.message)
+        if collect_clicked:
+            _launch(
+                registry, task, "collection", rig.name,
+                control_enabled=control_enabled, switch=switching,
+            )
     _collection_keybinds()
+
+    # Skills are another launch choice, not a separate section. Keep their
+    # selector adjacent to Task and reveal actions/details only after selection.
+    _render_skill_bar(registry)
 
     # One compact row: labels collapsed (the column is narrow), meaning carried
     # by tooltips + the resolution caption underneath.
-    eval_cols = st.columns([1.1, 1.1, 0.6, 0.85], vertical_alignment="center")
-    policy_choice = eval_cols[0].selectbox(
+    with st.container(key="eval_control_row"):
+        eval_cols = st.columns(
+            EVAL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+        )
+    eval_cols[0].markdown(
+        '<h4 class="dfc-inline-control-label">Eval</h4>',
+        unsafe_allow_html=True,
+    )
+    policy_choice = eval_cols[1].selectbox(
         "Policy type", ["default", *discover_policies()], key="eval_policy_type",
         label_visibility="collapsed",
         help=(
@@ -429,7 +940,7 @@ def _render_controls(
     )
     policy = None if policy_choice == "default" else policy_choice
     by_alias = {h.alias: h.address for h in policy_server_hosts()}
-    host_choice = eval_cols[1].selectbox(
+    host_choice = eval_cols[2].selectbox(
         "Policy host", ["default", *by_alias], key="eval_policy_host",
         label_visibility="collapsed",
         help=(
@@ -440,7 +951,7 @@ def _render_controls(
         ),
     )
     host = by_alias.get(host_choice)
-    port_raw = eval_cols[2].text_input(
+    port_raw = eval_cols[3].text_input(
         "Policy port", key="eval_policy_port", placeholder="port",
         label_visibility="collapsed",
         help=(
@@ -449,11 +960,15 @@ def _render_controls(
         ),
     )
     port, port_error = _parse_port(port_raw)
-    if eval_cols[3].button(
+    if eval_cols[4].button(
         "⇄ Eval" if switching else "▶ Eval",
         key="eval_launch",
         type="primary", use_container_width=True,
-        disabled=not (_eval_launchable(view) or switching) or port_error is not None,
+        disabled=(
+            task is None
+            or not (_eval_launchable(view) or switching)
+            or port_error is not None
+        ),
         help=(
             "Online policy rollout (needs the policy server reachable; FACTR "
             "leaders may be offline). If a follower has its E-stop pressed or "
@@ -461,10 +976,11 @@ def _render_controls(
             "dry: policy predictions are visualized but no arm is commanded. "
             "While a run is active this switches to it after the current run stops."
         ),
-    ):
+    ) and task is not None:
         _launch(
             registry, task, "eval", rig.name,
-            policy=policy, host=host, port=port, switch=switching,
+            policy=policy, host=host, port=port,
+            control_enabled=control_enabled, switch=switching,
         )
     if port_error:
         st.caption(f":red[{port_error}]")
@@ -476,7 +992,7 @@ def _render_controls(
             f"{host or 'config host'}:{port or 'config port'}]"
         )
 
-    _reset_services_button(registry, key="reset_all_services", all_services=True)
+    _render_active_run_stop(registry)
 
     if view.run_active:
         st.caption(
@@ -486,15 +1002,18 @@ def _render_controls(
     elif view.state == "starting":
         st.caption("Session starting — arms and cameras coming up…")
     elif view.state == "down":
-        st.caption("Session daemon is not running — see the Logs tab or Reset services.")
+        st.caption("Session daemon is not running — see the Logs tab.")
 
-    st.divider()
-    _render_status(registry)
+    with st.container(key="factr_leader_control_section"):
+        _render_factr_section(registry)
 
 
 def _render_arm_row(s: ArmStatus) -> None:
     connected = s.source == "live"
-    dot = "🟢" if connected else "⚫"
+    dot = _status_dot(
+        "green" if connected else "gray",
+        "connected" if connected else "disconnected",
+    )
     operation = s.operational_status if connected else f":gray[{s.operational_status}]"
     if s.control_active:
         operation += " · :orange[controlling]"
@@ -513,7 +1032,8 @@ def _render_arm_row(s: ArmStatus) -> None:
     mode = f"`{s.mode}`" if connected else ":gray[—]"
     st.markdown(
         f"{dot} **{s.info.name}** · {operation}  \n"
-        f"E-stop: {estop} · Servo: {servo} · Mode: {mode}"
+        f"E-stop: {estop} · Servo: {servo} · Mode: {mode}",
+        unsafe_allow_html=True,
     )
 
 
@@ -542,53 +1062,58 @@ def _arm_status_rows(registry: _runner.RunRegistry) -> None:
                 st.warning("Session daemon not reachable.", icon="⚠️")
 
 
-def _render_leader_row(s: LeaderStatus, poll: dict, service_state: str | None) -> None:
-    """One leader's row: name + status on one line, live detail below.
+def _render_leader_row(
+    s: LeaderStatus,
+    poll: dict,
+    service_state: str | None,
+    unit_state: str | None = None,
+    api_state: str | None = None,
+) -> None:
+    """Render one leader as a name plus a simple four-state health label.
 
-    Calibration status comes from DFC's local leader config; reachability comes
-    from the live leader stream. ``service_state`` is the managed FACTR
-    supervisor state (None when this session does not manage the servers).
+    Explicit managed-process failures outrank the API relay's joint stream: the
+    relay can keep broadcasting cached/default frames after a teleop dies. A
+    healthy stream is therefore green only after neither the teleop nor API unit
+    reports failure. Torque and gain details remain in Run controls.
     """
-    status = ""
-    if s.sim:
-        dot = "🟢" if s.reachable else "⚫"
-    elif s.reachable and poll.get("state") == "configured":
-        dot = "🟢"
-        status = " · :green[DFC calibration loaded]"
+    poll_state = str(poll.get("state") or "")
+    if (
+        unit_state == "down"
+        or api_state == "down"
+        or service_state in ("error", "failed")
+        or poll_state in ("missing", "error", "failed")
+    ):
+        color = "red"
     elif service_state == "countdown":
-        st.markdown(f"🟡 **{s.name}** · :orange[Booting]")
-        return
+        color = "orange"
+    elif (
+        service_state in ("off", "stopping")
+        or unit_state in ("off", "stopping")
+        or api_state in ("off", "stopping")
+    ):
+        color = "gray"
+    elif s.reachable:
+        color = "green"
+    elif unit_state == "running" or api_state == "running":
+        color = "orange"
     else:
-        dot = "🟢" if s.reachable else "⚫"
-    if s.reachable:
-        detail = ":orange[sim]" if s.sim else ":green[live]"
-        if not s.sim:
-            _, grav_detail = _arms.grav_comp_display(
-                None if s.grav_comp_enabled is None else {
-                    "grav_comp_enabled": s.grav_comp_enabled,
-                    "grav_comp_gain": s.grav_comp_gain,
-                    "grav_comp_gain_target": s.grav_comp_gain_target,
-                }
-            )
-            detail += f" · {grav_detail}"
-            detail += " · " + _arms.force_feedback_display(
-                None if s.force_feedback_enabled is None else {
-                    "force_feedback_enabled": s.force_feedback_enabled,
-                    "force_feedback_gain": s.force_feedback_gain,
-                    "force_feedback_gain_target": s.force_feedback_gain_target,
-                }
-            )
-        detail += f" · {s.dof} joints"
-        if s.gripper is not None:
-            detail += f" · grip `{s.gripper:+.2f}`"
-    else:
-        detail = ":gray[no signal]"
-    st.markdown(f"{dot} **{s.name}**{status}  \n{detail}")
+        color = "gray"
+    text = {
+        "green": "Working",
+        "orange": "Booting",
+        "red": "Error",
+        "gray": "Not accessible",
+    }[color]
+    dot = _status_dot(color)
+    st.markdown(
+        f"{dot} **{s.name}** · {_status_label(color, text)}",
+        unsafe_allow_html=True,
+    )
 
 
 @st.fragment(run_every="2s")
 def _leader_status_rows(registry: _runner.RunRegistry) -> None:
-    """Per-leader live/force status with that leader's scrollable log."""
+    """Per-leader four-state health with a full-width scrollable log popover."""
     try:
         sides = configured_leader_sides()
     except Exception as exc:  # noqa: BLE001 - broken factr conf -> compact, visible note
@@ -599,24 +1124,28 @@ def _leader_status_rows(registry: _runner.RunRegistry) -> None:
         return
     info = registry.session_view().factr_servers or {}
     logs = info.get("logs") or {}
+    units = info.get("units") or {}
     # This fragment runs every 2 s. Convention discovery is a local config read.
     _arms.discover_conventions()
     for side in sides:
-        cols = st.columns([5, 1], vertical_alignment="center")
-        with cols[0]:
+        with st.container(
+            horizontal=True, vertical_alignment="center", gap="small"
+        ):
             _render_leader_row(
                 read_leader_status(side),
                 _arms.convention_poll_status(side),
                 info.get("state"),
+                units.get(f"teleop:{side}"),
+                units.get("api"),
             )
-        with cols[1].popover("Logs", use_container_width=True):
-            path = logs.get(f"teleop:{side}")
-            tail = _factr_srv.tail_lines(path)[-100:] if path else []
-            with st.container(height=320):
-                if tail:
-                    st.code("\n".join(tail), language="text")
-                else:
-                    st.caption(":gray[No log output available.]")
+            with st.popover("Logs", width="content"):
+                path = logs.get(f"teleop:{side}")
+                tail = _factr_srv.tail_lines(path)[-100:] if path else []
+                with st.container(height=320):
+                    if tail:
+                        st.code("\n".join(tail), language="text")
+                    else:
+                        st.caption(":gray[No log output available.]")
 
 
 def _format_factr_gain(
@@ -649,7 +1178,7 @@ def _factr_gain_markup(value: str) -> str:
 
 
 def _factr_toggle_action(states: list[str]) -> str | None:
-    """Choose the safe aggregate action for one shared FACTR toggle.
+    """Choose the safe action for one or more FACTR states.
 
     If any leader is on or ramping up, one click turns every leader off. If all
     known leaders are off or ramping down, one click turns every leader on.
@@ -662,11 +1191,176 @@ def _factr_toggle_action(states: list[str]) -> str | None:
     return None
 
 
+def _factr_config_value(config: object, *path: str) -> object | None:
+    """Read a nested FACTR config value from OmegaConf or a test double."""
+    value = config
+    try:
+        for key in path:
+            value = value[key] if isinstance(value, dict) else getattr(value, key)
+        return value
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
+def _factr_nonzero(value: object | None) -> bool | None:
+    """Classify one scalar/vector gain; ``None`` means it was unavailable."""
+    if value is None:
+        return None
+    try:
+        return abs(float(value)) > 1e-9
+    except (TypeError, ValueError):
+        try:
+            items = iter(value)
+        except (TypeError, ValueError):
+            return None
+        try:
+            return any(abs(float(item)) > 1e-9 for item in items)
+        except (TypeError, ValueError):
+            return None
+
+
+def _factr_configured(
+    config: object, side: str, *gain_paths: tuple[str, ...]
+) -> bool | None:
+    """Whether any DFC-owned gain for a fixed FACTR term is nonzero."""
+    states = [
+        _factr_nonzero(
+            _factr_config_value(
+                config, "leaders", side, "control_gains", *gain_path
+            )
+        )
+        for gain_path in gain_paths
+    ]
+    known = [state for state in states if state is not None]
+    return any(known) if known else None
+
+
+def _factr_gain_state(
+    status: dict[str, object] | None,
+    gain_key: str,
+    target_key: str,
+) -> str:
+    """Classify one live 0→1 FACTR activation ramp."""
+    if status is None:
+        return "unavailable"
+    try:
+        gain = float(status[gain_key])
+        target = float(status[target_key])
+    except (KeyError, TypeError, ValueError):
+        return "unavailable"
+    if not math.isfinite(gain) or not math.isfinite(target):
+        return "unavailable"
+    if target > 0.01:
+        return "enabled" if gain >= 0.99 else "enabling"
+    return "disabled" if gain <= 0.01 else "disabling"
+
+
+def _factr_term_state(configured: bool | None, runtime: str | None = None) -> str:
+    """Combine a configured physical gain with its optional runtime gate."""
+    if configured is False:
+        return "disabled"
+    if configured is None:
+        return "unavailable"
+    return runtime or "enabled"
+
+
+def _factr_state_label(state: str) -> str:
+    return {
+        "enabled": ":green[●] enabled",
+        "disabled": ":gray[●] disabled",
+        "enabling": ":orange[●] enabling",
+        "disabling": ":orange[●] disabling",
+        "unavailable": ":gray[●] unavailable",
+    }.get(state, ":gray[●] unavailable")
+
+
+def _factr_torque_help(
+    sides: list[str],
+    statuses: list[dict[str, object] | None],
+    config: object,
+) -> str:
+    """Build the Leader-controls hover for every FACTR torque contributor."""
+    lines = ["**FACTR torque state**"]
+    if not sides:
+        lines.append("No FACTR leaders are configured.")
+    for index, side in enumerate(sides):
+        status = statuses[index] if index < len(statuses) else None
+        master = (
+            str(status.get("leader_torque_state"))
+            if status is not None
+            else "unavailable"
+        )
+        if master not in {"enabled", "disabled", "enabling", "disabling"}:
+            master = "unavailable"
+
+        gravity_runtime = _factr_gain_state(
+            status, "grav_comp_gain", "grav_comp_gain_target"
+        )
+        feedback_runtime = _factr_gain_state(
+            status, "force_feedback_gain", "force_feedback_gain_target"
+        )
+        gravity = _factr_configured(config, side, ("gravity_comp", "gain"))
+        friction = _factr_configured(
+            config, side, ("static_friction_comp", "gain")
+        )
+        joint_limit = _factr_configured(
+            config,
+            side,
+            ("joint_limit_barrier", "kp"),
+            ("joint_limit_barrier", "kd"),
+        )
+        null_space = _factr_configured(
+            config,
+            side,
+            ("null_space_regulation", "kp"),
+            ("null_space_regulation", "kd"),
+        )
+        feedback = _factr_configured(config, side, ("torque_feedback", "gain"))
+        gripper = _factr_configured(
+            config, side, ("gripper_feedback", "gain_nm_per_n")
+        )
+
+        lines.extend(
+            [
+                f"\n**{side.title()} leader**",
+                f"- Leader torque output — {_factr_state_label(master)}",
+                "- Joint-limit barrier — "
+                f"{_factr_state_label(_factr_term_state(joint_limit))}",
+                "- Null-space regulation — "
+                f"{_factr_state_label(_factr_term_state(null_space))}",
+                "- Gravity compensation — "
+                f"{_factr_state_label(_factr_term_state(gravity, gravity_runtime))}",
+                "- Static-friction compensation — "
+                f"{_factr_state_label(_factr_term_state(friction, gravity_runtime))}",
+                "- Follower torque feedback — "
+                f"{_factr_state_label(_factr_term_state(feedback, feedback_runtime))}",
+                "- Gripper force feedback — "
+                f"{_factr_state_label(_factr_term_state(gripper, feedback_runtime))}",
+            ]
+        )
+    lines.append(
+        "\nThe leader torque output is the final hardware gate. Gravity and "
+        "friction share one live ramp; follower and gripper feedback share the "
+        "other. Fixed terms use their configured gains."
+    )
+    return "\n".join(lines)
+
+
 @st.fragment(run_every="2s")
 def _render_factr_section(registry: _runner.RunRegistry) -> None:
-    """Shared FACTR controls; each leader's live state is shown above."""
+    """Per-arm FACTR torque and force-feedback controls."""
     view = registry.session_view()
     info = view.factr_servers
+    sides = configured_leader_sides()
+    statuses = (
+        [_arms.read_leader_grav_comp_status(side) for side in sides]
+        if info is not None
+        else [None] * len(sides)
+    )
+    try:
+        factr_config = _arms.discover_factr()
+    except Exception:  # noqa: BLE001 - details hover must never break controls
+        factr_config = None
     if info is None:
         st.caption(
             ":gray[FACTR servers are not managed by this session (sim rig, or "
@@ -682,118 +1376,141 @@ def _render_factr_section(registry: _runner.RunRegistry) -> None:
     elif state == "stopping":
         st.caption(":gray[FACTR service stopping — the leaders are de-energizing…]")
 
-    sides = configured_leader_sides()
-    statuses = [_arms.read_leader_grav_comp_status(side) for side in sides]
-    states = [_arms.grav_comp_state(status) for status in statuses]
-    grav_action = _factr_toggle_action(states)
-    st.markdown(
+    if not sides:
+        st.caption(":gray[No FACTR leaders configured.]")
+        return
+
+    leader_columns = st.columns(len(sides))
+    for index, (side, column) in enumerate(zip(sides, leader_columns, strict=True)):
+        status = statuses[index] if index < len(statuses) else None
+        card = column.container(key=f"factr_leader_control_card_{side}")
+        _render_factr_leader_controls(
+            card, registry, side, status, factr_config
+        )
+
+
+def _render_factr_leader_controls(
+    card, registry, side: str, status, factr_config
+) -> None:
+    """Torque + feedback toggles for one leader inside its coloured card."""
+    color = _ARM_COLOR_HEX.get(side, "#f97316")
+    heading = card.container(key=f"factr_torque_details_{side}")
+    heading.markdown(
+        f'<div style="color:{color}; font-size:1.2rem; font-weight:650; '
+        f'margin-bottom:0.45rem;">{side.title()} leader</div>',
+        unsafe_allow_html=True,
+        help=_factr_torque_help([side], [status], factr_config),
+        width="content",
+    )
+
+    grav_action = _factr_toggle_action([_arms.grav_comp_state(status)])
+    grav_key = f"factr_grav_toggle_{side}"
+    card.markdown(
         _factr_toggle_button_css(
-            "factr_grav_toggle", solid=grav_action == "enable"
+            grav_key, solid=grav_action == "enable", color=color
         ),
         unsafe_allow_html=True,
     )
-
-    grav_cols = st.columns([1, 0.34])
+    grav_cols = card.columns([1, 0.34])
     grav_label = {
-        "enable": "▶ Enable grav comp [G]",
-        "disable": "■ Disable grav comp [G]",
-        None: "Grav comp unavailable [G]",
+        "enable": "▶ Enable leader torque",
+        "disable": "■ Disable leader torque",
+        None: "Leader torque unavailable",
     }[grav_action]
     if grav_cols[0].button(
         grav_label,
-        key="factr_grav_toggle",
+        key=grav_key,
         use_container_width=True,
         disabled=grav_action is None,
         help=(
-            "Toggle every leader's gravity-compensation term. The live state "
-            "determines whether this click ramps 0→1 or 1→0 over ~1s. Force "
-            "feedback keeps its independent state and gain."
+            f"Toggle all physical torque on the {side} FACTR leader. Disable "
+            "ramps every torque contribution to zero, then clears Dynamixel "
+            "torque enable."
         ),
     ):
         if grav_action == "disable":
-            ok = registry.disable_grav_comp()
-            message, icon = "Disabling gravity compensation…", "🔻"
+            ok = registry.disable_grav_comp(side)
+            message, icon = f"De-energizing {side} FACTR leader…", "🔻"
         else:
-            ok = registry.enable_grav_comp()
-            message, icon = "Enabling gravity compensation…", "🤖"
-        if ok:
-            st.toast(message, icon=icon)
-        else:
-            st.warning("Session daemon not reachable.", icon="⚠️")
+            ok = registry.enable_grav_comp(side)
+            message, icon = f"Energizing {side} FACTR leader…", "🤖"
+        st.toast(message, icon=icon) if ok else st.warning(
+            "Session daemon not reachable.", icon="⚠️"
+        )
         st.rerun(scope="fragment")
     grav_cols[1].markdown(
         _factr_gain_markup(
-            _format_factr_gain(sides, statuses, "grav_comp_gain")
+            _format_factr_gain([side], [status], "leader_torque_gain")
         ),
         unsafe_allow_html=True,
     )
 
-    feedback_states = [_arms.force_feedback_state(status) for status in statuses]
-    feedback_action = _factr_toggle_action(feedback_states)
-    st.markdown(
+    feedback_action = _factr_toggle_action([_arms.force_feedback_state(status)])
+    feedback_key = f"factr_feedback_toggle_{side}"
+    card.markdown(
         _factr_toggle_button_css(
-            "factr_feedback_toggle", solid=feedback_action == "enable"
+            feedback_key, solid=feedback_action == "enable", color=color
         ),
         unsafe_allow_html=True,
     )
-    feedback_cols = st.columns([1, 0.34])
+    feedback_cols = card.columns([1, 0.34])
     feedback_label = {
-        "enable": "▶ Enable force feedback [F]",
-        "disable": "■ Disable force feedback [F]",
-        None: "Force feedback unavailable [F]",
+        "enable": "▶ Enable force feedback",
+        "disable": "■ Disable force feedback",
+        None: "Force feedback unavailable",
     }[feedback_action]
     if feedback_cols[0].button(
         feedback_label,
-        key="factr_feedback_toggle",
+        key=feedback_key,
         use_container_width=True,
         disabled=feedback_action is None,
         help=(
-            "Toggle the follower external-torque term on every FACTR leader. "
-            "The live state determines whether this click enables or disables "
-            "it. Gravity compensation remains independently controlled above."
+            f"Toggle the follower external-torque term on the {side} FACTR "
+            "leader. It cannot produce physical output until leader torque is on."
         ),
     ):
         if feedback_action == "disable":
-            ok = registry.disable_force_feedback()
-            message, icon = "Disabling FACTR force feedback…", "🔻"
+            ok = registry.disable_force_feedback(side)
+            message, icon = f"Disabling {side} force feedback…", "🔻"
         else:
-            ok = registry.enable_force_feedback()
-            message, icon = "Enabling FACTR force feedback…", "🤖"
-        if ok:
-            st.toast(message, icon=icon)
-        else:
-            st.warning("Session daemon not reachable.", icon="⚠️")
+            ok = registry.enable_force_feedback(side)
+            message, icon = f"Enabling {side} force feedback…", "🤖"
+        st.toast(message, icon=icon) if ok else st.warning(
+            "Session daemon not reachable.", icon="⚠️"
+        )
         st.rerun(scope="fragment")
     feedback_cols[1].markdown(
         _factr_gain_markup(
-            _format_factr_gain(sides, statuses, "force_feedback_gain")
+            _format_factr_gain([side], [status], "force_feedback_gain")
         ),
         unsafe_allow_html=True,
     )
 
 
-def _factr_toggle_button_css(key: str, *, solid: bool) -> str:
-    """Render Enable as solid and Disable as outlined."""
+def _factr_toggle_button_css(
+    key: str, *, solid: bool, color: str = "#f97316"
+) -> str:
+    """Render arm-coloured controls with translucent fills and borders."""
     if solid:
-        normal = """
-        background-color: #f97316 !important;
-        border-color: #f97316 !important;
+        normal = f"""
+        background-color: color-mix(in srgb, {color} 35%, transparent) !important;
+        border-color: color-mix(in srgb, {color} 65%, transparent) !important;
         color: white !important;
         """
-        hover = """
-        background-color: #ea580c !important;
-        border-color: #ea580c !important;
+        hover = f"""
+        background-color: color-mix(in srgb, {color} 50%, transparent) !important;
+        border-color: color-mix(in srgb, {color} 82%, transparent) !important;
         """
     else:
-        normal = """
+        normal = f"""
         background-color: transparent !important;
-        border-color: #f97316 !important;
-        color: #f97316 !important;
+        border-color: color-mix(in srgb, {color} 65%, transparent) !important;
+        color: {color} !important;
         """
-        hover = """
-        background-color: rgba(249, 115, 22, 0.12) !important;
-        border-color: #ea580c !important;
-        color: #ea580c !important;
+        hover = f"""
+        background-color: color-mix(in srgb, {color} 18%, transparent) !important;
+        border-color: color-mix(in srgb, {color} 82%, transparent) !important;
+        color: {color} !important;
         """
     return f"""
     <style>
@@ -808,12 +1525,17 @@ def _factr_toggle_button_css(key: str, *, solid: bool) -> str:
 
 
 def _render_camera_row(s: CameraStatus) -> None:
-    dot = "🟢" if s.detected else "⚫"
+    dot = _status_dot(
+        "green" if s.detected else "gray",
+        "detected" if s.detected else "no signal",
+    )
     if s.detected:
         detail = f":green[detected] · {', '.join(s.live_views)}"
     else:
         detail = ":gray[no signal]"
-    st.markdown(f"{dot} **{s.camera}**  \n{detail}")
+    st.markdown(
+        f"{dot} **{s.camera}**  \n{detail}", unsafe_allow_html=True
+    )
 
 
 @st.fragment(run_every="2s")
@@ -848,17 +1570,65 @@ def _parse_port(raw: str) -> tuple[int | None, str | None]:
 def _launch(
     registry: _runner.RunRegistry, task: TaskInfo, phase: str, rig: str,
     policy: str | None = None, host: str | None = None, port: int | None = None,
+    control_enabled: dict[str, bool] | None = None,
     switch: bool = False,
 ) -> None:
     """Launch (or ⇄ switch to) a run, surfacing a refusal inline."""
     try:
         registry.launch(
-            task, phase, rig, policy=policy, host=host, port=port, switch=switch
+            task, phase, rig, policy=policy, host=host, port=port,
+            control_enabled=control_enabled, switch=switch,
         )
     except RuntimeError as exc:
         st.error(str(exc), icon="⚠️")
         return
     st.rerun()
+
+
+@st.fragment(run_every="2s")
+def _render_active_run_stop(registry: _runner.RunRegistry) -> None:
+    """Bottom-of-launch-controls Stop action for the current run.
+
+    This fragment keeps the control responsive without refreshing the task,
+    skill, and Eval selectors. A run transition triggers one full rerun so the
+    launch buttons switch cleanly between launch and switch modes.
+    """
+    alert = registry.take_alert()
+    if alert is not None:
+        st.session_state["run_alert"] = alert
+        st.rerun(scope="app")
+
+    active = registry.active()
+    marker = None if active is None else (active.run_id, active.status)
+    marker_key = "_controls_active_run_seen"
+    if marker_key in st.session_state and st.session_state[marker_key] != marker:
+        st.session_state[marker_key] = marker
+        st.rerun(scope="app")
+    st.session_state[marker_key] = marker
+    if active is None:
+        return
+
+    stopping = active.status == "stopping"
+    if stopping:
+        label = (
+            "💾 Saving episode…"
+            if active.phase in ("collection", "eval")
+            else "Stopping…"
+        )
+    else:
+        label = "■ Stop [S]" if active.phase == "collection" else "■ Stop"
+    if st.button(
+        label,
+        key="collection_stop" if active.phase == "collection" else "run_stop",
+        use_container_width=True,
+        disabled=stopping,
+        help=(
+            "Stop the active run. An in-progress collection or eval episode is saved; "
+            "video finalization can take a while."
+        ),
+    ):
+        registry.stop_active()
+        st.rerun(scope="app")
 
 
 def _show_run_alert() -> None:
@@ -901,7 +1671,7 @@ def _show_run_alert() -> None:
 
 @st.fragment(run_every="2s")
 def _run_status_panel(registry: _runner.RunRegistry) -> None:
-    """Live view of the active run: state, recording heartbeat, Stop button.
+    """Live view of the active run state and recording heartbeat.
 
     A fragment so the heartbeat / saving-state refresh without user interaction.
     When the registry reports a run ended (its one-shot alert), stash it and
@@ -973,11 +1743,13 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
         return
     st.success(f"**{active.phase.upper()}** · {active.task} · rig `{active.rig}`")
     st.caption(f"run `{active.run_id}` · started {active.started_wall}")
-    stopping = active.status == "stopping"
     cs = registry.collection_status()
     if cs is not None:
         if cs.state == "running":
-            st.caption(f"🔴 {cs.detail}")
+            st.caption(
+                f"{_status_dot('red', 'recording')} {cs.detail}",
+                unsafe_allow_html=True,
+            )
         elif cs.state == "saving":
             st.warning(cs.detail, icon="💾")
         elif cs.state == "exited-ok":
@@ -987,22 +1759,10 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
             if cs.error_tail:
                 with st.expander("Recording log (tail)"):
                     st.code(cs.error_tail, language="text")
-    if st.button(
-        (
-            "💾 Saving episode…" if stopping else
-            ("■ Stop [S]" if active.phase == "collection" else "■ Stop")
-        ),
-        key="collection_stop" if active.phase == "collection" else "run_stop",
-        use_container_width=True,
-        disabled=stopping,
-        help="Stops the run; the in-progress episode is saved (video finalize can take a while).",
-    ):
-        registry.stop_active()
-        st.rerun(scope="app")
 
 
 def _collection_keybinds() -> None:
-    """Bind C/S for runs, G for grav comp, and F for force feedback."""
+    """Bind C/S for collection start/stop."""
     components.html(
         """
         <script>
@@ -1030,14 +1790,6 @@ def _collection_keybinds() -> None:
               button = host.document.querySelector('.st-key-collection_launch button');
             } else if (key === 's') {
               button = host.document.querySelector('.st-key-collection_stop button');
-            } else if (key === 'g') {
-              button = host.document.querySelector(
-                '.st-key-factr_grav_toggle button'
-              );
-            } else if (key === 'f') {
-              button = host.document.querySelector(
-                '.st-key-factr_feedback_toggle button'
-              );
             }
             if (!button || button.disabled) return;
             event.preventDefault();
@@ -1054,39 +1806,54 @@ def _collection_keybinds() -> None:
 
 
 def _render_status(registry: _runner.RunRegistry) -> None:
+    """Compact follower, leader, and camera status cards."""
     view = registry.session_view()
-    with st.container(border=True):
-        with st.container(
-            horizontal=True, horizontal_alignment="left",
-            vertical_alignment="center", gap="small",
-        ):
-            st.markdown("#### Follower Arms (Flexiv Rizon 4s)", width="content")
-            _reset_services_button(registry, key="reset_follower_services")
-        if view.message and _service_message_section(view.message) == "arms":
-            st.info(view.message)
-        _arm_status_rows(registry)
-    with st.container(border=True, key="factr_status_section"):
-        with st.container(
-            horizontal=True, horizontal_alignment="left",
-            vertical_alignment="center", gap="small",
-        ):
-            st.markdown("#### Leaders (FACTR)", width="content")
-            _reset_services_button(registry, key="reset_factr_services")
-        if view.message and _service_message_section(view.message) == "factr":
-            st.info(view.message)
-        _leader_status_rows(registry)
-        _render_factr_section(registry)
-    with st.container(border=True):
-        with st.container(
-            horizontal=True, horizontal_alignment="left",
-            vertical_alignment="center", gap="small",
-        ):
-            st.markdown("#### Cameras", width="content")
-            _reset_services_button(registry, key="reset_camera_services")
-        if view.message and _service_message_section(view.message) == "cameras":
-            st.info(view.message)
-        _camera_status_rows()
-    st.divider()
+    follower_status, leader_status, camera_status = st.columns(
+        3, gap="small", vertical_alignment="top"
+    )
+    with follower_status:
+        with st.container(border=True):
+            with st.container(
+                horizontal=True, horizontal_alignment="left",
+                vertical_alignment="center", gap="small",
+            ):
+                st.markdown("#### Followers", width="content")
+                _restart_service_button(
+                    registry, service="followers", key="restart_follower_services"
+                )
+            if view.message and _service_message_section(view.message) == "arms":
+                st.info(view.message)
+            _arm_status_rows(registry)
+    with leader_status:
+        with st.container(border=True, key="factr_status_section"):
+            with st.container(
+                horizontal=True, horizontal_alignment="left",
+                vertical_alignment="center", gap="small",
+            ):
+                st.markdown("#### Leaders", width="content")
+                _restart_service_button(
+                    registry, service="leaders", key="restart_factr_services"
+                )
+            if view.message and _service_message_section(view.message) == "factr":
+                st.info(view.message)
+            _leader_status_rows(registry)
+    with camera_status:
+        with st.container(border=True):
+            with st.container(
+                horizontal=True, horizontal_alignment="left",
+                vertical_alignment="center", gap="small",
+            ):
+                st.markdown("#### Cameras", width="content")
+                _restart_service_button(
+                    registry, service="cameras", key="restart_camera_services"
+                )
+            if view.message and _service_message_section(view.message) == "cameras":
+                st.info(view.message)
+            _camera_status_rows()
+
+
+def _render_mode_status(registry: _runner.RunRegistry) -> None:
+    """Current session mode and run history, below the platform controls."""
     _run_status_panel(registry)
 
     history = registry.history()
@@ -1097,6 +1864,7 @@ def _render_status(registry: _runner.RunRegistry) -> None:
                     f"{record.started_wall}  {record.phase:<10} "
                     f"{record.task:<14} {record.status}"
                 )
+
 
 def _service_message_section(message: str) -> str | None:
     """Route hardware-service messages to their owning status card."""
@@ -1112,65 +1880,125 @@ def _service_message_section(message: str) -> str | None:
     return None
 
 
-def _reset_services_button(
-    registry: _runner.RunRegistry, *, key: str, all_services: bool = False
+def _restart_service_group(
+    registry: _runner.RunRegistry, service: str
+) -> tuple[bool, str]:
+    """Restart one hardware group without tearing down the session daemon."""
+    if registry.session_view().run_active:
+        return False, "A run is active — stop it before restarting services."
+
+    if service == "followers":
+        sides = [arm.side for arm in discover_arms()]
+        if not sides:
+            return True, "No follower arms are configured."
+        results = [registry.reconnect_arm(side) for side in sides]
+        ok = all(results)
+        return (
+            ok,
+            "Follower arm services are reconnecting."
+            if ok else "The session daemon could not restart every follower arm.",
+        )
+
+    if service == "cameras":
+        names = sorted({f"zed:{view.camera}" for view in discover_camera_views()})
+        if not names:
+            return True, "No cameras are configured."
+        results = [registry.respawn_camera(name) for name in names]
+        ok = all(results)
+        return (
+            ok,
+            "Camera services are respawning."
+            if ok else "The session daemon could not restart every camera.",
+        )
+
+    if service == "leaders":
+        if registry.session_view().factr_servers is None:
+            return False, "FACTR services are not managed by this session."
+        ok = registry.restart_factr_servers()
+        return (
+            ok,
+            "Leader services are restarting; they will de-energize first."
+            if ok else "The session daemon could not restart the leader services.",
+        )
+
+    raise ValueError(f"unknown service group {service!r}")
+
+
+def _restart_service_button(
+    registry: _runner.RunRegistry, *, service: str, key: str
 ) -> None:
-    """Render a consistently safe reset control at the requested UI location."""
+    """Render one section-local restart button with a contained blast radius."""
+    descriptions = {
+        "followers": "Reconnect only the configured follower arm nodes.",
+        "leaders": (
+            "Gracefully de-energize and restart only the managed FACTR leader "
+            "services."
+        ),
+        "cameras": "Kill and respawn only the configured camera nodes.",
+    }
     if st.button(
-        "Reset all services" if all_services else "↻",
+        "↻",
         key=key,
         type="secondary",
-        use_container_width=all_services,
         disabled=registry.session_view().run_active,
-        help=(
-            "Restart the session daemon (fresh arm/camera connections), reload "
-            "config from conf, and return the viewers to idle. Stop any active "
-            "run first."
-        ),
+        help=descriptions[service] + " Disabled while a run is active.",
     ):
-        if _reset_services(registry):
-            st.toast("Services reset — session restarted.", icon="🔄")
+        try:
+            ok, message = _restart_service_group(registry, service)
+        except Exception as exc:  # noqa: BLE001 - surface config/daemon failures
+            st.error(f"Could not restart {service}: {exc}", icon="🛑")
         else:
-            st.warning("A run is active — stop it before resetting services.", icon="⚠️")
+            if ok:
+                st.toast(message, icon="🔄")
+            else:
+                st.warning(message, icon="⚠️")
         st.rerun()
 
 
 def _render_logs_tab(registry: _runner.RunRegistry) -> None:
-    """Browse the flexiv control system's logs: the live session daemon and past runs.
+    """Swap among the live daemon, managed FACTR, and historical run logs.
 
     Dashboard-launched runs all share one log for the daemon's lifetime (it never
     runs a fresh Hydra job — see :func:`~.logs.live_daemon_log`); that entry is
     listed first (and selected by default) since it is the one still growing. Past
     runs launched straight from the CLI each wrote their own ``system.log`` under
-    Hydra's ``outputs/<timestamp>/`` and are listed newest-first after it. Follow
-    tails the selected one live; the picker and controls are rendered here, only
+    Hydra's ``outputs/<timestamp>/`` and are listed newest-first after it.
+    Managed FACTR leader/API logs are sourced from the live session state and
+    appear in the same picker. Follow tails the selected file live; only
     :func:`_log_tail_view` reruns on the follow tick.
     """
-    live = _logs.live_daemon_log(registry.session_view().log_path)
+    view = registry.session_view()
+    live = _logs.live_daemon_log(view.log_path)
+    factr = _logs.factr_logs(view.factr_servers)
     # The live daemon's session.log now lives under the outputs root, so
-    # discover_logs() also finds it — drop that copy so it appears once (as 🔴).
+    # discover_logs() also finds it — drop that copy so it appears once.
     past = [f for f in _logs.discover_logs() if live is None or f.path != live.path]
-    files = ([live] if live is not None else []) + past
+    files = ([live] if live is not None else []) + factr + past
     top = st.columns([3, 1])
-    if top[1].button("🔄 Refresh", use_container_width=True,
-                     help="Re-scan for the live daemon log and past run logs."):
+    if top[1].button(
+        "🔄 Refresh",
+        use_container_width=True,
+        help="Re-scan for the live daemon, managed FACTR, and past run logs.",
+    ):
         st.rerun()
     if not files:
         st.info(
-            f"No logs yet. Launch a run from the dashboard, or run "
+            f"No logs yet. Launch the dashboard services or a run, or run "
             f"`dual-flexiv-control` from the CLI (writes under `{_logs.outputs_root()}`)."
         )
         return
 
     def _label(f: _logs.LogFile) -> str:
-        prefix = "🔴 " if f is live else ""
+        prefix = {"daemon": "LIVE · ", "factr": "FACTR · ", "run": ""}.get(
+            f.source, ""
+        )
         return f"{prefix}{f.name}  ·  {_logs.human_size(f.size_bytes)}"
 
     by_name = {_label(f): f for f in files}
     label = top[0].selectbox(
-        "Run log", list(by_name), key="log_sel",
-        help="🔴 = the live session daemon log (all dashboard runs); others are "
-             "past dual-flexiv-control CLI runs (Hydra outputs/<timestamp>/system.log).",
+        "Log source", list(by_name), key="log_sel",
+        help="LIVE = live session daemon; FACTR = managed leader/API service; "
+             "unmarked entries are past CLI runs.",
     )
     selected = by_name[label]
     st.caption(f"`{selected.path}`")
@@ -1231,10 +2059,18 @@ def _camera_feed(by_key: dict[str, CameraView]) -> None:
             "connection (or whether the session is up).",
             icon="⚠️",
         )
-        st.caption(f"`{view.key}` · {view.width}×{view.height} · ⚫ no signal")
+        st.caption(
+            f"`{view.key}` · {view.width}×{view.height} · "
+            f"{_status_dot('gray', 'no signal')} no signal",
+            unsafe_allow_html=True,
+        )
         return
     st.image(frame, width="stretch")
-    st.caption(f"`{view.key}` · {view.width}×{view.height} · 🟢 live")
+    st.caption(
+        f"`{view.key}` · {view.width}×{view.height} · "
+        f"{_status_dot('green', 'live')} live",
+        unsafe_allow_html=True,
+    )
 
 
 @st.fragment(run_every="0.5s")
@@ -1244,7 +2080,7 @@ def _depth_overlay_feed(camera: str) -> None:
 
 
 def _render_skill_bar(registry: _runner.RunRegistry) -> None:
-    """Teach-and-repeat bar: pick a taught skill and ▶ Repeat it on the live arms.
+    """Compact sidebar controls for taught-skill management and replay.
 
     Repeat launches a ``skill`` run through the session daemon — the same
     lifecycle as Collection/Eval (arms get the skill coefficients, the skill
@@ -1256,9 +2092,19 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     view = registry.session_view()
     infos = _skills.discover()
     if not infos:
-        st.caption(
-            "🎓 Teach & repeat: no skills yet — hit **🎓 Teach** on any episode "
-            "row in the **Storage** tab; it becomes repeatable here."
+        empty = st.columns(
+            CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+        )
+        empty[0].markdown(
+            '<h4 class="dfc-inline-control-label">Skill</h4>',
+            unsafe_allow_html=True,
+        )
+        empty[1].selectbox(
+            "Skill", [], key="skill_sel_empty", index=None,
+            placeholder="No skills available",
+            label_visibility="collapsed",
+            disabled=True,
+            help="Use 🎓 Teach on an episode in Storage to create a skill.",
         )
         return
     by_name = {s.name: s for s in infos}
@@ -1266,16 +2112,27 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     # written BEFORE the selectbox is instantiated, so it is staged on rerun.
     staged = st.session_state.pop("_skill_sel_next", None)
     if staged in by_name:
-        st.session_state["skill_sel"] = staged
-    cols = st.columns([4, 1.2, 0.5, 0.5], vertical_alignment="center")
-    selected = cols[0].selectbox(
-        "Skill", list(by_name), key="skill_sel", label_visibility="collapsed",
+        st.session_state["skill_sel_optional"] = staged
+    actions = st.columns(
+        CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+    )
+    actions[0].markdown(
+        '<h4 class="dfc-inline-control-label">Skill</h4>',
+        unsafe_allow_html=True,
+    )
+    selected = actions[1].selectbox(
+        "Skill", list(by_name), key="skill_sel_optional", index=None,
+        placeholder="Select a skill…", label_visibility="collapsed",
         help="Taught skills (files under the skills root, `skill.root`). Teach "
              "new ones from a replayed episode in the Storage tab.",
     )
-    info = by_name[selected]
+    info = by_name.get(selected)
+    if info is None:
+        st.session_state.pop("skill_rename_pending", None)
+        st.session_state.pop("skill_delete_pending", None)
+        return
     launchable = view.state == "viewing"
-    if cols[1].button(
+    if actions[2].button(
         "▶ Repeat", key="repeat_launch", type="primary",
         use_container_width=True, disabled=not launchable,
         help="Retrace this skill on the live arm(s): move to its start pose, then "
@@ -1287,12 +2144,12 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
             st.error(str(exc), icon="⚠️")
         else:
             st.rerun()
-    if cols[2].button(
+    if actions[3].button(
         "✏️", key="skill_ren", use_container_width=True, help="Rename this skill."
     ):
         st.session_state["skill_rename_pending"] = info.name
         st.session_state.pop("skill_delete_pending", None)
-    if cols[3].button(
+    if actions[4].button(
         "🗑️", key="skill_del", use_container_width=True, help="Delete this skill."
     ):
         st.session_state["skill_delete_pending"] = info.name
@@ -1312,15 +2169,17 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     if renaming and renaming in by_name:
         # Per-skill widget key: reopening the row for a different skill never
         # inherits a previous rename's half-typed text.
-        rc = st.columns([1.2, 3, 1, 1], vertical_alignment="center")
-        rc[0].markdown(f"Rename `{renaming}` to:")
-        new_name = rc[1].text_input(
+        st.markdown(f"Rename `{renaming}` to:")
+        new_name = st.text_input(
             "New skill name", value=renaming, key=f"skill_rename_to::{renaming}",
             label_visibility="collapsed",
             help="New file stem (letters, digits, '.', '_', '-'). Refuses a name "
                  "that already exists.",
         )
-        if rc[2].button("✓ Rename", type="primary", use_container_width=True):
+        rename_actions = st.columns(2)
+        if rename_actions[0].button(
+            "✓ Rename", type="primary", use_container_width=True
+        ):
             try:
                 _skills.rename(renaming, (new_name or "").strip())
             except Exception as exc:  # noqa: BLE001 - report, don't crash the page
@@ -1330,7 +2189,9 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
                 st.session_state["_skill_sel_next"] = (new_name or "").strip()
                 st.toast(f"Renamed `{renaming}` → `{(new_name or '').strip()}`.", icon="✏️")
                 st.rerun()
-        if rc[3].button("Cancel", use_container_width=True, key="skill_ren_cancel"):
+        if rename_actions[1].button(
+            "Cancel", use_container_width=True, key="skill_ren_cancel"
+        ):
             st.session_state.pop("skill_rename_pending", None)
             st.rerun()
     elif renaming:  # the pending skill vanished (renamed/deleted elsewhere)
@@ -1339,13 +2200,15 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     pending = st.session_state.get("skill_delete_pending")
     if pending and pending in by_name:
         st.error(f"Delete skill `{pending}`? This cannot be undone.")
-        cc = st.columns([1, 1, 3])
-        if cc[0].button("✓ Confirm delete", type="primary", use_container_width=True):
+        delete_actions = st.columns(2)
+        if delete_actions[0].button(
+            "✓ Confirm", type="primary", use_container_width=True
+        ):
             _skills.delete(pending)
             st.session_state.pop("skill_delete_pending", None)
             st.toast(f"Deleted skill `{pending}`.", icon="🗑️")
             st.rerun()
-        if cc[1].button("Cancel", use_container_width=True):
+        if delete_actions[1].button("Cancel", use_container_width=True):
             st.session_state.pop("skill_delete_pending", None)
             st.rerun()
     elif pending:  # the pending skill vanished (deleted elsewhere) — drop the gate
@@ -1369,7 +2232,10 @@ def _robot_data_status() -> None:
             icon="⚠️",
         )
     else:
-        st.caption("🟢 Live joint data streaming for all arms.")
+        st.caption(
+            f"{_status_dot('green', 'live')} Live joint data streaming for all arms.",
+            unsafe_allow_html=True,
+        )
 
 
 def _sel_key(repo_id: str, index: int) -> str:
@@ -1722,7 +2588,7 @@ def _render_calibration_controls() -> None:
 
 def _render_storage_tab(registry: _runner.RunRegistry) -> None:
     root = _storage.collection_root()
-    if st.button("🔄 Refresh", help="Re-scan the collection root for datasets."):
+    if st.button("🔄 Refresh", help="Re-scan the recording root for datasets."):
         _storage.reset()
         st.rerun()
 
@@ -1731,22 +2597,31 @@ def _render_storage_tab(registry: _runner.RunRegistry) -> None:
         st.info(f"No datasets recorded yet under `{root}`.")
         return
 
-    by_id = {d.repo_id: d for d in datasets}
-    sel = st.selectbox("Dataset", list(by_id), key="storage_ds")
-    ds = by_id[sel]
+    # Reading a dataset being appended would race its writer.
+    active = registry.active()
+    recording_locked = active is not None and active.phase in ("collection", "eval")
+    ds = _render_storage_dataset_selector(datasets)
+    dataset_label = "evaluation" if ds.kind == "eval" else "demonstration"
     st.caption(
-        f"`{ds.path}` · {ds.num_episodes} episodes · {ds.num_frames} frames · "
+        f"{dataset_label.title()} dataset · `{ds.path}` · {ds.num_episodes} episodes · "
+        f"{ds.num_frames} frames · "
         f"{_storage.human_size(ds.size_bytes)}"
     )
-
-    # A collection run may be appending to a dataset right now; editing it then
+    training_job = _training.status(ds.repo_id)
+    training_locked = training_job is not None and training_job.running
+    locked = recording_locked or training_locked
+    # A run may be appending to a dataset right now; editing it then
     # would corrupt the in-flight write. Block deletion while a run is active.
-    active = registry.active()
-    locked = active is not None and active.phase == "collection"
-    if locked:
+    if recording_locked:
         st.warning(
-            "A collection run is active — stop it before deleting episodes "
+            "A recording run is active — stop it before deleting episodes "
             "(deleting mid-write would corrupt the dataset).",
+            icon="⚠️",
+        )
+    elif training_locked:
+        st.warning(
+            "Policy training is reading this dataset — deletion is disabled until "
+            "the training process exits.",
             icon="⚠️",
         )
 
@@ -1834,6 +2709,20 @@ def _render_storage_tab(registry: _runner.RunRegistry) -> None:
                 f"**#{e.index}** · {e.length} frames · {e.duration_s:.1f}s  \n"
                 f":gray[{task}]"
             )
+            if ds.kind == "eval" and e.metadata:
+                policy_meta = e.metadata.get("policy", {})
+                rollout = e.metadata.get("rollout", {})
+                metrics = e.metadata.get("metrics", {})
+                policy_name = policy_meta.get("name", "unknown policy")
+                control_kind = policy_meta.get("control_kind", "unknown control")
+                status = "complete" if rollout.get("completed") else "partial"
+                metric_text = ""
+                if "success" in metrics:
+                    metric_text = f" · success {metrics['success']}"
+                details += (
+                    f"  \n:gray[Eval · {policy_name} · {control_kind} · {status}"
+                    f"{metric_text}]"
+                )
             if download_server is not None and e.videos:
                 links = []
                 for video in e.videos:
@@ -1852,11 +2741,12 @@ def _render_storage_tab(registry: _runner.RunRegistry) -> None:
             row[1].markdown(details)
             if row[2].button("▶", key=f"stor_play::{ds.repo_id}::{e.index}",
                              help="Replay this episode (3D arms + cameras + plots)."):
-                st.session_state["replay_target"] = (ds.repo_id, e.index)
+                _select_replay_episode(ds.repo_id, e.index)
                 st.rerun()
             if row[3].button("🎓", key=f"stor_teach::{ds.repo_id}::{e.index}",
+                             disabled=locked or ds.kind == "eval",
                              help="Teach: save this episode's measured trajectory as "
-                                  "a skill — repeat it from the Viewer tab's ▶ Repeat."):
+                                  "a skill — available for demonstration datasets."):
                 _teach_episode(ds, e.index)
             if row[4].button("🗑️", key=f"stor_del::{ds.repo_id}::{e.index}", disabled=locked):
                 st.session_state["stor_pending"] = {
@@ -1867,34 +2757,381 @@ def _render_storage_tab(registry: _runner.RunRegistry) -> None:
     _render_replay_panel(ds)
 
 
+def _render_storage_dataset_selector(datasets):
+    """Select the dataset whose episodes Storage displays."""
+    by_id = {dataset.repo_id: dataset for dataset in datasets}
+    selected = st.selectbox(
+        "Dataset",
+        list(by_id),
+        key="storage_ds",
+        format_func=lambda repo_id: (
+            f"Eval · {repo_id}" if by_id[repo_id].kind == "eval"
+            else f"Demos · {repo_id}"
+        ),
+    )
+    return by_id[selected]
+
+
+def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
+    """Configure and launch a job for the selected training dataset."""
+    policy_by_label = {policy.label: policy for policy in _training.BASE_POLICIES}
+    selected_policy = st.selectbox(
+        "Base policy",
+        list(policy_by_label),
+        key="learning_base_policy",
+    )
+    policy = policy_by_label[selected_policy]
+    defaults = _training.default_config(policy.key)
+    st.caption(
+        f"Training dataset: `{ds.repo_id}` · {ds.num_episodes} episodes · "
+        f"{ds.num_frames} frames"
+    )
+
+    mode_by_label = {
+        label: mode for mode, label in _training.FINETUNE_MODE_LABELS.items()
+    }
+    training_shape = st.columns(2)
+    selected_mode_label = training_shape[0].selectbox(
+        "Fine-tuning method",
+        list(mode_by_label),
+        index=list(mode_by_label).index(
+            _training.FINETUNE_MODE_LABELS.get(
+                defaults.finetune_mode,
+                _training.FINETUNE_MODE_LABELS[_training.DEFAULT_FINETUNE_MODE],
+            )
+        ),
+        key="learning_finetune_mode",
+        help=(
+            "LoRA freezes the base weights and trains adapters; full fine-tuning "
+            "updates all parameters."
+        ),
+    )
+    finetune_mode = mode_by_label[selected_mode_label]
+    gpu_devices = int(
+        training_shape[1].number_input(
+            "GPU request",
+            min_value=1,
+            value=defaults.gpu_devices,
+            step=1,
+            key="learning_gpu_devices",
+            help="Number of L40S GPUs requested from Slurm and used by OpenPI's FSDP mesh.",
+        )
+    )
+
+    knobs = st.columns(2)
+    num_train_steps = int(
+        knobs[0].number_input(
+            "Training steps",
+            min_value=1,
+            value=defaults.num_train_steps,
+            step=1_000,
+            key="learning_train_steps",
+        )
+    )
+    batch_size = int(
+        knobs[1].number_input(
+            "Batch size",
+            min_value=1,
+            value=defaults.batch_size,
+            step=1,
+            key="learning_batch_size",
+        )
+    )
+    base_checkpoint = st.text_input(
+        "Base checkpoint",
+        value=defaults.base_checkpoint,
+        key=f"learning_checkpoint::{policy.key}",
+        help="A local path or gs:// checkpoint directory compatible with the base policy.",
+    )
+    st.markdown("**Camera masking**")
+    st.caption(
+        "Checked cameras are omitted before video decode. OpenPI uses static-left "
+        "as its base view plus optional wrist views; static-right is not a model input."
+    )
+    available_cameras = {
+        key.removeprefix("observation.images.") for key in ds.video_keys
+    }
+    camera_labels = {
+        "static_left": "Mask static left",
+        "wrist_left": "Mask left wrist",
+        "wrist_right": "Mask right wrist",
+    }
+    mask_columns = st.columns(3)
+    camera_masks = {}
+    for column, camera in zip(
+        mask_columns,
+        _training.TRAINING_CAMERAS,
+        strict=True,
+    ):
+        available = camera in available_cameras
+        camera_masks[camera] = column.checkbox(
+            camera_labels[camera],
+            value=(camera in defaults.masked_cameras or not available),
+            disabled=not available,
+            key=f"learning_mask::{ds.repo_id}::{camera}",
+            help=(
+                "Exclude this camera from training."
+                if available
+                else "This camera is not present in the selected dataset."
+            ),
+        )
+    masked_cameras = tuple(
+        camera for camera in _training.TRAINING_CAMERAS if camera_masks[camera]
+    )
+    all_cameras_masked = len(masked_cameras) == len(_training.TRAINING_CAMERAS)
+    invalid_gpu_batch = batch_size % gpu_devices != 0
+    if all_cameras_masked:
+        st.warning("Leave at least one available training camera unmasked.")
+    if invalid_gpu_batch:
+        st.warning("Batch size must be divisible by the GPU request.")
+    job_name = st.text_input(
+        "Job name (optional)",
+        key="learning_job_name",
+        help="Appended to the timestamped output directory name.",
+    )
+    wandb_enabled = st.checkbox(
+        "Log this run to Weights & Biases",
+        value=True,
+        # New key deliberately migrates existing Streamlit sessions whose old
+        # widget state was initialized to the previous false default.
+        key="learning_wandb_default_on",
+    )
+
+    active = registry.active()
+    collection_locked = active is not None and active.phase == "collection"
+    current = _training.status(ds.repo_id)
+    running = current is not None and current.running
+    if collection_locked:
+        st.warning(
+            "A collection run is active. Stop it before training from a dataset.",
+            icon="⚠️",
+        )
+    if current is not None:
+        if current.running:
+            mode = _training.FINETUNE_MODE_LABELS.get(
+                current.config.finetune_mode,
+                current.config.finetune_mode,
+            )
+            st.caption(
+                f"{current.policy_label} is training on `{current.repo_id}` · "
+                f"{mode} · {current.config.gpu_devices} GPU(s) · "
+                + (
+                    f"Slurm {current.cluster_job_id} · remote log "
+                    f"`{current.remote_log_path}`"
+                    if current.backend == "cluster"
+                    else f"PID {current.pid} · log `{current.log_path}`"
+                )
+            )
+        else:
+            icon = "✅" if current.returncode == 0 else "🛑"
+            st.caption(
+                f"{icon} {current.policy_label} job exited with code "
+                f"{current.returncode} · log `{current.log_path}`"
+            )
+
+    if st.button(
+        "Launch policy-learning job",
+        type="primary",
+        use_container_width=True,
+        key="learning_launch",
+        disabled=(
+            collection_locked
+            or ds.num_episodes <= 0
+            or running
+            or all_cameras_masked
+            or invalid_gpu_batch
+        ),
+        help=(
+            "Fine-tune the selected base policy on every committed episode in "
+            "this dataset on the connected cluster. The Slurm job keeps running "
+            "if the dashboard reruns or disconnects."
+        ),
+    ):
+        config = _training.PolicyTrainingConfig(
+            base_policy=policy.key,
+            base_checkpoint=base_checkpoint,
+            num_train_steps=num_train_steps,
+            batch_size=batch_size,
+            finetune_mode=finetune_mode,
+            gpu_devices=gpu_devices,
+            masked_cameras=masked_cameras,
+            job_name=job_name,
+            wandb_enabled=wandb_enabled,
+        )
+        try:
+            job = _training.launch(ds, config)
+        except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
+            st.error(f"Could not start policy training: {exc}")
+        else:
+            identity = (
+                f"Slurm {job.cluster_job_id}"
+                if job.backend == "cluster"
+                else f"PID {job.pid}"
+            )
+            st.toast(
+                f"Launched {job.policy_label} on `{ds.repo_id}` ({identity})."
+            )
+            st.rerun()
+
+
+def _policy_job_state(job: _training.PolicyTrainingJob) -> str:
+    return {
+        "queued": "🟠 queued",
+        "running": "🟢 running",
+        "succeeded": "✅ succeeded",
+        "failed": "🛑 failed",
+        "interrupted": "⚪ interrupted",
+    }.get(job.state, f"⚪ {job.state}")
+
+
+@st.fragment(run_every="5s")
+def _render_policy_learning_history() -> None:
+    """Persistent policy-learning history, refreshed while its tab is open."""
+    st.subheader("Job history")
+    jobs = _training.history()
+    if not jobs:
+        st.info("No policy-learning jobs have been launched yet.")
+        return
+
+    for job in jobs:
+        with st.container(border=True):
+            heading = st.columns([2.4, 2, 1.2], vertical_alignment="center")
+            heading[0].markdown(
+                f"**`{job.repo_id}`** · {_policy_job_state(job)}"
+            )
+            heading[1].markdown(f"**{job.policy_label}**")
+            heading[2].caption(job.started_at or "time unavailable")
+            mode = _training.FINETUNE_MODE_LABELS.get(
+                job.config.finetune_mode, job.config.finetune_mode
+            )
+            enabled_cameras = [
+                camera
+                for camera in _training.TRAINING_CAMERAS
+                if camera not in job.config.masked_cameras
+            ]
+            result = (
+                f" · exit `{job.returncode}`"
+                if job.returncode is not None
+                else ""
+            )
+            identity = (
+                f"Slurm {job.cluster_job_id or 'submitting'}"
+                if job.backend == "cluster"
+                else f"PID {job.pid or '—'}"
+            )
+            st.caption(
+                f"{mode} · {job.config.gpu_devices} GPU(s) · "
+                f"batch {job.config.batch_size} · {job.config.num_train_steps} steps · "
+                f"cameras {', '.join(enabled_cameras) or 'none'} · {identity}"
+                f"{result}"
+            )
+            if job.detail:
+                st.caption(job.detail)
+            with st.expander("Artifacts and log"):
+                artifact_paths = (
+                    f"Output: `{job.output_dir}`  \n"
+                    f"Log: `{job.log_path}`  \n"
+                )
+                if job.backend == "cluster":
+                    artifact_paths += (
+                        f"Remote output: `{job.remote_output_dir}`  \n"
+                        f"Remote log: `{job.remote_log_path}`  \n"
+                    )
+                artifact_paths += f"Record: `{job.record_path}`"
+                st.markdown(
+                    artifact_paths
+                )
+                if job.command:
+                    st.code(" ".join(job.command), language="bash")
+
+
+def _render_policy_learning_workspace(registry: _runner.RunRegistry) -> None:
+    """Dataset-scoped policy configuration above persistent job history."""
+    root = _storage.collection_root()
+    datasets = [
+        dataset for dataset in _storage.discover_datasets(root)
+        if dataset.kind == "collection"
+    ]
+    st.caption(
+        "Stage a complete local dataset and fine-tune an OpenPI base policy on "
+        "the connected L40S cluster. Slurm state is recorded under "
+        "`outputs/train/history`."
+    )
+    if datasets:
+        by_id = {dataset.repo_id: dataset for dataset in datasets}
+        selected = st.selectbox(
+            "Training dataset",
+            list(by_id),
+            key="learning_dataset",
+        )
+        ds = by_id[selected]
+        st.caption(
+            f"`{ds.path}` · {ds.num_episodes} episodes · {ds.num_frames} frames · "
+            f"{_storage.human_size(ds.size_bytes)}"
+        )
+        _render_policy_learning_panel(ds, registry)
+    else:
+        st.info(f"No demonstration datasets recorded yet under `{root}`.")
+    st.divider()
+    _render_policy_learning_history()
+
+
+def _select_replay_episode(repo_id: str, index: int) -> None:
+    """Select one episode and invalidate the recording loaded in Rerun."""
+    st.session_state["replay_target"] = (repo_id, int(index))
+    st.session_state.pop("replay_logged", None)
+
+
 def _render_replay_panel(ds) -> None:
     """Embedded replay viewer for the episode picked via a row's ▶ button.
 
-    Loads the episode into the dedicated Viser replay server only when the target
-    changes (Streamlit reruns this on every interaction), then embeds it.
+    Logs the episode into a fresh, dedicated Rerun recording only when the
+    target changes (Streamlit reruns this on every interaction), then embeds it.
     """
     target = st.session_state.get("replay_target")
     if not target or target[0] != ds.repo_id:
         return
     repo_id, index = target
-    if index >= ds.num_episodes:                     # dataset shrank (deletions) — stale target
+    # Dataset shrank/reindexed after deletion, leaving a stale target.
+    if index < 0 or index >= ds.num_episodes:
         st.session_state.pop("replay_target", None)
         st.session_state.pop("replay_logged", None)
         return
 
     st.divider()
-    head = st.columns([5, 1])
+    head = st.columns([5, 1.25, 1.25, 1])
     head[0].markdown(f"### ▶ Replaying episode **#{index}** of `{repo_id}`")
-    if head[1].button("✕ Close", use_container_width=True):
+    if head[1].button(
+        "← Previous",
+        key=f"replay_prev::{repo_id}::{index}",
+        use_container_width=True,
+        disabled=index <= 0,
+        help="Load the previous episode in this dataset.",
+    ):
+        _select_replay_episode(repo_id, index - 1)
+        st.rerun()
+        return
+    if head[2].button(
+        "Next →",
+        key=f"replay_next::{repo_id}::{index}",
+        use_container_width=True,
+        disabled=index >= ds.num_episodes - 1,
+        help="Load the next episode in this dataset.",
+    ):
+        _select_replay_episode(repo_id, index + 1)
+        st.rerun()
+        return
+    if head[3].button("✕ Close", use_container_width=True):
         st.session_state.pop("replay_target", None)
         st.session_state.pop("replay_logged", None)
         st.rerun()
+        return
 
     viewer = _replay_viewer()
     if st.session_state.get("replay_logged") != target:
         with st.spinner(f"Loading episode #{index} (decoding video + posing arms)…"):
             try:
-                n = _replay.log_episode(ds, index)
+                n = _rerun_replay().log_episode(ds, index)
             except Exception as exc:  # noqa: BLE001 - report, don't crash the page
                 st.error(f"Replay failed: {exc}")
                 return
@@ -1903,7 +3140,7 @@ def _render_replay_panel(ds) -> None:
 
     st.caption(
         "Solid arms = recorded joint state · translucent ghost = action target · "
-        "press play (▶) or scrub the timeline in the viewer."
+        "press play (▶) or scrub the synchronized Rerun timeline."
     )
     st.iframe(_browser_url(viewer.web_url), height=VIEWER_HEIGHT_PX)
 
@@ -1972,7 +3209,7 @@ def _render_control_workspace(
     mode = st.segmented_control(
         "Controls",
         CONTROL_MODES,
-        default="Experiment",
+        default="Run",
         key="control_workspace",
         selection_mode="single",
         required=True,
@@ -1983,7 +3220,7 @@ def _render_control_workspace(
     changed = mode != previous
     st.session_state["_control_workspace_seen"] = mode
 
-    if mode == "Calibration":
+    if mode == "Calibrate":
         _render_calibration_controls()
     else:
         _robot.clear_calibration_targets()
@@ -1998,27 +3235,24 @@ def _render_viewer_workspace(
     registry: _runner.RunRegistry,
 ) -> None:
     """Viser 3D beside the independent Plotly Dash live plots."""
-    scene, telemetry = st.columns(
-        [2, 3], gap="small", vertical_alignment="top"
-    )
-    with scene:
-        scene_url = _browser_url(servers.web_url)
-        separator = "&" if "?" in scene_url else "?"
-        scene_url = (
-            f"{scene_url}{separator}dfc_view={VISER_VIEW_REVISION}"
+    # Viser previously occupied 60% of this row.  Reduce that share by 15%
+    # (60% * 0.85 = 51%) and give the recovered space to the plot viewer.
+    with st.container(key="viewer_outer_columns", height="stretch"):
+        scene, telemetry = st.columns(
+            [51, 49], gap="small", vertical_alignment="top"
         )
-        st.iframe(scene_url, height=LIVE_VIEWER_HEIGHT_PX)
-    with telemetry:
-        plot_url = _browser_url(plots.web_url)
-        separator = "&" if "?" in plot_url else "?"
-        plot_url = f"{plot_url}{separator}dfc_plot=4"
-        st.iframe(plot_url, height=LIVE_VIEWER_HEIGHT_PX)
-    _render_skill_bar(registry)
-    st.caption(
-        "Experiment: solid = measured · translucent = command · purple = target. "
-        "3D and plots sample independently at 3 Hz (non-authoritative)."
-    )
-    _robot_data_status()
+        with scene:
+            with st.container(key="viser_outer_column", height="stretch"):
+                scene_url = _browser_url(servers.web_url)
+                separator = "&" if "?" in scene_url else "?"
+                scene_url = f"{scene_url}{separator}dfc_view=4"
+                st.iframe(scene_url, height="stretch")
+        with telemetry:
+            with st.container(key="plotly_outer_column", height="stretch"):
+                plot_url = _browser_url(plots.web_url)
+                separator = "&" if "?" in plot_url else "?"
+                plot_url = f"{plot_url}{separator}dfc_plot=19"
+                st.iframe(plot_url, height="stretch")
 
 
 def _render_content_workspace(
@@ -2042,10 +3276,12 @@ def _render_content_workspace(
         _render_camera_tab(cameras)
     elif view == "Storage":
         st.caption(
-            "Recorded LeRobot episodes — select with checkboxes, delete "
-            "individually or in bulk."
+            "Recorded demonstration and evaluation episodes — inspect policy "
+            "metadata, replay, or delete individually or in bulk."
         )
         _render_storage_tab(registry)
+    elif view == "Policy Learning":
+        _render_policy_learning_workspace(registry)
     elif view == "Logs":
         st.caption(
             "The live session daemon log (all dashboard runs) plus any past "
@@ -2062,14 +3298,13 @@ def main() -> None:
         page_title="dual-flexiv experiments", page_icon="🤖", layout="wide"
     )
     st.markdown(_PAGE_CSS, unsafe_allow_html=True)
+    tasks = discover_tasks()
+    # Resolve the launch rig before rendering either control workspace.
+    rig = _resolve_rig(discover_rigs())
     servers = _servers()
     plots = _plot_server()
     registry = _registry()
     _show_run_alert()
-    tasks = discover_tasks()
-    # Pin the launch rig BEFORE the first session spawn, so the daemon starts on
-    # the rig the whole dashboard composes against.
-    rig = _resolve_rig(discover_rigs())
     # The session daemon runs for the dashboard's lifespan: spawn it now (no-op when
     # already matching), restart it when the rig or runtime.sim changed.
     try:
@@ -2093,11 +3328,18 @@ def main() -> None:
     if compose_error:
         st.error(compose_error, icon="🛠️")
 
-    controls, panel = st.columns([1, 3], gap="large")
-    with controls:
-        _render_control_workspace(tasks, rig, registry)
-    with panel:
-        _render_content_workspace(servers, plots, cameras, registry)
+    with st.container(key="dashboard_outer_columns", height="stretch"):
+        controls, panel = st.columns([1, 3], gap="large")
+        with controls:
+            with st.container(key="dashboard_left_column", height="stretch"):
+                _render_control_workspace(tasks, rig, registry)
+                st.divider()
+                _render_sidebar_platform_controls(rig)
+                _render_status(registry)
+                _render_mode_status(registry)
+        with panel:
+            with st.container(key="dashboard_right_column", height="stretch"):
+                _render_content_workspace(servers, plots, cameras, registry)
 
 
 if __name__ == "__main__":

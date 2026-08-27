@@ -139,7 +139,7 @@ def test_stream_names_cover_state_and_cameras():
     b = _builder(cfg)
     names = set(b.stream_names)
     assert {"left/q", "right/q"} <= names
-    assert {"cam/wrist_left/left", "cam/static/right"} <= names
+    assert {"cam/wrist_left/color", "cam/static/right"} <= names
 
 
 # --------------------------------------------------------------------------- #
@@ -150,27 +150,19 @@ def test_stream_names_cover_state_and_cameras():
 def test_actions_from_leaders_uses_ingestion_converted_pose_and_extracts_gripper():
     cfg = _config()
     b = _builder(cfg)
-    conv = cfg.arms["left"].convention
     leader = np.linspace(0.1, 0.8, 8)  # dof+1: 7 joints + trailing gripper
-    acts = b.actions_from_leaders({"left": leader}, {"left": conv})
+    acts = b.actions_from_leaders({"left": leader})
     np.testing.assert_allclose(acts["q_d"]["left"], leader[:7])
-    # uncalibrated convention (gripper_open/closed unset) -> raw radian value
+    # FACTR ingestion has already normalized this trailing value.
     assert acts["gripper"]["left"] == pytest.approx(leader[-1])
 
 
-def test_actions_from_leaders_normalizes_gripper_when_calibrated():
-    # With gripper_open/closed set, the trailing gripper is mapped to a 0..1 fraction.
-    cfg = _config("arms.left.convention.gripper_open=0.0",
-                  "arms.left.convention.gripper_closed=2.0")
+def test_actions_from_leaders_preserves_ingestion_normalized_gripper():
+    cfg = _config()
     b = _builder(cfg)
-    conv = cfg.arms["left"].convention
-    leader = np.concatenate([np.zeros(7), [1.0]])  # trailing gripper = 1.0 rad -> halfway
-    acts = b.actions_from_leaders({"left": leader}, {"left": conv})
+    leader = np.concatenate([np.zeros(7), [0.5]])
+    acts = b.actions_from_leaders({"left": leader})
     assert acts["gripper"]["left"] == pytest.approx(0.5)
-    # past the closed endpoint clips to 1.0 (not >1)
-    leader[-1] = 3.0
-    acts = b.actions_from_leaders({"left": leader}, {"left": conv})
-    assert acts["gripper"]["left"] == pytest.approx(1.0)
 
 
 def _full_observation(cfg, b):
@@ -181,7 +173,7 @@ def _full_observation(cfg, b):
         obs[f"factr/raw/{side}"] = _samples(np.zeros(8))
     for name, cam in cfg.cameras.items():
         for view in cam.views:
-            dim = cam.height * cam.width * (3 if view in ("left", "right") else 1)
+            dim = int(np.prod(view_shape(cam, view)))
             obs[f"cam/{name}/{view}"] = _samples(np.zeros(dim, np.uint8), dtype=np.uint8)
     return obs
 
@@ -205,7 +197,7 @@ def test_build_returns_none_when_camera_frame_missing():
     cfg = _config()
     b = _builder(cfg)
     obs = _full_observation(cfg, b)
-    obs["cam/wrist_left/left"] = _empty_samples(np.uint8)  # camera hasn't produced yet
+    obs["cam/wrist_left/color"] = _empty_samples(np.uint8)  # camera hasn't produced yet
     assert b.build(obs, {"left": np.arange(7.0)}, {"left": 0.5}) is None
 
 
@@ -286,9 +278,10 @@ def _loop(cfg, brain, recorder, events=None, num_episodes=1, leaders=None):
     return CollectionLoop(
         brain, brain._builder, recorder,
         command_arms={"left": cfg.arms["left"]},
-        conventions={"left": cfg.arms["left"].convention},
+        conventions={},
         leaders=leaders if leaders is not None else brain.factr_joint_positions,
-        frequency_hz=1000.0, num_episodes=num_episodes, events=events,
+        frequency_hz=1000.0, command_frequency_hz=1000.0,
+        num_episodes=num_episodes, events=events,
     )
 
 
@@ -309,8 +302,7 @@ def test_loop_commands_arm_and_records_and_saves_on_stop():
 
 
 def test_loop_posts_gripper_command_from_leader():
-    """Each tick posts the leader's normalized gripper on the gripper mailbox, so the
-    follower's gripper tracks the leader alongside the joint setpoints."""
+    """The command worker posts the normalized leader gripper independently."""
     cfg = _config()
     b = _builder(cfg)
     brain = _FakeBrain(cfg, b)
@@ -321,6 +313,30 @@ def test_loop_posts_gripper_command_from_leader():
     # through unchanged by an uncalibrated convention.
     assert brain.gripper_commands and brain.gripper_commands[0][0] == "left"
     assert brain.gripper_commands[0][1] == pytest.approx(0.8)
+
+
+def test_recording_tick_does_not_throttle_or_post_follower_commands():
+    """The 15 Hz recorder and 100 Hz follower command paths are independent."""
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    loop = CollectionLoop(
+        brain, b, rec,
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        leaders=brain.factr_joint_positions,
+        frequency_hz=15.0,
+        command_frequency_hz=100.0,
+    )
+
+    assert loop.tick()
+    assert rec.frames == 1
+    assert brain.commands == []
+
+    loop.command_tick()
+    assert len(brain.commands) == 1
+    assert brain.gripper_commands == [("left", pytest.approx(0.8))]
 
 
 def test_loop_saves_and_discards_on_keyboard_events():
@@ -372,8 +388,9 @@ def test_loop_holds_last_real_target_through_a_dropout():
         return {}
 
     loop = _loop(cfg, brain, rec, leaders=flaky_leaders)
-    loop.run(_StopAfter(4))
-    assert len(brain.commands) >= 2  # kept commanding through the dropout
+    loop.command_tick()
+    loop.command_tick()
+    assert len(brain.commands) == 2  # kept commanding through the dropout
     held = brain.commands[0][1]
     for _, setpoint in brain.commands[1:]:
         np.testing.assert_allclose(setpoint, held)  # the held target, unchanged

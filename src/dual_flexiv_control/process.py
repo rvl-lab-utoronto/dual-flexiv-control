@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import abc
 import logging
+import multiprocessing as mp
 import signal
+import threading
 import time
+from multiprocessing.connection import wait
 
 import numpy as np
 
@@ -25,6 +28,40 @@ from .streams.spec import StreamSpec
 from .streams.stream import StreamWriter
 
 log = logging.getLogger(__name__)
+
+
+def stop_on_parent_exit(stop_event) -> threading.Thread | None:
+    """Set ``stop_event`` when this multiprocessing child's parent exits.
+
+    ``multiprocessing.Process.daemon`` only cleans children up during an orderly
+    parent interpreter shutdown.  It does not protect detached children when the
+    parent is terminated abruptly.  The multiprocessing parent sentinel closes
+    for every parent exit path, including SIGKILL, so watching it keeps isolated
+    service processes from becoming port-owning orphans.
+
+    Returns the daemon monitor thread, or ``None`` outside a multiprocessing
+    child.  The thread intentionally remains blocked for the child's lifetime.
+    """
+    parent = mp.parent_process()
+    if parent is None:
+        return None
+
+    def _watch() -> None:
+        try:
+            wait([parent.sentinel])
+        except (OSError, ValueError):
+            # A closing interpreter may invalidate the sentinel while unwinding.
+            # Stopping is still the safe outcome in that case.
+            pass
+        stop_event.set()
+
+    thread = threading.Thread(
+        target=_watch,
+        name="multiprocessing-parent-watch",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 class RateLimiter:

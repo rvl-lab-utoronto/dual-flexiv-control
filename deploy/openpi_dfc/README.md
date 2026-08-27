@@ -40,3 +40,46 @@ uv run deploy/openpi_dfc/serve_dfc_policy.py \
 The base weights are not fine-tuned on DFC demonstrations. Keep follower
 control inhibited and validate the returned trajectories as a dry run before
 considering an explicitly fine-tuned checkpoint.
+
+## Fine-tuning
+
+The dashboard has a dedicated **Policy Learning** workspace with its own complete
+dataset selector. It lets the operator choose an OpenPI π0 or π0.5 base plus
+per-job options before launching. Jobs validate the canonical 14-state /
+16-action DFC layout, compute dataset-specific relative-action normalization
+stats, and run detached with logs, assets, and checkpoints under
+`outputs/train/`. The history below the launch form is persisted as JSON under
+`outputs/train/history/`, so running and completed jobs remain visible across
+dashboard restarts. Existing pre-registry training logs are imported into that
+history on discovery.
+
+The detailed panel selects either low-memory **LoRA** (the default) or
+full-parameter fine-tuning, requests the number of local GPUs exposed to the job
+(and used by OpenPI's FSDP mesh), and controls camera masking. `static_left`
+maps to OpenPI's base slot; the optional left/right wrist videos map to the two
+wrist slots. Checked or unavailable cameras are removed before decode, and
+`static_right` remains outside the three-slot OpenPI input contract. At least one
+available model camera must remain unmasked, and batch size must be divisible by
+the GPU request.
+The dashboard defaults can be overridden with `DFC_OPENPI_FINETUNE_MODE` and
+`DFC_OPENPI_GPU_DEVICES`; the existing checkpoint, step, and batch environment
+overrides continue to apply.
+Weights & Biases logging is enabled by default for both dashboard and direct
+launches. Uncheck it in Policy Learning or pass `--no-wandb` to opt out.
+
+The same entry point can be run directly from the OpenPI checkout:
+
+```bash
+python /path/to/dual-flexiv-control/deploy/openpi_dfc/train_dfc_policy.py \
+  --dataset-repo-id dfc/moose_pick_place \
+  --dataset-root /path/to/dual-flexiv-control/datasets/dfc/moose_pick_place \
+  --dataset-home /path/to/dual-flexiv-control/datasets \
+  --output-dir /path/to/dual-flexiv-control/outputs/train/moose-pi05 \
+  --model-type pi05 \
+  --finetune-mode lora \
+  --gpu-devices 1 \
+  --masked-cameras wrist_left,wrist_right
+```
+
+The entry point includes a compatibility adapter for the DFC LeRobot v3
+layout because this OpenPI checkout pins an older LeRobot reader.

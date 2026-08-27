@@ -29,6 +29,7 @@ def _arm():
     )
     return SimpleNamespace(
         serial="Rizon4s-test",
+        tool_name="Flexiv-GN01",
         dof=7,
         control=control,
         wrench_frame="local",
@@ -50,10 +51,12 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
         "dq": "dq",
         "tau": "tau",
         "tau_ext": "tau_ext",
+        "ft_sensor_raw": "ft_sensor_raw",
         "wrench": "wrench",
         "eef": "eef",
         "eef_vel": "eef_vel",
         "status": "status",
+        "gripper": "gripper_state",
     }
     args = controller_args(
         Path("/controller"),
@@ -69,14 +72,18 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
     pairs = dict(zip(args[1::2], args[2::2], strict=True))
 
     assert pairs["--serial"] == "Rizon4s-test"
+    assert pairs["--tool-name"] == "Flexiv-GN01"
     assert pairs["--setpoint-shm"] == "setpoint"
     assert pairs["--q-shm"] == "q"
+    assert pairs["--ft-sensor-raw-shm"] == "ft_sensor_raw"
     assert pairs["--status-shm"] == "status"
     assert pairs["--safety-check"] == "0"
     assert pairs["--deadman-hard-ms"] == "500.0"
     assert pairs["--max-joint-vel"] == "1.5"
     assert pairs["--max-joint-acc"] == "2.0"
     assert pairs["--gripper-name"] == "Flexiv-GN01"
+    assert pairs["--gripper-state-shm"] == "gripper_state"
+    assert pairs["--gripper-state-rate"] == "20.0"
     assert pairs["--gripper-closed-width"] == "0.0"
     assert "--gripper-open-width" not in pairs
 
@@ -133,3 +140,19 @@ def test_native_trajectory_generator_respects_limits():
     )
     assert result.returncode == 0, result.stderr
     assert "ok trajectory" in result.stdout
+
+
+def test_native_joint_clipping_selects_nearest_branch():
+    try:
+        executable = find_controller()
+    except FileNotFoundError:
+        pytest.skip("native controller has not been built")
+    result = subprocess.run(
+        [str(executable), "--validate-joint-clipping"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok joint clipping" in result.stdout

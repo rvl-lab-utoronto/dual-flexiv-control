@@ -7,6 +7,8 @@ then logs it into an unstarted RecordingStream to exercise the full Rerun path
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -22,6 +24,7 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
     from omegaconf import OmegaConf
 
     from dual_flexiv_control.collection import FrameBuilder, LeRobotRecorder
+    from dual_flexiv_control.cameras import view_shape
     from dual_flexiv_control.configs import register_configs
     from dual_flexiv_control.streams.ring import Samples
 
@@ -38,6 +41,26 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
     c.cameras = {"wrist_left": c.cameras["wrist_left"]}
     b = FrameBuilder(c.arms, list(c.arms), c.cameras, c.task.language_instruction,
                      c.task.state_signals, video=True)
+    metadata = {}
+    for name in b.stream_names:
+        parts = name.split("/")
+        if parts[0] == "factr":
+            side = parts[-1]
+            dim = int(c.factr.servers[side].dof)
+            shape, dtype = (dim,), "float64"
+        elif parts[0] == "cam":
+            camera_name, view = parts[1], parts[2]
+            shape = view_shape(c.cameras[camera_name], view)
+            dim, dtype = int(np.prod(shape)), "uint8"
+        else:
+            side, signal = parts
+            stream_cfg = c.arms[side].streams[signal]
+            dim, dtype = int(stream_cfg.dim), stream_cfg.dtype
+            shape = (dim,)
+        metadata[name] = SimpleNamespace(
+            dim=dim, dtype=dtype, sample_shape=shape
+        )
+    b.bind_stream_metadata(metadata)
 
     def smp(v, dt=np.float64):
         return Samples(np.asarray(v, dt).reshape(1, -1),
@@ -45,15 +68,30 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
 
     def obs():
         o = {"left/q": smp(np.arange(7.0)), "right/q": smp(np.arange(7.0) + 10)}
+        for side in ("left", "right"):
+            leader = np.r_[np.arange(7.0), 0.5]
+            o[f"factr/{side}"] = smp(leader)
+            o[f"factr/raw/{side}"] = smp(leader)
         cam = c.cameras["wrist_left"]
-        o["cam/wrist_left/left"] = smp((np.arange(cam.height * cam.width * 3) % 256).astype(np.uint8), np.uint8)
+        o["cam/wrist_left/color"] = smp(
+            (np.arange(cam.height * cam.width * 3) % 256).astype(np.uint8),
+            np.uint8,
+        )
         return o
 
     rec = LeRobotRecorder(c.task.collection, c.recording, b.features())
     for _ep in range(n_episodes):
         for i in range(frames_per_ep):
-            rec.add_frame(b.build(obs(), {"left": 0.01 * i * np.ones(7), "right": 0.02 * i * np.ones(7)},
-                                  {"left": 0.1 * i, "right": 0.2 * i}))
+            rec.add_frame(
+                b.build(
+                    obs(),
+                    {
+                        "left": 0.01 * i * np.ones(7),
+                        "right": 0.02 * i * np.ones(7),
+                    },
+                    {"left": 0.1 * i, "right": 0.2 * i},
+                )
+            )
         rec.save_episode()
     rec.finalize()
 
@@ -125,6 +163,87 @@ def test_log_frames_runs_headless(dataset):
     frames, cams = replay.read_episode(dataset, 0)
     rec = rr.RecordingStream("replay-unit-test")
     replay._log_frames(rec, frames, cams)  # must not raise
+
+
+def test_log_frames_normalizes_imported_episode_timestamps(monkeypatch):
+    times = []
+    poses = []
+
+    class Recording:
+        def set_time(self, _timeline, *, duration):
+            times.append(duration)
+
+        def send_blueprint(self, _blueprint):
+            pass
+
+    monkeypatch.setattr(replay.robot_view, "log_scene", lambda _rec: None)
+    monkeypatch.setattr(
+        replay.robot_view,
+        "update_poses",
+        lambda _rec, _real, _ghost, elapsed: poses.append(elapsed),
+    )
+    frame = {"real_q": {}, "ghost_q": {}, "images": {}, "action": {}}
+    replay._log_frames(
+        Recording(),
+        [{**frame, "t": 12.5}, {**frame, "t": 13.0}],
+        [],
+    )
+
+    assert times == [0.0, 0.5]
+    assert poses == times
+
+
+def test_log_frames_jpeg_compresses_camera_images(monkeypatch):
+    import rerun as rr
+
+    times = []
+    logged = []
+
+    class Recording:
+        def set_time(self, _timeline, *, duration):
+            times.append(duration)
+
+        def log(self, path, value):
+            logged.append((path, value))
+
+        def send_blueprint(self, _blueprint):
+            pass
+
+    monkeypatch.setattr(replay.robot_view, "log_scene", lambda _rec: None)
+    monkeypatch.setattr(
+        replay.robot_view,
+        "update_poses",
+        lambda _rec, _real, _ghost, _elapsed: None,
+    )
+    frame = {
+        "t": 7.0,
+        "real_q": {},
+        "ghost_q": {},
+        "images": {"static_left": np.full((24, 32, 3), 127, dtype=np.uint8)},
+        "action": {},
+    }
+
+    replay._log_frames(
+        Recording(),
+        [
+            frame,
+            {
+                **frame,
+                "t": 7.5,
+                "images": {
+                    "static_left": np.full((24, 32, 3), 191, dtype=np.uint8)
+                },
+            },
+        ],
+        ["static_left"],
+    )
+
+    assert times == [0.0, 0.5]
+    assert [path for path, _image in logged] == [
+        "replay/cam/static_left",
+        "replay/cam/static_left",
+    ]
+    assert all(isinstance(image, rr.EncodedImage) for _path, image in logged)
 
 
 def test_log_episode_requires_started_viewer(dataset):

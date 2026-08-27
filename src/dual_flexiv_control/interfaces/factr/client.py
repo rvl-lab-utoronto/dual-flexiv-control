@@ -21,11 +21,12 @@ The receiver reconnects after an outage; a stale/missing reading raises
   client's latest cache and returns ``{side: joint_positions}``.
 
 The socket is duplex: :meth:`send_force_feedback` pushes the follower's external
-joint torques back up the same connection as ``force_feedback`` frames, which the
-relay republishes to the leader's teleop (its force-feedback term). Joint-space
-today (``"space": "joint"``, one torque per arm joint); a task-space variant
-would swap the payload to a 6-D TCP wrench under ``"space": "tcp"`` without
-changing the transport.
+joint torques back up the same connection as ``force_feedback`` frames, and
+:meth:`send_gripper_feedback` carries the Flexiv gripper's measured finger force
+as a signed ``force_n`` scalar. The relay republishes both to the leader teleop.
+Arm feedback is joint-space today (``"space": "joint"``, one torque per arm
+joint); a task-space variant would swap the payload to a 6-D TCP wrench under
+``"space": "tcp"`` without changing the transport.
 
 Gravity-comp status and enable/disable commands remain HTTP request/response
 operations. ``sim=True`` returns synthetic positions with no network.
@@ -150,6 +151,10 @@ class FactrServerClient:
         if self.sim:
             return {
                 "side": self.side,
+                "leader_torque_state": "disabled",
+                "leader_torque_enabled": False,
+                "leader_torque_gain": 0.0,
+                "leader_torque_gain_target": 0.0,
                 "grav_comp_gain": 0.0,
                 "grav_comp_gain_target": 0.0,
                 "force_feedback_gain": 0.0,
@@ -191,6 +196,32 @@ class FactrServerClient:
             "space": "joint",
             "tau": tau.tolist(),
         })
+        self._send_feedback_frame(frame, "force feedback")
+
+    def send_gripper_feedback(self, force_n: float) -> None:
+        """Push one signed Flexiv finger-force measurement to this leader.
+
+        ``force_n`` follows the Flexiv RDK convention and is measured in newtons:
+        positive opens the fingers and negative closes them. FACTR owns the EMA,
+        N-to-Nm gain, direction, and stale-sample timeout; this transport preserves
+        the measured value and sends each fresh sample once.
+        """
+        if self.sim:
+            return
+        force_n = float(force_n)
+        if not math.isfinite(force_n):
+            raise FactrError(
+                f"FACTR gripper feedback {self.side}: force_n must be finite"
+            )
+        frame = json.dumps({
+            "type": "gripper_feedback",
+            "side": self.side,
+            "force_n": force_n,
+        })
+        self._send_feedback_frame(frame, "gripper feedback")
+
+    def _send_feedback_frame(self, frame: str, label: str) -> None:
+        """Send one already-validated feedback frame on the duplex socket."""
         deadline = time.monotonic() + self.timeout_s
         with self._condition:
             self._ensure_receiver_locked()
@@ -198,7 +229,7 @@ class FactrServerClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise FactrError(
-                        f"FACTR force feedback {self.side}: stream not connected: "
+                        f"FACTR {label} {self.side}: stream not connected: "
                         f"{self._last_stream_error}"
                     )
                 self._condition.wait(remaining)
@@ -212,7 +243,7 @@ class FactrServerClient:
             websockets.exceptions.WebSocketException,
         ) as exc:
             raise FactrError(
-                f"FACTR force feedback {self.side} send failed: {exc}"
+                f"FACTR {label} {self.side} send failed: {exc}"
             ) from exc
 
     # -- WebSocket receiver ---------------------------------------------------
@@ -417,6 +448,10 @@ class FactrClient:
     def send_force_feedback_for(self, side: str, tau) -> None:
         """Push one follower's external joint torques to its leader (joint-space)."""
         self._servers[side].send_force_feedback(tau)
+
+    def send_gripper_feedback_for(self, side: str, force_n: float) -> None:
+        """Push one follower's signed finger force [N] to its leader trigger."""
+        self._servers[side].send_gripper_feedback(force_n)
 
     def send_force_feedback(self, taus: dict) -> None:
         """Push ``{side: external joint torques}`` to every listed leader.

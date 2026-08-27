@@ -12,6 +12,8 @@ arms:
     control: ${policy.control}
     name: "Rogers"
     serial: Rizon4s-062837
+    # Elements tool profile (payload + TCP), not the gripper device identifier.
+    tool_name: "Flexiv-GN01"
     control_enabled: true
     # Allow the deliberately slow MoveJ bootstrap to align the follower from an
     # arbitrary starting pose. The target/measured delta is still logged.

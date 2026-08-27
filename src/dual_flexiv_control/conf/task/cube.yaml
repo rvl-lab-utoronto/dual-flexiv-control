@@ -1,0 +1,10 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Pick up the red cube and place it in the green cup."
+collection:
+  repo_id: dfc/pick_place_cube
+  num_episodes: 50
+eval:
+  num_timesteps: 400

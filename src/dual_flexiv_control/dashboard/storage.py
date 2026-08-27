@@ -1,6 +1,6 @@
 """Recorded-episode storage: discover, download, and delete saved episodes.
 
-Backs the dashboard's **Storage** tab. Collection writes demonstrations as
+Backs the dashboard's **Storage** tab. Collection and eval write episodes as
 LeRobot datasets under ``recording.root`` (one folder per ``repo_id``,
 possibly namespaced, e.g. ``dfc/pick``). This module:
 
@@ -26,6 +26,10 @@ import shutil
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+from ..collection.dataset_metadata import read_dataset_metadata
+from ..collection.dataset_metadata import remap_episode_metadata
+from ..collection.dataset_metadata import write_dataset_metadata
 
 log = logging.getLogger(__name__)
 
@@ -75,11 +79,12 @@ class EpisodeInfo:
     duration_s: float        # length / fps
     tasks: tuple[str, ...]   # language instruction(s)
     videos: tuple[EpisodeVideo, ...] = ()
+    metadata: dict | None = None   # DFC eval annotation; None for demonstrations
 
 
 @dataclass(frozen=True)
 class DatasetInfo:
-    """A LeRobot dataset on disk under the collection root."""
+    """A LeRobot dataset on disk under the recording root."""
 
     repo_id: str             # path relative to the root, e.g. "dfc/pick"
     path: str                # absolute dataset directory
@@ -88,6 +93,8 @@ class DatasetInfo:
     fps: float
     video_keys: tuple[str, ...]
     size_bytes: int
+    kind: str = "collection"      # collection | eval
+    metadata: dict | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -152,6 +159,7 @@ def discover_datasets(root: str | None = None) -> list[DatasetInfo]:
 
 def _read_dataset(repo_id: str, ds_dir: str, info_path: Path) -> DatasetInfo:
     info = json.loads(info_path.read_text())
+    dfc_metadata = read_dataset_metadata(ds_dir)
     # LeRobot v2 wrote ``video_keys`` at the top level; v3 derives the same list
     # from features whose dtype is ``video``. Accept both so old and newly
     # recorded datasets expose identical downloads.
@@ -170,6 +178,8 @@ def _read_dataset(repo_id: str, ds_dir: str, info_path: Path) -> DatasetInfo:
         fps=float(info.get("fps", 0) or 0),
         video_keys=tuple(video_keys),
         size_bytes=_dir_size(ds_dir),
+        kind=str(dfc_metadata.get("kind", "collection")),
+        metadata=dfc_metadata or None,
     )
 
 
@@ -208,6 +218,9 @@ def list_episodes(ds: DatasetInfo) -> list[EpisodeInfo]:
                 duration_s=length / fps,
                 tasks=tuple(str(t) for t in tasks),
                 videos=_episode_videos(ds, meta, index),
+                metadata=(
+                    (ds.metadata or {}).get("episodes", {}).get(str(index))
+                ),
             )
         )
     episodes.sort(key=lambda e: e.index)
@@ -291,6 +304,7 @@ def delete_episodes(ds: DatasetInfo, indices) -> str:
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.rmtree(backup, ignore_errors=True)
     try:
+        dfc_metadata = read_dataset_metadata(ds.path)
         with _hub_offline():
             from lerobot.datasets import dataset_tools
             from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -298,6 +312,11 @@ def delete_episodes(ds: DatasetInfo, indices) -> str:
             source = LeRobotDataset(ds.repo_id, root=ds.path)
             dataset_tools.delete_episodes(
                 source, indices, output_dir=tmp, repo_id=ds.repo_id
+            )
+        if dfc_metadata:
+            kept = [i for i in range(total) if i not in set(indices)]
+            write_dataset_metadata(
+                tmp, remap_episode_metadata(dfc_metadata, kept)
             )
         # Swap in the rebuilt dataset: move the old aside, promote the temp, then
         # drop the old. Rename within one directory is atomic on POSIX.

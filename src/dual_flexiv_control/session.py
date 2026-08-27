@@ -25,12 +25,14 @@ session drops back to VIEWING with the hardware untouched.
   ``state.pending``), ``{"cmd": "stop"}`` (also cancels a pending switch),
   ``{"cmd": "reconnect_arm", "side": "<side>"}`` / ``{"cmd": "respawn_camera",
   "name": "zed:<name>"}`` (replace that hardware node now, when no run needs
-  it), ``{"cmd": "start_factr"}`` / ``{"cmd": "stop_factr"}`` (launch/stop the
+  it), ``{"cmd": "start_factr"}`` / ``{"cmd": "stop_factr"}`` /
+  ``{"cmd": "restart_factr"}`` (launch, stop, or gracefully replace only the
   external FACTR-Server processes — grav-comp leaders + API relay — when
   ``factr.launch.enabled``; start arms a plain delayed launch — legacy,
   the services now auto-start with the daemon), ``{"cmd": "enable_grav_comp"}`` /
-  ``{"cmd": "disable_grav_comp"}`` (POST every leader relay to ramp only its
-  gravity-compensation gain up / down over ~1s),
+  ``{"cmd": "disable_grav_comp"}`` (legacy command names: POST every leader
+  relay to energize it, or ramp every torque term to zero and disable Dynamixel
+  torque mode over ~3s),
   ``{"cmd": "enable_force_feedback"}`` /
   ``{"cmd": "disable_force_feedback"}`` (ramp follower-force feedback on every
   leader independently of gravity compensation),
@@ -177,9 +179,9 @@ def parse_command(line: str) -> dict | None:
 def classify_outcome(phase: str, exitcode: int | None, stopping: bool) -> tuple[str, str]:
     """(outcome, human detail) for a consumer that exited with ``exitcode``.
 
-    Mirrors the dashboard's historical wording: a clean exit after a user stop
-    means the episode saved (collection) / the rollout stopped (eval); a clean
-    self-exit means the run hit its target; anything non-zero is a crash.
+    A clean exit after a user stop means the collection or partial eval episode
+    saved; a clean self-exit means the run hit its target; anything non-zero is
+    a crash.
     """
     if exitcode == 0:
         if stopping:
@@ -187,17 +189,17 @@ def classify_outcome(phase: str, exitcode: int | None, stopping: bool) -> tuple[
                 return "saved", "collection stopped — episode saved to the dataset."
             if phase == SKILL:
                 return "stopped", "skill replay stopped."
-            return "stopped", "eval stopped."
+            return "stopped", "eval stopped — partial episode saved to the dataset."
         if phase == COLLECTION:
             return "finished", "collection finished (target episodes reached)."
         if phase == SKILL:
             return "finished", "skill replay finished."
-        return "finished", "eval finished (rollout horizon reached)."
+        return "finished", "eval finished — rollout episode saved to the dataset."
     if stopping:
         return (
             "stopped-error",
             f"run stopped but exited abnormally (code {exitcode}); "
-            "a collection episode may not have saved.",
+            "a recording episode may not have saved.",
         )
     if phase == SKILL:
         return (
@@ -763,14 +765,16 @@ class SessionDaemon:
                 self._handle_start_factr()
             elif kind == "stop_factr":
                 self._handle_stop_factr()
+            elif kind == "restart_factr":
+                self._handle_restart_factr()
             elif kind == "enable_grav_comp":
-                self._handle_grav_comp(enable=True)
+                self._handle_grav_comp(enable=True, side=cmd.get("side"))
             elif kind == "disable_grav_comp":
-                self._handle_grav_comp(enable=False)
+                self._handle_grav_comp(enable=False, side=cmd.get("side"))
             elif kind == "enable_force_feedback":
-                self._handle_force_feedback(enable=True)
+                self._handle_force_feedback(enable=True, side=cmd.get("side"))
             elif kind == "disable_force_feedback":
-                self._handle_force_feedback(enable=False)
+                self._handle_force_feedback(enable=False, side=cmd.get("side"))
             else:
                 self.state.message = f"unknown command {kind!r}"
                 log.warning("unknown command: %r", cmd)
@@ -815,6 +819,18 @@ class SessionDaemon:
             and all(c.isalnum() or c in "._-" for c in policy)
         ):
             return f"bad start command (policy={policy!r})"
+        control_enabled = cmd.get("control_enabled")
+        if control_enabled is not None and not (
+            isinstance(control_enabled, dict)
+            and all(
+                isinstance(side, str)
+                and side
+                and all(c.isalnum() or c == "_" for c in side)
+                and isinstance(enabled, bool)
+                for side, enabled in control_enabled.items()
+            )
+        ):
+            return f"bad start command (control_enabled={control_enabled!r})"
         return None
 
     def _handle_start(self, cmd: dict) -> None:
@@ -834,6 +850,7 @@ class SessionDaemon:
         port = cmd.get("port")
         host = cmd.get("host")
         policy = cmd.get("policy")
+        control_enabled = cmd.get("control_enabled")
         busy = self._arms_still_in_control()
         if busy:
             # The arms exit control on their own within seconds of a run ending;
@@ -894,6 +911,11 @@ class SessionDaemon:
             extra.append(f"policy.host={host}")
         if port is not None:
             extra.append(f"policy.port={port}")
+        if control_enabled is not None:
+            extra.extend(
+                f"arms.{side}.control_enabled={'true' if enabled else 'false'}"
+                for side, enabled in control_enabled.items()
+            )
         if phase == SKILL:
             extra.append(f"skill.name={skill_name}")
         dry_run_note = None
@@ -1227,11 +1249,26 @@ class SessionDaemon:
         self.state.message = detail
         self.state.factr_servers = self.factr_servers.status()
 
-    def _handle_grav_comp(self, enable: bool) -> None:
-        """Trigger the leaders' own grav-comp gain ramp over HTTP (energize/de-energize).
+    def _handle_restart_factr(self) -> None:
+        """Gracefully replace the managed leader processes and nothing else."""
+        if self.factr_servers is None:
+            self.state.message = "FACTR launch is not managed by this session"
+            return
+        if self.run is not None or self.pending is not None:
+            self.state.message = (
+                "cannot restart the FACTR servers during a run because the old "
+                "leaders must de-energize before replacements start"
+            )
+            return
+        _ok, detail = self.factr_servers.request_restart()
+        self.state.message = detail
+        self.state.factr_servers = self.factr_servers.status()
 
-        The teleops ramp only their gravity-compensation gain themselves —
-        0→1 on enable, 1→0 on disable — over ~1s when signalled; the daemon just
+    def _handle_grav_comp(self, enable: bool, side: str | None = None) -> None:
+        """Trigger one or every leader's master torque transition over HTTP.
+
+        The teleops ramp a final gate around every torque component themselves,
+        then clear hardware torque enable at zero. The daemon just
         fans a bodyless POST out to every configured server's per-side route
         (``/{enable,disable}_grav_comp_{side}``). Best-effort: a per-server
         failure is logged and folded into the operator message, never raised
@@ -1246,9 +1283,8 @@ class SessionDaemon:
             self.state.message = f"grav comp {verb}: sim runtime — no FACTR servers to signal"
             log.info("grav comp %s requested but runtime is sim — no-op", verb)
             return
-        servers = self.config.factr.servers
+        servers = self._factr_control_servers(side, "leader torque")
         if not servers:
-            self.state.message = f"grav comp {verb}: no FACTR servers configured"
             return
         ok: list[str] = []
         failed: list[str] = []
@@ -1274,8 +1310,7 @@ class SessionDaemon:
                      verb, side, srv.host, srv.port)
         # FACTR carries live telemetry on the existing WebSocket stream; nothing
         # extra is fetched here.
-        # On disable the gravity gain ramps to 0 → the leader loses gravity
-        # support and can SAG while
+        # On disable the master torque gate ramps to 0 and the leader can SAG while
         # still streaming its (sagging) joint positions. A live collection run's
         # consumer would keep feeding that sag to the followers as fresh
         # setpoints → uncommanded real-robot motion. The daemon never commands
@@ -1300,13 +1335,15 @@ class SessionDaemon:
                 f"{', '.join(failed)} unreachable{halt_note}"
             )
         else:
-            gerund = "adding gravity support" if enable else "removing gravity support"
+            gerund = "energizing" if enable else "de-energizing"
             self.state.message = (
-                f"grav comp {verb}d — leader(s) {gerund} ({', '.join(ok)}){halt_note}"
+                f"leader torque {verb}d — leader(s) {gerund} ({', '.join(ok)}){halt_note}"
             )
 
-    def _handle_force_feedback(self, enable: bool) -> None:
-        """Ramp the follower-force term on every configured FACTR leader.
+    def _handle_force_feedback(
+        self, enable: bool, side: str | None = None
+    ) -> None:
+        """Ramp the follower-force term on one or every configured leader.
 
         The FACTR relay owns the independent gain target and reports it from ``GET
         /status_<side>``. This daemon only fans out bodyless POST triggers so the
@@ -1321,9 +1358,8 @@ class SessionDaemon:
             )
             log.info("force feedback %s requested but runtime is sim — no-op", verb)
             return
-        servers = self.config.factr.servers
+        servers = self._factr_control_servers(side, "force feedback")
         if not servers:
-            self.state.message = f"force feedback {verb}: no FACTR servers configured"
             return
         ok: list[str] = []
         failed: list[str] = []
@@ -1362,6 +1398,19 @@ class SessionDaemon:
             self.state.message = (
                 f"force feedback {verb}d — leader(s) {', '.join(ok)}"
             )
+
+    def _factr_control_servers(self, side: str | None, label: str) -> dict:
+        """Configured FACTR servers narrowed to one requested side."""
+        servers = self.config.factr.servers
+        if not servers:
+            self.state.message = f"{label}: no FACTR servers configured"
+            return {}
+        if side is None:
+            return servers
+        if not isinstance(side, str) or side not in servers:
+            self.state.message = f"{label}: unknown leader side {side!r}"
+            return {}
+        return {side: servers[side]}
 
     def _tend_factr_servers(self) -> bool:
         """One supervisor beat + state sync; alerts on a teleop dying mid-teleop.
@@ -1761,14 +1810,14 @@ class SessionDaemon:
         return stale
 
     def _factr_grav_comp_disabled_sides(self) -> list[str]:
-        """Configured FACTR sides not reporting full grav comp (or unreachable).
+        """Configured FACTR sides not reporting fully enabled leader torque.
 
         The collection start gate's energize check — fresh ``factr/<side>``
         streams (:meth:`_factr_stale_sides`) prove only that the producer is
         publishing, not that the leaders hold torque. Each server's
-        ``GET /status_<side>`` must report ``grav_comp_enabled`` true: the leader
-        actually holding full grav comp (``grav_comp_gain ≥ 0.99``), not limp or
-        mid-ramp. A side is returned when its server is unreachable, errors, or
+        ``GET /status_<side>`` must report the master state ``enabled`` and the
+        hardware torque bit true, not limp or mid-ramp. Older FACTR servers fall
+        back to ``grav_comp_enabled``. A side is returned when unreachable, errors, or
         reports the leader not fully energized — fail safe, never start a
         recording against an un-energized or unknown leader. Empty under
         ``runtime.sim`` (no real leaders; the producer fabricates data) or when
@@ -1792,7 +1841,15 @@ class SessionDaemon:
                     body = resp.read()  # drain the body so the socket closes cleanly
                     if resp.status != 200:
                         raise http.client.HTTPException(f"HTTP {resp.status}")
-                    enabled = bool(json.loads(body).get("grav_comp_enabled"))
+                    payload = json.loads(body)
+                    if "leader_torque_state" in payload:
+                        enabled = (
+                            payload.get("leader_torque_state") == "enabled"
+                            and payload.get("leader_torque_enabled") is True
+                            and float(payload.get("leader_torque_gain", 0.0)) >= 0.99
+                        )
+                    else:
+                        enabled = bool(payload.get("grav_comp_enabled"))
                 finally:
                     conn.close()
             except (OSError, http.client.HTTPException, ValueError) as exc:

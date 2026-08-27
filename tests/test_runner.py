@@ -81,12 +81,22 @@ class FakeManager:
     def ensure(self, rig, sim):
         return False
 
-    def start_run(self, phase, task, policy=None, host=None, port=None, skill=None):
-        self.commands.append(("start", phase, task, policy, host, port, skill))
+    def start_run(
+        self, phase, task, policy=None, host=None, port=None, skill=None,
+        control_enabled=None,
+    ):
+        self.commands.append(
+            ("start", phase, task, policy, host, port, skill, control_enabled)
+        )
         return True
 
-    def switch_run(self, phase, task, policy=None, host=None, port=None, skill=None):
-        self.commands.append(("switch", phase, task, policy, host, port, skill))
+    def switch_run(
+        self, phase, task, policy=None, host=None, port=None, skill=None,
+        control_enabled=None,
+    ):
+        self.commands.append(
+            ("switch", phase, task, policy, host, port, skill, control_enabled)
+        )
         return True
 
     def stop_run(self):
@@ -99,6 +109,26 @@ class FakeManager:
 
     def respawn_camera(self, name):
         self.commands.append(("respawn_camera", name))
+        return True
+
+    def restart_factr(self):
+        self.commands.append(("restart_factr",))
+        return True
+
+    def enable_grav_comp(self, side=None):
+        self.commands.append(("enable_grav_comp", side))
+        return True
+
+    def disable_grav_comp(self, side=None):
+        self.commands.append(("disable_grav_comp", side))
+        return True
+
+    def enable_force_feedback(self, side=None):
+        self.commands.append(("enable_force_feedback", side))
+        return True
+
+    def disable_force_feedback(self, side=None):
+        self.commands.append(("disable_force_feedback", side))
         return True
 
     def log_tail(self, n=25):
@@ -115,7 +145,68 @@ def _registry(**view_kwargs):
 def test_launch_sends_start_command_from_viewing():
     registry, mgr = _registry()
     registry.launch(_task(), "collection", rig="bimanual")
-    assert mgr.commands == [("start", "collection", "fake", None, None, None, None)]
+    assert mgr.commands == [
+        ("start", "collection", "fake", None, None, None, None, None)
+    ]
+
+
+def test_launch_forwards_per_arm_control_selection():
+    registry, mgr = _registry()
+    controls = {"left": True, "right": False}
+    registry.launch(
+        _task(), "collection", rig="bimanual", control_enabled=controls
+    )
+    assert mgr.commands == [
+        ("start", "collection", "fake", None, None, None, None, controls)
+    ]
+
+
+def test_session_manager_serializes_per_arm_control_selection():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    sent = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda command: sent.append(command) or True
+
+    assert manager.start_run(
+        "eval", "fake", control_enabled={"left": False, "right": True}
+    )
+    assert sent == [{
+        "cmd": "start",
+        "phase": "eval",
+        "task": "fake",
+        "control_enabled": {"left": False, "right": True},
+    }]
+
+
+def test_session_manager_serializes_per_side_leader_controls():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    sent = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda command: sent.append(command) or True
+
+    assert manager.enable_grav_comp("left")
+    assert manager.disable_force_feedback("right")
+    assert sent == [
+        {"cmd": "enable_grav_comp", "side": "left"},
+        {"cmd": "disable_force_feedback", "side": "right"},
+    ]
+
+
+def test_registry_forwards_per_side_leader_controls():
+    registry, mgr = _registry()
+
+    assert registry.enable_grav_comp("left")
+    assert registry.disable_grav_comp("right")
+    assert registry.enable_force_feedback("right")
+    assert registry.disable_force_feedback("left")
+    assert mgr.commands == [
+        ("enable_grav_comp", "left"),
+        ("disable_grav_comp", "right"),
+        ("enable_force_feedback", "right"),
+        ("disable_force_feedback", "left"),
+    ]
 
 
 def test_launch_forwards_eval_policy_overrides():
@@ -123,14 +214,16 @@ def test_launch_forwards_eval_policy_overrides():
     registry.launch(_task(), "eval", rig="bimanual",
                     policy="acme", host="100.92.86.90", port=53866)
     assert mgr.commands == [
-        ("start", "eval", "fake", "acme", "100.92.86.90", 53866, None)
+        ("start", "eval", "fake", "acme", "100.92.86.90", 53866, None, None)
     ]
 
 
 def test_launch_skill_sends_start_command():
     registry, mgr = _registry()
     registry.launch_skill("pick-ep0", rig="bimanual")
-    assert mgr.commands == [("start", "skill", "default", None, None, None, "pick-ep0")]
+    assert mgr.commands == [
+        ("start", "skill", "default", None, None, None, "pick-ep0", None)
+    ]
 
 
 def test_launch_skill_shares_the_launch_gates():
@@ -164,7 +257,9 @@ def test_switch_launch_allowed_while_run_active():
     registry, mgr = _registry()
     mgr.set_view(state="collection", task="fake", phase="collection")
     registry.launch(_task(), "eval", rig="bimanual", switch=True)
-    assert mgr.commands == [("switch", "eval", "fake", None, None, None, None)]
+    assert mgr.commands == [
+        ("switch", "eval", "fake", None, None, None, None, None)
+    ]
 
     mgr.commands.clear()
     mgr.set_view(state="down")
@@ -180,8 +275,10 @@ def test_recovery_command_passthroughs():
     registry, mgr = _registry()
     assert registry.reconnect_arm("left") is True
     assert registry.respawn_camera("zed:static") is True
+    assert registry.restart_factr_servers() is True
     assert ("reconnect_arm", "left") in mgr.commands
     assert ("respawn_camera", "zed:static") in mgr.commands
+    assert ("restart_factr",) in mgr.commands
 
 
 def test_layout_key_follows_a_pending_switch():

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 from ..interfaces.factr.interface import TELEMETRY_SCALAR_FIELDS
 from ..interfaces.factr.interface import TELEMETRY_VECTOR_FIELDS
+from ..proprio import GRIPPER_STATE_DIM
+from ..proprio import GRIPPER_STATE_SIGNAL
 from ..proprio import PROPRIO_SIGNALS
 
 SIDES = ("left", "right")
@@ -21,9 +23,14 @@ PROPRIO_TITLES = {
     "dq": "Joint velocity dq (rad/s)",
     "tau": "Measured joint torque τ (Nm)",
     "tau_ext": "External joint torque τ_ext (Nm)",
-    "wrench": "TCP wrench (N, Nm)",
+    "ft_sensor_raw": "Raw flange FT sensor (N, Nm)",
+    "wrench": "Estimated TCP wrench (N, Nm)",
     "eef": "TCP position (m)",
     "eef_vel": "TCP twist (m/s, rad/s)",
+    "gripper": "Gripper state",
+    "gripper_width": "Gripper width (m)",
+    "gripper_force": "Gripper force (N)",
+    "gripper_moving": "Gripper moving (0/1)",
 }
 FACTR_TITLES = {
     "q": "Leader joint q — DFC/Rizon convention (rad)",
@@ -31,6 +38,11 @@ FACTR_TITLES = {
     "raw": "Raw leader position",
     **{field: field.replace("_", " ") for field in TELEMETRY_VECTOR_FIELDS},
     **{field: field.replace("_", " ") for field in TELEMETRY_SCALAR_FIELDS},
+    "calculated_torque_nm": "Calculated torque before actuator limits (Nm)",
+    "commanded_torque_nm": "Commanded torque after actuator limits (Nm)",
+    "present_current_raw": "Measured Present Current (raw register units)",
+    "current_estimated_torque_nm": "Current-derived torque estimate (Nm)",
+    "applied_torque_nm": "Legacy calculated torque alias (Nm)",
 }
 EEF_COLORS = {"left": (80, 160, 255), "right": (255, 140, 80)}
 
@@ -47,7 +59,11 @@ class StreamRoute:
 def parse_stream_name(name: str) -> StreamRoute:
     """Classify a supported stream name, rejecting untyped flattened data."""
     parts = name.split("/")
-    if len(parts) == 2 and parts[0] in SIDES and parts[1] in PROPRIO_SIGNALS:
+    if (
+        len(parts) == 2
+        and parts[0] in SIDES
+        and parts[1] in (*PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL)
+    ):
         return StreamRoute("proprio", parts[0], parts[1])
     if len(parts) == 2 and parts[0] == "factr" and parts[1] in SIDES:
         return StreamRoute("factr", parts[1], "leader")
@@ -61,7 +77,7 @@ def parse_stream_name(name: str) -> StreamRoute:
     ):
         return StreamRoute("factr", parts[2], parts[3])
     if len(parts) == 3 and parts[0] == "eval" and parts[1] in SIDES:
-        if parts[2] in ("q_horizon", "eef_horizon"):
+        if parts[2] in ("raw_prediction", "q_horizon", "eef_horizon"):
             return StreamRoute("horizon", parts[1], parts[2])
     if name == "eval/policy_comm":
         return StreamRoute("policy", None, "comm")
@@ -88,6 +104,8 @@ def entry_matches(route: StreamRoute, entry) -> bool:
         return False
     if route.kind == "proprio" and route.signal == "eef":
         return entry.dim >= 3
+    if route.kind == "proprio" and route.signal == GRIPPER_STATE_SIGNAL:
+        return entry.dim == GRIPPER_STATE_DIM
     if route.kind == "policy":
         return entry.dim == 3
     return True
@@ -116,12 +134,18 @@ def scene_stream_names(
 def plot_stream_names(sides: tuple[str, ...] = SIDES) -> list[str]:
     """Typed streams consumed by the Plotly Dash live-plot service."""
     names = [f"{side}/{signal}" for side in sides for signal in PROPRIO_SIGNALS]
+    names.extend(f"{side}/{GRIPPER_STATE_SIGNAL}" for side in sides)
     for side in sides:
         names.extend((f"factr/{side}", f"factr/raw/{side}"))
         names.extend(
             f"factr/telemetry/{side}/{field}"
             for field in TELEMETRY_VECTOR_FIELDS + TELEMETRY_SCALAR_FIELDS
         )
+        names.extend((
+            f"eval/{side}/raw_prediction",
+            f"eval/{side}/q_horizon",
+            f"eval/{side}/eef_horizon",
+        ))
     names.append("eval/policy_comm")
     return names
 

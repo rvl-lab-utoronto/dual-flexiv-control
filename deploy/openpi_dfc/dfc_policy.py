@@ -44,8 +44,10 @@ class OpenPIInputs:
     """Map a DFC-native request into OpenPI's internal model representation.
 
     The current checkpoint consumes one base-camera slot and two optional wrist
-    slots. ``static_left`` fills the base view; absent wrist views are black and
-    masked. This is checkpoint/model adaptation, not the DFC endpoint schema.
+    slots. ``static_left`` fills the base view. Any camera omitted by the data
+    repack (because it is unavailable or explicitly masked) is replaced by a
+    black image with its model mask set to false. This is checkpoint/model
+    adaptation, not the DFC endpoint schema.
     """
 
     def __call__(self, data: dict) -> dict:
@@ -54,23 +56,29 @@ class OpenPIInputs:
             raise ValueError(
                 f"DFC state must have shape ({STATE_DIM},), got {state.shape}"
             )
-        base_image = _parse_image(
-            data["observation/images/static_left"],
-            "observation/images/static_left",
-        )
-        padding = np.zeros_like(base_image)
+        camera_mapping = {
+            "base_0_rgb": "observation/images/static_left",
+            "left_wrist_0_rgb": "observation/images/wrist_left",
+            "right_wrist_0_rgb": "observation/images/wrist_right",
+        }
+        images = {
+            destination: _parse_image(data[source], source)
+            for destination, source in camera_mapping.items()
+            if source in data
+        }
+        if not images:
+            raise ValueError("at least one DFC training camera must be unmasked")
+        padding = np.zeros_like(next(iter(images.values())))
+        image_masks = {
+            destination: np.bool_(destination in images)
+            for destination in camera_mapping
+        }
+        for destination in camera_mapping:
+            images.setdefault(destination, padding.copy())
         result = {
             "state": state,
-            "image": {
-                "base_0_rgb": base_image,
-                "left_wrist_0_rgb": padding,
-                "right_wrist_0_rgb": padding.copy(),
-            },
-            "image_mask": {
-                "base_0_rgb": np.True_,
-                "left_wrist_0_rgb": np.False_,
-                "right_wrist_0_rgb": np.False_,
-            },
+            "image": images,
+            "image_mask": image_masks,
         }
         if "actions" in data:
             actions = np.asarray(data["actions"], dtype=np.float32)

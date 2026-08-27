@@ -11,6 +11,7 @@ targeted (2.x renamed ``tcp_vel``→``tcp_twist`` and split the external wrench 
     dq           dq                    7    link-side joint velocities  [rad/s]
     tau          tau                   7    measured joint torques      [Nm]
     tau_ext      tau_ext               7    estimated external torques [Nm]
+    ft_sensor_raw ft_sensor_raw         6    raw flange FT sensor        [N,Nm]
     wrench       ext_wrench_in_tcp     6    ext. TCP wrench, TCP frame  [N,Nm]
                  (or ext_wrench_in_world)   ext. TCP wrench, world frame
     eef          tcp_pose             7    TCP pose [x,y,z,qw,qx,qy,qz][m]
@@ -37,6 +38,7 @@ def map_states(rs, wrench_frame: str, dtype: str = "float64") -> dict[str, np.nd
         "dq": np.asarray(rs.dq, dtype=dtype),
         "tau": np.asarray(rs.tau, dtype=dtype),
         "tau_ext": np.asarray(rs.tau_ext, dtype=dtype),
+        "ft_sensor_raw": np.asarray(rs.ft_sensor_raw, dtype=dtype),
         "wrench": np.asarray(getattr(rs, wrench_attr), dtype=dtype),
         "eef": np.asarray(rs.tcp_pose, dtype=dtype),
         "eef_vel": np.asarray(rs.tcp_vel, dtype=dtype),

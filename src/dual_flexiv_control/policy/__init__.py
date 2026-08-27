@@ -33,14 +33,22 @@ from .loop import EvalLoop
 from .loop import EvalNode
 from .loop import eef_horizon_stream_name
 from .loop import horizon_stream_name
+from .loop import raw_prediction_stream_name
 from .observation import ObservationBuilder
+from .recording import EvalFrameBuilder
+from .recording import DemoInitialPose
+from .recording import eval_repo_id
+from .recording import evaluation_metadata
+from .recording import load_demo_initial_joint_positions
 
 __all__ = [
     "AcmeHttpTransport",
     "AcmeEndpointAdapter",
     "DFCStateActionLayout",
+    "DemoInitialPose",
     "EvalLoop",
     "EvalNode",
+    "EvalFrameBuilder",
     "HoldPolicy",
     "ObservationBuilder",
     "OpenPIEndpointAdapter",
@@ -53,6 +61,10 @@ __all__ = [
     "build_policy",
     "build_adapter",
     "eef_horizon_stream_name",
+    "eval_repo_id",
+    "evaluation_metadata",
     "horizon_stream_name",
+    "load_demo_initial_joint_positions",
+    "raw_prediction_stream_name",
     "register_adapter",
 ]

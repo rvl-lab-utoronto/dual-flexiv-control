@@ -60,6 +60,13 @@ def test_left_only_rig_single_real_arm():
     assert cfg.recording.root == "datasets"                              # not quarantined
 
 
+def test_live_rigs_explicitly_select_the_gripper_payload_tool():
+    """Every real arm pins its Elements payload/TCP profile independently."""
+    for rig in ("left_only", "right_only", "bimanual"):
+        cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
+        assert all(arm.tool_name == "Flexiv-GN01" for arm in cfg.arms.values())
+
+
 def test_dfc_contract_owns_left_zero_indexed_j6_direction():
     cfg = OmegaConf.to_object(_compose("rig=bimanual"))
     leader = cfg.factr.leaders["left"]
@@ -74,6 +81,68 @@ def test_dfc_contract_owns_left_zero_indexed_j6_direction():
 
     assert model_signs[5] == -1.0
     assert model_signs[6] == 1.0
+
+
+def test_dfc_contract_owns_all_live_factr_gains():
+    cfg = OmegaConf.to_object(_compose("rig=bimanual"))
+
+    for side, gravity_gain in (("left", 0.65), ("right", 0.8)):
+        gains = cfg.factr.leaders[side].control_gains
+        assert gains.gravity_comp.gain == pytest.approx(gravity_gain)
+        assert gains.torque_feedback.gain == pytest.approx(3.0)
+        assert gains.torque_feedback.motor_scalar == pytest.approx(94.5652173913)
+        assert gains.force_feedback_gain_ramp_time == pytest.approx(1.0)
+        assert gains.joint_position_control.kp == pytest.approx(1.03561658022)
+
+
+def test_gripper_feedback_contract_uses_physical_units_and_safe_default():
+    cfg = OmegaConf.to_object(_compose("rig=bimanual"))
+
+    for leader in cfg.factr.leaders.values():
+        feedback = leader.control_gains.gripper_feedback
+        assert feedback.gain_nm_per_n == pytest.approx(0.0)
+        assert feedback.ema_beta == pytest.approx(0.95)
+        assert feedback.timeout_s == pytest.approx(0.5)
+
+
+def test_all_live_factr_profiles_use_three_second_master_torque_ramp():
+    for rig in ("left_only", "right_only", "bimanual"):
+        cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
+        for leader in cfg.factr.leaders.values():
+            assert leader.control_gains.grav_comp_gain_ramp_time == pytest.approx(3.0)
+
+
+def test_bimanual_left_uses_full_factr_hardware_profile():
+    bimanual = OmegaConf.to_object(_compose("rig=bimanual"))
+    left_only = OmegaConf.to_object(_compose("rig=left_only"))
+
+    assert bimanual.factr.leaders["left"].leader_urdf is None
+    assert bimanual.factr.leaders["left"].connected_joint_indices is None
+    assert left_only.factr.leaders["left"].leader_urdf is None
+    assert left_only.factr.leaders["left"].connected_joint_indices is None
+
+
+def test_static_friction_gain_is_configured_per_joint():
+    bimanual = OmegaConf.to_object(_compose("rig=bimanual"))
+    left_only = OmegaConf.to_object(_compose("rig=left_only"))
+    right_only = OmegaConf.to_object(_compose("rig=right_only"))
+
+    assert bimanual.factr.leaders["left"].control_gains.static_friction_comp.gain == [
+        0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7
+    ]
+    profiles = ((bimanual, "right"), (left_only, "left"), (right_only, "right"))
+    for cfg, side in profiles:
+        gains = cfg.factr.leaders[side].control_gains.static_friction_comp.gain
+        assert gains == [0.0] * 7
+
+
+def test_base_joint_torque_gain_for_every_live_leader_profile():
+    for rig in ("left_only", "right_only", "bimanual"):
+        cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
+        for leader in cfg.factr.leaders.values():
+            assert leader.joint_torque_gain == [
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            ]
 
 
 def test_right_only_rig_single_real_arm():
@@ -139,7 +208,7 @@ def test_proprio_stream_schema_matches_rdk_dims():
     cfg = _compose("rig=bimanual")
     s = cfg.arms.right.streams
     assert (s.q.dim, s.dq.dim, s.tau.dim) == (7, 7, 7)
-    assert (s.wrench.dim, s.eef.dim, s.eef_vel.dim) == (6, 7, 6)
+    assert (s.ft_sensor_raw.dim, s.wrench.dim, s.eef.dim, s.eef_vel.dim) == (6, 6, 7, 6)
     assert cfg.arms.left.serial != cfg.arms.right.serial  # per-arm override applied
 
 
@@ -262,6 +331,8 @@ def test_cameras_compose_to_typed_objects():
     assert obj.cameras["wrist_left"].backend == "realsense"
     assert obj.cameras["wrist_left"].model == "d4xx"
     assert obj.cameras["wrist_left"].views == ["color", "depth"]
+    assert obj.cameras["wrist_left"].serial == "260322275173"
+    assert obj.cameras["wrist_right"].serial == "260322274508"
     assert obj.cameras["static"].model == "zed2"
     assert obj.cameras["static"].views == ["left", "right", "depth"]
     assert obj.cameras["static"].depth_mode == "ULTRA"  # depth view needs != NONE

@@ -12,24 +12,32 @@ from pathlib import Path
 import numpy as np
 
 from ..visualization import geometry
+from ..visualization import theme
 
 log = logging.getLogger(__name__)
 
-ARM_COLOR = {"left": (80, 160, 255), "right": (255, 140, 80)}
+ARM_COLOR = getattr(
+    theme,
+    "ARM_COLORS",
+    {"left": (80, 160, 255), "right": (255, 140, 80)},
+)
 STALE_COLOR = (200, 90, 85)
 GHOST_COLOR = {"left": (130, 190, 255), "right": (255, 190, 140)}
 FACTR_COLOR = (70, 235, 155)
 TARGET_COLOR = (168, 110, 255)
 TRACE_COLOR = (190, 130, 255)
 
-# The external FACTR CAD is roughly 1.18 million triangles per arm. Most of
-# those triangles are threaded hardware and internal CAD shells. A raw edge
-# collapse destroys these STL triangle soups, so we first weld/split them,
-# replace each meaningful shell with its outer hull. This preserves the CAD
-# silhouette and leaves about 20k faces per arm (roughly 50x smaller).
-FACTR_MESH_DECIMATION_FACTOR = 50
-_MESH_CACHE_VERSION = 3
-_MIN_COMPONENT_VOLUME_FRACTION = 0.001
+# Live leaders deliberately use the original FACTR CAD, matching the first
+# high-fidelity Viser implementation. The optional simplifier remains here for
+# explicitly low-bandwidth uses, but convex-hulling its many CAD shells removes
+# recognizable fasteners and servo details even at the less aggressive setting.
+FACTR_LIVE_MESH_DECIMATION_FACTOR = 1
+
+# The external FACTR CAD is roughly 1.18 million triangles per arm. This factor
+# produces an approximately 50k-face optional display mesh when callers opt in.
+FACTR_MESH_DECIMATION_FACTOR = 24
+_MESH_CACHE_VERSION = 4
+_MIN_COMPONENT_VOLUME_FRACTION = 0.000005
 
 
 def _mesh_cache_path(path: Path, decimation_factor: int) -> Path:
@@ -305,6 +313,12 @@ class RobotScene:
         self.ghost: dict[str, RobotModel] = {}
         self.factr: dict[str, RobotModel] = {}
         self.target: dict[str, RobotModel] = {}
+        # Calibration targets are deliberately separate from eval/skill targets.
+        # The live consumer clears policy targets on every non-eval tick; sharing
+        # those handles made a calibration pose disappear almost immediately after
+        # the dashboard selected it.  Build these models lazily because calibration
+        # is infrequent and each model carries a complete follower mesh tree.
+        self.calibration: dict[str, RobotModel] = {}
         self._traces = {}
         self._tips = {}
         self._depth = None
@@ -315,6 +329,7 @@ class RobotScene:
             "/world/grid", width=4.0, height=4.0, cell_size=0.1,
             section_size=0.5, cell_color=(55, 62, 75),
             section_color=(88, 98, 116), plane="xy",
+            position=(0.0, 0.0, -1.36),
         )
         if geometry.PEDESTAL_GLB.is_file():
             server.scene.add_glb(
@@ -345,14 +360,13 @@ class RobotScene:
                 color=TARGET_COLOR, opacity=0.34, visible=False,
             )
             factr_chain = self.chain
-            factr_mesh_decimation = 1
+            factr_mesh_decimation = FACTR_LIVE_MESH_DECIMATION_FACTOR
             factr_path = (factr_urdfs or {}).get(side)
             if factr_path is not None:
                 try:
                     factr_chain = geometry.localize_factr_base_meshes(
                         geometry.parse_chain(factr_path, "base_link")
                     )
-                    factr_mesh_decimation = FACTR_MESH_DECIMATION_FACTOR
                 except Exception as exc:  # noqa: BLE001
                     log.warning("could not load FACTR %s URDF: %s", side, exc)
             self.factr[side] = RobotModel(
@@ -456,13 +470,24 @@ class RobotScene:
                 handles[side].visible = False
 
     def show_calibration(self, side: str, q) -> None:
-        for candidate, model in self.target.items():
+        if side not in geometry.MOUNTS:
+            raise ValueError(f"unknown calibration target side {side!r}")
+        if side not in self.calibration:
+            self.calibration[side] = RobotModel(
+                self.server,
+                f"/robot/{side}/calibration_target",
+                self.chain,
+                geometry.MOUNTS[side],
+                color=TARGET_COLOR,
+                opacity=0.5,
+                visible=False,
+            )
+        for candidate, model in self.calibration.items():
             model.visible = candidate == side
-        if side in self.target:
-            self.target[side].update(np.asarray(q, dtype=float)[:7])
+        self.calibration[side].update(np.asarray(q, dtype=float)[:7])
 
     def clear_calibration(self) -> None:
-        for model in self.target.values():
+        for model in self.calibration.values():
             model.visible = False
 
     def add_camera_frustum(self, name: str, cam) -> None:
@@ -474,7 +499,7 @@ class RobotScene:
             f"/robot/camera/{name}",
             fov=np.deg2rad(float(cam.hfov_deg)),
             aspect=float(cam.width) / float(cam.height),
-            scale=0.4,
+            scale=0.04,
             color=(160, 190, 220),
             position=translation,
             wxyz=geometry.wxyz_from_rot(rotation),

@@ -137,6 +137,10 @@ def build_consumer(config: Config, run_id: str) -> ProcessNode:
             run_id,
             config.arms,
             skill,
+            action_ema_beta=config.policy.action_ema_beta,
+            gripper_closed_threshold=getattr(
+                config.skill, "gripper_closed_threshold", 0.65
+            ),
         )
     if config.runtime.phase == "collection":
         return CollectionNode(
@@ -154,9 +158,13 @@ def build_consumer(config: Config, run_id: str) -> ProcessNode:
         config.runtime,
         config.policy,
         config.brain,
+        config.recording,
         run_id,
         config.arms,
         config.cameras,
+        gripper_closed_threshold=getattr(
+            config.skill, "gripper_closed_threshold", 0.65
+        ),
     )
 
 
@@ -256,9 +264,9 @@ def run_system(config: Config, run_id: str | None = None) -> None:
         raise SystemExit(f"node {name!r} crashed (exit code {code}); see log above")
 
 
-#: The consumer node that finalizes an episode (a long video encode) on shutdown.
-#: It gets a far larger cooperative window than the hardware nodes.
-_RECORDING_NODE = "collection"
+#: Consumer nodes that finalize an episode (a long video encode) on shutdown.
+#: The active one gets a far larger cooperative window than hardware nodes.
+_RECORDING_NODES = frozenset({"collection", "eval"})
 #: Prompt cooperative windows for hardware nodes (close the RDK/ZED handle fast).
 _HARDWARE_GRACE_S = 5.0
 _TERM_GRACE_S = 2.0
@@ -267,7 +275,7 @@ _TERM_GRACE_S = 2.0
 def _shutdown(procs, stop_event, save_grace_s: float = 300.0, force=None) -> None:
     """Cooperative stop -> SIGTERM -> SIGKILL escalation. Leaves no orphans.
 
-    The recording consumer ("collection") may be draining a multi-thousand-frame
+    A recording consumer (collection or eval) may be draining a multi-thousand-frame
     video encode as it saves the in-progress episode on shutdown — that legitimately
     takes far longer than a hardware node's teardown. It gets a generous
     ``save_grace_s`` cooperative window so the episode actually commits; the hardware
@@ -278,9 +286,9 @@ def _shutdown(procs, stop_event, save_grace_s: float = 300.0, force=None) -> Non
     waits and escalates immediately.
     """
     stop_event.set()
-    saver = next((p for p in procs if p.name == _RECORDING_NODE), None)
+    saver = next((p for p in procs if p.name in _RECORDING_NODES), None)
     hardware = [p for p in procs if p is not saver]
-    # Hardware/eval nodes first: prompt cooperative unwind then escalation, so a
+    # Hardware nodes first: prompt cooperative unwind then escalation, so a
     # wedged arm is SIGKILLed within seconds regardless of how long the save runs.
     _escalate(hardware, cooperative_s=_HARDWARE_GRACE_S, force=force)
     # Recording consumer: wait out the episode-save video finalize (SIGKILL backstop).
