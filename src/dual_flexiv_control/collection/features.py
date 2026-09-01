@@ -199,6 +199,16 @@ class FrameBuilder:
         """The frame's image keys, e.g. ``observation.images.wrist_left``."""
         return [img[2] for img in self._images]
 
+    @property
+    def image_stream_features(self) -> dict[str, str]:
+        """Map each recorded RGB stream to its existing LeRobot feature key.
+
+        Consumers that record additional stream-oriented diagnostics can use
+        this map to reference the canonical RGB feature instead of encoding the
+        same image twice under a second key.
+        """
+        return {stream: key for _name, _view, key, stream in self._images}
+
     # -- LeRobot features spec ------------------------------------------------
 
     def features(self) -> dict:

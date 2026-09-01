@@ -178,7 +178,6 @@ def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
             gripper_open=0.1,
             gripper_closed=0.9,
         ),
-        home_q_rad=[0.0] * 7,
         dfc_to_factr=FactrTransformCfg(
             signs=[1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0],
         ),
@@ -197,12 +196,21 @@ def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
         0.0, 0.25, 0.5, 0.75, 1.0, 0.8, 0.6
     ]
     assert payload["raw_to_dfc"]["offsets_deg"] == [1.0] * 7
+    assert "home_q_rad" not in payload
     assert payload["dfc_to_factr"]["signs"][2] == -1.0
     assert payload["control_gains"]["gravity_comp"]["gain"] == 0.0
     assert payload["control_gains"]["static_friction_comp"]["gain"] == [0.0] * 7
     assert payload["control_gains"]["torque_feedback"]["motor_scalar"] == pytest.approx(
         94.5652173913
     )
+    assert payload["control_gains"]["torque_feedback"]["max_torque"] == pytest.approx(
+        10.0
+    )
+    assert payload["control_gains"]["gripper_spring"] == {
+        "stiffness_nm_per_rad": 0.0,
+        "damping_nm_s_per_rad": 0.0,
+        "max_torque_nm": 0.05,
+    }
     assert "offset_rad" not in payload["dfc_to_factr"]
     api = next(u for u in sup.units if u.name == "api").proc
     assert "DFC_LEADER_CONFIG" not in api.kwargs["env"]

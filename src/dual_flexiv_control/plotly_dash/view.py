@@ -19,7 +19,7 @@ from .history import PlotHistoryArchive
 HISTORY_LENGTH = 1024
 # Increment when a live Dash process must be rebuilt rather than merely picking
 # up an asset file.  The dashboard uses this to roll only the plot consumer.
-PLOT_VIEW_REVISION = 21
+PLOT_VIEW_REVISION = 22
 PLOT_HEIGHT_PX = 189
 PLOT_VALUE_HEIGHT_PX = 28
 PLOT_CARD_HEIGHT_PX = PLOT_HEIGHT_PX + PLOT_VALUE_HEIGHT_PX
@@ -31,7 +31,8 @@ COLORS = (
 )
 GRIPPER_GRID_SIGNALS = ("gripper_width", "gripper_force", "gripper_moving")
 FOLLOWER_GRID_SIGNALS = (
-    "eef", "q", "dq", "tau", "tau_ext", "ft_sensor_raw", "wrench", "eef_vel",
+    "eef", "q", "dq", "tau", "tau_ext", "tau_interact", "ft_sensor_raw",
+    "wrench", "eef_vel",
     *GRIPPER_GRID_SIGNALS,
 )
 LEADER_GRID_SIGNALS = tuple(
@@ -46,7 +47,7 @@ PLOT_SECTIONS = {
         (
             "joint-readings",
             "Joint readings",
-            ("q", "dq", "tau", "tau_ext"),
+            ("q", "dq", "tau", "tau_ext", "tau_interact"),
         ),
         (
             "cartesian-readings",
@@ -124,7 +125,7 @@ TAB_EMPTY_MESSAGES = {
     "policy": "No policy samples yet — these streams appear during evaluation.",
 }
 PROPRIO_DIMS = {
-    "q": 7, "dq": 7, "tau": 7, "tau_ext": 7,
+    "q": 7, "dq": 7, "tau": 7, "tau_ext": 7, "tau_interact": 7,
     "ft_sensor_raw": 6, "wrench": 6, "eef": 3, "eef_vel": 6,
     "gripper_width": 1, "gripper_force": 1, "gripper_moving": 1,
 }
@@ -156,7 +157,9 @@ def component_labels(route: schema.StreamRoute, dim: int) -> tuple[str, ...]:
             for i in range(dim)
         )
     elif (
-        route.signal in ("q", "dq", "tau", "tau_ext", "leader", "q_horizon")
+        route.signal in (
+            "q", "dq", "tau", "tau_ext", "tau_interact", "leader", "q_horizon"
+        )
         or "torque" in route.signal
         or route.signal == "present_current_raw"
     ):

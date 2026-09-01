@@ -283,7 +283,6 @@ class FactrInterface(StreamProducerNode):
             sample[factr_stream_name(side)] = converted
             self._append_telemetry(side, sample)
             self._forward_force_feedback(side)
-            self._forward_gripper_feedback(side)
         return sample or None
 
     def _append_telemetry(self, side: str, sample: dict[str, np.ndarray]) -> None:
@@ -377,11 +376,11 @@ class FactrInterface(StreamProducerNode):
     def _forward_gripper_feedback(self, side: str) -> None:
         """Send each fresh Flexiv finger-force measurement to its FACTR trigger.
 
-        The source stream is ``[width_m, force_N, is_moving]``. Only the signed
-        force is transported unchanged. Flexiv reports closing force as negative;
-        the calibrated FACTR trigger coordinate increases while closing, so that
-        negative value produces the opening torque that resists the operator's
-        closing motion. Filtering and N-to-Nm conversion belong to FACTR so one
+        The source stream is ``[width_m, force_N, is_moving]``. The measured force
+        is transported unchanged. FACTR combines its magnitude with the leader's
+        calibrated open/closed direction to produce opening torque, so contact
+        resists further closing for either trigger orientation. Filtering,
+        direction, and N-to-Nm conversion live together in FACTR so one
         leader-side controller owns the haptic law and its stale-data behavior.
         """
         if self.sim or self._client is None or self._feedback_registry is None:

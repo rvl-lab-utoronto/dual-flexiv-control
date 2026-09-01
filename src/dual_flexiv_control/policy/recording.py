@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from ..control import setpoint_dim
+from ..recording import LiveVisualizationSchema
+from ..recording import LiveVisualizationSidecar as LiveVisualizationSidecar
 
 
 @dataclass(frozen=True)
@@ -149,12 +151,27 @@ class EvalFrameBuilder:
     exactly what was posted after semantic packing.
     """
 
-    def __init__(self, observer, layout, control_arms: dict) -> None:
+    def __init__(
+        self,
+        observer,
+        layout,
+        control_arms: dict,
+        *,
+        live_stream_metadata: dict | None = None,
+        live_stream_aliases: dict[str, str] | None = None,
+        eval_stream_shapes: dict[str, tuple[int, ...]] | None = None,
+    ) -> None:
         self.observer = observer
         self.layout = layout
         self.control_arms = dict(control_arms)
+        self._live_schema = LiveVisualizationSchema(
+            self._base_features(),
+            live_stream_metadata=live_stream_metadata,
+            live_stream_aliases=live_stream_aliases,
+            derived_stream_shapes=eval_stream_shapes,
+        )
 
-    def features(self) -> dict:
+    def _base_features(self) -> dict:
         features = self.observer.recording_features()
         features["action"] = {
             "dtype": "float32",
@@ -184,6 +201,13 @@ class EvalFrameBuilder:
             }
         return features
 
+    def features(self) -> dict:
+        return self._live_schema.features()
+
+    def live_stream_manifest(self) -> dict:
+        """Dataset-level map from live stream names to recorded feature keys."""
+        return self._live_schema.manifest()
+
     def build(
         self,
         observation: dict,
@@ -192,6 +216,9 @@ class EvalFrameBuilder:
         raw_prediction,
         inference_index: int,
         chunk_step: int,
+        live_snapshot: dict | None = None,
+        live_values: dict[str, tuple[np.ndarray, int]] | None = None,
+        tick_timestamp_ns: int | None = None,
     ) -> dict:
         frame = dict(observation)
         frame["action"] = np.asarray(action, dtype=np.float32).ravel()
@@ -213,7 +240,12 @@ class EvalFrameBuilder:
             frame[f"eval.commanded.{side}"] = np.array(
                 [float(commanded)], dtype=np.float32
             )
-        return frame
+        return self._live_schema.enrich(
+            frame,
+            live_snapshot=live_snapshot,
+            live_values=live_values,
+            tick_timestamp_ns=tick_timestamp_ns,
+        )
 
 
 def evaluation_metadata(
@@ -227,8 +259,7 @@ def evaluation_metadata(
     inferences: int,
     completed: bool,
     error: BaseException | None,
-    demo_start_episode_index: int | None = None,
-    demo_start_frame_index: int | None = None,
+    moved_to_home: bool = False,
     gripper_closed_threshold: float = 0.65,
 ) -> dict:
     """One episode annotation with an explicit extension point for SR metrics."""
@@ -259,14 +290,12 @@ def evaluation_metadata(
             "inferences": int(inferences),
             "control_sides": list(control_sides),
             "dry_run": not bool(control_sides),
-            "demo_start": {
-                "enabled": demo_start_episode_index is not None,
-                "collection_repo_id": task.collection.repo_id,
-                "episode_index": demo_start_episode_index,
-                "frame_index": demo_start_frame_index,
-                "tolerance_rad": float(task.eval.demo_start_tolerance),
-                "timeout_s": float(task.eval.demo_start_timeout_s),
-                "settle_s": float(task.eval.demo_start_settle_s),
+            "initial_pose": {
+                "enabled": bool(moved_to_home),
+                "source": "task.collection.start_qpos" if moved_to_home else None,
+                "tolerance_rad": float(task.eval.home_tolerance),
+                "timeout_s": float(task.eval.home_timeout_s),
+                "settle_s": float(task.eval.home_settle_s),
             },
             "completed": bool(completed),
             "error": None if error is None else f"{type(error).__name__}: {error}",

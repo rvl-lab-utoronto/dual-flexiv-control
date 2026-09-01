@@ -9,9 +9,9 @@ own process at its own rate:
 2. **The Flexiv interface** (`interfaces/flexiv/`) — wraps **real `flexivrdk`**
    (RDK 1.8), one process per arm. Read-only by default (proprio streams only);
    with `arm.control_enabled=true` it consumes the brain's control channel. Real
-   `qpos` sessions hand robot ownership to a small C++ sidecar which calls RDK
-   1.8's native `StreamJointPosition` every 1 ms; the Python process retains
-   ownership of the telemetry shared-memory segments across that handoff.
+   `qpos` sessions hand robot ownership to a small C++ sidecar which preserves
+   the selected RT-position or NRT-joint-impedance mode; the Python process
+   retains ownership of the telemetry shared-memory segments across that handoff.
 4. **The control channel** (`control/`) — a **second IPC category**, brain→arm
    (the inverse of the telemetry streams). The brain posts targets to a latest-wins
    **setpoint** mailbox and discrete events to a reliable **command** queue; the arm
@@ -44,8 +44,8 @@ own process at its own rate:
   count + per-slot sequence stamps); readers re-validate each slot so a buffer
   that laps a slow reader degrades to "freshest valid suffix", never corruption.
 * **One stream per signal, per arm.** Each arm publishes `q`, `dq`, `tau`,
-  `tau_ext`, `wrench`, `eef`, `eef_vel` as separate streams named `left/…`
-  and `right/…`.
+  `tau_ext`, `tau_interact`, `wrench`, `eef`, `eef_vel` as separate streams named
+  `left/…` and `right/…`.
 * **One stream per camera view.** Each ZED camera publishes one stream per
   *view* — `left`/`right` RGB (`uint8`, `H×W×3`) and optional `depth` (`float32`,
   `H×W`, metres) — named `cam/<camera>/<view>` (e.g. `cam/wrist_left/left`,
@@ -65,6 +65,7 @@ own process at its own rate:
 | `<side>/dq`       | 7   | `dq` (link-side joint velocities)      |
 | `<side>/tau`      | 7   | `tau` (measured joint torques)         |
 | `<side>/tau_ext`  | 7   | `tau_ext` (estimated external joint torques) |
+| `<side>/tau_interact` | 7 | `tau_interact` (interaction joint torques) |
 | `<side>/wrench`   | 6   | `ext_wrench_in_tcp` (TCP frame) — or `ext_wrench_in_world` (world) via `--wrench-frame` |
 | `<side>/eef`      | 7   | `tcp_pose` `[x,y,z,qw,qx,qy,qz]`       |
 | `<side>/eef_vel`  | 6   | `tcp_vel` `[v(3), ω(3)]`               |
@@ -171,21 +172,48 @@ horizon). Evals are recorded to `eval.repo_id`, or to
 `<collection.repo_id>_eval` when it is omitted. Add a task by copying
 `task/default.yaml`; select it with `task=<name>`
 and tune fields inline, e.g. `task=handover task.eval.num_timesteps=800`.
-Before a controlled eval, DFC randomly selects one committed episode from that
-task's demonstration dataset, reads the measured `<side>.q.*` values from its
-first frame, feeds them through the normal q-position control channel, and waits
-for every arm to converge before the first policy inference. The chosen episode
-is logged and retained in the eval metadata. This reuses the arm's guarded MoveJ
-bootstrap and is enabled by `task.eval.move_to_demo_start=true`; the tolerance,
-timeout, and settle window are configured under `task.eval.demo_start_*`.
+Collection, eval, and skill replay all use one shared episode recorder. Every
+recorded frame snapshots the latest state of every configured stream used by the
+live 3D scene or plots. Numeric fields live under `viz.*`, with a paired
+`viz_meta.*.valid` bit and native monotonic timestamp. This includes follower
+proprioception, measured gripper state, converted/raw leader state, all FACTR
+telemetry, and whichever phase-owned target/prediction streams exist. RGB
+streams alias the existing `observation.images.*` features instead of being
+encoded twice. Full-resolution depth is rounded from float32 metres to uint16
+millimetres (zero marks an invalid pixel) and encoded as lossless FFV1/Matroska
+under `live_visualization/episode-*`; validity and native timestamps remain in
+the episode manifest. The complete stream-to-storage mapping
+lives in `meta/dfc.json` under `dataset.live_visualization`; small mode adapters
+add collection, policy-eval, or skill-specific fields and episode provenance.
+Each shipped task also declares `collection.start_qpos` as raw per-side follower
+joint positions in radians. At every episode boundary collection holds the
+followers at that pose, shows it as a purple ghost in the 3D viewer, and waits for
+RDK FK of the calibrated `factr/<side>` follower command to match the recorded
+`collection.start_eef_pose` before enabling teleoperation or recording. The FK
+result is published on the existing `eval/<side>/eef_horizon` viewer stream and
+checked with `start_position_tolerance_m` and `start_rotation_tolerance_rad`; no
+URDF FK, measured-follower gate, or joint-space guard is used. The native arm
+publishes this pose only after its direct MoveJ to home completes. Leader control
+then blends smoothly from home to the live command over
+`collection.start_control_ramp_s` (2 s by default), avoiding a target step.
+In the dashboard, select a task and click **Record home pose** to start a
+control-only leader session. Position the selected followers, then click **Save
+home pose**; their measured raw qpos and simultaneous RDK TCP pose are written
+atomically to that task's YAML and control stops. This capture does not open a
+recorder or create an episode.
+Before a controlled eval, DFC sends each follower to the task's recorded
+`collection.start_qpos` through the normal q-position control channel and waits
+for every arm to converge before the first policy inference. This reuses the
+arm's guarded MoveJ bootstrap and is enabled by `task.eval.move_to_home=true`;
+the tolerance, timeout, and settle window are configured under
+`task.eval.home_*`.
 
 Each stream's schema (`dim`, `dtype`, `capacity`, `rate_hz`) lives under its path,
 e.g. `arms.left.streams.tau` → stream `left/tau`. The **control configs** lay out
 each control kind's command schema; `streamed` lists which fields the brain posts
 per tick (the rest are static limits from the coeffs). The brain posts latest-wins
-setpoints over IPC at its own rate. Real plain `qpos` uses the native 1 kHz path;
-simulation, `arm.rt_streaming=false`, impedance variants, and the other control
-kinds use the Python NRT path:
+setpoints over IPC at its own rate. Real hardware `qpos` uses the native sidecar;
+simulation, `arm.rt_streaming=false`, and other control kinds use the Python path:
 
 | Controller | RDK mode | send fn | streamed (per-tick) |
 |---|---|---|---|
@@ -233,22 +261,27 @@ The convention boundary is intentionally at the FACTR interface. `factr/raw/<sid
 is the untouched hardware payload; it is retained for diagnostics and datasets as
 `observation.factr_raw.<side>`. `factr/<side>` is converted once into the canonical
 DFC/Rizon convention and is what the viewer, brain, and
-`observation.factr.<side>` use. All calibration lives in DFC under
-`conf/factr/<group>.yaml` → `leaders.<side>`: `raw_to_dfc`, canonical
-`home_q_rad`, and `dfc_to_factr`. The Calibration tab loads that YAML object,
-updates `raw_to_dfc`, and atomically saves it. For managed FACTR processes, the
-DFC supervisor injects the leader object at launch; FACTR derives its private
-inverse-dynamics model calibration rather than storing a second copy. DFC owns every
-arm direction: FACTR composes `raw_to_dfc` and `dfc_to_factr` signs for model state
-and motor torque. The DFC-owned `joint_torque_gain` vector scales FACTR's final
+`observation.factr.<side>` use. All affine calibration lives in DFC under
+`conf/factr/<group>.yaml` → `leaders.<side>.raw_to_dfc`. The Calibration tab
+loads that YAML object and atomically saves it. For managed FACTR processes, the
+DFC supervisor injects the leader object at launch. FACTR composes the calibrated
+`raw_to_dfc` mapping with the mechanism's `dfc_to_factr` axis signs for model state
+and motor torque; no second home-pose offset is calibrated. The DFC-owned
+`joint_torque_gain` vector scales FACTR's final
 command per arm joint from `0.0` to `1.0`; a zero entry commands zero torque.
 `control_gains.static_friction_comp.gain` is likewise ordered J1 through J7,
 but its seven non-negative entries scale the static-friction term independently
 for each joint. FACTR still broadcasts a scalar value received from an older
 launch contract for backward compatibility.
-FACTR's hardware config retains only its gripper direction. The
-affine zero offset is derived from `home_q_rad` and FACTR's authoritative
-`model_home_q_rad` at every launch.
+FACTR's hardware config retains only its gripper direction.
+
+Null-space regulation is collection-scoped. Energizing a leader from the
+dashboard leaves its null-space gain target at zero. When collection starts, DFC
+sends each configured `task.collection.start_qpos.<side>` in canonical DFC/Rizon
+coordinates together with `enabled=true`; FACTR converts that task vector to its
+model axes and ramps the term on. Collection sends the same target with
+`enabled=false` during teardown, including error and operator-stop paths. The
+leader's instantaneous pose is never captured as the null-space reference.
 
 Each leader WebSocket carries two outbound frame types: `reading` (raw encoder
 packet) and `telemetry` (live FACTR model/control state). DFC publishes telemetry
@@ -319,14 +352,23 @@ Supervision: an **arm** node dying is session-fatal; a **camera** node dying is
 not — it reads as down (launches are gated until every rig camera streams) and
 is respawned periodically, so a replugged/recovered camera rejoins on its own.
 
-The dashboard's top status bar tracks the reusable SSH connection to the
-training cluster (default `jross02@killarney.alliancecan.ca`). **Connect** opens
-a local terminal for the password/2FA ceremony, then OpenSSH backgrounds a
-`ControlMaster`; subsequent dashboard features reuse its protected Unix socket
-without re-authenticating. **Disconnect** explicitly closes it. Override the
-endpoint with `DFC_CLUSTER_USER`, `DFC_CLUSTER_HOST`, or `DFC_CLUSTER_SOCKET`.
-The workstation defaults to `~/.ssh/id_ed25519_claude`; override that with
-`DFC_CLUSTER_IDENTITY` when the cluster account uses a different key.
+The dashboard's top **User** card selects and tracks a reusable SSH connection
+to the training cluster. It includes `jross02@killarney.alliancecan.ca` and
+`kutyash@killarney.alliancecan.ca`, and `qtcc@killarney.alliancecan.ca`; each
+account has a separate protected Unix socket. **Connect** opens a local terminal
+for the password/2FA ceremony, then
+OpenSSH backgrounds a `ControlMaster`; switching the dropdown swaps the cluster
+identity used by training and OopsieData exports. **Disconnect** explicitly
+closes the selected user's connection. Override or extend the accounts with
+`DFC_CLUSTER_USER` and `DFC_CLUSTER_USERS`, and override the endpoint with
+`DFC_CLUSTER_HOST` or `DFC_CLUSTER_SOCKET`. Socket overrides are automatically
+scoped by username; a `{user}` placeholder controls its exact placement. The
+workstation's `~/.ssh/id_ed25519_claude` default is used only for `jross02`.
+Configure another account with `DFC_CLUSTER_IDENTITY_<USERNAME>` (for example,
+`DFC_CLUSTER_IDENTITY_KUTYASH`) or use `DFC_CLUSTER_IDENTITY` as a global
+override. If a configured identity is rejected, the login terminal retries with
+normal interactive authentication. Failed authentication remains visible in
+the terminal until the operator closes it.
 
 The **left column** drives experiments — pick a **rig** (`conf/rig`) and a
 **task** (`conf/task`), ✏️ open either YAML in VSCode, then launch **Collection**
@@ -336,22 +378,24 @@ is tabbed: **📊 Viewer** embeds a live Viser web viewer (live in every mode,
 including VIEWING) topped by the teach-and-repeat bar (pick a taught skill,
 **▶ Repeat**, ✏️ rename, 🗑 delete); **📷 Camera** shows a live view of any camera stream
 (`cam/<camera>/<view>`, streaming continuously while the session is up);
-**💾 Storage** lists demonstration and evaluation episodes with direct per-camera
-MP4 downloads, replay, and (bulk) delete. Eval rows retain the policy identity,
+**💾 Storage** lists demonstration and evaluation episodes with streamed
+per-episode archives (Parquet data, camera MP4s, and an episode manifest), replay,
+and (bulk) delete. Eval rows retain the policy identity,
 rollout status, and a metrics object for success/reward annotations; teaching is
 available only for demonstrations. **Policy Learning** is a separate workspace
 with its own dataset selector, a π0/π0.5 base checkpoint, LoRA or full
-fine-tuning, a local GPU request, and per-camera masks. Jobs run detached, and a
-persistent history below the launch form records their state, configuration,
-artifacts, and logs across dashboard restarts. Downloads stream finalized files
-from disk instead of buffering copies in the dashboard process.
+fine-tuning, an L40S/H100 GPU choice and count, and per-camera masks. Jobs run
+with a configurable Slurm walltime, detached from the dashboard. Persistent
+history below the launch form records their state, configuration, artifacts, and
+logs across dashboard restarts. Downloads stream finalized files from disk
+instead of buffering copies in the dashboard process.
 
 ```bash
 pip install -e ".[dashboard]"     # adds Viser + Plotly Dash + Rerun + Streamlit
 dfc-dashboard                      # streamlit run; open the URL it prints
 # 3D: DFC_VISER_PORT (9090); plots: DFC_PLOTLY_PORT (9094)
 # replay: DFC_REPLAY_WEB_PORT (9093) + DFC_REPLAY_GRPC_PORT (9880)
-# MP4 downloads: DFC_DOWNLOAD_PORT (default 9092)
+# episode-archive downloads: DFC_DOWNLOAD_PORT (default 9092)
 ```
 
 The live view uses two isolated, read-only stream consumers. Viser polls only

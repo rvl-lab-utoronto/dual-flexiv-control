@@ -107,6 +107,10 @@ class FakeManager:
         self.commands.append(("reconnect_arm", side))
         return True
 
+    def command_gripper(self, side, action):
+        self.commands.append(("gripper", side, action))
+        return True
+
     def respawn_camera(self, name):
         self.commands.append(("respawn_camera", name))
         return True
@@ -150,6 +154,17 @@ def test_launch_sends_start_command_from_viewing():
     ]
 
 
+def test_home_pose_launch_is_a_control_only_session_phase():
+    registry, mgr = _registry()
+    controls = {"left": True, "right": False}
+
+    registry.launch(_task(), "home_pose", rig="bimanual", control_enabled=controls)
+
+    assert mgr.commands == [
+        ("start", "home_pose", "fake", None, None, None, None, controls)
+    ]
+
+
 def test_launch_forwards_per_arm_control_selection():
     registry, mgr = _registry()
     controls = {"left": True, "right": False}
@@ -177,6 +192,24 @@ def test_session_manager_serializes_per_arm_control_selection():
         "task": "fake",
         "control_enabled": {"left": False, "right": True},
     }]
+
+
+def test_session_manager_serializes_explicit_gripper_command():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    sent = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda command: sent.append(command) or True
+
+    assert manager.command_gripper("left", "home")
+    assert sent == [{"cmd": "gripper", "side": "left", "action": "home"}]
+
+
+def test_registry_forwards_explicit_gripper_command():
+    registry, mgr = _registry()
+
+    assert registry.command_gripper("right", "open")
+    assert mgr.commands == [("gripper", "right", "open")]
 
 
 def test_session_manager_serializes_per_side_leader_controls():
@@ -220,9 +253,9 @@ def test_launch_forwards_eval_policy_overrides():
 
 def test_launch_skill_sends_start_command():
     registry, mgr = _registry()
-    registry.launch_skill("pick-ep0", rig="bimanual")
+    registry.launch_skill("pick-ep0", rig="bimanual", task="pick")
     assert mgr.commands == [
-        ("start", "skill", "default", None, None, None, "pick-ep0", None)
+        ("start", "skill", "pick", None, None, None, "pick-ep0", None)
     ]
 
 
@@ -230,13 +263,13 @@ def test_launch_skill_shares_the_launch_gates():
     registry, mgr = _registry()
     mgr.set_view(state="skill", task="pick-ep0", phase="skill")
     with pytest.raises(RuntimeError, match="still active"):
-        registry.launch_skill("pick-ep0", rig="bimanual")
+        registry.launch_skill("pick-ep0", rig="bimanual", task="pick")
     mgr.set_view(state="down")
     with pytest.raises(RuntimeError, match="not running"):
-        registry.launch_skill("pick-ep0", rig="bimanual")
+        registry.launch_skill("pick-ep0", rig="bimanual", task="pick")
     mgr.set_view(state="viewing")
     with pytest.raises(RuntimeError, match="rig"):
-        registry.launch_skill("pick-ep0", rig="bench")
+        registry.launch_skill("pick-ep0", rig="bench", task="pick")
     assert mgr.commands == []
 
 
@@ -356,11 +389,16 @@ def test_active_and_status_follow_the_session_state():
     assert cs is not None and cs.state == "running" and "skill" in cs.detail
     assert registry.active() is not None  # a skill run counts as active
 
+    mgr.set_view(state="home_pose", phase="home_pose")
+    cs = registry.collection_status()
+    assert cs is not None and cs.state == "running" and "home-pose" in cs.detail
+    assert registry.active() is not None
+
 
 def test_stop_active_sends_stop():
     registry, mgr = _registry()
     mgr.set_view(state="collection", task="fake", phase="collection")
-    registry.stop_active()
+    assert registry.stop_active()
     assert ("stop",) in mgr.commands
 
 

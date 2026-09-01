@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -19,6 +20,7 @@ from dual_flexiv_control import skills
 from dual_flexiv_control.action_execution import ActionExecutor
 from dual_flexiv_control.configs import ArmCfg
 from dual_flexiv_control.configs import ControlCfg
+from dual_flexiv_control.layout import DFCStateActionLayout
 from dual_flexiv_control.skills import Skill
 from dual_flexiv_control.skills import SkillLoop
 from dual_flexiv_control.policy import EvalLoop
@@ -185,6 +187,12 @@ def test_skill_from_episode_roundtrips_through_disk(dataset, tmp_path):
     assert loaded.frames == 6 and loaded.fps == 15.0
 
 
+def test_skill_from_episode_accepts_canonical_reference(dataset):
+    skill = skills.skill_from_episode_ref(dataset.episode_ref(0), "from-ref")
+    assert skill.source["repo_id"] == dataset.repo_id
+    assert skill.source["episode_index"] == 0
+
+
 # --------------------------------------------------------------------------- #
 # The replay loop (fake brain — no processes, no hardware)
 # --------------------------------------------------------------------------- #
@@ -252,6 +260,77 @@ def test_skill_loop_replays_to_completion():
     expected_gripper = 1.0 if _ema(skill.gripper["left"])[-1] > 0.65 else 0.0
     assert brain.gripper_commands[-1][1] == expected_gripper
     assert loop.frames_posted >= skill.frames - 1
+
+
+def test_skill_loop_reports_each_executed_replay_step():
+    skill = _skill(frames=5, fps=200.0)
+    brain = FakeBrain({"left": skill.q["left"][0].copy()})
+    recorded = []
+    loop = SkillLoop(
+        brain,
+        skill,
+        {"left": _qpos_arm()},
+        action_ema_beta=0.0,
+        settle_s=0.0,
+        on_step=lambda index, action: recorded.append((index, action.copy())),
+    )
+
+    assert loop.run(threading.Event()) is True
+    assert recorded[0][0] == 0
+    assert recorded[-1][0] == skill.frames - 1
+    np.testing.assert_allclose(recorded[-1][1], loop._action(skill.frames - 1))
+
+
+def test_skill_recording_schema_and_task_repo_identity():
+    class Observer:
+        def recording_features(self):
+            return {
+                "observation.state": {
+                    "dtype": "float32", "shape": (7,),
+                    "names": [f"left.q.{i}" for i in range(7)],
+                }
+            }
+
+    from dual_flexiv_control.skills import SkillFrameBuilder
+    from dual_flexiv_control.skills import skill_replay_metadata
+    from dual_flexiv_control.skills import skill_replay_repo_id
+
+    skill = _skill()
+    task = SimpleNamespace(
+        language_instruction="Pick the cube.",
+        collection=SimpleNamespace(repo_id="dfc/pick"),
+    )
+    layout = DFCStateActionLayout.from_arms(
+        {"left": _qpos_arm()}, [], ["left"]
+    )
+    builder = SkillFrameBuilder(Observer(), layout)
+    features = builder.features()
+
+    assert skill_replay_repo_id(task, skill) == "dfc/pick_skill_demo"
+    assert features["action"]["names"] == layout.action_names
+    assert features["skill.source_index"]["dtype"] == "int64"
+    frame = builder.build(
+        {"observation.state": np.arange(7), "task": "Pick the cube."},
+        np.arange(layout.dim),
+        source_index=3,
+    )
+    assert frame["action"].dtype == np.float32
+    assert frame["skill.source_index"][0] == 3
+    metadata = skill_replay_metadata(
+        task=task,
+        task_name="pick",
+        skill=skill,
+        run_id="r1",
+        control_sides=["left"],
+        frequency_hz=15.0,
+        recorded_frames=4,
+        completed=True,
+        error=None,
+    )
+    assert metadata["task"]["collection_repo_id"] == "dfc/pick"
+    assert metadata["task"]["name"] == "pick"
+    assert metadata["skill"]["name"] == "demo"
+    assert metadata["replay"]["completed"] is True
 
 
 def test_skill_loop_beta_zero_replays_raw_joints_and_gripper():
@@ -451,6 +530,16 @@ def test_skill_phase_coeffs_and_consumer(tmp_path):
     assert consumer.gripper_closed_threshold == pytest.approx(
         config.skill.gripper_closed_threshold
     )
+    assert consumer.task is config.task
+    assert consumer.recording is config.recording
+    assert consumer.cameras is config.cameras
+    assert consumer.factr is config.factr
+    assert "factr/left" in consumer.live_visualization_stream_names
+    assert (
+        "factr/telemetry/left/model_q_rad"
+        in consumer.live_visualization_stream_names
+    )
+    assert "cam/static/depth" not in consumer.live_visualization_stream_names
     assert config.skill.gripper_closed_threshold == pytest.approx(0.65)
     # Only the taught side that is control-enabled with a qpos kind is driven.
     assert consumer.drive_sides == ["left"]

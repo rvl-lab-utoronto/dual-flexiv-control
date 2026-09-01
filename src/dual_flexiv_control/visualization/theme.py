@@ -15,6 +15,7 @@ MODE_BACKGROUNDS = {
     "collection": "#181d27",
     "eval": "#211627",
     "skill": "#16271d",
+    "home_pose": "#181d27",
 }
 
 

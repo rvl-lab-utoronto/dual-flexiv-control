@@ -16,8 +16,17 @@ streams.
 
 from __future__ import annotations
 
+import datetime as dt
+from dataclasses import asdict
+from dataclasses import dataclass
+from dataclasses import replace
+from functools import lru_cache
+import html
+import json
+import logging
 import math
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -35,16 +44,21 @@ from dual_flexiv_control.dashboard import cluster as _cluster
 from dual_flexiv_control.dashboard import downloads as _downloads
 from dual_flexiv_control.dashboard import factr_servers as _factr_srv
 from dual_flexiv_control.dashboard import logs as _logs
+from dual_flexiv_control.dashboard import oopsie_annotator as _oopsie_annotator
+from dual_flexiv_control.dashboard import policy_pulls as _policy_pulls
 from dual_flexiv_control.dashboard import runner as _runner
 from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard import training as _training
+from dual_flexiv_control.dashboard import training_dataset as _training_dataset
 from dual_flexiv_control.dashboard.arms import ArmStatus
 from dual_flexiv_control.dashboard.arms import LeaderStatus
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
 from dual_flexiv_control.dashboard.arms import discover_arms
 from dual_flexiv_control.dashboard.arms import read_arm_status
 from dual_flexiv_control.dashboard.arms import read_leader_status
+from dual_flexiv_control.dashboard.arms import read_live_joint_positions
+from dual_flexiv_control.dashboard.arms import read_live_stream
 from dual_flexiv_control.dashboard.cameras import CameraStatus
 from dual_flexiv_control.dashboard.cameras import CameraView
 from dual_flexiv_control.dashboard.cameras import discover_camera_views
@@ -60,6 +74,8 @@ from dual_flexiv_control.dashboard.tasks import TaskInfo
 from dual_flexiv_control.dashboard.tasks import discover_policies
 from dual_flexiv_control.dashboard.tasks import discover_rigs
 from dual_flexiv_control.dashboard.tasks import discover_tasks
+from dual_flexiv_control.dashboard.tasks import save_start_qpos
+from dual_flexiv_control.datasets import OOPSIE_OUTCOME_LABELS
 from dual_flexiv_control.plotly_dash.service import PlotlyDashService
 from dual_flexiv_control.plotly_dash.service import start_service as start_plot_service
 from dual_flexiv_control.plotly_dash.service import stop_service as stop_plot_service
@@ -69,6 +85,8 @@ from dual_flexiv_control.viser.service import stop_service
 from dual_flexiv_control.visualization import geometry as _geometry
 from dual_flexiv_control.visualization import theme as _theme
 from dual_flexiv_control.visualization.theme import MODE_BACKGROUNDS as _MODE_BG
+
+log = logging.getLogger(__name__)
 
 # Streamlit source-reruns this script without reloading modules imported earlier
 # in the process. During a live upgrade, the cached theme module may predate the
@@ -87,16 +105,36 @@ _ARM_COLOR_HEX = {
 VIEWER_HEIGHT_PX = 1400
 CONTROL_MODES = ("Run", "Calibrate")
 CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Logs")
+#: Storage's fast, single-selection episode filters, in display order.
+STORAGE_KINDS = ("Demo", "Skill", "Eval")
 #: Shared sidebar grid: label, selector, launch action, edit, trailing action.
 CONTROL_ROW_COLUMNS = (0.55, 2.45, 1.1, 0.55, 0.55)
+#: Task row gives the two-click home-pose action enough room for its full label.
+TASK_ROW_COLUMNS = (0.55, 1.75, 1.05, 1.45, 0.45)
 #: Eval uses the same label share, followed by policy, host, port, and launch.
 EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1)
 #: Camera-view refresh cadence (live shm reads pace themselves; missing → error tile).
 CAMERA_REFRESH = "0.15s"
 #: Logs-view tail cadence while "Follow" is on (a running system logs a beat every ~2s).
 LOG_REFRESH = "2s"
+# Keep each policy-learning log compact. Passing an integer height to st.code
+# gives it an independent scrollbar when its content exceeds this bound.
+POLICY_JOB_LOG_MAX_HEIGHT_PX = 420
+POLICY_JOB_LOG_MIN_HEIGHT_PX = 96
+POLICY_JOB_LOG_LINE_HEIGHT_PX = 20
 #: Full platform restart target used by the GNOME Desktop launcher.
 _PLATFORM_RESTART_SCRIPT = Path.home() / "bin" / "launch-dfc-platform.sh"
+
+
+@dataclass(frozen=True)
+class _StorageTaskGroup:
+    """One task's recorded demonstration, evaluation, and skill-replay assets."""
+
+    key: str
+    label: str
+    demonstrations: tuple[_storage.DatasetInfo, ...] = ()
+    evaluations: tuple[_storage.DatasetInfo, ...] = ()
+    skill_recordings: tuple[_storage.DatasetInfo, ...] = ()
 
 
 class _ViewerOverlays:
@@ -177,7 +215,7 @@ _PAGE_CSS = """
     margin-bottom: 2.4rem;
 }
 .st-key-next_run_control_section {
-    margin-bottom: 2.4rem;
+    margin-bottom: 0.75rem;
 }
 .st-key-control_workspace button div,
 .st-key-content_workspace button div,
@@ -236,11 +274,77 @@ _PAGE_CSS = """
     line-height: 1 !important;
     transform: translateY(-9px);
 }
+.st-key-storage_selector_section {
+    box-sizing: border-box;
+    margin-bottom: 0.8rem;
+    padding: 1.35rem 1rem 0.7rem;
+    border-radius: 0.55rem;
+    background: #090d14;
+}
+.dfc-storage-task-label {
+    margin: 0 !important;
+    padding: 0 !important;
+    color: #e9eef6;
+    font-size: 1.15rem;
+    font-weight: 650;
+    line-height: 1 !important;
+}
+.st-key-storage_selector_section [data-testid="stMarkdownContainer"]:has(.dfc-storage-task-label),
+.st-key-storage_selector_section [data-testid="stMarkdownContainer"]:has(.dfc-storage-task-label) > * {
+    margin: 0 !important;
+    padding: 0 !important;
+}
+/* Match Plotly's Leader/Follower/Policy strip: flat tabs with one blue active
+   underline instead of a second pill-shaped workspace selector. */
+.st-key-storage_kind {
+    margin-top: 0.35rem;
+}
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button {
+    min-height: 2.55rem !important;
+    padding: 0.6rem 1.5rem !important;
+    border: 0 !important;
+    border-bottom: 2px solid transparent !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    color: #aab5c4 !important;
+    box-shadow: none !important;
+}
+.st-key-storage_selector_section [data-baseweb="button-group"] > button:nth-of-type(1) {
+    --dfc-storage-kind-accent: #4ea1ff;
+    --dfc-storage-kind-bg: rgba(78, 161, 255, 0.14);
+    --dfc-storage-kind-hover: rgba(78, 161, 255, 0.2);
+}
+.st-key-storage_selector_section [data-baseweb="button-group"] > button:nth-of-type(2) {
+    --dfc-storage-kind-accent: #22c55e;
+    --dfc-storage-kind-bg: rgba(34, 197, 94, 0.14);
+    --dfc-storage-kind-hover: rgba(34, 197, 94, 0.2);
+}
+.st-key-storage_selector_section [data-baseweb="button-group"] > button:nth-of-type(3) {
+    --dfc-storage-kind-accent: #a78bfa;
+    --dfc-storage-kind-bg: rgba(167, 139, 250, 0.14);
+    --dfc-storage-kind-hover: rgba(167, 139, 250, 0.2);
+}
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button[aria-checked="true"],
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"] {
+    border-bottom-color: var(--dfc-storage-kind-accent) !important;
+    background: var(--dfc-storage-kind-bg) !important;
+    color: #ffffff !important;
+    font-weight: 650 !important;
+}
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button:hover {
+    color: #e9eef6 !important;
+    background: rgba(78, 161, 255, 0.06) !important;
+}
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button[aria-checked="true"]:hover,
+.st-key-storage_selector_section [data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]:hover {
+    background: var(--dfc-storage-kind-hover) !important;
+}
 .st-key-eval_control_row {
     padding-block: 0.35rem;
 }
 .st-key-factr_leader_control_section {
-    margin-top: 0.75rem;
+    margin-top: 0;
+    margin-bottom: 2.4rem;
 }
 .st-key-collection_launch button {
     background-color: #16a34a !important;
@@ -262,6 +366,32 @@ _PAGE_CSS = """
     background-color: #15803d !important;
     border-color: #15803d !important;
 }
+.st-key-learning_launch button:not(:disabled) {
+    background-color: #2563eb !important;
+    border-color: #2563eb !important;
+    color: white !important;
+}
+.st-key-learning_launch button:not(:disabled):hover {
+    background-color: #1d4ed8 !important;
+    border-color: #1d4ed8 !important;
+}
+[class*="st-key-policy_server_launch"] button:not(:disabled) {
+    background-color: #7c3aed !important;
+    border-color: #7c3aed !important;
+    color: white !important;
+}
+[class*="st-key-policy_server_launch"] button:not(:disabled):hover {
+    background-color: #6d28d9 !important;
+    border-color: #6d28d9 !important;
+}
+[class*="st-key-policy_delete"] button,
+[class*="st-key-policy_delete"] button p {
+    color: #ef4444 !important;
+}
+[class*="st-key-policy_delete"] button:hover,
+[class*="st-key-policy_delete"] button:hover p {
+    color: #f87171 !important;
+}
 .st-key-collection_stop button:not(:disabled),
 .st-key-run_stop button:not(:disabled) {
     background-color: #dc2626 !important;
@@ -274,6 +404,41 @@ _PAGE_CSS = """
     border-color: #b91c1c !important;
 }
 .st-key-stor_rows .stButton button p { font-size: 1.35rem; }
+.st-key-stor_rows [data-testid="stCheckbox"] {
+    min-height: 2.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.st-key-stor_rows [data-testid="stButton"] {
+    display: flex;
+    justify-content: center;
+}
+.st-key-stor_rows [data-testid="stCheckbox"] label {
+    min-width: 2.5rem !important;
+    min-height: 2.5rem !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+.st-key-stor_rows [data-testid="stCheckbox"] label > span:first-child {
+    width: 2rem !important;
+    height: 2rem !important;
+    min-width: 2rem !important;
+}
+.st-key-stor_rows [data-testid="stCheckbox"] svg {
+    width: 1.4rem !important;
+    height: 1.4rem !important;
+}
+.dfc-storage-column-header {
+    margin: 0 !important;
+    padding: 0 !important;
+    color: #ffffff !important;
+    font-size: 1rem !important;
+    font-weight: 400 !important;
+    line-height: 1.5 !important;
+    text-align: center !important;
+}
 /* Browser-rendered status dots: deliberately flat, with no platform emoji
    shading, gradients, highlights, or shadows. */
 .dfc-status-dot {
@@ -422,6 +587,90 @@ _PAGE_CSS += """
         in srgb, var(--dfc-arm-control-color) 9%%, #0b1120
     ) !important;
 }
+.st-key-next_run_control_card_left [class*="st-key-gripper_control_button_"] button,
+.st-key-next_run_control_card_right [class*="st-key-gripper_control_button_"] button {
+    min-height: 2.8rem !important;
+    padding: 0.35rem 0.45rem !important;
+    border-color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 55%%, #020617
+    ) !important;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 10%%, #0b1120
+    ) !important;
+    color: color-mix(
+        in srgb, var(--dfc-arm-control-color) 78%%, white
+    ) !important;
+    font-size: 0.82rem !important;
+}
+.st-key-next_run_control_card_left [class*="st-key-gripper_control_button_"] button:hover,
+.st-key-next_run_control_card_right [class*="st-key-gripper_control_button_"] button:hover {
+    border-color: var(--dfc-arm-control-color) !important;
+    background: color-mix(
+        in srgb, var(--dfc-arm-control-color) 20%%, transparent
+    ) !important;
+}
+.dfc-policy-progress {
+    padding: 0.1rem 0 1.15rem;
+}
+.dfc-policy-progress-header {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.3rem;
+    color: var(--text-color);
+    font-size: 0.875rem;
+}
+.dfc-policy-progress-track {
+    position: relative;
+    height: 0.7rem;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text-color) 18%%, transparent);
+}
+.dfc-policy-progress-fill {
+    height: 100%%;
+    border-radius: inherit;
+    background: var(--primary-color);
+}
+.dfc-policy-checkpoint {
+    position: absolute;
+    top: -0.22rem;
+    width: 2px;
+    height: 1.15rem;
+    transform: translateX(-50%%);
+    border-radius: 2px;
+    background: var(--text-color);
+    box-shadow: 0 0 0 2px var(--secondary-background-color);
+}
+.dfc-policy-checkpoint::before {
+    content: "";
+    position: absolute;
+    top: -0.13rem;
+    left: 50%%;
+    width: 0.42rem;
+    height: 0.42rem;
+    transform: translateX(-50%%) rotate(45deg);
+    border-radius: 1px;
+    background: var(--text-color);
+}
+.dfc-policy-checkpoint-label {
+    position: absolute;
+    top: 1.15rem;
+    left: 50%%;
+    transform: translateX(-50%%);
+    color: var(--text-color);
+    font-size: 0.68rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    opacity: 0.82;
+}
+.dfc-policy-job-name {
+    color: #22c55e;
+    font-weight: 700;
+}
+.dfc-policy-job-dataset {
+    color: #75aeea;
+    font-weight: 550;
+}
 </style>
 """ % (
     _ARM_COLOR_HEX["left"],
@@ -551,7 +800,7 @@ def _reset_replay_if_loaded() -> None:
 
 @st.cache_resource
 def _download_server() -> _downloads.DownloadServer:
-    """Stream finalized episode MP4s without copying them into Streamlit RAM."""
+    """Stream complete episode archives without copying them into Streamlit RAM."""
     return _downloads.start_server()
 
 
@@ -560,10 +809,20 @@ def _registry() -> _runner.RunRegistry:
     return _runner.RunRegistry()
 
 
+_CLUSTER_USER_STATE_KEY = "cluster_user"
+
+
+def _active_cluster_username() -> str:
+    """Return the cluster account selected by this dashboard session."""
+    options = _cluster.configured_cluster_usernames()
+    selected = st.session_state.get(_CLUSTER_USER_STATE_KEY, options[0])
+    return _cluster.validate_cluster_username(selected)
+
+
 @st.cache_resource
-def _cluster_connection() -> _cluster.ClusterSocketManager:
-    """One SSH control-socket manager shared by every Streamlit rerun."""
-    return _cluster.ClusterSocketManager()
+def _cluster_connection(username: str) -> _cluster.ClusterSocketManager:
+    """One SSH control-socket manager per selectable cluster account."""
+    return _cluster.ClusterSocketManager(user=username)
 
 
 def _render_rig_status_card(rig: RigInfo | None) -> None:
@@ -603,7 +862,9 @@ def _render_rig_status_card(rig: RigInfo | None) -> None:
 @st.fragment(run_every="5s")
 def _render_cluster_status_bar() -> None:
     """Always-visible cluster connectivity plus explicit connect/disconnect."""
-    manager = _cluster_connection()
+    usernames = _cluster.configured_cluster_usernames()
+    username = _active_cluster_username()
+    manager = _cluster_connection(username)
     status = manager.status()
     dot = {
         "connected": _status_dot("green", "connected"),
@@ -618,9 +879,16 @@ def _render_cluster_status_bar() -> None:
         horizontal_alignment="distribute",
         vertical_alignment="center",
     ):
-        st.markdown(
-            f"{dot} **Cluster** · `{status.target}`",
-            unsafe_allow_html=True,
+        st.markdown(f"{dot} **User**", unsafe_allow_html=True)
+        st.selectbox(
+            "Cluster user",
+            usernames,
+            index=usernames.index(username),
+            key=_CLUSTER_USER_STATE_KEY,
+            format_func=lambda value: f"{value}@{manager.host}",
+            label_visibility="collapsed",
+            width=300,
+            help="Choose which cluster account dashboard actions authenticate as.",
         )
         if status.connected:
             clicked = st.button(
@@ -788,8 +1056,10 @@ def _toggle_next_run_arm_control(state_key: str) -> None:
 
 
 @st.fragment
-def _render_next_run_arm_controls() -> dict[str, bool]:
-    """Render side-by-side arm toggle buttons and return their current values."""
+def _render_next_run_arm_controls(
+    registry: _runner.RunRegistry, *, gripper_disabled: bool = False
+) -> dict[str, bool]:
+    """Render each arm toggle with its shorter manual gripper controls below."""
     arms = discover_arms()
     if not arms:
         return {}
@@ -813,6 +1083,33 @@ def _render_next_run_arm_controls() -> dict[str, bool]:
                 f"Click to {'disable' if enabled else 'enable'} it."
             ),
         )
+        gripper_available = bool(getattr(arm, "gripper_enabled", False))
+        gripper_columns = card.columns(3, gap="small")
+        for gripper_column, (action, label) in zip(
+            gripper_columns,
+            (
+                ("close", "Close gripper"),
+                ("open", "Open gripper"),
+                ("home", "Home gripper"),
+            ),
+            strict=True,
+        ):
+            if gripper_column.button(
+                label,
+                key=f"gripper_control_button_{arm.side}_{action}",
+                use_container_width=True,
+                disabled=gripper_disabled or not gripper_available,
+                help=(
+                    f"{label} on {arm.name} ({arm.side}). Available only while no "
+                    "episode is running."
+                    if gripper_available
+                    else f"No gripper is configured for {arm.name} ({arm.side})."
+                ),
+            ):
+                if registry.command_gripper(arm.side, action):
+                    st.toast(f"{label} requested for {arm.name}", icon="🤖")
+                else:
+                    st.error("Could not reach the session daemon — see the Logs tab.")
         selected[arm.side] = enabled
     return selected
 
@@ -841,6 +1138,44 @@ def _render_policy_server_info(info: PolicyServerInfo) -> None:
         )
 
 
+def _record_task_home_pose(task: TaskInfo, sides: tuple[str, ...]) -> dict[str, list[float]]:
+    """Persist raw qpos and the matching measured RDK TCP pose on ``task``."""
+    arms = {arm.side: arm for arm in discover_arms()}
+    if not sides:
+        raise RuntimeError("select at least one arm to record a home pose")
+    poses: dict[str, list[float]] = {}
+    eef_poses: dict[str, list[float]] = {}
+    for side in sides:
+        arm = arms.get(side)
+        if arm is None:
+            raise RuntimeError(f"arm {side!r} is no longer configured")
+        q = read_live_joint_positions(side)
+        if q is None:
+            raise RuntimeError(f"no live raw joint positions are available for {arm.name}")
+        values = [float(value) for value in q]
+        if len(values) != int(arm.dof):
+            raise RuntimeError(
+                f"{arm.name} published {len(values)} joints; expected {arm.dof}"
+            )
+        if not all(math.isfinite(value) for value in values):
+            raise RuntimeError(f"{arm.name} published a non-finite joint position")
+        eef = read_live_stream(f"{side}/eef")
+        if eef is None:
+            raise RuntimeError(f"no live RDK TCP pose is available for {arm.name}")
+        eef_values = [float(value) for value in eef]
+        if len(eef_values) != 7 or not all(
+            math.isfinite(value) for value in eef_values
+        ):
+            raise RuntimeError(
+                f"{arm.name} published an invalid RDK TCP pose; expected "
+                "[x,y,z,qw,qx,qy,qz]"
+            )
+        poses[side] = values
+        eef_poses[side] = eef_values
+    save_start_qpos(task.path, poses, eef_poses)
+    return poses
+
+
 def _render_controls(
     tasks: list[TaskInfo], rig: RigInfo | None, registry: _runner.RunRegistry
 ) -> None:
@@ -860,11 +1195,17 @@ def _render_controls(
     # Arm command intent applies to every launch choice, so keep it above the
     # Task and Skill rows it governs.
     with st.container(key="next_run_control_section"):
-        control_enabled = _render_next_run_arm_controls()
+        control_enabled = _render_next_run_arm_controls(
+            registry,
+            gripper_disabled=view.state != "viewing" or view.pending is not None,
+        )
+
+    with st.container(key="factr_leader_control_section"):
+        _render_factr_section(registry)
 
     # Collection is launchable only from VIEWING with every rig camera streaming
     # and every follower arm publishing (the daemon additionally checks its
-    # Collection-only FACTR leader requirements).
+    # leader-stream requirements for collection/home-pose control).
     collection_launchable = (
         view.state == "viewing" and not view.cameras_down and not view.arms_down
     )
@@ -876,9 +1217,7 @@ def _render_controls(
     # platform controls below this workspace. The task controls what is
     # demonstrated/evaluated here.
     by_name = {t.name: t for t in tasks}
-    task_cols = st.columns(
-        CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
-    )
+    task_cols = st.columns(TASK_ROW_COLUMNS, gap="small", vertical_alignment="center")
     task_cols[0].markdown(
         '<h4 class="dfc-inline-control-label">Task</h4>',
         unsafe_allow_html=True,
@@ -890,6 +1229,18 @@ def _render_controls(
         help="Manipulation task from conf/task — instruction, dataset, episode counts.",
     )
     task = by_name.get(selected)
+    home_pose_for_task = bool(
+        task is not None
+        and view.phase == "home_pose"
+        and view.task == task.name
+    )
+    home_pose_launchable = bool(
+        task is not None
+        and view.state == "viewing"
+        and view.pending is None
+        and not view.arms_down
+        and any(control_enabled.values())
+    )
     collect_clicked = task_cols[2].button(
         "⇄ Collect" if switching else "▶ Collect",
         key="collection_launch",
@@ -901,9 +1252,26 @@ def _render_controls(
             "episode saves), then collection starts — no manual retries."
         ),
     )
+    home_pose_clicked = task_cols[3].button(
+        "Save home pose" if home_pose_for_task else "Record home pose",
+        key="home_pose_record",
+        use_container_width=True,
+        disabled=(
+            task is None
+            or view.state == "saving"
+            or (not home_pose_for_task and not home_pose_launchable)
+        ),
+        help=(
+            "Save the followers' current raw qpos to this task YAML and stop control."
+            if home_pose_for_task
+            else "First click enables leader control for the selected arms. Position "
+                 "the followers, then click again to save their raw qpos as this "
+                 "task's collection home pose. No episode is recorded."
+        ),
+    )
     if task is not None:
-        if task_cols[3].button(
-            "✏️", use_container_width=True,
+        if task_cols[4].button(
+            "✏️", key="task_edit", use_container_width=True,
             help=f"Open conf/task/{task.path.name} in VSCode on this machine.",
         ):
             result = open_in_vscode(task.path)
@@ -913,6 +1281,54 @@ def _render_controls(
                 registry, task, "collection", rig.name,
                 control_enabled=control_enabled, switch=switching,
             )
+        if home_pose_clicked:
+            capture_key = "_home_pose_capture"
+            if home_pose_for_task:
+                capture = st.session_state.get(capture_key) or {}
+                saved_sides = capture.get("sides") if capture.get("task") == task.name else None
+                sides = tuple(saved_sides or (
+                    side for side, enabled in control_enabled.items() if enabled
+                ))
+                try:
+                    poses = _record_task_home_pose(task, sides)
+                except Exception as exc:  # noqa: BLE001 - keep control active on save failure
+                    st.error(f"Could not record home pose: {exc}", icon="⚠️")
+                else:
+                    summary = ", ".join(
+                        f"{side} ({len(q)} joints)" for side, q in poses.items()
+                    )
+                    if registry.stop_active():
+                        st.session_state.pop(capture_key, None)
+                        st.toast(
+                            f"Saved home pose to {task.path.name}: {summary}", icon="🏠"
+                        )
+                        st.rerun()
+                    else:
+                        st.error(
+                            f"Saved home pose to {task.path.name}, but could not "
+                            "stop control. Use the Stop button before continuing.",
+                            icon="⚠️",
+                        )
+            else:
+                sides = tuple(
+                    side for side, enabled in control_enabled.items() if enabled
+                )
+                st.session_state[capture_key] = {
+                    "task": task.name,
+                    "sides": sides,
+                }
+                try:
+                    registry.launch(
+                        task,
+                        "home_pose",
+                        rig.name,
+                        control_enabled=control_enabled,
+                    )
+                except RuntimeError as exc:
+                    st.session_state.pop(capture_key, None)
+                    st.error(str(exc), icon="⚠️")
+                else:
+                    st.rerun()
     _collection_keybinds()
 
     # Skills are another launch choice, not a separate section. Keep their
@@ -1003,9 +1419,6 @@ def _render_controls(
         st.caption("Session starting — arms and cameras coming up…")
     elif view.state == "down":
         st.caption("Session daemon is not running — see the Logs tab.")
-
-    with st.container(key="factr_leader_control_section"):
-        _render_factr_section(registry)
 
 
 def _render_arm_row(s: ArmStatus) -> None:
@@ -1317,7 +1730,7 @@ def _factr_torque_help(
         )
         feedback = _factr_configured(config, side, ("torque_feedback", "gain"))
         gripper = _factr_configured(
-            config, side, ("gripper_feedback", "gain_nm_per_n")
+            config, side, ("gripper_spring", "stiffness_nm_per_rad")
         )
 
         lines.extend(
@@ -1334,14 +1747,14 @@ def _factr_torque_help(
                 f"{_factr_state_label(_factr_term_state(friction, gravity_runtime))}",
                 "- Follower torque feedback — "
                 f"{_factr_state_label(_factr_term_state(feedback, feedback_runtime))}",
-                "- Gripper force feedback — "
-                f"{_factr_state_label(_factr_term_state(gripper, feedback_runtime))}",
+                "- Gripper torsional spring — "
+                f"{_factr_state_label(_factr_term_state(gripper, master))}",
             ]
         )
     lines.append(
         "\nThe leader torque output is the final hardware gate. Gravity and "
-        "friction share one live ramp; follower and gripper feedback share the "
-        "other. Fixed terms use their configured gains."
+        "friction share one live ramp; follower feedback uses the other. The "
+        "gripper spring follows the leader's master torque ramp."
     )
     return "\n".join(lines)
 
@@ -1616,7 +2029,7 @@ def _render_active_run_stop(registry: _runner.RunRegistry) -> None:
             else "Stopping…"
         )
     else:
-        label = "■ Stop [S]" if active.phase == "collection" else "■ Stop"
+        label = "■ Stop [Space]"
     if st.button(
         label,
         key="collection_stop" if active.phase == "collection" else "run_stop",
@@ -1762,7 +2175,7 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
 
 
 def _collection_keybinds() -> None:
-    """Bind C/S for collection start/stop."""
+    """Bind C for collection start and Space for any active-run stop."""
     components.html(
         """
         <script>
@@ -1788,8 +2201,10 @@ def _collection_keybinds() -> None:
               );
               if (stop) return;
               button = host.document.querySelector('.st-key-collection_launch button');
-            } else if (key === 's') {
-              button = host.document.querySelector('.st-key-collection_stop button');
+            } else if (event.code === 'Space' || key === ' ') {
+              button = host.document.querySelector(
+                '.st-key-collection_stop button, .st-key-run_stop button'
+              );
             }
             if (!button || button.disabled) return;
             event.preventDefault();
@@ -2079,15 +2494,40 @@ def _depth_overlay_feed(camera: str) -> None:
     del camera
 
 
+def _task_for_skill(
+    info: _skills.SkillInfo, tasks: list[TaskInfo]
+) -> TaskInfo | None:
+    """Resolve a taught skill's stable provenance to its task config.
+
+    Newly taught skills carry ``source.task_name``. The repo/instruction checks
+    keep older skill files launchable and migrate them naturally the next time
+    they are taught.
+    """
+    source = info.source or {}
+    task_name = str(source.get("task_name") or "")
+    repo_id = str(source.get("repo_id") or "")
+    instruction = str(source.get("task") or "")
+    for task in tasks:
+        if task_name and task.name == task_name:
+            return task
+    for task in tasks:
+        if repo_id and repo_id in {task.collection_repo_id, task.eval_repo_id}:
+            return task
+    for task in tasks:
+        if instruction and instruction == task.language_instruction:
+            return task
+    return None
+
+
 def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     """Compact sidebar controls for taught-skill management and replay.
 
     Repeat launches a ``skill`` run through the session daemon — the same
     lifecycle as Collection/Eval (arms get the skill coefficients, the skill
     consumer streams the trajectory, Stop lives in the status panel), so all the
-    usual guardrails apply. A skill run needs no cameras, so the only gate is an
-    idle (viewing) session. Skills are taught from the **Storage** tab: each
-    episode row has a 🎓 Teach button beside ▶ replay.
+    usual guardrails apply. Replays are recorded with the skill's source task,
+    including that task's observation and camera schema. Skills are taught from
+    the **Storage** tab: each episode row has a 🎓 Teach button beside ▶ replay.
     """
     view = registry.session_view()
     infos = _skills.discover()
@@ -2131,15 +2571,19 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
         st.session_state.pop("skill_rename_pending", None)
         st.session_state.pop("skill_delete_pending", None)
         return
-    launchable = view.state == "viewing"
+    task = _task_for_skill(info, discover_tasks())
+    launchable = view.state == "viewing" and task is not None
     if actions[2].button(
         "▶ Repeat", key="repeat_launch", type="primary",
         use_container_width=True, disabled=not launchable,
         help="Retrace this skill on the live arm(s): move to its start pose, then "
-             "replay the taught joint trajectory. Stop from the status panel.",
+             "replay and record the taught joint trajectory under its source "
+             "task. Stop from the status panel.",
     ):
         try:
-            registry.launch_skill(info.name, _arms.active_rig() or "")
+            registry.launch_skill(
+                info.name, _arms.active_rig() or "", task=task.name
+            )
         except RuntimeError as exc:
             st.error(str(exc), icon="⚠️")
         else:
@@ -2162,8 +2606,16 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     st.caption(
         f"🎓 `{info.name}` · {info.frames} frames · {info.duration_s:.1f}s @ "
         f"{info.fps:g} fps · arms: {', '.join(info.sides)}{origin}"
+        + (f" · task `{task.name}`" if task is not None else "")
         + (f" · taught {info.created}" if info.created else "")
     )
+    if task is None:
+        st.warning(
+            "This skill's source does not match a configured task, so it cannot "
+            "be replayed or recorded. Teach it again from that task's Demo view "
+            "to attach the task identity.",
+            icon="⚠️",
+        )
 
     renaming = st.session_state.get("skill_rename_pending")
     if renaming and renaming in by_name:
@@ -2248,8 +2700,205 @@ def _clear_selection(repo_id: str) -> None:
         del st.session_state[key]
 
 
-def _selected_indices(repo_id: str, episodes) -> list[int]:
-    return [e.index for e in episodes if st.session_state.get(_sel_key(repo_id, e.index))]
+def _clear_rollout_selection(refs) -> None:
+    """Clear exactly the visible rollout checkboxes from a button callback."""
+    for repo_id, index in refs:
+        st.session_state.pop(_sel_key(repo_id, int(index)), None)
+
+
+def _select_all_rollouts(refs) -> None:
+    """Select visible rollout checkboxes from a pre-render button callback."""
+    for repo_id, index in refs:
+        st.session_state[_sel_key(repo_id, int(index))] = True
+
+
+_OOPSIE_ANNOTATOR_SERVICE_KEY = "oopsie_annotator_service"
+
+
+def _close_oopsie_annotator() -> None:
+    """Persist final attrs and stop only the disposable annotation helper."""
+    service = st.session_state.pop(_OOPSIE_ANNOTATOR_SERVICE_KEY, None)
+    if service is not None:
+        service.stop()
+
+
+@st.dialog(
+    "Annotate task",
+    width="large",
+    icon="📝",
+    on_dismiss=_close_oopsie_annotator,
+)
+def _render_oopsie_annotation_dialog(service, task_label: str) -> None:
+    """Embed the installed OopsieData annotator without recreating its form."""
+    workspace = service.workspace
+    st.caption(
+        f"Official OopsieData annotator · task `{task_label}` · "
+        f"{len(workspace.targets)} rollout(s) "
+        f"· annotator `{workspace.annotator}`"
+    )
+    components.iframe(
+        _browser_url(service.url),
+        height=860,
+        scrolling=False,
+    )
+    if service.error:
+        st.warning(service.error, icon="⚠️")
+    st.caption(
+        "The official Save annotation action writes native HDF5 attrs; DFC mirrors "
+        "those attrs into the dataset sidecar automatically. Source rollout files stay "
+        "read-only."
+    )
+    if st.button("Close annotator", use_container_width=True):
+        _close_oopsie_annotator()
+        st.rerun(scope="app")
+
+
+def _render_task_annotation(
+    group: _StorageTaskGroup,
+    registry: _runner.RunRegistry,
+) -> None:
+    """Launch one OopsieData workspace containing every rollout in the task."""
+    datasets = _storage_datasets_for_kind(group, None)
+    rollout_count = sum(dataset.num_episodes for dataset in datasets)
+    annotator = _active_cluster_username()
+    active = registry.active()
+    recording_locked = active is not None and active.phase in (
+        "collection",
+        "eval",
+        "skill",
+    )
+
+    columns = st.columns([3, 1.25], vertical_alignment="center")
+    columns[0].caption(
+        "Task annotation always includes every Demo, Skill, and Eval rollout in "
+        f"`{group.label}`, regardless of the rollout filter."
+    )
+    if columns[1].button(
+        f"📝 Annotate task ({rollout_count})",
+        key=f"stor_annotate_task::{group.key}",
+        use_container_width=True,
+        disabled=(
+            rollout_count <= 0
+            or not annotator
+            or recording_locked
+        ),
+        help=(
+            "Convert every rollout belonging to this Storage task to complete "
+            "OopsieData episodes, then review and save per-user annotations in the "
+            "official tool. Episode checkbox selection and the rollout filter do not "
+            "change this task-wide scope."
+        ),
+    ):
+        _close_oopsie_annotator()
+        try:
+            with st.spinner(
+                "Converting the complete task and opening the official OopsieData "
+                "annotator…"
+            ):
+                sources = tuple(
+                    (dataset, tuple(_storage.list_episodes(dataset)))
+                    for dataset in datasets
+                    if dataset.num_episodes > 0
+                )
+                service = _oopsie_annotator.start_task_service(
+                    sources,
+                    annotator,
+                )
+        except Exception as exc:  # noqa: BLE001 - leave Storage usable
+            st.error(f"Could not open OopsieData annotator: {exc}", icon="⚠️")
+        else:
+            st.session_state[_OOPSIE_ANNOTATOR_SERVICE_KEY] = service
+            _render_oopsie_annotation_dialog(service, group.label)
+
+
+def _render_selected_episode_download(
+    ds,
+    episodes,
+    selected: list[int],
+    *,
+    locked: bool,
+    download_server,
+) -> None:
+    """Build and publish one archive for the currently selected episodes."""
+    labels = tuple(_storage.DOWNLOAD_FORMATS.values())
+    by_label = {label: key for key, label in _storage.DOWNLOAD_FORMATS.items()}
+    controls = st.columns([1, 3])
+    selected_label = controls[0].selectbox(
+        "Download format",
+        labels,
+        key=f"stor_download_format::{ds.repo_id}",
+        help="LeRobot creates a reindexed dataset; HDF5 uses OopsieData format v1.",
+    )
+    format_key = by_label[selected_label]
+    cluster_username = ""
+    if format_key == "oopsie":
+        cluster_username = _active_cluster_username()
+        controls[0].caption(
+            f"Operator: `{cluster_username or 'unavailable'}` · cluster username",
+            help=(
+                "The OopsieData operator name is the username configured for cluster "
+                "authentication. The lab ID comes from contributor_config.yaml."
+            ),
+        )
+
+    signature = (ds.repo_id, tuple(selected), format_key, cluster_username)
+    ready_key = f"stor_download_ready::{ds.repo_id}"
+    ready = st.session_state.get(ready_key)
+    if ready is not None and ready.get("signature") != signature:
+        st.session_state.pop(ready_key, None)
+        ready = None
+
+    disabled = (
+        locked
+        or not selected
+        or download_server is None
+        or (format_key == "oopsie" and not cluster_username)
+    )
+    chosen = [episode for episode in episodes if episode.index in set(selected)]
+    if controls[1].button(
+        f"Build selected download ({len(selected)})",
+        key=f"stor_download_build::{ds.repo_id}",
+        use_container_width=True,
+        disabled=disabled,
+    ):
+        try:
+            with st.spinner(f"Building {_storage.DOWNLOAD_FORMATS[format_key]} archive…"):
+                bundle = _storage.selected_episode_download(
+                    ds,
+                    chosen,
+                    format_key,
+                    cluster_username=cluster_username,
+                )
+                url = _browser_url(
+                    download_server.register_archive(
+                        bundle.filename,
+                        files={item.archive_path: item.path for item in bundle.files},
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - report conversion failure in the tab
+            st.session_state.pop(ready_key, None)
+            st.error(f"Could not build selected download: {exc}", icon="⚠️")
+        else:
+            ready = {
+                "signature": signature,
+                "url": url,
+                "filename": bundle.filename,
+                "size_bytes": bundle.size_bytes,
+            }
+            st.session_state[ready_key] = ready
+
+    if ready is not None:
+        controls[1].link_button(
+            f"⬇ Download {ready['filename']} · "
+            f"{_storage.human_size(ready['size_bytes'])}",
+            ready["url"],
+            use_container_width=True,
+        )
+    elif format_key == "oopsie":
+        st.caption(
+            "OopsieData export requires a configured contributor lab ID and measured "
+            "gripper opening width in every selected episode."
+        )
 
 
 def _do_delete(ds, indices: list[int] | None) -> None:
@@ -2257,18 +2906,21 @@ def _do_delete(ds, indices: list[int] | None) -> None:
     try:
         if indices is None:
             _storage.delete_dataset(ds)
-            msg = f"Removed dataset `{ds.repo_id}`."
+            msg = f"Removed task recording `{ds.repo_id}`."
         else:
             result = _storage.delete_episodes(ds, indices)
             msg = (
-                f"Removed dataset `{ds.repo_id}`."
+                f"Removed task recording `{ds.repo_id}`."
                 if result == "dataset-removed"
                 else f"Deleted {len(indices)} episode(s) from `{ds.repo_id}`; re-indexed."
             )
     except Exception as exc:  # noqa: BLE001 - report, don't crash the page
         st.error(f"Delete failed: {exc}")
         return
-    _clear_selection(ds.repo_id)
+    # Checkbox keys were instantiated earlier in this Streamlit run. Mutating
+    # them here raises StreamlitAPIException, so clear them at the start of the
+    # next Storage fragment render instead.
+    st.session_state["_stor_clear_repos"] = (ds.repo_id,)
     st.session_state.pop("stor_pending", None)
     # Deleting from THIS dataset re-indexes its episodes, so an open replay of it now
     # points at a different (or missing) episode — drop it so it reloads on the next ▶.
@@ -2281,14 +2933,190 @@ def _do_delete(ds, indices: list[int] | None) -> None:
     st.rerun()
 
 
+def _do_delete_rollouts(dataset_by_repo, selections: dict[str, list[int]]) -> None:
+    """Delete selected rollouts across the unified table, then refresh it."""
+    deleted = 0
+    touched: list[str] = []
+    try:
+        for repo_id, indices in selections.items():
+            ds = dataset_by_repo[repo_id]
+            _storage.delete_episodes(ds, indices)
+            deleted += len(indices)
+            touched.append(repo_id)
+    except Exception as exc:  # noqa: BLE001 - report, don't crash the page
+        st.error(f"Delete failed after removing {deleted} rollout(s): {exc}")
+        if touched:
+            st.session_state["_stor_clear_repos"] = tuple(touched)
+        return
+
+    st.session_state["_stor_clear_repos"] = tuple(touched)
+    st.session_state.pop("stor_pending", None)
+    open_replay = st.session_state.get("replay_target")
+    if open_replay and open_replay[0] in touched:
+        st.session_state.pop("replay_target", None)
+        st.session_state.pop("replay_logged", None)
+    st.toast(f"Deleted {deleted} rollout(s).", icon="🗑️")
+    st.rerun()
+
+
+@st.dialog("Move selected rollouts", width="small", icon="↪️")
+def _render_move_rollouts_dialog(
+    dataset_by_repo,
+    selections: dict[str, list[int]],
+    registry: _runner.RunRegistry,
+) -> None:
+    """Confirm a selected-rollout move into a newly named Storage task."""
+    sources = [dataset_by_repo[repo_id] for repo_id in selections]
+    count = sum(len(indices) for indices in selections.values())
+    st.write(
+        f"Move **{count} rollout(s)** from {len(sources)} recording(s) into a new "
+        "Storage task. Source recordings are reindexed after the move."
+    )
+    task_name = st.text_input(
+        "New task name",
+        key="stor_move_task_name",
+        placeholder="example_task",
+        help=(
+            "Used as the Storage task and dataset name. The original rollout language "
+            "instruction is retained; this does not create a runnable task YAML."
+        ),
+    )
+
+    destinations = None
+    name_error = ""
+    if task_name.strip():
+        try:
+            destinations = _storage.storage_task_destinations(sources, task_name)
+        except (TypeError, ValueError) as exc:
+            name_error = str(exc)
+            st.error(name_error, icon="⚠️")
+        else:
+            st.caption(
+                "New recording(s): "
+                + ", ".join(f"`{repo_id}`" for repo_id in destinations.values())
+            )
+
+    active = registry.active()
+    recording_locked = active is not None and active.phase in (
+        "collection",
+        "eval",
+        "skill",
+    )
+    if recording_locked:
+        st.warning("A rollout started while this dialog was open; stop it first.")
+
+    if st.button(
+        f"↪️ Move {count} rollout(s)",
+        type="primary",
+        use_container_width=True,
+        disabled=(
+            destinations is None
+            or bool(name_error)
+            or recording_locked
+        ),
+    ):
+        try:
+            with st.spinner("Building and validating the moved recordings…"):
+                result = _storage.move_episodes_to_task(
+                    _storage.collection_root(),
+                    [
+                        (dataset_by_repo[repo_id], indices)
+                        for repo_id, indices in selections.items()
+                    ],
+                    task_name,
+                )
+        except Exception as exc:  # noqa: BLE001 - keep the dialog open with context
+            st.error(f"Could not move selected rollouts: {exc}", icon="⚠️")
+            return
+
+        touched = tuple(selections)
+        st.session_state["_stor_clear_repos"] = touched
+        replay_target = st.session_state.get("replay_target")
+        if replay_target and replay_target[0] in selections:
+            st.session_state.pop("replay_target", None)
+            st.session_state.pop("replay_logged", None)
+        st.session_state["_stor_clear_move_task_name"] = True
+        _storage.reset()
+        st.toast(
+            f"Moved {result.moved_episodes} rollout(s) to `{result.task_name}`.",
+            icon="↪️",
+        )
+        st.rerun()
+
+
+def _apply_staged_storage_state() -> None:
+    """Apply widget-state cleanup before the unified table is instantiated."""
+    if st.session_state.pop("_stor_clear_move_task_name", False):
+        st.session_state.pop("stor_move_task_name", None)
+    for repo_id in st.session_state.pop("_stor_clear_repos", ()):
+        _clear_selection(repo_id)
+
+
 def _render_delete_dataset_button(ds) -> None:
     """A 'delete entire dataset' control (used for empty/corrupt datasets)."""
     if st.button(
-        "🗑️ Delete entire dataset", type="primary", use_container_width=True,
+        "🗑️ Delete task recording", type="primary", use_container_width=True,
         key=f"stor_delds::{ds.repo_id}",
     ):
         st.session_state["stor_pending"] = {"repo_id": ds.repo_id, "whole": True}
-        st.rerun()
+        st.rerun(scope="fragment")
+
+
+def _render_storage_delete_confirmation(ds) -> bool:
+    """Render this recording's pending destructive-action gate, if any."""
+    pending = st.session_state.get("stor_pending")
+    if not pending or pending.get("repo_id") != ds.repo_id:
+        return False
+    whole = pending.get("whole", False)
+    idxs = pending.get("indices")
+    if whole or (idxs is not None and len(idxs) >= ds.num_episodes):
+        target = "the **entire task recording**"
+    else:
+        target = f"**{len(idxs)} episode(s)**: {idxs}"
+    st.error(f"Delete {target}? This cannot be undone.")
+    actions = st.columns(2)
+    if actions[0].button(
+        "✓ Confirm delete", type="primary", use_container_width=True,
+    ):
+        _do_delete(ds, None if whole else idxs)
+    if actions[1].button("Cancel", use_container_width=True):
+        st.session_state.pop("stor_pending", None)
+        st.rerun(scope="fragment")
+    return True
+
+
+def _render_rollout_delete_confirmation(dataset_by_repo) -> bool:
+    """Render one confirmation gate for the unified table's selection."""
+    pending = st.session_state.get("stor_pending")
+    selections = pending.get("rollouts") if pending else None
+    if not selections:
+        return False
+    valid = {
+        repo_id: [int(index) for index in indices]
+        for repo_id, indices in selections.items()
+        if repo_id in dataset_by_repo and indices
+    }
+    if not valid:
+        st.session_state.pop("stor_pending", None)
+        return False
+    count = sum(len(indices) for indices in valid.values())
+    recordings = len(valid)
+    scope = f" across {recordings} recordings" if recordings > 1 else ""
+    st.error(f"Delete **{count} rollout(s)**{scope}? This cannot be undone.")
+    actions = st.columns(2)
+    if actions[0].button(
+        "✓ Confirm delete",
+        type="primary",
+        use_container_width=True,
+        key="stor_confirm_rollouts",
+    ):
+        _do_delete_rollouts(dataset_by_repo, valid)
+    if actions[1].button(
+        "Cancel", use_container_width=True, key="stor_cancel_rollouts"
+    ):
+        st.session_state.pop("stor_pending", None)
+        st.rerun(scope="fragment")
+    return True
 
 
 def _calib_offsets(side: str) -> list[float]:
@@ -2347,21 +3175,6 @@ def _render_calibration_controls() -> None:
     done = st.session_state.setdefault(f"calib_done::{side}", {})  # joint -> captured_deg
     poses = _calibration.reference_poses(side)
     samples = st.session_state.setdefault(f"calib_samples::{side}", {})  # pose name -> deg
-    model_home_raw = st.session_state.get(f"calib_model_home_raw::{side}")
-    model_home_fit = None
-    model_home_error = None
-    if model_home_raw is not None:
-        try:
-            model_home_fit = _calibration.solve_model_home(
-                model_home_raw,
-                offsets,
-                sorted(flips),
-                _calibration.current_model_signs(side),
-                _calibration.factr_model_home(side),
-            )
-        except Exception as exc:  # noqa: BLE001 - show stale/malformed capture in UI
-            model_home_error = str(exc)
-
     with st.container():
         st.caption(
             "Move the leader into each reference pose described below, "
@@ -2404,7 +3217,6 @@ def _render_calibration_controls() -> None:
                      help="Drop the captured pose samples (keeps the current offsets/flips)."):
             st.session_state[f"calib_samples::{side}"] = {}
             st.session_state.pop(f"calib_fit::{side}", None)
-            st.session_state.pop(f"calib_model_home_raw::{side}", None)
             st.rerun()
 
         fit = st.session_state.get(f"calib_fit::{side}")
@@ -2458,56 +3270,6 @@ def _render_calibration_controls() -> None:
                     st.rerun()
 
         st.divider()
-        st.markdown("**FACTR gravity-model home**")
-        target_home = _calibration.factr_model_home(side)
-        st.caption(
-            "Physically place the leader at FACTR's model home (J4 ≈ +90°, every "
-            "other joint at zero), then capture. The capture uses the current "
-            "offsets/signs; if you solve later, the model-home result is recomputed. "
-            "This measures `home_q_rad`; FACTR derives the zero offset from its "
-            "authoritative model-home target at launch."
-        )
-        st.caption(
-            "model target: "
-            + " · ".join(f"J{i}`{math.degrees(v):+.1f}°`" for i, v in enumerate(target_home))
-        )
-        if st.button(
-            "📐 Capture FACTR model home",
-            key=f"calib_model_home::{side}",
-            use_container_width=True,
-            help="Hold the physical leader at the FACTR URDF/gravity-model home and "
-                 "capture it using the current calibration values.",
-        ):
-            try:
-                raw, _model_fit = _calibration.capture_model_home(
-                    side, offsets, sorted(flips)
-                )
-                st.session_state[f"calib_model_home_raw::{side}"] = raw
-                st.rerun()
-            except Exception as exc:  # noqa: BLE001 - surface, don't crash the page
-                st.error(f"Could not capture the {side} model home: {exc}", icon="🛑")
-        if model_home_fit is not None:
-            st.success("FACTR model home captured; its transform will be saved with this leader.")
-            st.caption(
-                "measured DFC home: "
-                + " · ".join(
-                    f"J{i}`{math.degrees(v):+.2f}°`"
-                    for i, v in enumerate(model_home_fit.home_q_rad)
-                )
-            )
-            st.caption(
-                "derived model offsets (audit only; not saved): "
-                + " · ".join(
-                    f"J{i}`{math.degrees(v):+.2f}°`"
-                    for i, v in enumerate(model_home_fit.derived_offset_rad)
-                )
-            )
-        elif model_home_error:
-            st.error(f"Stored FACTR model-home capture is invalid: {model_home_error}", icon="🛑")
-        else:
-            st.info("Capture the FACTR model home using the current values; solve the pose set before Save.")
-
-        st.divider()
         st.markdown("**Gripper** — record the raw trigger reading at each extreme:")
         g0, g1 = st.columns(2)
         if g0.button("📗 Record open", key=f"calib_gopen::{side}", use_container_width=True,
@@ -2543,7 +3305,6 @@ def _render_calibration_controls() -> None:
             st.session_state[f"calib_done::{side}"] = {}
             st.session_state[f"calib_samples::{side}"] = {}
             st.session_state.pop(f"calib_fit::{side}", None)
-            st.session_state.pop(f"calib_model_home_raw::{side}", None)
             st.rerun()
 
         flips_sorted = sorted(flips)
@@ -2555,7 +3316,7 @@ def _render_calibration_controls() -> None:
             "💾 Save complete leader calibration",
             key=f"calib_save::{side}",
             type="primary",
-            disabled=fit is None or model_home_fit is None,
+            disabled=fit is None,
         ):
             try:
                 path = _calibration.apply_to_leader(
@@ -2564,7 +3325,6 @@ def _render_calibration_controls() -> None:
                     flips_sorted,
                     gripper_open=grip_open,
                     gripper_closed=grip_closed,
-                    model_home=model_home_fit,
                 )
                 _arms.reset()
                 _calibration.reset()
@@ -2581,199 +3341,522 @@ def _render_calibration_controls() -> None:
                     flips_sorted,
                     grip_open,
                     grip_closed,
-                    model_home_fit,
                 ),
                 language="yaml",
             )
 
-def _render_storage_tab(registry: _runner.RunRegistry) -> None:
-    root = _storage.collection_root()
-    if st.button("🔄 Refresh", help="Re-scan the recording root for datasets."):
+
+def _storage_task_groups(
+    tasks: list[TaskInfo],
+    datasets,
+) -> list[_StorageTaskGroup]:
+    """Join recorded demos, evals, and skill replays under one task identity.
+
+    Current assets resolve through task-config repo IDs first. Recording sidecars
+    provide a second, stable link. Taught skill definitions are deliberately not
+    storage assets and never create task groups here; only their recorded replays
+    do. Anything older or configured elsewhere becomes a repo-named fallback
+    group so Storage never hides data merely because its task YAML has moved on.
+    """
+    collection_tasks: dict[str, TaskInfo] = {}
+    eval_tasks: dict[str, TaskInfo] = {}
+    instruction_tasks: dict[str, TaskInfo] = {}
+    named_tasks: dict[str, TaskInfo] = {}
+    for task in tasks:
+        if task.collection_repo_id:
+            collection_tasks.setdefault(task.collection_repo_id, task)
+        if task.eval_repo_id:
+            eval_tasks.setdefault(task.eval_repo_id, task)
+        instruction_tasks.setdefault(task.language_instruction, task)
+        named_tasks.setdefault(task.name, task)
+
+    grouped: dict[str, dict] = {}
+
+    def task_group(task: TaskInfo) -> dict:
+        return grouped.setdefault(
+            f"task:{task.name}",
+            {
+                "key": f"task:{task.name}",
+                "label": task.name,
+                "demonstrations": [],
+                "evaluations": [],
+                "skill_recordings": [],
+            },
+        )
+
+    def repo_group(repo_id: str, *, label_hint: str = "") -> dict:
+        clean = repo_id.rstrip("/") or "recording"
+        label = label_hint or clean.rsplit("/", 1)[-1]
+        return grouped.setdefault(
+            f"repo:{clean}",
+            {
+                "key": f"repo:{clean}",
+                "label": label,
+                "demonstrations": [],
+                "evaluations": [],
+                "skill_recordings": [],
+            },
+        )
+
+    for dataset in datasets:
+        metadata = dataset.metadata or {}
+        task_metadata = (metadata.get("dataset") or {}).get("task") or {}
+        collection_repo_id = str(task_metadata.get("collection_repo_id") or "")
+        instruction = str(task_metadata.get("instruction") or "")
+        metadata_task_name = str(task_metadata.get("name") or "")
+        repo_leaf = dataset.repo_id.rstrip("/").rsplit("/", 1)[-1]
+        if "_skill_" in repo_leaf:
+            task_name_hint = repo_leaf.split("_skill_", 1)[0]
+        else:
+            task_name_hint = repo_leaf[:-5] if repo_leaf.endswith("_eval") else repo_leaf
+        if dataset.kind == "eval":
+            task = named_tasks.get(metadata_task_name)
+            if not metadata_task_name:
+                task = (
+                    eval_tasks.get(dataset.repo_id)
+                    or collection_tasks.get(collection_repo_id)
+                    or instruction_tasks.get(instruction)
+                    or named_tasks.get(task_name_hint)
+                )
+            fallback_repo = collection_repo_id or (
+                dataset.repo_id[:-5]
+                if dataset.repo_id.endswith("_eval")
+                else dataset.repo_id
+            )
+            slot = "evaluations"
+        elif dataset.kind == "skill":
+            task = named_tasks.get(metadata_task_name)
+            if not metadata_task_name:
+                task = (
+                    collection_tasks.get(collection_repo_id)
+                    or instruction_tasks.get(instruction)
+                    or named_tasks.get(task_name_hint)
+                )
+            fallback_repo = collection_repo_id or dataset.repo_id.split(
+                "_skill_", 1
+            )[0]
+            slot = "skill_recordings"
+        else:
+            task = named_tasks.get(metadata_task_name)
+            if not metadata_task_name:
+                task = (
+                    collection_tasks.get(dataset.repo_id)
+                    or instruction_tasks.get(instruction)
+                    or named_tasks.get(task_name_hint)
+                )
+            fallback_repo = dataset.repo_id
+            slot = "demonstrations"
+        group = (
+            task_group(task)
+            if task is not None
+            else repo_group(fallback_repo, label_hint=metadata_task_name)
+        )
+        group[slot].append(dataset)
+
+    return [
+        _StorageTaskGroup(
+            key=value["key"],
+            label=value["label"],
+            demonstrations=tuple(
+                sorted(value["demonstrations"], key=lambda dataset: dataset.repo_id)
+            ),
+            evaluations=tuple(
+                sorted(value["evaluations"], key=lambda dataset: dataset.repo_id)
+            ),
+            skill_recordings=tuple(
+                sorted(value["skill_recordings"], key=lambda dataset: dataset.repo_id)
+            ),
+        )
+        for value in sorted(grouped.values(), key=lambda value: value["label"])
+    ]
+
+
+def _render_storage_task_selector(groups: list[_StorageTaskGroup]):
+    """Render Task plus an optional Demo/Skill/Eval rollout filter."""
+    by_key = {group.key: group for group in groups}
+    task_cols = st.columns((0.42, 2.58, 0.8), gap="small", vertical_alignment="center")
+    task_cols[0].markdown(
+        '<div class="dfc-storage-task-label">Task</div>',
+        unsafe_allow_html=True,
+    )
+    selected = task_cols[1].selectbox(
+        "Task",
+        list(by_key),
+        key="storage_task",
+        index=0 if by_key else None,
+        placeholder="Select a recorded task…" if by_key else "No recorded tasks",
+        label_visibility="collapsed",
+        disabled=not by_key,
+        format_func=lambda key: by_key[key].label,
+    )
+    if task_cols[2].button(
+        "↻ Refresh",
+        key="storage_refresh",
+        use_container_width=True,
+        help="Re-scan the recording and skill roots.",
+    ):
         _storage.reset()
+        _skills.reset()
         st.rerun()
 
-    datasets = _storage.discover_datasets(root)
-    if not datasets:
-        st.info(f"No datasets recorded yet under `{root}`.")
-        return
-
-    # Reading a dataset being appended would race its writer.
-    active = registry.active()
-    recording_locked = active is not None and active.phase in ("collection", "eval")
-    ds = _render_storage_dataset_selector(datasets)
-    dataset_label = "evaluation" if ds.kind == "eval" else "demonstration"
-    st.caption(
-        f"{dataset_label.title()} dataset · `{ds.path}` · {ds.num_episodes} episodes · "
-        f"{ds.num_frames} frames · "
-        f"{_storage.human_size(ds.size_bytes)}"
+    group = by_key.get(selected)
+    kind = st.segmented_control(
+        "Asset type",
+        STORAGE_KINDS,
+        default=None,
+        key="storage_kind",
+        selection_mode="single",
+        required=False,
+        width="stretch",
+        label_visibility="collapsed",
+        disabled=group is None,
     )
-    training_job = _training.status(ds.repo_id)
-    training_locked = training_job is not None and training_job.running
-    locked = recording_locked or training_locked
-    # A run may be appending to a dataset right now; editing it then
-    # would corrupt the in-flight write. Block deletion while a run is active.
+    return group, kind
+
+
+@st.fragment
+def _render_storage_browser(
+    root: str,
+    groups: list[_StorageTaskGroup],
+    registry: _runner.RunRegistry,
+) -> None:
+    """Redraw only Storage's selected task/type and episode table.
+
+    ``groups`` is captured by the full tab render. Ordinary widget interactions
+    therefore avoid re-running the rest of the dashboard and avoid walking the
+    recording roots again. Refreshes and mutations use a full rerun to rebuild
+    the snapshot.
+    """
+    _apply_staged_storage_state()
+    with st.container(key="storage_selector_section"):
+        group, kind = _render_storage_task_selector(groups)
+        _render_storage_task_contents(root, group, kind, registry)
+
+
+def _render_storage_tab(registry: _runner.RunRegistry) -> None:
+    root = _storage.collection_root()
+    groups = _storage_task_groups(
+        discover_tasks(),
+        _storage.discover_datasets(root),
+    )
+    _render_storage_browser(root, groups, registry)
+
+
+def _render_storage_task_contents(
+    root: str,
+    group: _StorageTaskGroup | None,
+    kind: str | None,
+    registry: _runner.RunRegistry,
+) -> None:
+    """Filter one task's rollouts by kind, then render one shared table."""
+    if group is None:
+        st.info(f"No recorded tasks yet under `{root}`.")
+        return
+    _render_task_annotation(group, registry)
+    datasets = _storage_datasets_for_kind(group, kind)
+    if not datasets:
+        if kind is None:
+            noun = "rollouts"
+        else:
+            noun = "skill replays" if kind == "Skill" else f"{kind.lower()} rollouts"
+        st.info(f"No {noun} have been recorded for `{group.label}`.")
+        return
+    _render_storage_rollouts(
+        datasets,
+        registry,
+        kind=kind,
+        task_name=(
+            group.key.removeprefix("task:")
+            if group.key.startswith("task:")
+            else None
+        ),
+    )
+
+
+def _storage_datasets_for_kind(
+    group: _StorageTaskGroup, kind: str | None
+) -> tuple[_storage.DatasetInfo, ...]:
+    """Return the datasets behind a rollout filter without changing renderer."""
+    if kind is None:
+        return group.demonstrations + group.skill_recordings + group.evaluations
+    return {
+        "Demo": group.demonstrations,
+        "Skill": group.skill_recordings,
+        "Eval": group.evaluations,
+    }.get(kind, ())
+
+
+def _render_storage_rollouts(
+    datasets: tuple[_storage.DatasetInfo, ...],
+    registry: _runner.RunRegistry,
+    *,
+    kind: str | None,
+    task_name: str | None,
+) -> None:
+    """Render every matching recording through one task-level rollout table."""
+    active = registry.active()
+    recording_locked = active is not None and active.phase in (
+        "collection",
+        "eval",
+        "skill",
+    )
+    dataset_by_repo = {ds.repo_id: ds for ds in datasets}
+
+    rows = []
+    empty = []
+    unreadable = []
+    for ds in datasets:
+        if ds.num_episodes <= 0:
+            empty.append(ds)
+            continue
+        try:
+            rows.extend((ds, episode) for episode in _storage.list_episodes(ds))
+        except Exception as exc:  # noqa: BLE001 - one recording must not hide its peers
+            unreadable.append((ds, str(exc)))
+
+    st.caption(
+        f"{kind or 'All'} · {len(rows)} rollouts · "
+        f"{sum(episode.length for _ds, episode in rows)} frames · "
+        f"{_storage.human_size(sum(ds.size_bytes for ds in datasets))}"
+    )
     if recording_locked:
         st.warning(
-            "A recording run is active — stop it before deleting episodes "
-            "(deleting mid-write would corrupt the dataset).",
-            icon="⚠️",
-        )
-    elif training_locked:
-        st.warning(
-            "Policy training is reading this dataset — deletion is disabled until "
-            "the training process exits.",
+            "A rollout is being recorded — stop it before changing stored rollouts.",
             icon="⚠️",
         )
 
-    # -- confirmation gate (destructive) --------------------------------------
-    pending = st.session_state.get("stor_pending")
-    if pending and pending.get("repo_id") == ds.repo_id:
-        whole = pending.get("whole", False)
-        idxs = pending.get("indices")
-        if whole or (idxs is not None and len(idxs) >= ds.num_episodes):
-            target = "the **entire dataset**"
-        else:
-            target = f"**{len(idxs)} episode(s)**: {idxs}"
-        st.error(f"Delete {target}? This cannot be undone.")
-        cc = st.columns(2)
-        if cc[0].button("✓ Confirm delete", type="primary", use_container_width=True):
-            _do_delete(ds, None if whole else idxs)
-        if cc[1].button("Cancel", use_container_width=True):
-            st.session_state.pop("stor_pending", None)
-            st.rerun()
+    # Empty or corrupt recordings remain manageable without splitting the
+    # healthy rollouts into separate tables.
+    for ds in empty:
+        st.info(f"`{ds.repo_id}` has no committed rollouts (empty or interrupted).")
+        pending = _render_storage_delete_confirmation(ds)
+        if not recording_locked and not pending:
+            _render_delete_dataset_button(ds)
+    for ds, error in unreadable:
+        st.error(f"Could not read `{ds.repo_id}`: {error}")
+        pending = _render_storage_delete_confirmation(ds)
+        if not recording_locked and not pending:
+            _render_delete_dataset_button(ds)
+    if not rows:
+        return
 
-    # An empty (nothing committed) or unreadable (corrupt) dataset can't be listed
-    # per-episode — offer a whole-dataset delete so it can be cleaned up.
-    if ds.num_episodes <= 0:
-        st.info("This dataset has no committed episodes (an empty or interrupted run).")
-        if not locked:
-            _render_delete_dataset_button(ds)
-        return
-    try:
-        episodes = _storage.list_episodes(ds)
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not read episodes: {exc}")
-        if not locked:
-            _render_delete_dataset_button(ds)
-        return
+    active_annotator = _active_cluster_username()
 
     download_server = None
-    if any(e.videos for e in episodes):
+    if any(episode.data_path is not None for _ds, episode in rows):
         try:
             download_server = _download_server()
         except Exception as exc:  # noqa: BLE001 - downloads should not hide Storage
-            st.warning(f"Video downloads are unavailable: {exc}", icon="⚠️")
+            st.warning(f"Episode downloads are unavailable: {exc}", icon="⚠️")
 
-    selected = _selected_indices(ds.repo_id, episodes)
-
-    # -- bulk action bar ------------------------------------------------------
-    bar = st.columns([1, 1, 2])
-    if bar[0].button("Select all", use_container_width=True, disabled=locked):
-        for e in episodes:
-            st.session_state[_sel_key(ds.repo_id, e.index)] = True
-        st.rerun()
-    if bar[1].button("Clear", use_container_width=True, disabled=locked or not selected):
-        _clear_selection(ds.repo_id)
-        st.rerun()
-    if bar[2].button(
-        f"🗑️ Delete selected ({len(selected)})",
-        type="primary",
-        use_container_width=True,
-        disabled=locked or not selected,
-    ):
-        st.session_state["stor_pending"] = {"repo_id": ds.repo_id, "indices": selected}
-        st.rerun()
-
-    st.divider()
-
-    # -- per-episode rows: checkbox · info · replay · delete ------------------
-    header = st.columns([0.6, 5, 0.8, 0.8, 0.8])
-    header[0].caption("Sel")
-    header[1].caption("Episode")
-    header[2].caption("Replay")
-    header[3].caption("Teach")
-    header[4].caption("Delete")
-    # key -> a stable `st-key-stor_rows` class, the hook _PAGE_CSS uses to
-    # enlarge these rows' icon buttons without touching buttons elsewhere.
-    with st.container(height=420, key="stor_rows"):
-        for e in episodes:
+    # A single header and scroll surface now serve every rollout in the filter.
+    with st.container(height=1050, key="stor_rows"):
+        header = st.columns([0.6, 5, 0.8, 0.8, 0.8])
+        for column, label in zip(
+            header,
+            ("Select", "Episode", "Replay", "Teach", "Delete"),
+            strict=True,
+        ):
+            column.markdown(
+                f'<div class="dfc-storage-column-header">{label}</div>',
+                unsafe_allow_html=True,
+            )
+        for ds, episode in rows:
+            locked = recording_locked
             row = st.columns([0.6, 5, 0.8, 0.8, 0.8])
             row[0].checkbox(
                 "select",
-                key=_sel_key(ds.repo_id, e.index),
+                key=_sel_key(ds.repo_id, episode.index),
                 label_visibility="collapsed",
                 disabled=locked,
             )
-            task = (e.tasks[0] if e.tasks else "—")
+            task = episode.tasks[0] if episode.tasks else "—"
+            collected_date = _storage.episode_collected_date(episode)
             details = (
-                f"**#{e.index}** · {e.length} frames · {e.duration_s:.1f}s  \n"
-                f":gray[{task}]"
+                f"**#{episode.index}** · :gray[Collected {collected_date}] · "
+                f"{episode.length} frames · {episode.duration_s:.1f}s  \n"
+                f":gray[{task} · {ds.repo_id}]"
             )
-            if ds.kind == "eval" and e.metadata:
-                policy_meta = e.metadata.get("policy", {})
-                rollout = e.metadata.get("rollout", {})
-                metrics = e.metadata.get("metrics", {})
+            if ds.kind == "eval":
+                metadata = episode.metadata or {}
+                policy_meta = metadata.get("policy", {})
+                rollout = metadata.get("rollout", {})
+                metrics = metadata.get("metrics", {})
                 policy_name = policy_meta.get("name", "unknown policy")
                 control_kind = policy_meta.get("control_kind", "unknown control")
                 status = "complete" if rollout.get("completed") else "partial"
-                metric_text = ""
-                if "success" in metrics:
-                    metric_text = f" · success {metrics['success']}"
+                metric_text = (
+                    f" · success {metrics['success']}" if "success" in metrics else ""
+                )
                 details += (
-                    f"  \n:gray[Eval · {policy_name} · {control_kind} · {status}"
+                    f"  \n:violet[Eval · {policy_name} · {control_kind} · {status}"
                     f"{metric_text}]"
                 )
-            if download_server is not None and e.videos:
-                links = []
-                for video in e.videos:
+            elif ds.kind == "skill":
+                metadata = episode.metadata or {}
+                skill_meta = metadata.get("skill", {})
+                replay_meta = metadata.get("replay", {})
+                source_episode = replay_meta.get("source_episode")
+                source_text = (
+                    f" · source #{source_episode}" if source_episode is not None else ""
+                )
+                details += (
+                    f"  \n:green[Skill rollout · "
+                    f"{skill_meta.get('name', 'unknown skill')}"
+                    f"{source_text}]"
+                )
+            else:
+                details += "  \n:blue[Demo]"
+            annotation = _storage.oopsie_annotation_from_metadata(
+                episode.metadata,
+                active_annotator,
+            )
+            if isinstance(annotation, dict):
+                outcome = str(annotation.get("outcome") or "")
+                if outcome in OOPSIE_OUTCOME_LABELS:
+                    details += (
+                        "  \n:green[Annotated · "
+                        f"{OOPSIE_OUTCOME_LABELS[outcome]} · {active_annotator}]"
+                    )
+            if download_server is not None and episode.data_path is not None:
+                try:
+                    bundle = _storage.episode_download(ds, episode)
                     url = _browser_url(
-                        download_server.register(
-                            video.path,
-                            video.filename,
-                            content_type="video/mp4",
+                        download_server.register_archive(
+                            bundle.filename,
+                            files={item.archive_path: item.path for item in bundle.files},
+                            generated_files={bundle.manifest_path: bundle.manifest},
                         )
                     )
-                    label = video.label.replace("_", " ")
-                    links.append(
-                        f"[⬇ {label} MP4 · {_storage.human_size(video.size_bytes)}]({url})"
+                except Exception as exc:  # noqa: BLE001 - keep the row usable
+                    log.warning(
+                        "could not publish %s episode %d: %s",
+                        ds.repo_id,
+                        episode.index,
+                        exc,
                     )
-                details += "  \n" + " · ".join(links)
+                    details += "  \n:orange[Episode download unavailable]"
+                else:
+                    details += (
+                        f"  \n[⬇ Episode data · "
+                        f"{_storage.human_size(bundle.size_bytes)} source]({url})"
+                    )
             row[1].markdown(details)
-            if row[2].button("▶", key=f"stor_play::{ds.repo_id}::{e.index}",
-                             help="Replay this episode (3D arms + cameras + plots)."):
-                _select_replay_episode(ds.repo_id, e.index)
-                st.rerun()
-            if row[3].button("🎓", key=f"stor_teach::{ds.repo_id}::{e.index}",
-                             disabled=locked or ds.kind == "eval",
-                             help="Teach: save this episode's measured trajectory as "
-                                  "a skill — available for demonstration datasets."):
-                _teach_episode(ds, e.index)
-            if row[4].button("🗑️", key=f"stor_del::{ds.repo_id}::{e.index}", disabled=locked):
+            if row[2].button(
+                "▶",
+                key=f"stor_play::{ds.repo_id}::{episode.index}",
+                help="Replay this rollout (3D arms + cameras + plots).",
+            ):
+                _select_replay_episode(ds.repo_id, episode.index)
+                st.rerun(scope="fragment")
+            if row[3].button(
+                "🎓",
+                key=f"stor_teach::{ds.repo_id}::{episode.index}",
+                disabled=locked or ds.kind != "collection",
+                help="Teach this demonstration's measured trajectory as a skill.",
+            ):
+                _teach_episode(ds, episode.index, task_name=task_name)
+            if row[4].button(
+                "🗑️",
+                key=f"stor_del::{ds.repo_id}::{episode.index}",
+                disabled=locked,
+            ):
                 st.session_state["stor_pending"] = {
-                    "repo_id": ds.repo_id, "indices": [e.index]
+                    "rollouts": {ds.repo_id: [episode.index]}
                 }
-                st.rerun()
+                st.rerun(scope="fragment")
 
-    _render_replay_panel(ds)
-
-
-def _render_storage_dataset_selector(datasets):
-    """Select the dataset whose episodes Storage displays."""
-    by_id = {dataset.repo_id: dataset for dataset in datasets}
-    selected = st.selectbox(
-        "Dataset",
-        list(by_id),
-        key="storage_ds",
-        format_func=lambda repo_id: (
-            f"Eval · {repo_id}" if by_id[repo_id].kind == "eval"
-            else f"Demos · {repo_id}"
-        ),
+    selected_rows = [
+        (ds, episode)
+        for ds, episode in rows
+        if st.session_state.get(_sel_key(ds.repo_id, episode.index))
+    ]
+    selected_refs = tuple(
+        (ds.repo_id, episode.index) for ds, episode in selected_rows
     )
-    return by_id[selected]
+    selectable_refs = tuple(
+        (ds.repo_id, episode.index)
+        for ds, episode in rows
+        if not recording_locked
+    )
+    selected_locked = recording_locked and bool(selected_rows)
+
+    st.divider()
+    bar = st.columns([1, 1, 2, 2])
+    bar[0].button(
+        "Select all",
+        use_container_width=True,
+        disabled=not selectable_refs,
+        on_click=_select_all_rollouts,
+        args=(selectable_refs,),
+    )
+    bar[1].button(
+        "Clear",
+        use_container_width=True,
+        disabled=not selected_refs,
+        on_click=_clear_rollout_selection,
+        args=(selected_refs,),
+    )
+    if bar[2].button(
+        f"↪️ Move selected ({len(selected_rows)})",
+        use_container_width=True,
+        disabled=selected_locked or not selected_rows,
+    ):
+        move_selections: dict[str, list[int]] = {}
+        for selected_ds, episode in selected_rows:
+            move_selections.setdefault(selected_ds.repo_id, []).append(episode.index)
+        _render_move_rollouts_dialog(
+            dataset_by_repo,
+            move_selections,
+            registry,
+        )
+    if bar[3].button(
+        f"🗑️ Delete selected ({len(selected_rows)})",
+        type="primary",
+        use_container_width=True,
+        disabled=selected_locked or not selected_rows,
+    ):
+        selections: dict[str, list[int]] = {}
+        for selected_ds, episode in selected_rows:
+            selections.setdefault(selected_ds.repo_id, []).append(episode.index)
+        st.session_state["stor_pending"] = {"rollouts": selections}
+        st.rerun(scope="fragment")
+
+    selected_repos = {ds.repo_id for ds, _episode in selected_rows}
+    if len(selected_repos) == 1:
+        selected_repo = next(iter(selected_repos))
+        selected_ds = dataset_by_repo[selected_repo]
+        selected_episodes = [
+            episode for ds, episode in rows if ds.repo_id == selected_repo
+        ]
+        _render_selected_episode_download(
+            selected_ds,
+            selected_episodes,
+            [
+                episode.index
+                for ds, episode in selected_rows
+                if ds.repo_id == selected_repo
+            ],
+            locked=selected_locked,
+            download_server=download_server,
+        )
+    elif len(selected_repos) > 1:
+        st.info(
+            "Individual rollout downloads are available in each row. To build one "
+            "multi-rollout archive, select rollouts from a single recording."
+        )
+
+    _render_rollout_delete_confirmation(dataset_by_repo)
+    replay_target = st.session_state.get("replay_target")
+    if replay_target and replay_target[0] in dataset_by_repo:
+        _render_replay_panel(dataset_by_repo[replay_target[0]])
 
 
-def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
-    """Configure and launch a job for the selected training dataset."""
+def _render_policy_learning_panel(
+    datasets: tuple[_storage.DatasetInfo, ...],
+    registry: _runner.RunRegistry,
+) -> None:
+    """Configure and launch one job over the selected training datasets."""
     policy_by_label = {policy.label: policy for policy in _training.BASE_POLICIES}
     selected_policy = st.selectbox(
         "Base policy",
@@ -2783,14 +3866,21 @@ def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
     policy = policy_by_label[selected_policy]
     defaults = _training.default_config(policy.key)
     st.caption(
-        f"Training dataset: `{ds.repo_id}` · {ds.num_episodes} episodes · "
-        f"{ds.num_frames} frames"
+        f"Training datasets: {len(datasets)} selected · "
+        f"{sum(ds.num_episodes for ds in datasets)} episodes · "
+        f"{sum(ds.num_frames for ds in datasets)} frames"
     )
+    if len(datasets) > 1:
+        st.caption(
+            "The selected datasets will be compiled into one immutable LeRobot "
+            "snapshot and submitted as one job. Per-episode task instructions "
+            "and DFC annotations are preserved."
+        )
 
     mode_by_label = {
         label: mode for mode, label in _training.FINETUNE_MODE_LABELS.items()
     }
-    training_shape = st.columns(2)
+    training_shape = st.columns(4)
     selected_mode_label = training_shape[0].selectbox(
         "Fine-tuning method",
         list(mode_by_label),
@@ -2807,15 +3897,31 @@ def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
         ),
     )
     finetune_mode = mode_by_label[selected_mode_label]
+    gpu_type = training_shape[1].selectbox(
+        "GPU partition",
+        _training.CLUSTER_GPU_TYPES,
+        index=_training.CLUSTER_GPU_TYPES.index(defaults.gpu_type),
+        format_func=str.upper,
+        key="learning_gpu_type",
+        help="GPU model requested from Slurm for the policy-learning job.",
+    )
     gpu_devices = int(
-        training_shape[1].number_input(
+        training_shape[2].number_input(
             "GPU request",
             min_value=1,
             value=defaults.gpu_devices,
             step=1,
             key="learning_gpu_devices",
-            help="Number of L40S GPUs requested from Slurm and used by OpenPI's FSDP mesh.",
+            help="Number of GPUs requested from Slurm and used by OpenPI's FSDP mesh.",
         )
+    )
+    walltime = training_shape[3].selectbox(
+        "Walltime",
+        _training.CLUSTER_WALLTIMES,
+        index=_training.CLUSTER_WALLTIMES.index(defaults.walltime),
+        format_func=_training.CLUSTER_WALLTIME_LABELS.__getitem__,
+        key="learning_walltime",
+        help="Requests the maximum walltime for the selected Killarney queue bucket.",
     )
 
     knobs = st.columns(2)
@@ -2837,46 +3943,59 @@ def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
             key="learning_batch_size",
         )
     )
-    base_checkpoint = st.text_input(
-        "Base checkpoint",
-        value=defaults.base_checkpoint,
-        key=f"learning_checkpoint::{policy.key}",
-        help="A local path or gs:// checkpoint directory compatible with the base policy.",
-    )
-    st.markdown("**Camera masking**")
-    st.caption(
-        "Checked cameras are omitted before video decode. OpenPI uses static-left "
-        "as its base view plus optional wrist views; static-right is not a model input."
-    )
-    available_cameras = {
-        key.removeprefix("observation.images.") for key in ds.video_keys
-    }
+    camera_sets = [
+        {
+            key.removeprefix("observation.images.")
+            for key in ds.video_keys
+        }
+        for ds in datasets
+    ]
+    available_cameras = set.intersection(*camera_sets) if camera_sets else set()
     camera_labels = {
         "static_left": "Mask static left",
         "wrist_left": "Mask left wrist",
         "wrist_right": "Mask right wrist",
     }
-    mask_columns = st.columns(3)
+    mask_columns = st.columns([1.1, 1.3, 1.3, 1.3, 1.1, 1.1, 1.1])
+    mask_columns[0].markdown("**Camera masking**")
     camera_masks = {}
     for column, camera in zip(
-        mask_columns,
+        mask_columns[1:4],
         _training.TRAINING_CAMERAS,
         strict=True,
     ):
         available = camera in available_cameras
         camera_masks[camera] = column.checkbox(
             camera_labels[camera],
-            value=(camera in defaults.masked_cameras or not available),
+            value=False,
             disabled=not available,
-            key=f"learning_mask::{ds.repo_id}::{camera}",
+            key=f"learning_camera_mask_default_off::{camera}",
             help=(
-                "Exclude this camera from training."
+                "Exclude this camera from the combined training job."
                 if available
-                else "This camera is not present in the selected dataset."
+                else "This camera is not present in every selected dataset."
             ),
         )
     masked_cameras = tuple(
-        camera for camera in _training.TRAINING_CAMERAS if camera_masks[camera]
+        camera
+        for camera in _training.TRAINING_CAMERAS
+        if camera_masks[camera] or camera not in available_cameras
+    )
+    mask_columns[4].markdown("**Proprio masking**")
+    proprio_masks = {
+        arm: column.checkbox(
+            f"Mask {arm} arm",
+            value=False,
+            key=f"learning_mask_proprio::{arm}",
+        )
+        for column, arm in zip(
+            mask_columns[5:7],
+            _training.PROPRIO_ARMS,
+            strict=True,
+        )
+    }
+    masked_proprio = tuple(
+        arm for arm in _training.PROPRIO_ARMS if proprio_masks[arm]
     )
     all_cameras_masked = len(masked_cameras) == len(_training.TRAINING_CAMERAS)
     invalid_gpu_batch = batch_size % gpu_devices != 0
@@ -2885,11 +4004,28 @@ def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
     if invalid_gpu_batch:
         st.warning("Batch size must be divisible by the GPU request.")
     job_name = st.text_input(
-        "Job name (optional)",
+        "Job name",
         key="learning_job_name",
-        help="Appended to the timestamped output directory name.",
+        placeholder="Required, for example: replug-red-plug",
+        help=(
+            "Required. It is normalized and appended to the timestamped job ID; "
+            "only this suffix is shown on saved policy cards."
+        ),
     )
-    wandb_enabled = st.checkbox(
+    job_name_missing = not job_name.strip()
+    if job_name_missing:
+        st.caption(":red[Enter a job name before launching training.]")
+    training_options = st.columns(2)
+    freeze_paligemma_backbone = training_options[0].checkbox(
+        "Freeze PaliGemma backbone",
+        value=False,
+        key="learning_freeze_paligemma_backbone",
+        help=(
+            "Freeze PaliGemma's vision and language backbone. The action "
+            "expert and policy heads remain trainable."
+        ),
+    )
+    wandb_enabled = training_options[1].checkbox(
         "Log this run to Weights & Biases",
         value=True,
         # New key deliberately migrates existing Streamlit sessions whose old
@@ -2897,81 +4033,82 @@ def _render_policy_learning_panel(ds, registry: _runner.RunRegistry) -> None:
         key="learning_wandb_default_on",
     )
 
-    active = registry.active()
-    collection_locked = active is not None and active.phase == "collection"
-    current = _training.status(ds.repo_id)
-    running = current is not None and current.running
-    if collection_locked:
-        st.warning(
-            "A collection run is active. Stop it before training from a dataset.",
-            icon="⚠️",
-        )
-    if current is not None:
-        if current.running:
-            mode = _training.FINETUNE_MODE_LABELS.get(
-                current.config.finetune_mode,
-                current.config.finetune_mode,
-            )
-            st.caption(
-                f"{current.policy_label} is training on `{current.repo_id}` · "
-                f"{mode} · {current.config.gpu_devices} GPU(s) · "
-                + (
-                    f"Slurm {current.cluster_job_id} · remote log "
-                    f"`{current.remote_log_path}`"
-                    if current.backend == "cluster"
-                    else f"PID {current.pid} · log `{current.log_path}`"
-                )
-            )
-        else:
-            icon = "✅" if current.returncode == 0 else "🛑"
-            st.caption(
-                f"{icon} {current.policy_label} job exited with code "
-                f"{current.returncode} · log `{current.log_path}`"
-            )
-
     if st.button(
-        "Launch policy-learning job",
+        (
+            "Compile & launch one policy-learning job"
+            if len(datasets) > 1
+            else "Launch policy-learning job"
+        ),
         type="primary",
         use_container_width=True,
         key="learning_launch",
         disabled=(
-            collection_locked
-            or ds.num_episodes <= 0
-            or running
+            any(ds.num_episodes <= 0 for ds in datasets)
             or all_cameras_masked
             or invalid_gpu_batch
+            or job_name_missing
         ),
         help=(
-            "Fine-tune the selected base policy on every committed episode in "
-            "this dataset on the connected cluster. The Slurm job keeps running "
+            "Enter a job name before launching training."
+            if job_name_missing
+            else "Compile all selected datasets and launch one cluster job over the "
+            "combined episodes. Slurm keeps running if the dashboard reruns or "
+            "disconnects."
+            if len(datasets) > 1
+            else "Launch one cluster job over this dataset. Slurm keeps running "
             "if the dashboard reruns or disconnects."
         ),
     ):
         config = _training.PolicyTrainingConfig(
             base_policy=policy.key,
-            base_checkpoint=base_checkpoint,
+            base_checkpoint=defaults.base_checkpoint,
             num_train_steps=num_train_steps,
             batch_size=batch_size,
             finetune_mode=finetune_mode,
             gpu_devices=gpu_devices,
+            gpu_type=gpu_type,
+            walltime=walltime,
             masked_cameras=masked_cameras,
+            masked_proprio=masked_proprio,
+            freeze_paligemma_backbone=freeze_paligemma_backbone,
             job_name=job_name,
             wandb_enabled=wandb_enabled,
         )
+        training_dataset = datasets[0]
+        if len(datasets) > 1:
+            try:
+                with st.spinner(
+                    f"Compiling {len(datasets)} datasets into one training snapshot…"
+                ):
+                    training_dataset = _training_dataset.compile_training_datasets(
+                        datasets
+                    )
+            except Exception as exc:  # noqa: BLE001 - surface local merge failures
+                log.exception("Could not compile the selected training datasets")
+                st.error(f"Could not compile the selected datasets: {exc}")
+                return
+
+        cluster_user = _active_cluster_username()
         try:
-            job = _training.launch(ds, config)
-        except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
-            st.error(f"Could not start policy training: {exc}")
-        else:
-            identity = (
-                f"Slurm {job.cluster_job_id}"
-                if job.backend == "cluster"
-                else f"PID {job.pid}"
+            _training.launch(
+                training_dataset,
+                config,
+                cluster_user=cluster_user,
             )
+        except Exception as exc:  # noqa: BLE001 - display the launch failure
+            st.error(
+                f"Could not start policy training on `{training_dataset.repo_id}`: "
+                f"{exc}"
+            )
+            return
+        if len(datasets) > 1:
             st.toast(
-                f"Launched {job.policy_label} on `{ds.repo_id}` ({identity})."
+                f"Launched one policy-learning job on the compiled "
+                f"{training_dataset.num_episodes}-episode dataset."
             )
-            st.rerun()
+        else:
+            st.toast("Launched one policy-learning job.")
+        st.rerun()
 
 
 def _policy_job_state(job: _training.PolicyTrainingJob) -> str:
@@ -2980,73 +4117,941 @@ def _policy_job_state(job: _training.PolicyTrainingJob) -> str:
         "running": "🟢 running",
         "succeeded": "✅ succeeded",
         "failed": "🛑 failed",
-        "interrupted": "⚪ interrupted",
+        "interrupted": "⚪ unknown",
+        "unknown": "⚪ unknown",
     }.get(job.state, f"⚪ {job.state}")
 
 
-@st.fragment(run_every="5s")
-def _render_policy_learning_history() -> None:
-    """Persistent policy-learning history, refreshed while its tab is open."""
-    st.subheader("Job history")
-    jobs = _training.history()
-    if not jobs:
-        st.info("No policy-learning jobs have been launched yet.")
+def _policy_job_dataset_summary(job: _training.PolicyTrainingJob) -> str:
+    """Compact training mode and launch-time dataset size for a job card."""
+    mode = _training.FINETUNE_MODE_LABELS.get(
+        job.config.finetune_mode, job.config.finetune_mode
+    )
+    mode_summary = (
+        f"{mode} · PaliGemma frozen"
+        if getattr(job.config, "freeze_paligemma_backbone", False)
+        else mode
+    )
+    demos = (
+        f"{job.dataset_num_episodes:,} "
+        f"{'demo' if job.dataset_num_episodes == 1 else 'demos'}"
+        if job.dataset_num_episodes > 0
+        else "demos unavailable"
+    )
+    if job.dataset_duration_s > 0:
+        if job.dataset_duration_s < 3600:
+            minutes = job.dataset_duration_s / 60
+            duration = "<1 min" if minutes < 1 else f"{minutes:.1f} min"
+        else:
+            duration = f"{job.dataset_duration_s / 3600:.2f} h"
+    else:
+        duration = "hours unavailable"
+    return f"{mode_summary} · {demos} · {duration}"
+
+
+@dataclass(frozen=True)
+class _CompatibleTrainingProgress:
+    current_step: int
+    total_steps: int
+    approximate: bool = False
+    remaining_seconds: int | None = None
+
+
+_COMPAT_OPENPI_PROGRESS = re.compile(
+    rb"Progress on:\s*"
+    rb"(?P<current>-|[0-9]+(?:\.[0-9]+)?)(?P<current_unit>[kKmMgG]?)"
+    rb"(?:it)?/"
+    rb"(?P<total>[0-9]+(?:\.[0-9]+)?)(?P<total_unit>[kKmMgG]?)"
+    rb"(?:it)?"
+)
+_COMPAT_OPENPI_REMAINING = re.compile(
+    rb"\bremaining:(?P<remaining>\?|[0-9]+(?::[0-9]{2}){1,2})"
+)
+_OPENPI_CHECKPOINT_EVENT = re.compile(
+    rb"Saving checkpoint at step\s+(?P<saved>[0-9]+)"
+    rb"|(?:Deleting Checkpoint\[step=|Deleted step\s+)(?P<deleted>[0-9]+)"
+)
+
+
+def _compatible_progress_value(value: bytes, unit: bytes) -> int:
+    if value == b"-":
+        return 0
+    multiplier = {
+        b"": 1,
+        b"k": 1_000,
+        b"m": 1_000_000,
+        b"g": 1_000_000_000,
+    }[unit.lower()]
+    return round(float(value) * multiplier)
+
+
+def _compatible_remaining_seconds(line: bytes) -> int | None:
+    match = _COMPAT_OPENPI_REMAINING.search(line)
+    if match is None or match.group("remaining") == b"?":
+        return None
+    parts = [int(part) for part in match.group("remaining").split(b":")]
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return minutes * 60 + seconds
+    hours, minutes, seconds = parts
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _policy_training_progress(job: _training.PolicyTrainingJob):
+    """Use the shared parser, with support for a live pre-upgrade module."""
+    reader = getattr(_training, "training_progress", None)
+    if reader is not None:
+        return reader(job)
+
+    configured_total = max(1, int(job.config.num_train_steps))
+    if job.state == "succeeded" and job.returncode in (None, 0):
+        return _CompatibleTrainingProgress(configured_total, configured_total)
+    path = Path(job.log_path)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - 512 * 1024))
+            tail = handle.read(512 * 1024)
+    except OSError:
+        return None
+    matches = list(_COMPAT_OPENPI_PROGRESS.finditer(tail))
+    if not matches:
+        return None
+    match = matches[-1]
+    line_end = tail.find(b"\n", match.end())
+    line = tail[match.start() : line_end if line_end >= 0 else len(tail)]
+    current_unit = match.group("current_unit")
+    current_step = _compatible_progress_value(
+        match.group("current"), current_unit
+    )
+    total_steps = _compatible_progress_value(
+        match.group("total"), match.group("total_unit")
+    )
+    total_steps = max(total_steps, current_step, 1)
+    return _CompatibleTrainingProgress(
+        min(max(current_step, 0), total_steps),
+        total_steps,
+        bool(current_unit),
+        _compatible_remaining_seconds(line),
+    )
+
+
+def _policy_eta_text(
+    job: _training.PolicyTrainingJob,
+    progress,
+    *,
+    now: dt.datetime | None = None,
+) -> str:
+    if job.state == "succeeded":
+        return "completed"
+    remaining_seconds = getattr(progress, "remaining_seconds", None)
+    if remaining_seconds is None:
+        return "ETA calculating…" if job.running else "no ETA"
+    if not _policy_job_progress_is_live(job, progress):
+        return "no ETA"
+    current_time = now or dt.datetime.now().astimezone()
+    completion = current_time + dt.timedelta(seconds=remaining_seconds)
+    return (
+        f"ETA {completion.strftime('%b')} {completion.day}, "
+        f"{completion.strftime('%H:%M %Z')}"
+    )
+
+
+def _policy_job_progress_is_live(
+    job: _training.PolicyTrainingJob,
+    progress=None,
+) -> bool:
+    """Accept fresh OpenPI progress even if a stale registry says interrupted."""
+    if job.running:
+        return True
+    if progress is None:
+        progress = _policy_training_progress(job)
+    if progress is None or getattr(progress, "remaining_seconds", None) is None:
+        return False
+    try:
+        age_seconds = time.time() - Path(job.log_path).stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age_seconds <= 90
+
+
+@lru_cache(maxsize=256)
+def _retained_policy_checkpoints(
+    log_path: str, size: int, mtime_ns: int
+) -> tuple[int, ...]:
+    """Reconstruct retained checkpoints from ordered OpenPI save/delete events."""
+    del size, mtime_ns  # Cache-key inputs invalidate this result as the log grows.
+    try:
+        log = Path(log_path).read_bytes()
+    except OSError:
+        return ()
+    retained: set[int] = set()
+    for event in _OPENPI_CHECKPOINT_EVENT.finditer(log):
+        saved = event.group("saved")
+        if saved is not None:
+            retained.add(int(saved))
+        else:
+            retained.discard(int(event.group("deleted")))
+    return tuple(sorted(retained))
+
+
+def _policy_checkpoint_steps(job: _training.PolicyTrainingJob) -> tuple[int, ...]:
+    try:
+        stat = Path(job.log_path).stat()
+    except OSError:
+        return ()
+    return _retained_policy_checkpoints(
+        job.log_path, stat.st_size, stat.st_mtime_ns
+    )
+
+
+def _compact_step(step: int) -> str:
+    if step >= 1_000 and step % 1_000 == 0:
+        return f"{step // 1_000}k"
+    return f"{step:,}"
+
+
+def _job_with_cluster_launch_metadata(
+    job: _training.PolicyTrainingJob,
+) -> _training.PolicyTrainingJob:
+    """Recover enough launch metadata to pull from a stale live history record."""
+    if job.backend == "cluster":
+        return job
+    try:
+        manifest = json.loads(
+            (Path(job.output_dir) / "manifest.json").read_text(encoding="utf-8")
+        )
+    except (OSError, TypeError, ValueError):
+        return job
+    if not isinstance(manifest, dict):
+        return job
+    if str(manifest.get("job_id") or "") != job.job_id:
+        return job
+    cluster_target = str(manifest.get("cluster_target") or "")
+    remote_root = str(manifest.get("remote_job_root") or "").rstrip("/")
+    if "@" not in cluster_target or not remote_root.startswith("/"):
+        return job
+    return replace(
+        job,
+        repo_id=str(manifest.get("dataset") or job.repo_id),
+        backend="cluster",
+        cluster_target=cluster_target,
+        remote_output_dir=f"{remote_root}/output",
+        remote_log_path=f"{remote_root}/train.log",
+    )
+
+
+def _pull_policy_checkpoint(
+    job: _training.PolicyTrainingJob,
+    *,
+    progress=None,
+) -> _training.PulledPolicy:
+    """Pull a retained checkpoint without requiring the active job to finish."""
+    pull_job = _job_with_cluster_launch_metadata(job)
+    checkpoints = _policy_checkpoint_steps(job)
+    active_checkpoint = bool(checkpoints) and job.state != "succeeded"
+    if active_checkpoint and pull_job.backend == "cluster":
+        destination = (
+            Path(pull_job.output_dir).expanduser().resolve() / "cluster_output"
+        )
+        destination.mkdir(parents=True, exist_ok=True)
+        sync = getattr(_training, "_sync_cluster_artifacts", None)
+        if sync is None:
+            raise RuntimeError(
+                "the live dashboard cannot sync an active checkpoint; reload its "
+                "training module or wait for the job to finish"
+            )
+        if progress is None:
+            sync(pull_job, destination)
+        else:
+            sync(pull_job, destination, progress=progress)
+
+    # A live pre-upgrade training module still enforces the former terminal-job
+    # gate. The artifact itself is finalized and immutable, so present a terminal
+    # snapshot to that compatibility path without altering the persisted job.
+    compatible_job = replace(pull_job, state="succeeded", returncode=0)
+    if progress is None:
+        return _training.pull_policy(compatible_job)
+    return _training.pull_policy(compatible_job, progress=progress)
+
+
+@st.fragment(run_every="1s")
+def _render_policy_pull_control(
+    job: _training.PolicyTrainingJob,
+    *,
+    pullable: bool,
+    pulled_is_current: bool,
+) -> None:
+    """Start and monitor one independent background checkpoint transfer."""
+    pull_status = _policy_pulls.status(job.job_id)
+    pulling = pull_status is not None and pull_status.running
+    failed = pull_status is not None and pull_status.state == "failed"
+    pull_label = (
+        "Pulling checkpoint…"
+        if pulling
+        else "✓ Checkpoint pulled"
+        if pulled_is_current
+        else "Retry pull"
+        if failed
+        else "Pull checkpoint"
+    )
+    if st.button(
+        pull_label,
+        key=f"policy_pull::{job.job_id}",
+        disabled=not pullable or pulled_is_current or pulling,
+        help=(
+            "Download the newest retained checkpoint and add it to Policies. "
+            "Other checkpoint pulls can run at the same time."
+        ),
+        use_container_width=True,
+    ):
+        st.session_state.pop(f"policy_pull_ack::{job.job_id}", None)
+        pull_job = _job_with_cluster_launch_metadata(job)
+        _policy_pulls.start(
+            job.job_id,
+            lambda progress: _pull_policy_checkpoint(
+                pull_job,
+                progress=progress,
+            ),
+        )
+        st.rerun()
+
+    if pull_status is None:
+        return
+    if pulling:
+        return
+    if failed:
+        st.error(f"Checkpoint pull failed: {pull_status.detail}")
+        return
+    if pull_status.state != "succeeded":
+        return
+    acknowledgement = f"policy_pull_ack::{job.job_id}"
+    marker = pull_status.finished_at or pull_status.checkpoint
+    if st.session_state.get(acknowledgement) != marker:
+        st.session_state[acknowledgement] = marker
+        checkpoint = Path(pull_status.checkpoint).name or "checkpoint"
+        st.toast(f"Pulled checkpoint {checkpoint} into Policies.")
+        st.rerun()
+
+
+def _render_policy_job_progress(
+    job: _training.PolicyTrainingJob,
+    *,
+    downloaded_policy: bool = False,
+    downloaded_checkpoint_step: int | None = None,
+    download_target_checkpoint_step: int | None = None,
+) -> None:
+    """Display training and checkpoint-download progress on one layered bar."""
+    pull_status = _policy_pulls.status(getattr(job, "job_id", ""))
+    pulling = pull_status is not None and pull_status.running
+    progress = _policy_training_progress(job)
+    if progress is None:
+        if not pulling and not downloaded_policy:
+            st.caption(
+                f"Step unavailable / {job.config.num_train_steps:,} · waiting for "
+                "training progress in the local log"
+            )
+            return
+        current_step = 0
+        total_steps = max(1, int(job.config.num_train_steps))
+        marker = ""
+        eta = "Training log unavailable"
+        finished = job.state == "succeeded"
+        training_fraction = 1.0 if finished else 0.0
+    else:
+        current_step = progress.current_step
+        total_steps = progress.total_steps
+        marker = "≈" if progress.approximate else ""
+        eta = _policy_eta_text(job, progress)
+        finished = (
+            job.state == "succeeded"
+            or progress.current_step >= progress.total_steps
+        )
+        training_fraction = (
+            1.0 if finished else progress.current_step / progress.total_steps
+        )
+    fill_gradient = (
+        "linear-gradient(90deg,#16a34a,#22c55e)"
+        if finished
+        else "linear-gradient(90deg,#2563eb,#3b82f6)"
+    )
+    retained_checkpoints = {
+        step
+        for step in _policy_checkpoint_steps(job)
+        if 0 < step <= total_steps
+    }
+    downloaded_step = downloaded_checkpoint_step
+    if downloaded_step is not None and not 0 < downloaded_step <= total_steps:
+        downloaded_step = None
+    if downloaded_policy and downloaded_step is None:
+        downloaded_step = (
+            max(retained_checkpoints)
+            if retained_checkpoints
+            else total_steps if finished else None
+        )
+    if downloaded_step is not None:
+        retained_checkpoints.add(downloaded_step)
+
+    explicit_target_step = download_target_checkpoint_step
+    if (
+        explicit_target_step is not None
+        and not 0 < explicit_target_step <= total_steps
+    ):
+        explicit_target_step = None
+    download_target_step = (
+        explicit_target_step
+        if explicit_target_step is not None
+        else max(retained_checkpoints)
+        if retained_checkpoints
+        else total_steps if finished else current_step
+    )
+    completed_gold_fraction = (
+        downloaded_step / total_steps if downloaded_step is not None else 0.0
+    )
+    transfer_fraction = (
+        min(1.0, max(0.0, pull_status.fraction))
+        if pulling and pull_status is not None
+        else 0.0
+    )
+    target_gold_fraction = download_target_step / total_steps
+    active_gold_fraction = (
+        completed_gold_fraction
+        + max(0.0, target_gold_fraction - completed_gold_fraction)
+        * transfer_fraction
+        if pulling
+        else 0.0
+    )
+    gold_fraction = max(completed_gold_fraction, active_gold_fraction)
+
+    if pulling and pull_status is not None:
+        percent = round(transfer_fraction * 100)
+        header_left = (
+            f"Downloading checkpoint {download_target_step:,} · {percent}%"
+        )
+        header_right = _storage.human_size(pull_status.transferred_bytes)
+        if pull_status.rate:
+            header_right += f" · {pull_status.rate}"
+        if pull_status.elapsed:
+            header_right += f" · {pull_status.elapsed} elapsed"
+    elif downloaded_step is not None:
+        header_left = f"Checkpoint {downloaded_step:,} downloaded"
+        header_right = "Policy available locally"
+    else:
+        header_left = f"Step {marker}{current_step:,} / {total_steps:,}"
+        header_right = eta
+
+    download_fill = (
+        '<div class="dfc-policy-download-fill" '
+        'style="position:absolute;inset:0 auto 0 0;'
+        f'width:{100 * gold_fraction:.3f}%;height:100%;border-radius:inherit;'
+        'background:linear-gradient(90deg,#ca8a04,#facc15);z-index:1;'
+        'transition:width 180ms linear;" title="Checkpoint download"></div>'
+        if gold_fraction > 0
+        else ""
+    )
+    checkpoint_markers = "".join(
+        (
+            '<span class="dfc-policy-checkpoint" '
+            'style="position:absolute;top:-0.3rem;width:3px;height:1.3rem;'
+            'transform:translateX(-50%);border-radius:2px;'
+            f'background:{"#facc15" if step == downloaded_step else "#22c55e"};'
+            'box-shadow:0 0 0 2px var(--secondary-background-color,#0e1117);'
+            f'z-index:2;left:{100 * step / total_steps:.3f}%;" '
+            f'title="Checkpoint {step:,}'
+            f'{" · downloaded" if step == downloaded_step else ""}">'
+            '<span class="dfc-policy-checkpoint-label" '
+            'style="position:absolute;top:1.25rem;left:50%;'
+            'transform:translateX(-50%);font-size:0.68rem;white-space:nowrap;'
+            'font-variant-numeric:tabular-nums;color:inherit;opacity:0.9;">'
+            f"{_compact_step(step)}</span>"
+            "</span>"
+        )
+        for step in sorted(retained_checkpoints)
+    )
+    st.markdown(
+        (
+            '<div class="dfc-policy-progress" role="progressbar" '
+            'style="padding:0.1rem 0 1.15rem;" '
+            f'aria-valuemin="0" aria-valuemax="{total_steps}" '
+            f'aria-valuenow="{current_step}">'
+            '<div class="dfc-policy-progress-header" '
+            'style="display:flex;justify-content:space-between;gap:1rem;'
+            'margin-bottom:0.3rem;font-size:0.875rem;">'
+            f'<span>{header_left}</span><span>{header_right}</span></div>'
+            '<div class="dfc-policy-progress-track" '
+            'style="position:relative;height:0.8rem;border-radius:999px;'
+            'overflow:visible;background:rgba(148,163,184,0.35);'
+            'box-shadow:inset 0 0 0 1px rgba(148,163,184,0.28);">'
+            '<div class="dfc-policy-progress-fill" '
+            f'style="width:{100 * training_fraction:.3f}%;height:100%;'
+            f'border-radius:999px;background:{fill_gradient};"></div>'
+            f"{download_fill}{checkpoint_markers}</div></div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment(run_every="1s")
+def _render_live_policy_job_progress(
+    job: _training.PolicyTrainingJob,
+    *,
+    downloaded_policy: bool = False,
+    downloaded_checkpoint_step: int | None = None,
+    download_target_checkpoint_step: int | None = None,
+) -> None:
+    """Refresh the shared training/download bar while either stage is active."""
+    _render_policy_job_progress(
+        job,
+        downloaded_policy=downloaded_policy,
+        downloaded_checkpoint_step=downloaded_checkpoint_step,
+        download_target_checkpoint_step=download_target_checkpoint_step,
+    )
+
+
+def _render_policy_job_log(job: _training.PolicyTrainingJob) -> None:
+    """Show and offer the real local log artifact for one training job."""
+    path = Path(job.log_path)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        st.caption(f"Local log is not available yet: {exc}")
+        return
+    if job.backend == "cluster" and not job.log_synced_at:
+        st.caption(
+            "The local file currently contains submission details; connect to "
+            "the cluster to mirror the Slurm run log."
+        )
+    st.download_button(
+        "Download run log",
+        data=path.read_bytes,
+        file_name=path.name,
+        mime="text/plain",
+        key=f"policy_log_download::{job.job_id}",
+    )
+    st.caption(f"Run log preview · {_storage.human_size(size)}")
+    preview = _logs.read_tail(path)
+    line_count = max(1, preview.count("\n") + 1)
+    height = min(
+        POLICY_JOB_LOG_MAX_HEIGHT_PX,
+        max(
+            POLICY_JOB_LOG_MIN_HEIGHT_PX,
+            POLICY_JOB_LOG_MIN_HEIGHT_PX
+            + (line_count - 1) * POLICY_JOB_LOG_LINE_HEIGHT_PX,
+        ),
+    )
+    st.code(preview, language="text", height=height)
+
+
+def _render_policy_job_wandb_link(job: _training.PolicyTrainingJob) -> None:
+    """Keep the W&B action visible on the job card, outside its log expander."""
+    wandb_url = _training.wandb_run_url(job)
+    wandb_enabled = bool(getattr(job.config, "wandb_enabled", False))
+    st.link_button(
+        "Open in W&B",
+        wandb_url or "https://wandb.ai/",
+        key=f"policy_wandb::{job.job_id}",
+        icon=":material/open_in_new:",
+        disabled=not bool(wandb_url),
+        help=(
+            None
+            if wandb_url
+            else "Waiting for the W&B run URL to appear in the mirrored log."
+            if wandb_enabled
+            else "Weights & Biases logging was disabled for this job."
+        ),
+        use_container_width=True,
+    )
+
+
+@st.fragment(run_every="30s")
+def _render_live_policy_job_wandb_link(
+    job: _training.PolicyTrainingJob,
+) -> None:
+    """Refresh an active job's outer W&B action as its log becomes available."""
+    _render_policy_job_wandb_link(job)
+
+
+@st.fragment(run_every="30s")
+def _render_live_policy_job_log(job: _training.PolicyTrainingJob) -> None:
+    """Refresh only an active job's expanded log controls and preview."""
+    _render_policy_job_log(job)
+
+
+def _render_policy_server_log(server: _training.LocalPolicyServer) -> None:
+    """Show and offer the real local log artifact for an exited policy server."""
+    path = Path(server.log_path)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        st.caption(f"Local server log is not available: {exc}")
+        return
+    st.download_button(
+        "Download server log",
+        data=path.read_bytes,
+        file_name=path.name,
+        mime="text/plain",
+        key=f"policy_server_log_download::{server.job_id}",
+    )
+    st.caption(f"Server log preview · {_storage.human_size(size)}")
+    preview = _logs.read_tail(path)
+    line_count = max(1, preview.count("\n") + 1)
+    height = min(
+        POLICY_JOB_LOG_MAX_HEIGHT_PX,
+        max(
+            POLICY_JOB_LOG_MIN_HEIGHT_PX,
+            POLICY_JOB_LOG_MIN_HEIGHT_PX
+            + (line_count - 1) * POLICY_JOB_LOG_LINE_HEIGHT_PX,
+        ),
+    )
+    st.code(preview, language="text", height=height)
+
+
+@st.fragment(run_every="2s")
+def _render_pulled_policy_server_controls(
+    policy: _training.PulledPolicy,
+) -> None:
+    """Launch or stop one checkpoint from the persistent Policies shelf."""
+    server = _training.local_policy_server_status(policy.policy_id)
+    running = server is not None and server.running
+    available = _training.pulled_policy_available(policy)
+    controls = st.columns([1, 2], vertical_alignment="bottom")
+    port = int(
+        controls[0].number_input(
+            "Local server port",
+            min_value=1024,
+            max_value=65535,
+            value=server.port if running else 8000,
+            step=1,
+            key=f"policy_server_port::{policy.policy_id}",
+            disabled=running,
+        )
+    )
+    if running:
+        controls[1].caption(
+            f"🟢 Local OpenPI process `{server.pid}` · "
+            f"`ws://localhost:{server.port}`"
+        )
+        if controls[1].button(
+            "■ Stop local server",
+            key=f"policy_server_stop::{policy.policy_id}",
+            use_container_width=True,
+        ):
+            if _training.stop_local_policy_server(policy.policy_id):
+                st.toast(f"Stopped local policy server on port {server.port}.")
+            else:
+                st.warning("The local policy server had already exited.")
+            st.rerun()
+        with st.expander("Server log", expanded=False):
+            _render_policy_server_log(server)
         return
 
+    if controls[1].button(
+        "▶ Launch local server",
+        key=f"policy_server_launch::{policy.policy_id}",
+        type="primary",
+        use_container_width=True,
+        disabled=not available,
+        help=(
+            "Run this pulled checkpoint on the dashboard machine. The server is "
+            "never submitted to Slurm."
+        ),
+    ):
+        try:
+            with st.spinner("Launching the local policy server…"):
+                launched = _training.launch_pulled_policy_server(
+                    policy, port=port
+                )
+        except Exception as exc:  # noqa: BLE001 - surface local launch failures
+            st.error(f"Could not launch the local policy server: {exc}")
+        else:
+            st.toast(
+                f"Local policy server process {launched.pid} is warmed up and ready "
+                f"on port {launched.port}."
+            )
+            st.rerun()
+    if server is not None and not server.running:
+        st.caption(
+            f":red[Local server exited with code {server.returncode}] · "
+            f"log `{server.log_path}`"
+        )
+        with st.expander("Server log", expanded=False):
+            _render_policy_server_log(server)
+    if not available:
+        st.caption(
+            ":red[Checkpoint files are unavailable] · pull this job again from "
+            "Job history."
+        )
+
+
+def _render_policies_section(
+    policies: list[_training.PulledPolicy],
+) -> None:
+    """Persistent local checkpoint shelf and its server controls."""
+    st.subheader("Policies")
+    if not policies:
+        st.session_state.pop("policy_delete_pending", None)
+        st.info("No checkpoints have been pulled from Job history yet.")
+        return
+
+    policy_ids = {policy.policy_id for policy in policies}
+    if st.session_state.get("policy_delete_pending") not in policy_ids:
+        st.session_state.pop("policy_delete_pending", None)
+
+    for policy in policies:
+        available = _training.pulled_policy_available(policy)
+        server = _training.local_policy_server_status(policy.policy_id)
+        server_running = server is not None and server.running
+        pull_status = _policy_pulls.status(policy.source_job_id)
+        pull_running = pull_status is not None and pull_status.running
+        mode = _training.FINETUNE_MODE_LABELS.get(
+            policy.config.finetune_mode, policy.config.finetune_mode
+        )
+        model_label = policy.policy_label.removeprefix("OpenPI ").removesuffix(
+            " Base"
+        )
+        job_name = _training.job_name_suffix(policy.config.job_name)
+        job_name_label = job_name or "Unnamed job"
+        with st.container(border=True):
+            heading = st.columns(
+                [2.4, 2, 1.2, 0.7], vertical_alignment="center"
+            )
+            heading[0].markdown(f"**{model_label}: {mode}**")
+            heading[1].markdown(f"**`{job_name_label}`**")
+            with heading[2].popover(
+                "View config",
+                key=f"policy_config::{policy.policy_id}",
+                use_container_width=True,
+            ):
+                checkpoint_step = Path(policy.checkpoint).name or "unknown"
+                state = "🟢 available" if available else "🔴 missing"
+                st.caption(
+                    f"{mode} · checkpoint `{checkpoint_step}` · {state} · "
+                    f"source job `{policy.source_job_id}`"
+                )
+                st.caption(f"`{policy.checkpoint}`")
+                st.json(asdict(policy.config), expanded=True)
+            if heading[3].button(
+                "Delete",
+                key=f"policy_delete::{policy.policy_id}",
+                disabled=server_running or pull_running,
+                help=(
+                    "Stop the local server before deleting this policy."
+                    if server_running
+                    else "Wait for the checkpoint pull to finish before deleting."
+                    if pull_running
+                    else "Delete this stored policy and its downloaded artifacts."
+                ),
+            ):
+                st.session_state["policy_delete_pending"] = policy.policy_id
+                st.rerun()
+            _render_pulled_policy_server_controls(policy)
+            if st.session_state.get("policy_delete_pending") != policy.policy_id:
+                continue
+            consequence = (
+                "The locally downloaded checkpoint files will also be removed."
+                if policy.source_backend == "cluster"
+                else "The source training job and its checkpoint files will remain."
+            )
+            st.error(
+                f"Delete stored policy `{policy.policy_id}`? {consequence} "
+                "This cannot be undone."
+            )
+            delete_actions = st.columns(2)
+            if delete_actions[0].button(
+                "✓ Confirm delete",
+                key=f"policy_delete_confirm::{policy.policy_id}",
+                type="primary",
+                use_container_width=True,
+                disabled=server_running or pull_running,
+            ):
+                try:
+                    _training.delete_pulled_policy(policy)
+                except Exception as exc:  # noqa: BLE001 - keep the shelf usable
+                    st.error(f"Could not delete stored policy: {exc}")
+                else:
+                    st.session_state.pop("policy_delete_pending", None)
+                    st.toast(f"Deleted stored policy `{policy.policy_id}`.", icon="🗑️")
+                    st.rerun()
+            if delete_actions[1].button(
+                "Cancel",
+                key=f"policy_delete_cancel::{policy.policy_id}",
+                use_container_width=True,
+            ):
+                st.session_state.pop("policy_delete_pending", None)
+                st.rerun()
+
+
+def _policy_learning_view_signature(
+    jobs: list[_training.PolicyTrainingJob],
+    policies: list[_training.PulledPolicy],
+) -> tuple:
+    """Small snapshot of fields whose changes require redrawing the shelf."""
+    job_states = tuple(
+        (
+            job.job_id,
+            job.state,
+            job.returncode,
+            job.detail,
+            job.cluster_job_id,
+        )
+        for job in jobs
+    )
+    policy_states = []
+    for policy in policies:
+        server = _training.local_policy_server_status(policy.policy_id)
+        policy_states.append(
+            (
+                policy.policy_id,
+                _training.pulled_policy_available(policy),
+                None if server is None else server.pid,
+                None if server is None else server.port,
+                None if server is None else server.returncode,
+            )
+        )
+    return job_states, tuple(policy_states)
+
+
+@st.fragment(run_every="30s")
+def _poll_policy_learning_history(rendered_signature: tuple) -> None:
+    """Poll remote state without rerendering the complete history on each tick."""
+    jobs = _training.history()
+    policies = _training.pulled_policies()
+    if _policy_learning_view_signature(jobs, policies) != rendered_signature:
+        # State transitions are infrequent; redraw the app only when visible
+        # metadata actually changed, rather than on every five-second poll.
+        st.rerun()
+
+
+def _render_policy_learning_history() -> None:
+    """Render stable policy and job cards, with polling isolated below them."""
+    policies = _training.pulled_policies()
+    jobs = _training.history(refresh_cluster=False)
+    _render_policies_section(policies)
+    st.divider()
+    st.subheader("Job history")
+    if not jobs:
+        st.info("No policy-learning jobs have been launched yet.")
+        _poll_policy_learning_history(
+            _policy_learning_view_signature(jobs, policies)
+        )
+        return
+
+    policies_by_job = {policy.source_job_id: policy for policy in policies}
     for job in jobs:
         with st.container(border=True):
-            heading = st.columns([2.4, 2, 1.2], vertical_alignment="center")
+            heading = st.columns([3.2, 1.6, 1.2], vertical_alignment="center")
+            job_name = _training.job_name_suffix(job.config.job_name)
+            job_name_label = job_name or "Unnamed job"
             heading[0].markdown(
-                f"**`{job.repo_id}`** · {_policy_job_state(job)}"
+                '<span class="dfc-policy-job-name">'
+                f"{html.escape(job_name_label)}</span> · "
+                '<span class="dfc-policy-job-dataset">'
+                f"{html.escape(str(job.repo_id))}</span> · "
+                f"{html.escape(_policy_job_state(job))}",
+                unsafe_allow_html=True,
             )
             heading[1].markdown(f"**{job.policy_label}**")
             heading[2].caption(job.started_at or "time unavailable")
-            mode = _training.FINETUNE_MODE_LABELS.get(
-                job.config.finetune_mode, job.config.finetune_mode
+            st.caption(_policy_job_dataset_summary(job))
+            pulled = policies_by_job.get(job.job_id)
+            pulled_available = bool(
+                pulled is not None
+                and _training.pulled_policy_available(pulled)
             )
-            enabled_cameras = [
-                camera
-                for camera in _training.TRAINING_CAMERAS
-                if camera not in job.config.masked_cameras
-            ]
-            result = (
-                f" · exit `{job.returncode}`"
-                if job.returncode is not None
-                else ""
+            checkpoint_steps = _policy_checkpoint_steps(job)
+            latest_checkpoint_step = max(checkpoint_steps, default=None)
+            try:
+                pulled_checkpoint_step = (
+                    int(Path(pulled.checkpoint).name)
+                    if pulled_available and pulled is not None
+                    else None
+                )
+            except ValueError:
+                pulled_checkpoint_step = None
+            pulled_is_current = bool(
+                pulled_available
+                and (
+                    latest_checkpoint_step is None
+                    or (
+                        pulled_checkpoint_step is not None
+                        and pulled_checkpoint_step >= latest_checkpoint_step
+                    )
+                )
             )
-            identity = (
-                f"Slurm {job.cluster_job_id or 'submitting'}"
-                if job.backend == "cluster"
-                else f"PID {job.pid or '—'}"
+            pullable = bool(checkpoint_steps) or (
+                job.state == "succeeded" and job.returncode in (None, 0)
             )
-            st.caption(
-                f"{mode} · {job.config.gpu_devices} GPU(s) · "
-                f"batch {job.config.batch_size} · {job.config.num_train_steps} steps · "
-                f"cameras {', '.join(enabled_cameras) or 'none'} · {identity}"
-                f"{result}"
+            download_target_checkpoint_step = latest_checkpoint_step or (
+                job.config.num_train_steps
+                if job.state == "succeeded" and job.returncode in (None, 0)
+                else None
             )
+            pull_status = _policy_pulls.status(job.job_id)
+            progress_is_live = _policy_job_progress_is_live(job) or bool(
+                pull_status is not None and pull_status.running
+            )
+            progress_row = st.columns(
+                [4, 1.25], vertical_alignment="center"
+            )
+            with progress_row[0]:
+                if progress_is_live:
+                    _render_live_policy_job_progress(
+                        job,
+                        downloaded_policy=pulled_available,
+                        downloaded_checkpoint_step=pulled_checkpoint_step,
+                        download_target_checkpoint_step=(
+                            download_target_checkpoint_step
+                        ),
+                    )
+                else:
+                    _render_policy_job_progress(
+                        job,
+                        downloaded_policy=pulled_available,
+                        downloaded_checkpoint_step=pulled_checkpoint_step,
+                        download_target_checkpoint_step=(
+                            download_target_checkpoint_step
+                        ),
+                    )
+            with progress_row[1]:
+                _render_policy_pull_control(
+                    job,
+                    pullable=pullable,
+                    pulled_is_current=pulled_is_current,
+                )
             if job.detail:
                 st.caption(job.detail)
-            with st.expander("Artifacts and log"):
-                artifact_paths = (
-                    f"Output: `{job.output_dir}`  \n"
-                    f"Log: `{job.log_path}`  \n"
-                )
-                if job.backend == "cluster":
-                    artifact_paths += (
-                        f"Remote output: `{job.remote_output_dir}`  \n"
-                        f"Remote log: `{job.remote_log_path}`  \n"
+            artifact_row = st.columns([4, 1.25], vertical_alignment="top")
+            with artifact_row[0]:
+                with st.expander("Artifacts and logs"):
+                    artifact_paths = (
+                        f"Output: `{job.output_dir}`  \n"
+                        f"Log: `{job.log_path}`  \n"
                     )
-                artifact_paths += f"Record: `{job.record_path}`"
-                st.markdown(
-                    artifact_paths
-                )
-                if job.command:
-                    st.code(" ".join(job.command), language="bash")
+                    if job.backend == "cluster":
+                        artifact_paths += (
+                            f"Remote output: `{job.remote_output_dir}`  \n"
+                            f"Remote log: `{job.remote_log_path}`  \n"
+                        )
+                    artifact_paths += f"Record: `{job.record_path}`"
+                    st.markdown(artifact_paths)
+                    if job.running:
+                        _render_live_policy_job_log(job)
+                    else:
+                        _render_policy_job_log(job)
+                    if job.command:
+                        st.code(" ".join(job.command), language="bash")
+            with artifact_row[1]:
+                if job.running:
+                    _render_live_policy_job_wandb_link(job)
+                else:
+                    _render_policy_job_wandb_link(job)
+    _poll_policy_learning_history(
+        _policy_learning_view_signature(jobs, policies)
+    )
 
 
 def _render_policy_learning_workspace(registry: _runner.RunRegistry) -> None:
-    """Dataset-scoped policy configuration above persistent job history."""
+    """Multi-dataset policy configuration above persistent job history."""
     root = _storage.collection_root()
     datasets = [
         dataset for dataset in _storage.discover_datasets(root)
@@ -3059,17 +5064,22 @@ def _render_policy_learning_workspace(registry: _runner.RunRegistry) -> None:
     )
     if datasets:
         by_id = {dataset.repo_id: dataset for dataset in datasets}
-        selected = st.selectbox(
-            "Training dataset",
+        selected = st.multiselect(
+            "Training datasets",
             list(by_id),
-            key="learning_dataset",
+            key="learning_datasets",
+            placeholder="Select one or more demonstration datasets…",
         )
-        ds = by_id[selected]
-        st.caption(
-            f"`{ds.path}` · {ds.num_episodes} episodes · {ds.num_frames} frames · "
-            f"{_storage.human_size(ds.size_bytes)}"
-        )
-        _render_policy_learning_panel(ds, registry)
+        selected_datasets = tuple(by_id[repo_id] for repo_id in selected)
+        if selected_datasets:
+            for ds in selected_datasets:
+                st.caption(
+                    f"`{ds.repo_id}` · `{ds.path}` · {ds.num_episodes} episodes · "
+                    f"{ds.num_frames} frames · {_storage.human_size(ds.size_bytes)}"
+                )
+            _render_policy_learning_panel(selected_datasets, registry)
+        else:
+            st.info("Select at least one demonstration dataset to configure training.")
     else:
         st.info(f"No demonstration datasets recorded yet under `{root}`.")
     st.divider()
@@ -3109,7 +5119,7 @@ def _render_replay_panel(ds) -> None:
         help="Load the previous episode in this dataset.",
     ):
         _select_replay_episode(repo_id, index - 1)
-        st.rerun()
+        st.rerun(scope="fragment")
         return
     if head[2].button(
         "Next →",
@@ -3119,12 +5129,12 @@ def _render_replay_panel(ds) -> None:
         help="Load the next episode in this dataset.",
     ):
         _select_replay_episode(repo_id, index + 1)
-        st.rerun()
+        st.rerun(scope="fragment")
         return
     if head[3].button("✕ Close", use_container_width=True):
         st.session_state.pop("replay_target", None)
         st.session_state.pop("replay_logged", None)
-        st.rerun()
+        st.rerun(scope="fragment")
         return
 
     viewer = _replay_viewer()
@@ -3145,7 +5155,7 @@ def _render_replay_panel(ds) -> None:
     st.iframe(_browser_url(viewer.web_url), height=VIEWER_HEIGHT_PX)
 
 
-def _teach_episode(ds, index: int) -> None:
+def _teach_episode(ds, index: int, *, task_name: str | None = None) -> None:
     """🎓 Teach: save one episode's measured trajectory as a skill, one click.
 
     Named ``<dataset>-ep<index>`` (re-teaching the same episode overwrites its
@@ -3157,7 +5167,9 @@ def _teach_episode(ds, index: int) -> None:
     name = _skills.default_name(ds.repo_id, index)
     with st.spinner(f"Teaching `{name}` from episode #{index}…"):
         try:
-            info = _skills.teach_from_episode(ds, index, name)
+            info = _skills.teach_from_episode(
+                ds, index, name, task_name=task_name
+            )
         except Exception as exc:  # noqa: BLE001 - report, don't crash the page
             st.error(f"Teach failed: {exc}")
             return
@@ -3167,6 +5179,9 @@ def _teach_episode(ds, index: int) -> None:
         "Repeat it from the Viewer tab.",
         icon="🎓",
     )
+    # The fragment intentionally holds a stable discovery snapshot. Rebuild it
+    # after teaching so the new skill is immediately available to its filter.
+    st.rerun()
 
 
 def _resolve_rig(rigs: list[RigInfo]) -> RigInfo | None:
@@ -3275,10 +5290,6 @@ def _render_content_workspace(
     if view == "Cameras":
         _render_camera_tab(cameras)
     elif view == "Storage":
-        st.caption(
-            "Recorded demonstration and evaluation episodes — inspect policy "
-            "metadata, replay, or delete individually or in bulk."
-        )
         _render_storage_tab(registry)
     elif view == "Policy Learning":
         _render_policy_learning_workspace(registry)

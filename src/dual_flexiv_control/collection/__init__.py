@@ -12,6 +12,7 @@ the LeRobot format.
 """
 
 from .dataset_metadata import add_episode_metadata
+from .dataset_metadata import set_episode_annotation
 from .dataset_metadata import read_dataset_metadata
 from .dataset_metadata import write_dataset_metadata
 from .features import FrameBuilder
@@ -23,6 +24,7 @@ from .recorder import RecorderUnavailable
 
 __all__ = [
     "add_episode_metadata",
+    "set_episode_annotation",
     "CollectionLoop",
     "CollectionNode",
     "FrameBuilder",

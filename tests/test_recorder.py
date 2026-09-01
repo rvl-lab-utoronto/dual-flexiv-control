@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -77,6 +78,16 @@ def test_schema_mismatch_on_shape():
     assert any("action" in d for d in diffs)
 
 
+def test_schema_mismatch_on_dtype():
+    disk = {k: {**v, "shape": list(v["shape"])} for k, v in _STATE_14.items()}
+    disk["observation.state"]["dtype"] = "float64"
+
+    assert any(
+        "observation.state" in diff and "dtype" in diff
+        for diff in _schema_mismatches(disk, _STATE_14)
+    )
+
+
 def test_schema_mismatch_on_names_at_same_shape():
     disk = {k: {**v, "shape": list(v["shape"])} for k, v in _STATE_14.items()}
     disk["observation.state"]["names"] = [f"{s}.dq.{i}" for s in ("left", "right") for i in range(7)]
@@ -91,6 +102,149 @@ def test_schema_mismatch_on_camera_missing_from_run():
 
 def test_schema_mismatch_on_feature_missing_from_disk():
     assert any("not in the existing dataset" in d for d in _schema_mismatches({}, _STATE_14))
+
+
+def test_schema_mismatch_on_live_visualization_feature_removed_from_run():
+    disk = {k: {**v, "shape": list(v["shape"])} for k, v in _STATE_14.items()}
+    disk["viz.factr.left"] = {"dtype": "float64", "shape": [8]}
+    disk["viz_meta.factr.left.valid"] = {"dtype": "float32", "shape": [1]}
+
+    diffs = _schema_mismatches(disk, _STATE_14)
+
+    assert any("viz.factr.left" in diff for diff in diffs)
+    assert any("viz_meta.factr.left.valid" in diff for diff in diffs)
+
+
+def test_schema_mismatch_on_skill_feature_removed_from_run():
+    disk = {k: {**v, "shape": list(v["shape"])} for k, v in _STATE_14.items()}
+    disk["skill.source_index"] = {"dtype": "int64", "shape": [1]}
+
+    assert any(
+        "skill.source_index" in diff
+        for diff in _schema_mismatches(disk, _STATE_14)
+    )
+
+
+def test_projected_episode_loader_skips_feature_statistics(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from dual_flexiv_control.collection.recorder import _load_projected_episodes
+
+    path = tmp_path / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    path.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0],
+                "dataset_from_index": [0],
+                "dataset_to_index": [12],
+                "data/chunk_index": [0],
+                "data/file_index": [0],
+                "meta/episodes/chunk_index": [0],
+                "meta/episodes/file_index": [0],
+                "stats/observation.state/mean": [[1.0, 2.0]],
+                "stats/action/q99": [[3.0, 4.0]],
+            }
+        ),
+        path,
+    )
+
+    episodes = _load_projected_episodes(tmp_path)
+
+    assert len(episodes) == 1
+    assert episodes[0]["dataset_to_index"] == 12
+    assert episodes[0]["meta/episodes/file_index"] == 0
+    assert all(not name.startswith("stats/") for name in episodes.column_names)
+
+
+def test_shared_episode_recorder_enriches_and_commits_depth(tmp_path):
+    from dual_flexiv_control.recording import EpisodeRecorder
+    from dual_flexiv_control.recording import LiveVisualizationSchema
+    from dual_flexiv_control.streams.ring import Samples
+
+    class Sink:
+        def __init__(self):
+            self.dataset_dir = str(tmp_path)
+            self.dataset = SimpleNamespace(
+                meta=SimpleNamespace(total_episodes=0)
+            )
+            self.frames = []
+            self.episodes = []
+            self.finalized = False
+
+        @property
+        def episodes_saved(self):
+            return len(self.episodes)
+
+        def add_frame(self, frame):
+            self.frames.append(frame)
+
+        def save_episode(self, metadata):
+            self.episodes.append(metadata)
+            self.dataset.meta.total_episodes += 1
+
+        def discard_episode(self):
+            self.frames.clear()
+
+        def finalize(self):
+            self.finalized = True
+
+    def samples(value, dtype, timestamp):
+        data = np.asarray(value, dtype=dtype).reshape(1, -1)
+        return Samples(
+            data,
+            np.array([timestamp], dtype=np.int64),
+            np.array([0], dtype=np.int64),
+        )
+
+    base = {
+        "action": {"dtype": "float32", "shape": (1,), "names": ["a"]},
+    }
+    inline = {
+        "left/dq": SimpleNamespace(sample_shape=(2,), dtype="float64"),
+    }
+    depth = {
+        "cam/static/depth": SimpleNamespace(
+            sample_shape=(2, 2), dtype="float32"
+        ),
+    }
+    schema = LiveVisualizationSchema(
+        base,
+        live_stream_metadata=inline,
+        derived_stream_shapes={"eval/left/q_horizon": (2,)},
+    )
+    sink = Sink()
+    recorder = EpisodeRecorder(
+        sink,
+        schema,
+        depth_stream_metadata=depth,
+        run_id="shared",
+    )
+    snapshot = {
+        "left/dq": samples([1.0, 2.0], np.float64, 7),
+        "cam/static/depth": samples(np.arange(4), np.float32, 8),
+    }
+    recorder.add_frame(
+        {"action": np.ones(1, dtype=np.float32), "task": "test"},
+        live_snapshot=snapshot,
+        live_values={"eval/left/q_horizon": (np.array([3.0, 4.0]), 9)},
+        tick_timestamp_ns=10,
+    )
+    recorder.save_episode({"mode": "test"})
+    recorder.finalize()
+
+    frame = sink.frames[0]
+    np.testing.assert_array_equal(frame["viz.left.dq"], [1.0, 2.0])
+    np.testing.assert_array_equal(frame["viz.eval.left.q_horizon"], [3.0, 4.0])
+    assert frame["viz_meta.left.dq.timestamp_ns"][0] == 7
+    assert frame["viz.tick_timestamp_ns"][0] == 10
+    episode = sink.episodes[0]
+    assert episode["live_visualization"]["frames"] == 1
+    sidecar = tmp_path / episode["live_visualization"]["path"]
+    manifest = json.loads((sidecar / "manifest.json").read_text())
+    assert manifest["streams"]["cam/static/depth"]["timestamps_ns"] == [8]
+    assert sink.finalized is True
 
 
 # --------------------------------------------------------------------------- #
@@ -144,9 +298,11 @@ def test_eval_episode_metadata_roundtrip(tmp_path):
     metadata = read_dataset_metadata(tmp_path / "dfc" / "eval")
     assert metadata["kind"] == "eval"
     assert metadata["episodes"]["0"]["policy"]["name"] == "openpi"
+    assert metadata["episodes"]["0"]["recorded_at"]
     dataset = storage.discover_datasets(str(tmp_path))[0]
     assert dataset.kind == "eval"
     assert storage.list_episodes(dataset)[0].metadata["policy"]["name"] == "openpi"
+    assert storage.list_episodes(dataset)[0].recorded_at
 
 
 def _cfg_and_features(root, repo_id):
@@ -155,6 +311,7 @@ def _cfg_and_features(root, repo_id):
     from omegaconf import OmegaConf
 
     from dual_flexiv_control.collection import FrameBuilder
+    from dual_flexiv_control.cameras import view_shape
     from dual_flexiv_control.configs import register_configs
 
     register_configs()
@@ -172,6 +329,24 @@ def _cfg_and_features(root, repo_id):
     cfg.cameras = {"testcam": cfg.cameras["testcam"]}
     b = FrameBuilder(cfg.arms, list(cfg.arms), cfg.cameras, cfg.task.language_instruction,
                      cfg.task.state_signals, video=True)
+    metadata = {}
+    for name in b.stream_names:
+        parts = name.split("/")
+        if parts[0] == "factr":
+            side = parts[-1]
+            dim = int(cfg.factr.servers[side].dof)
+            shape, dtype = (dim,), "float64"
+        elif parts[0] == "cam":
+            shape = view_shape(cfg.cameras[parts[1]], parts[2])
+            dim, dtype = int(np.prod(shape)), "uint8"
+        else:
+            stream = cfg.arms[parts[0]].streams[parts[1]]
+            dim, dtype = int(stream.dim), stream.dtype
+            shape = (dim,)
+        metadata[name] = SimpleNamespace(
+            dim=dim, dtype=dtype, sample_shape=shape
+        )
+    b.bind_stream_metadata(metadata)
     return cfg, b
 
 
@@ -184,6 +359,10 @@ def _record_episode(rec, builder, cfg, ep):
     cam = cfg.cameras["testcam"]
     for i in range(5):
         obs = {"left/q": smp(np.zeros(7)), "right/q": smp(np.ones(7)),
+               "factr/left": smp(np.zeros(8)),
+               "factr/raw/left": smp(np.zeros(8)),
+               "factr/right": smp(np.ones(8)),
+               "factr/raw/right": smp(np.ones(8)),
                "cam/testcam/left": smp((np.arange(cam.height * cam.width * 3) % 256).astype(np.uint8), np.uint8)}
         rec.add_frame(builder.build(obs, {"left": 0.01 * ep * np.ones(7), "right": 0.02 * ep * np.ones(7)},
                                     {"left": 0.1 * ep, "right": 0.2 * ep}))

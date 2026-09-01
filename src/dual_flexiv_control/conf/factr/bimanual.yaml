@@ -20,7 +20,7 @@ leaders:
   left:
     dynamixel_id_start: 9
     # Final FACTR torque gain per arm joint (J1/base through J7).
-    joint_torque_gain: [1.0, 0.85, 1.0, 1.0, 1.0, 1.0, 1.0]
+    joint_torque_gain: [1.0, 0.65, 1.0, 0.85, 1.0, 1.0, 1.0]
     raw_to_dfc:
       offsets_deg:
       - 45
@@ -29,20 +29,12 @@ leaders:
       - -180
       - 0
       - 0
-      - 90
+      - -90
       sign_flip_joints:
       - 5
       drop_trailing: 1
-      gripper_open: 5.5898
-      gripper_closed: 6.1144
-    home_q_rad:
-    - 0
-    - 0
-    - 0
-    - 1.57
-    - 0
-    - 0
-    - 0
+      gripper_open: 3.3978
+      gripper_closed: 3.9377
     dfc_to_factr:
       signs:
       - 1
@@ -59,9 +51,11 @@ leaders:
       gravity_comp:
         gain: 0.75
       torque_feedback:
-        gain: 0.5
-        damping: 0.0
+        gain: 1.5
+        damping: 0.02
         motor_scalar: 94.5652173913
+        # Conservative first increase: affects only contacts above the old 10 Nm clip.
+        max_torque: 20.0
       static_friction_comp:
         # Per-joint multipliers in J1..J7 order.
           gain: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]
@@ -75,28 +69,20 @@ leaders:
       joint_position_control:
         kp: 1.03561658022
         kd: 0.04315069084
-      gripper_feedback:
-        gain_nm_per_n: 0.001
-        ema_beta: 0.95
-        timeout_s: 0.5
+      gripper_spring:
+        stiffness_nm_per_rad: 0.08
+        damping_nm_s_per_rad: 0.0
+        max_torque_nm: 0.25
   right:
     dynamixel_id_start: 1
     # Final FACTR torque gain per arm joint (J1/base through J7).
-    joint_torque_gain: [1.0, 0.85, 1.0, 1.0, 1.0, 1.0, 1.0]
+    joint_torque_gain: [1.0, 0.85, 1.0, 0.85, 1.0, 1.0, 1.0]
     raw_to_dfc:
-      offsets_deg: [-90, 20, 0.0, 45, -180, -180, 90]
+      offsets_deg: [-90, 15, 0.0, 45, -180, -180, -90]
       sign_flip_joints: []
       drop_trailing: 1
-      gripper_open: 6.0
-      gripper_closed: 5.5
-    home_q_rad:
-    - 0
-    - 0
-    - 0
-    - 1.57079632679
-    - 0
-    - 0
-    - 0
+      gripper_open: 4.4547
+      gripper_closed: 3.9193
     dfc_to_factr:
       signs:
       - 1
@@ -113,9 +99,11 @@ leaders:
       gravity_comp:
         gain: 0.75
       torque_feedback:
-        gain: 3.0
-        damping: 0.0
+        gain: 1.5
+        damping: 0.02
         motor_scalar: 94.5652173913
+        # Conservative first increase: affects only contacts above the old 10 Nm clip.
+        max_torque: 30.0
       static_friction_comp:
         # Per-joint multipliers in J1..J7 order.
         gain: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]
@@ -128,10 +116,10 @@ leaders:
       joint_position_control:
         kp: 1.03561658022
         kd: 0.04315069084
-      gripper_feedback:
-        gain_nm_per_n: 0.0
-        ema_beta: 0.95
-        timeout_s: 0.5
+      gripper_spring:
+        stiffness_nm_per_rad: 0.08
+        damping_nm_s_per_rad: 0.0
+        max_torque_nm: 0.25
 launch:
   enabled: true
   workdir: ~/FACTR-Server/FACTR_Teleop

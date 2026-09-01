@@ -4,15 +4,16 @@ Topology for the bimanual setup::
 
     FlexivInterface(left)   --\
     FlexivInterface(right)  ---\  shared-memory streams   /-- CollectionNode (teleop+record)
-    ZedInterface(wrist_left) --->                         \-- or EvalNode (policy rollout)
+    ZedInterface(wrist_left) --->                         |-- EvalNode (policy rollout)
+                                                        \-- BrainNode (home-pose control)
     ZedInterface(wrist_right) -/
     ZedInterface(static)    --/
     FactrInterface          --/   (factr/<side> leader streams)
 
 One process per arm (proprio), one per ZED camera (frames), and one FACTR
 producer (the single WebSocket consumer for the leader servers, publishing
-``factr/<side>``), plus one consumer selected by ``runtime.phase``: collection
-(FACTR teleop -> LeRobot recording) or eval (policy-server client -> setpoints).
+``factr/<side>``), plus one consumer selected by ``runtime.phase``: collection,
+eval, skill replay, or control-only home-pose recording.
 
 All nodes run as **spawned** processes sharing a single stop ``Event``. The
 parent supervises: if any node dies, it signals the rest to unwind, joins them,
@@ -37,6 +38,8 @@ import hydra
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
 
+from .brain import BrainNode
+from .brain import default_stream_names
 from .collection import CollectionNode
 from .configs import Config
 from .configs import register_configs
@@ -67,14 +70,17 @@ def make_run_id() -> str:
 def active_coeffs(config: Config):
     """The selected phase's controller coefficients (validates the phase).
 
-    Collection/eval coefficients are per-task templates; a skill replay is
-    task-independent, so its coefficients live on the top-level ``skill`` config.
+    Collection/eval coefficients are per-task templates; home-pose recording uses
+    collection's compliant coefficients. Skill replay keeps its own control
+    coefficients while using the selected task for recording identity/schema.
     """
     if config.runtime.phase == "skill":
         return config.skill.coeffs
+    if config.runtime.phase == "home_pose":
+        return config.task.collection.coeffs
     if config.runtime.phase not in ("collection", "eval"):
         raise ValueError(
-            f"runtime.phase must be 'collection', 'eval' or 'skill', "
+            f"runtime.phase must be 'collection', 'eval', 'skill' or 'home_pose', "
             f"got {config.runtime.phase!r}"
         )
     return getattr(config.task, config.runtime.phase).coeffs
@@ -120,27 +126,59 @@ def build_hardware_nodes(
     return nodes
 
 
-def build_consumer(config: Config, run_id: str) -> ProcessNode:
+def build_consumer(
+    config: Config, run_id: str, *, task_name: str | None = None
+) -> ProcessNode:
     """The phase-selected consumer node: collection runs the recording teleop loop
     (reads FACTR + proprio, commands the arms at the collection frequency, samples
     all cameras software-synchronised, and exports LeRobot demos); eval runs the
     policy rollout (same observation schema, actions from the policy server);
-    skill replays a taught joint trajectory (loaded here, so a missing/corrupt
-    skill file fails the launch instead of crashing the spawned run)."""
+    skill replays a taught joint trajectory; home_pose runs leader control without
+    cameras or recording so the dashboard can capture measured follower qpos."""
     active_coeffs(config)  # validate the phase before constructing anything
     if config.runtime.phase == "skill":
         skill = load_skill(config.skill.root, config.skill.name)
+        source_task = str(skill.source.get("task_name") or "")
+        if source_task and task_name and source_task != task_name:
+            raise ValueError(
+                f"skill {skill.name!r} belongs to task {source_task!r}, not "
+                f"the requested task {task_name!r}"
+            )
         return SkillNode(
             config.skill,
             config.runtime,
             config.brain,
             run_id,
             config.arms,
+            config.cameras,
+            config.task,
+            config.recording,
+            task_name or source_task or None,
             skill,
             action_ema_beta=config.policy.action_ema_beta,
             gripper_closed_threshold=getattr(
                 config.skill, "gripper_closed_threshold", 0.65
             ),
+            factr=config.factr,
+        )
+    if config.runtime.phase == "home_pose":
+        unsupported = [
+            side
+            for side, arm in config.arms.items()
+            if arm.control_enabled and arm.control.kind != "qpos"
+        ]
+        if unsupported:
+            raise ValueError(
+                "home-pose recording requires qpos control for selected arm(s): "
+                f"{', '.join(unsupported)}"
+            )
+        return BrainNode(
+            config.brain,
+            config.runtime,
+            config.factr,
+            run_id,
+            default_stream_names(config.arms),
+            config.arms,
         )
     if config.runtime.phase == "collection":
         return CollectionNode(
@@ -165,6 +203,7 @@ def build_consumer(config: Config, run_id: str) -> ProcessNode:
         gripper_closed_threshold=getattr(
             config.skill, "gripper_closed_threshold", 0.65
         ),
+        factr=config.factr,
     )
 
 

@@ -9,5 +9,15 @@ collection:
   # Keep the legacy single-arm `dfc/handover` dataset immutable.
   repo_id: dfc/handover_bimanual_v2
   num_episodes: 100
+  # Raw follower home qpos [rad]; commanded TCP must match before teleop starts.
+  start_qpos:
+    left: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+    right: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+  start_eef_pose:
+    left: [0.5127082558, 0.269446979, 0.4255594322, 0.0015083548, 0.0008595485, 0.9259999685, -0.3775195947]
+    right: [0.5127778202, -0.4290000167, 0.2623457126, -0.0019399144, 0.0019045604, 0.9256330377, 0.3784125909]
+  start_position_tolerance_m: 0.5
+  start_rotation_tolerance_rad: 0.6
+  start_control_ramp_s: 2.0
 eval:
   num_timesteps: 600

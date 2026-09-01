@@ -59,14 +59,18 @@ def discover() -> list[SkillInfo]:
     return _core.discover_skills(skills_root())
 
 
-def teach_from_episode(ds, episode_index: int, name: str) -> SkillInfo:
+def teach_from_episode(
+    ds, episode_index: int, name: str, *, task_name: str | None = None
+) -> SkillInfo:
     """Save one replayed episode's measured trajectory as skill ``name``.
 
     ``ds`` is a :class:`~.storage.DatasetInfo`. Reads only the proprio columns
     (no video decode), so teaching is quick even for long episodes. Overwrites
     an existing skill of the same name.
     """
-    skill = _core.skill_from_episode(ds.path, ds.repo_id, int(episode_index), name)
+    skill = _core.skill_from_episode_ref(ds.episode_ref(episode_index), name)
+    if task_name:
+        skill.source["task_name"] = task_name
     path = _core.save_skill(skill, skills_root())
     return SkillInfo(
         name=skill.name,

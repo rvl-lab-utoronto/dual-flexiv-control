@@ -40,7 +40,7 @@ _EARLY_DEATH_S = 30.0
 _MAX_EARLY_DEATHS = 3
 
 #: Session states a run occupies (launches are refused while in one).
-RUN_STATES = ("collection", "eval", "skill", "saving")
+RUN_STATES = ("collection", "eval", "skill", "home_pose", "saving")
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ class SessionView:
     — no fresh ``session.json`` yet).
     """
 
-    state: str                    # down | starting | viewing | collection | eval | saving
+    state: str                    # down | starting | viewing | collection | eval | skill | home_pose | saving
     rig: str | None = None
     sim: bool | None = None
     run_id: str | None = None
@@ -333,6 +333,12 @@ class SessionManager:
     def reconnect_arm(self, side: str) -> bool:
         """Replace one arm node now (fresh RDK connection, back to IDLE)."""
         return self.send({"cmd": "reconnect_arm", "side": side})
+
+    def command_gripper(self, side: str, action: str) -> bool:
+        """Request an explicit close/open/home action on one idle arm's gripper."""
+        if not isinstance(action, str) or action not in {"close", "open", "home"}:
+            raise ValueError(f"unknown gripper action {action!r}")
+        return self.send({"cmd": "gripper", "side": side, "action": action})
 
     def respawn_camera(self, name: str) -> bool:
         """Replace one camera node now (skips the watchdog's respawn pacing)."""

@@ -131,6 +131,12 @@ def test_read_episode_second_episode_state_differs(dataset):
     np.testing.assert_allclose(frames[0]["real_q"]["left"], np.arange(7.0))
 
 
+def test_read_episode_accepts_canonical_reference(dataset):
+    frames, cams = replay.read_episode(dataset.episode_ref(1))
+    assert len(frames) == 6
+    assert cams == ["wrist_left"]
+
+
 def test_layout_parsing_from_stored_names():
     # state/action split is driven by the dataset's stored column names, not config.
     state_names = [f"left.q.{j}" for j in range(7)] + [f"right.q.{j}" for j in range(7)]
@@ -145,6 +151,75 @@ def test_layout_parsing_from_stored_names():
     assert blk["left"]["gripper"] == 7
     assert blk["right"]["field"] == "dq_d"          # a velocity action is parsed as recorded
     assert blk["right"]["gripper"] == 15
+
+
+def test_recorded_visualization_layout_and_validity():
+    features = {
+        "viz.tick_timestamp_ns": {},
+        "viz.left.tau": {},
+        "viz_meta.left.tau.valid": {},
+        "viz.factr.telemetry.right.current_estimated_torque_nm": {},
+        "viz_meta.factr.telemetry.right.current_estimated_torque_nm.valid": {},
+        "observation.images.wrist_left": {},
+    }
+    layout = replay._recorded_feature_layout(features)
+    assert set(layout) == {
+        "left/tau",
+        "factr/telemetry/right/current_estimated_torque_nm",
+    }
+
+    item = {
+        "viz.left.tau": np.arange(7.0),
+        "viz_meta.left.tau.valid": np.array([1.0]),
+        "viz.factr.telemetry.right.current_estimated_torque_nm": np.arange(7.0) + 10,
+        "viz_meta.factr.telemetry.right.current_estimated_torque_nm.valid": np.array(
+            [0.0]
+        ),
+    }
+    values = replay._recorded_values(item, layout)
+    assert set(values) == {"left/tau"}
+    np.testing.assert_allclose(values["left/tau"], np.arange(7.0))
+
+
+def test_recorded_visualization_routes_are_semantic_and_future_safe():
+    assert replay._recorded_route("left/tau").entity_path == (
+        "replay/recorded/follower/tau/left"
+    )
+    assert replay._recorded_route(
+        "factr/telemetry/right/current_estimated_torque_nm"
+    ).entity_path == (
+        "replay/recorded/leader/current_estimated_torque_nm/right"
+    )
+    assert replay._recorded_route("new/subsystem/value").entity_path == (
+        "replay/recorded/other/new/subsystem/value"
+    )
+
+
+def test_recorded_visualization_sections_are_specific():
+    assert replay._recorded_section("follower", "q")[:2] == (
+        "joint_motion",
+        "Joint motion",
+    )
+    assert replay._recorded_section("follower", "tau_ext")[:2] == (
+        "joint_torque",
+        "Joint torque",
+    )
+    assert replay._recorded_section("leader", "gravity_torque_nm")[:2] == (
+        "torque_components",
+        "Torque components",
+    )
+    assert replay._recorded_section("leader", "commanded_torque_nm")[:2] == (
+        "torque_outputs",
+        "Torque commands / estimates",
+    )
+    assert replay._recorded_section("leader", "force_feedback_gain")[:2] == (
+        "gains",
+        "Gains / state",
+    )
+    assert replay._recorded_section("leader", "future_diagnostic")[:2] == (
+        "other",
+        "Other",
+    )
 
 
 def test_read_episode_uses_recorded_action_field_not_current_config(dataset, monkeypatch):
@@ -246,6 +321,50 @@ def test_log_frames_jpeg_compresses_camera_images(monkeypatch):
     assert all(isinstance(image, rr.EncodedImage) for _path, image in logged)
 
 
+def test_log_frames_includes_recorded_visualization_streams(monkeypatch):
+    logged = []
+
+    class Recording:
+        def set_time(self, _timeline, *, duration):
+            pass
+
+        def log(self, path, value):
+            logged.append((path, value))
+
+        def send_blueprint(self, _blueprint):
+            pass
+
+    monkeypatch.setattr(replay.robot_view, "log_scene", lambda _rec: None)
+    monkeypatch.setattr(
+        replay.robot_view,
+        "update_poses",
+        lambda _rec, _real, _ghost, _elapsed: None,
+    )
+    replay._log_frames(
+        Recording(),
+        [
+            {
+                "t": 0.0,
+                "real_q": {},
+                "ghost_q": {},
+                "images": {},
+                "action": {},
+                "recorded": {
+                    "left/tau": np.arange(7.0),
+                    "factr/telemetry/right/current_estimated_torque_nm": (
+                        np.arange(7.0)
+                    ),
+                },
+            }
+        ],
+        [],
+    )
+    assert [path for path, _value in logged] == [
+        "replay/recorded/follower/tau/left",
+        "replay/recorded/leader/current_estimated_torque_nm/right",
+    ]
+
+
 def test_log_episode_requires_started_viewer(dataset):
     # Without the server started, log_episode fails fast rather than silently no-op'ing.
     import dual_flexiv_control.dashboard.replay as r
@@ -259,3 +378,10 @@ def test_replay_blueprint_builds_with_and_without_cameras():
 
     assert isinstance(replay.replay_blueprint([]), rrb.Blueprint)
     assert isinstance(replay.replay_blueprint(["wrist_left", "static_left"]), rrb.Blueprint)
+    assert isinstance(
+        replay.replay_blueprint(
+            ["wrist_left"],
+            ["left/tau", "factr/telemetry/left/current_estimated_torque_nm"],
+        ),
+        rrb.Blueprint,
+    )

@@ -23,6 +23,7 @@ PROPRIO_TITLES = {
     "dq": "Joint velocity dq (rad/s)",
     "tau": "Measured joint torque τ (Nm)",
     "tau_ext": "External joint torque τ_ext (Nm)",
+    "tau_interact": "Interaction joint torque τ_interact (Nm)",
     "ft_sensor_raw": "Raw flange FT sensor (N, Nm)",
     "wrench": "Estimated TCP wrench (N, Nm)",
     "eef": "TCP position (m)",

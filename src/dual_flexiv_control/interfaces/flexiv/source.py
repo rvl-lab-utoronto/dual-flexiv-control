@@ -92,14 +92,15 @@ class SafetyHalt(RuntimeError):
 def resolve_and_clip_joint_target(
     desired_q, reference_q, q_min, q_max
 ) -> np.ndarray:
-    """Choose the nearest *valid* equivalent branch, then clip as a fallback.
+    """Resolve onto the branch nearest the follower, then software-clip it.
 
-    FACTR targets are canonicalized to ``[-pi, pi)`` upstream, but a revolute
-    joint near ``+pi`` must not traverse almost a full turn when the equivalent
-    target appears near ``-pi``. Resolve canonical targets modulo ``2*pi`` against
-    the arm's current/previous position, considering only branches inside the live
-    RDK limits. If no equivalent branch is valid, saturate the nearest branch.
-    Non-canonical direct targets are clipped without wrapping to the opposite side.
+    Leader encoders may report arbitrary multi-turn angles. Canonicalize each input
+    modulo ``2*pi`` only here, at the follower boundary, then choose the equivalent
+    branch nearest ``reference_q`` without searching for a different in-limit
+    branch. Finally saturate that continuous branch to the live RDK limits. This is
+    important at a limit: selecting some other equivalent branch merely because it
+    is in range can turn a small outward motion into a nearly ``2*pi`` command jump.
+    Exact positive half turns retain their sign so the tie is deterministic.
     """
     desired = np.asarray(desired_q, dtype=np.float64).reshape(-1)
     reference = np.asarray(reference_q, dtype=np.float64).reshape(-1)
@@ -115,32 +116,18 @@ def resolve_and_clip_joint_target(
     if np.any(lower > upper):
         raise ValueError("joint lower limits must not exceed upper limits")
 
-    turns = np.zeros_like(desired)
-    canonical = np.abs(desired) <= np.pi
-    turn_delta = (reference[canonical] - desired[canonical]) / (2.0 * np.pi)
+    two_pi = 2.0 * np.pi
+    canonical = np.remainder(desired + np.pi, two_pi) - np.pi
+    positive_half_turn = np.isclose(
+        canonical, -np.pi, rtol=0.0, atol=8.0 * np.finfo(np.float64).eps
+    ) & (desired > 0.0)
+    canonical[positive_half_turn] = np.pi
+    turn_delta = (reference - canonical) / two_pi
     # Pick the strictly nearer branch, keeping the input branch on an exact tie.
     preferred_turns = np.copysign(
         np.ceil(np.abs(turn_delta) - 0.5), turn_delta
     )
-    # A nearest equivalent can itself lie beyond a finite joint limit. Choose the
-    # closest turn that is actually valid before falling back to saturation. This
-    # matters when, for example, +2.3 rad is valid but its nearer -4.0 rad branch
-    # is not: clipping -4.0 to the lower limit does not reach the requested pose.
-    lower_turns = np.ceil(
-        (lower[canonical] - desired[canonical]) / (2.0 * np.pi)
-    )
-    upper_turns = np.floor(
-        (upper[canonical] - desired[canonical]) / (2.0 * np.pi)
-    )
-    has_valid_branch = lower_turns <= upper_turns
-    selected_turns = preferred_turns.copy()
-    selected_turns[has_valid_branch] = np.clip(
-        preferred_turns[has_valid_branch],
-        lower_turns[has_valid_branch],
-        upper_turns[has_valid_branch],
-    )
-    turns[canonical] = selected_turns
-    nearest_branch = desired + turns * (2.0 * np.pi)
+    nearest_branch = canonical + preferred_turns * two_pi
     return np.clip(nearest_branch, lower, upper)
 
 
@@ -229,12 +216,18 @@ class FlexivSource:
         log.info("%s connected", self.serial)
 
     def _bounded_joint_target(self, desired_q, reference_q) -> np.ndarray:
-        """Resolve a position target onto this arm's nearest valid joint branch."""
+        """Resolve the nearest continuous branch, then clip to this arm's limits."""
         if self._joint_q_min is None or self._joint_q_max is None:
             raise RuntimeError("joint limits are unavailable before the Flexiv source opens")
         return resolve_and_clip_joint_target(
             desired_q, reference_q, self._joint_q_min, self._joint_q_max
         )
+
+    def joint_limits(self) -> np.ndarray:
+        """Return live RDK limits as ``[q_min..., q_max...]`` for command planning."""
+        if self._joint_q_min is None or self._joint_q_max is None:
+            raise RuntimeError("joint limits are unavailable before the Flexiv source opens")
+        return np.concatenate((self._joint_q_min, self._joint_q_max))
 
     def _block_outward_joint_velocity(self, q_d, dq_d) -> np.ndarray:
         """Zero feed-forward velocity that points farther past a saturated limit."""
@@ -479,7 +472,7 @@ class FlexivSource:
     def send_control(
         self, ctrl_cfg, coeffs, fields: dict, rs, dt: float,
         *, safety_check: bool = False, tolerance: float = 0.5,
-    ) -> None:
+    ) -> np.ndarray | None:
         """Build and send one command for the active kind (verified 1.8.0 flat forms).
 
         For joint kinds the L-inf safety gate is evaluated here, against the *effective*
@@ -512,6 +505,7 @@ class FlexivSource:
             ddq_max = [float(coeffs.max_joint_acc)] * dof
             # 1.8 flat form: SendJointPosition(positions, velocities, max_vel, max_acc).
             robot.SendJointPosition(q_d.tolist(), dq_d.tolist(), dq_max, ddq_max)
+            return q_d.copy()
         else:  # cartesian kinds
             if kind == "eef_vel":
                 twist = np.asarray(fields["twist_d"], dtype=np.float64)
@@ -534,6 +528,7 @@ class FlexivSource:
                 float(coeffs.max_linear_vel), float(coeffs.max_angular_vel),
                 float(coeffs.max_linear_acc), float(coeffs.max_angular_acc),
             )
+            return None
 
     # -- gripper (optional; normalized target from teleop or policy eval) -------
     #
@@ -546,19 +541,32 @@ class FlexivSource:
     def gripper_ready(self) -> bool:
         return self._gripper is not None
 
-    def setup_gripper(self, cfg) -> bool:
-        """Enable + (optionally) home the gripper once, and cache the width mapping.
+    def setup_gripper(self, cfg, *, home: bool = False) -> bool:
+        """Enable the gripper, optionally home it, and cache the width mapping.
 
-        Idempotent: a second call while already set up is a no-op (returns True). A
+        Idempotent unless ``home=True``: a second ordinary setup is a no-op, while
+        an explicit home request always calls ``Init`` on the existing handle. A
         disabled gripper or an empty ``cfg.name`` leaves the gripper untouched and
         returns False (logged once) — actuation then stays off for the session.
         ``cfg`` is the arm's :class:`~dual_flexiv_control.configs.GripperCfg`.
-        Blocking (``Init`` homes the gripper), so the caller runs it during the
-        control bootstrap, not inside the hot loop.
+        ``Init`` is blocking, so callers only request it outside the hot loop.
         """
         import flexivrdk
 
         if self._gripper is not None:
+            if home:
+                try:
+                    log.info(
+                        "%s: explicitly initializing (homing) gripper %r",
+                        self.serial,
+                        cfg.name,
+                    )
+                    self._gripper.Init()
+                    self._gripper_last_val = None
+                    self._gripper_last_send_ns = 0
+                except Exception as exc:  # noqa: BLE001 - gripper failure is non-critical
+                    log.error("%s: gripper %r homing failed (%s)", self.serial, cfg.name, exc)
+                    return False
             return True
         if not cfg.enabled or not cfg.name:
             log.warning(
@@ -574,7 +582,7 @@ class FlexivSource:
             gripper = flexivrdk.Gripper(self._robot)
             log.info("%s: enabling gripper %r", self.serial, cfg.name)
             gripper.Enable(cfg.name)
-            if cfg.init_on_start:
+            if home or cfg.init_on_start:
                 log.info("%s: initializing (homing) gripper %r", self.serial, cfg.name)
                 gripper.Init()
             params = gripper.params()
@@ -680,11 +688,16 @@ class FakeFlexivSource:
         self._tracked_q = None
         self._tracked_pose = None
         self._control_target = None
+        # Simulation has no RDK ``RobotInfo``. Use one-turn generic revolute
+        # limits so it still exercises the same follower-boundary branch resolver.
+        self._joint_q_min = np.full(dof, -np.pi, dtype=np.float64)
+        self._joint_q_max = np.full(dof, np.pi, dtype=np.float64)
         self.last_command = None   # introspection hook for tests
         self.active_tool_name = "Flange"  # selected Elements tool profile
         #: Gripper sim state (no hardware): whether setup ran + last normalized value.
         self._gripper_ready = False
         self.last_gripper: float | None = None   # introspection hook for tests
+        self.gripper_home_count = 0              # explicit/legacy home requests
         self._gripper_open_w = 0.1
         self._gripper_closed_w = 0.0
         self._gripper_width = self._gripper_open_w
@@ -701,6 +714,7 @@ class FakeFlexivSource:
             dq = np.zeros(dof)
             tau = np.zeros(dof)
             tau_ext = np.zeros(dof)
+            tau_interact = np.zeros(dof)
             tcp_pose = (
                 np.asarray(self._tracked_pose, dtype=np.float64)
                 if self._tracked_pose is not None
@@ -710,6 +724,7 @@ class FakeFlexivSource:
             wrench = np.zeros(6)
             return SimpleNamespace(
                 q=q, dq=dq, tau=tau, tau_ext=tau_ext,
+                tau_interact=tau_interact,
                 tcp_pose=tcp_pose, tcp_vel=tcp_vel,
                 ft_sensor_raw=wrench,
                 ext_wrench_in_tcp=wrench, ext_wrench_in_world=wrench,
@@ -718,6 +733,7 @@ class FakeFlexivSource:
         dq = 0.5 * np.cos(t + self._phase)
         tau = 2.0 * np.sin(0.5 * t + self._phase)
         tau_ext = 0.75 * np.sin(0.8 * t + self._phase)
+        tau_interact = 0.5 * np.sin(0.9 * t + self._phase)
         # TCP pose: small circular motion + identity-ish quaternion.
         pos = np.array([0.5 + 0.05 * math.sin(t), 0.05 * math.cos(t), 0.4])
         quat = np.array([1.0, 0.0, 0.0, 0.0])
@@ -733,6 +749,7 @@ class FakeFlexivSource:
             dq=dq,
             tau=tau,
             tau_ext=tau_ext,
+            tau_interact=tau_interact,
             tcp_pose=tcp_pose,
             tcp_vel=tcp_vel,
             ft_sensor_raw=wrench,
@@ -771,11 +788,21 @@ class FakeFlexivSource:
         self._mode_code = _rdk_mode_code("IDLE")
         self.active_tool_name = name
 
+    def _bounded_joint_target(self, desired_q, reference_q) -> np.ndarray:
+        """Mirror the real follower's branch resolution and clipping in simulation."""
+        return resolve_and_clip_joint_target(
+            desired_q, reference_q, self._joint_q_min, self._joint_q_max
+        )
+
+    def joint_limits(self) -> np.ndarray:
+        """Return the simulated follower limits in the real source's wire format."""
+        return np.concatenate((self._joint_q_min, self._joint_q_max))
+
     def start_control(self, ctrl_cfg, coeffs, first_fields: dict, rs, abort=None) -> bool:
         self._ctrl = True
         kind = ctrl_cfg.kind
         if kind == "qpos":
-            self._tracked_q = np.asarray(first_fields["q_d"], dtype=np.float64).copy()
+            self._tracked_q = self._bounded_joint_target(first_fields["q_d"], rs.q)
         elif kind == "qvel":
             self._control_target = np.asarray(rs.q, dtype=np.float64).copy()
             self._tracked_q = self._control_target.copy()
@@ -794,22 +821,41 @@ class FakeFlexivSource:
     def send_control(
         self, ctrl_cfg, coeffs, fields: dict, rs, dt: float,
         *, safety_check: bool = False, tolerance: float = 0.5,
-    ) -> None:
-        self.last_command = (ctrl_cfg.kind, {k: np.asarray(v) for k, v in fields.items()})
+    ) -> np.ndarray | None:
         kind = ctrl_cfg.kind
         if kind == "qpos":
-            self._tracked_q = np.asarray(fields["q_d"], dtype=np.float64).copy()
+            self._tracked_q = self._bounded_joint_target(fields["q_d"], rs.q)
+            effective_fields = dict(fields, q_d=self._tracked_q.copy())
         elif kind == "qvel":
-            self._control_target = self._control_target + np.asarray(fields["dq_d"], dtype=np.float64) * dt
+            candidate_q = (
+                self._control_target
+                + np.asarray(fields["dq_d"], dtype=np.float64) * dt
+            )
+            self._control_target = self._bounded_joint_target(
+                candidate_q, self._control_target
+            )
             self._tracked_q = self._control_target.copy()
+            effective_fields = dict(fields)
         elif kind == "eef_vel":
             self._control_target = _integrate_pose(self._control_target, np.asarray(fields["twist_d"]), dt)
             self._tracked_pose = self._control_target.copy()
+            effective_fields = dict(fields)
         elif kind == "end_effector":
             self._tracked_pose = np.asarray(fields["pose_d"], dtype=np.float64).copy()
+            effective_fields = dict(fields)
         # force: pose tracks the motion target if present
         elif "pose_d" in fields:
             self._tracked_pose = np.asarray(fields["pose_d"], dtype=np.float64).copy()
+            effective_fields = dict(fields)
+        else:
+            effective_fields = dict(fields)
+        self.last_command = (
+            ctrl_cfg.kind,
+            {k: np.asarray(v) for k, v in effective_fields.items()},
+        )
+        if kind in ("qpos", "qvel"):
+            return self._tracked_q.copy()
+        return None
 
     # -- gripper (no hardware; mirrors FlexivSource's contract) ---------------
 
@@ -817,16 +863,23 @@ class FakeFlexivSource:
     def gripper_ready(self) -> bool:
         return self._gripper_ready
 
-    def setup_gripper(self, cfg) -> bool:
-        """Mark the sim gripper ready when enabled + named (no hardware/homing)."""
+    def setup_gripper(self, cfg, *, home: bool = False) -> bool:
+        """Mark the sim gripper ready when enabled + named (no hardware motion)."""
         if not cfg.enabled or not cfg.name:
             return False
+        if self._gripper_ready:
+            if home:
+                self.gripper_home_count += 1
+                self.last_gripper = None
+            return True
         self._gripper_open_w = float(cfg.open_width) if cfg.open_width is not None else 0.1
         self._gripper_closed_w = (
             float(cfg.closed_width) if cfg.closed_width is not None else 0.0
         )
         self._gripper_width = self._gripper_open_w
         self._gripper_ready = True
+        if home or cfg.init_on_start:
+            self.gripper_home_count += 1
         return True
 
     def send_gripper(self, value: float, now_ns: int | None = None) -> None:

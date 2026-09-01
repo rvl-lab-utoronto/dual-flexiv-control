@@ -185,6 +185,49 @@ def test_calibration_target_survives_policy_target_clear():
     assert not scene.calibration["left"].visible
 
 
+def test_collection_phase_renders_start_qpos_as_target():
+    """Collection's start-qpos stream drives the same purple target ghost."""
+    from dual_flexiv_control.viser.consumer import ViserConsumer
+
+    class Scene:
+        def __init__(self):
+            self.targets = None
+            self.cleared = False
+
+        def update_followers(self, values):
+            pass
+
+        def update_commands(self, values):
+            pass
+
+        def update_factr(self, values):
+            pass
+
+        def update_targets(self, targets, followers, **kwargs):
+            self.targets = targets
+
+        def clear_targets(self):
+            self.cleared = True
+
+        def update_depth(self, points, colors):
+            pass
+
+    target = np.linspace(-0.3, 0.3, 7)
+    view = SimpleNamespace(scene=Scene())
+    consumer = object.__new__(ViserConsumer)
+    consumer.factr_max_age_s = 0.5
+    consumer.cameras = {}
+    consumer._render_scene(
+        view,
+        {"eval/left/q_horizon": (target, 1, SimpleNamespace())},
+        {},
+        {"phase": "collection"},
+    )
+
+    np.testing.assert_allclose(view.scene.targets["left"], target)
+    assert not view.scene.cleared
+
+
 def test_viser_model_scale_is_applied_to_meshes_and_kinematics(monkeypatch):
     """Viser frame scale is cosmetic, so model scaling must be explicit."""
     from dual_flexiv_control.visualization import geometry

@@ -2,10 +2,10 @@ defaults:
   - base_camera
   - _self_
 
-# Static external ZED 2i stereo camera. Publishes left + right RGB and metric
-# depth. ULTRA is classic CUDA stereo matching — it does NOT need the SDK's AI
-# module (TensorRT), unlike the NEURAL* modes. Drop `depth` from `views` (and
-# set `depth_mode: NONE`) to go RGB-only.
+# Static external ZED 2i stereo camera. Publishes rectified left + right RGB but
+# leaves SDK depth computation disabled so collection can coexist with other GPU
+# workloads. To restore metric depth, add `depth` to `views` and select a non-NONE
+# depth mode such as ULTRA.
 #
 # NOTE: ZED 2 resolutions are HD2K(2208x1242) / HD1080(1920x1080) /
 # HD720(1280x720) / VGA(672x376). `width`/`height` MUST match `resolution` (the
@@ -15,11 +15,11 @@ resolution: HD720
 width: 1280
 height: 720
 fps: 30.0
-depth_mode: ULTRA
+depth_mode: NONE
 capacity: 16
-views: [left, right, depth]
+views: [left, right]
 
-# Dashboard RGB-D overlay: optical frame posed relative to the LEFT arm's URDF
+# Dashboard camera overlay: optical frame posed relative to the LEFT arm's URDF
 # base (`mount_left`). This default places the camera 1.2 m in front of the rig
 # (+Y world), 0.6 m above the mount plane, level, with depth projecting toward
 # world +Y (optical +Z -> world +Y). Tune to the real tripod placement.

@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Python3 3.12 EXACT REQUIRED COMPONENTS Interpreter Development)
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
 # RDK 1.8's Python extension contains and dynamically exports the complete C++
 # Robot implementation, including the RT methods omitted from pybind. Linking
@@ -50,6 +51,7 @@ target_include_directories(dfc-flexiv-rt-controller PRIVATE
   "${FLEXIV_RDK_SOURCE_DIR}/include")
 target_link_libraries(dfc-flexiv-rt-controller PRIVATE
   flexivrdk_native
+  Eigen3::Eigen
   Python3::Python
   pthread
   rt

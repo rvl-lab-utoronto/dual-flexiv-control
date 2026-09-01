@@ -54,16 +54,20 @@ dashboard restarts. Existing pre-registry training logs are imported into that
 history on discovery.
 
 The detailed panel selects either low-memory **LoRA** (the default) or
-full-parameter fine-tuning, requests the number of local GPUs exposed to the job
-(and used by OpenPI's FSDP mesh), and controls camera masking. `static_left`
+full-parameter fine-tuning, chooses an **L40S** or **H100** Slurm GPU type,
+requests the number of GPUs exposed to the job (and used by OpenPI's FSDP mesh),
+and controls camera masking. `static_left`
 maps to OpenPI's base slot; the optional left/right wrist videos map to the two
 wrist slots. Checked or unavailable cameras are removed before decode, and
 `static_right` remains outside the three-slot OpenPI input contract. At least one
 available model camera must remain unmasked, and batch size must be divisible by
 the GPU request.
-The dashboard defaults can be overridden with `DFC_OPENPI_FINETUNE_MODE` and
-`DFC_OPENPI_GPU_DEVICES`; the existing checkpoint, step, and batch environment
-overrides continue to apply.
+The dashboard defaults can be overridden with `DFC_OPENPI_FINETUNE_MODE`,
+`DFC_OPENPI_GPU_DEVICES`, and `DFC_CLUSTER_GPU_TYPE`; the existing checkpoint,
+step, and batch environment overrides continue to apply. Cluster walltime is a
+per-job choice among the Killarney queue ceilings: 3 hours, 12 hours, 1 day,
+3 days, or 7 days. It defaults to 1 day, or to `DFC_CLUSTER_WALLTIME` when that
+variable is set to one of those ceilings before the dashboard starts.
 Weights & Biases logging is enabled by default for both dashboard and direct
 launches. Uncheck it in Policy Learning or pass `--no-wandb` to opt out.
 
@@ -78,8 +82,14 @@ python /path/to/dual-flexiv-control/deploy/openpi_dfc/train_dfc_policy.py \
   --model-type pi05 \
   --finetune-mode lora \
   --gpu-devices 1 \
-  --masked-cameras wrist_left,wrist_right
+  --masked-cameras wrist_left,wrist_right \
+  --masked-proprio right
 ```
+
+`--masked-proprio` accepts `left`, `right`, both as a comma-separated value,
+or an empty value. Selected normalized seven-joint blocks are zeroed before the
+model while action deltas and served absolute joint targets retain the real
+state offsets.
 
 The entry point includes a compatibility adapter for the DFC LeRobot v3
 layout because this OpenPI checkout pins an older LeRobot reader.

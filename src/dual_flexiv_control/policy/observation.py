@@ -61,6 +61,11 @@ class ObservationBuilder:
         return self._frames.image_keys
 
     @property
+    def image_stream_features(self) -> dict[str, str]:
+        """Live RGB stream -> canonical observation feature mapping."""
+        return self._frames.image_stream_features
+
+    @property
     def state_names(self) -> list[str]:
         """Semantic labels for the canonical state vector."""
         return list(self._frames.state_names)

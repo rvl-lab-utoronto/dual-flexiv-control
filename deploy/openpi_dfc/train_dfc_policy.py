@@ -8,8 +8,18 @@ import json
 import os
 from pathlib import Path
 
+from dual_flexiv_control.policy_artifact import POLICY_ARTIFACT_SCHEMA
+from dual_flexiv_control.policy_artifact import POLICY_ARTIFACT_SCHEMA_VERSION
+from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
 
-CAMERA_KEYS = ("static_left", "wrist_left", "wrist_right")
+if __package__:
+    from .dfc_policy import CAMERA_KEYS
+    from .dfc_policy import PROPRIO_ARMS
+    from .dfc_policy import parse_proprio_arms
+else:
+    from dfc_policy import CAMERA_KEYS
+    from dfc_policy import PROPRIO_ARMS
+    from dfc_policy import parse_proprio_arms
 
 
 def _install_lerobot_v3_compat(
@@ -159,8 +169,25 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--masked-cameras",
-        default="wrist_left,wrist_right",
+        default="",
         help="Comma-separated model cameras to omit: static_left,wrist_left,wrist_right",
+    )
+    parser.add_argument(
+        "--masked-proprio",
+        default="",
+        help=(
+            "Comma-separated arm proprioception blocks to mask after "
+            f"normalization: {','.join(PROPRIO_ARMS)}"
+        ),
+    )
+    parser.add_argument(
+        "--freeze-paligemma-backbone",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Freeze PaliGemma's vision and language backbone while leaving "
+            "the action expert and policy heads trainable"
+        ),
     )
     parser.add_argument(
         "--wandb",
@@ -223,6 +250,26 @@ def _request_gpus(count: int) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
 
 
+def _model_freeze_filter(model_config, *, freeze_paligemma_backbone: bool):
+    """Combine the fine-tuning mode's filter with optional VLM freezing."""
+    import flax.nnx as nnx
+
+    from openpi.shared import nnx_utils
+
+    freeze_filter = model_config.get_freeze_filter()
+    if not freeze_paligemma_backbone:
+        return freeze_filter
+    # PaliGemma's image encoder and unsuffixed LLM parameters form the
+    # pretrained VLM backbone. OpenPI stores the action expert in the same LLM
+    # tree with ``_1``-suffixed parameter groups, so exclude those from this
+    # additional filter and keep the expert trainable.
+    paligemma_backbone_filter = nnx.All(
+        nnx_utils.PathRegex(r"PaliGemma/.*"),
+        nnx.Not(nnx_utils.PathRegex(r"PaliGemma/llm/.*_1.*")),
+    )
+    return nnx.Any(freeze_filter, paligemma_backbone_filter)
+
+
 def main() -> None:
     args = _parse_args()
     if args.num_train_steps < 1:
@@ -243,6 +290,7 @@ def main() -> None:
             f"dataset repo id resolves to {expected}, not {dataset_root}"
         )
     masked_cameras = _masked_cameras(args.masked_cameras)
+    masked_proprio = parse_proprio_arms(args.masked_proprio)
     active_cameras = _active_camera_keys(dataset_root, masked_cameras)
     _request_gpus(args.gpu_devices)
 
@@ -280,12 +328,14 @@ def main() -> None:
     checkpoint = base_checkpoint.rstrip("/")
     if not checkpoint.endswith("/params"):
         checkpoint += "/params"
-    mode_config = {}
+    mode_config = {
+        "freeze_filter": _model_freeze_filter(
+            model_config,
+            freeze_paligemma_backbone=args.freeze_paligemma_backbone,
+        ),
+    }
     if args.finetune_mode == "lora":
-        mode_config = {
-            "freeze_filter": model_config.get_freeze_filter(),
-            "ema_decay": None,
-        }
+        mode_config["ema_decay"] = None
     config = training_config.TrainConfig(
         name=config_name,
         exp_name=output_dir.name,
@@ -293,6 +343,7 @@ def main() -> None:
         data=DFCDataConfig(
             repo_id=args.dataset_repo_id,
             camera_keys=active_cameras,
+            masked_proprio=masked_proprio,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(checkpoint),
         assets_base_dir=str(assets_base),
@@ -308,6 +359,11 @@ def main() -> None:
         fsdp_devices=args.gpu_devices,
         wandb_enabled=args.wandb,
         policy_metadata={
+            "policy_artifact_schema": POLICY_ARTIFACT_SCHEMA,
+            "policy_artifact_schema_version": POLICY_ARTIFACT_SCHEMA_VERSION,
+            "policy_contract": canonical_dfc_policy_contract(
+                action_horizon=model_config.action_horizon
+            ).to_dict(),
             "model_type": f"{args.model_type}_dfc_{args.finetune_mode}",
             "robot": "dual_flexiv",
             "dataset": args.dataset_repo_id,
@@ -332,6 +388,8 @@ def main() -> None:
                 ),
             },
             "masked_cameras": list(masked_cameras),
+            "masked_proprio": list(masked_proprio),
+            "freeze_paligemma_backbone": args.freeze_paligemma_backbone,
         },
         **mode_config,
     )

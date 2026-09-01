@@ -1,9 +1,11 @@
-"""Launch the RDK 1.8 C++ real-time joint-position controller.
+"""Launch the RDK 1.8 C++ hardware joint-position controller.
 
 The Python arm process owns the shared-memory segments for its whole lifetime.
 During a hardware qpos control session it releases its Python ``Robot`` handle
 and this process temporarily becomes the sole RDK owner, consuming the existing
 brain channels and publishing into the existing telemetry rings.
+It preserves the selected qpos mode: RT position uses 1 kHz streaming, while
+NRT joint impedance uses RDK's bounded discrete motion generator.
 """
 
 from __future__ import annotations
@@ -45,6 +47,10 @@ def _add(args: list[str], key: str, value) -> None:
     args.extend((key, str(value)))
 
 
+def _vector(values) -> str:
+    return ",".join(str(float(value)) for value in values)
+
+
 def controller_args(
     executable: Path,
     *,
@@ -56,6 +62,9 @@ def controller_args(
     command_shm: str,
     telemetry_shm: dict[str, str],
     gripper_shm: str | None,
+    factr_shm: str | None = None,
+    command_eef_shm: str | None = None,
+    command_q_shm: str | None = None,
 ) -> list[str]:
     """Build the sidecar argv without a shell (values remain literal)."""
     args = [str(executable)]
@@ -70,6 +79,7 @@ def controller_args(
         ("dq", "--dq-shm"),
         ("tau", "--tau-shm"),
         ("tau_ext", "--tau-ext-shm"),
+        ("tau_interact", "--tau-interact-shm"),
         ("ft_sensor_raw", "--ft-sensor-raw-shm"),
         ("wrench", "--wrench-shm"),
         ("eef", "--eef-shm"),
@@ -80,12 +90,36 @@ def controller_args(
     _add(args, "--wrench-frame", arm.wrench_frame)
     _add(args, "--deadman-ms", control.channel.deadman_ms)
     _add(args, "--deadman-hard-ms", control.channel.deadman_hard_ms)
+    _add(
+        args,
+        "--bootstrap-safety-check",
+        int(arm.control_bootstrap_safety_check),
+    )
     _add(args, "--safety-check", int(arm.control_safety_check))
     _add(args, "--tolerance", arm.control_tolerance)
     _add(args, "--verbose", int(arm.verbose_rdk))
     _add(args, "--rt-priority", arm.rt_priority)
     _add(args, "--max-joint-vel", coeffs.max_joint_vel)
     _add(args, "--max-joint-acc", coeffs.max_joint_acc)
+    _add(args, "--control-mode", control.mode)
+    _add(args, "--control-rate", arm.control_rate_hz)
+    if control.mode == "NRT_JOINT_IMPEDANCE":
+        impedance = control.joint_impedance
+        if impedance is None:
+            raise ValueError("NRT_JOINT_IMPEDANCE requires joint_impedance")
+        _add(args, "--joint-stiffness-scale", coeffs.joint_stiffness_scale)
+        if impedance.K_q_fraction is not None:
+            _add(args, "--joint-k-fraction", impedance.K_q_fraction)
+        else:
+            _add(args, "--joint-k", _vector(impedance.K_q))
+        _add(args, "--joint-z", _vector(impedance.Z_q))
+    if (factr_shm is None) != (command_eef_shm is None):
+        raise ValueError("factr_shm and command_eef_shm must be provided together")
+    if factr_shm is not None:
+        _add(args, "--factr-shm", factr_shm)
+        _add(args, "--command-eef-shm", command_eef_shm)
+    if command_q_shm is not None:
+        _add(args, "--command-q-shm", command_q_shm)
     if gripper_shm is not None and arm.gripper.enabled and arm.gripper.name:
         _add(args, "--gripper-shm", gripper_shm)
         _add(args, "--gripper-state-shm", telemetry_shm["gripper"])

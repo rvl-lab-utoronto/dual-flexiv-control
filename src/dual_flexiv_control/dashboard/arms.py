@@ -83,6 +83,7 @@ class ArmInfo:
     serial: str = ""  # robot serial (used by the read-only eval dq probe)
     dof: int = 7
     control_enabled: bool = False  # configured default for the next run
+    gripper_enabled: bool = False  # exposes explicit dashboard gripper controls
 
 
 @dataclass(frozen=True)
@@ -282,6 +283,7 @@ def _compose_uncached() -> tuple[tuple[ArmInfo, ...], bool, object, dict]:
                 serial=str(getattr(arm, "serial", "") or ""),
                 dof=int(getattr(arm, "dof", 7)),
                 control_enabled=bool(getattr(arm, "control_enabled", False)),
+                gripper_enabled=bool(getattr(arm.gripper, "enabled", False)),
             )
         )
     sim = bool(getattr(cfg.runtime, "sim", False))

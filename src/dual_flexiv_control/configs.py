@@ -7,7 +7,7 @@ so every node receives plain, picklable dataclasses across the spawn boundary.
 
 The hierarchy mirrors the stream paths discussed for the system:
 
-    arms.left.streams.{q,dq,tau,tau_ext,ft_sensor_raw,wrench,eef,eef_vel} -> "left/<sig>"
+    arms.left.streams.{q,dq,tau,tau_ext,tau_interact,ft_sensor_raw,wrench,eef,eef_vel} -> "left/<sig>"
     arms.right.streams.{...}                           -> streams "right/<sig>"
     factr.servers.{left,right}                         -> streams "factr/<side>"
     policy.control                                     -> policy action/controller semantics
@@ -23,6 +23,7 @@ sends each tick.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
@@ -331,6 +332,71 @@ class CollectionCfg:
     frequency_hz: float = 15.0
     """Collection recording cadence (also the dataset ``fps``)."""
 
+    start_qpos: Dict[str, List[float]] = field(default_factory=dict)
+    """Repeatable raw follower joint positions in radians, keyed by arm side.
+
+    When configured, every collection episode first moves each controlled follower
+    to this qpos, then waits for RDK FK of the calibrated follower command to match
+    its recorded EEF pose before teleoperation or recording begins. An empty mapping
+    preserves the legacy immediate-start behavior for custom tasks not yet migrated."""
+
+    start_eef_pose: Dict[str, List[float]] = field(default_factory=dict)
+    """RDK TCP pose at ``start_qpos``, keyed by side.
+
+    Each value is the measured ``<side>/eef`` stream payload captured at home
+    ``[x, y, z, qw, qx, qy, qz]`` captured with the raw qpos.  It is the
+    authoritative target for the position/rotation start gate; no URDF FK is
+    used.
+    """
+
+    start_position_tolerance_m: float = 0.5
+    """Maximum Euclidean EEF position error from the configured home pose."""
+
+    start_rotation_tolerance_rad: float = 0.6
+    """Maximum shortest-angle EEF rotation error from the configured home pose."""
+
+    start_timeout_s: float = 60.0
+    """Maximum time for the followers and leaders to match the episode start qpos."""
+
+    start_settle_s: float = 0.5
+    """Time both followers and leaders must remain within tolerance before teleop."""
+
+    start_control_ramp_s: float = 2.0
+    """Duration of the smooth blend from start_qpos into live leader control."""
+
+    def __post_init__(self) -> None:
+        if self.start_eef_pose and set(self.start_eef_pose) != set(self.start_qpos):
+            raise ValueError(
+                "collection.start_eef_pose must contain exactly the same arms as "
+                "collection.start_qpos; use Record home pose to capture both"
+            )
+        for side, pose in self.start_eef_pose.items():
+            try:
+                values = [float(value) for value in pose]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"collection.start_eef_pose.{side} must be numeric"
+                ) from exc
+            if len(values) != 7 or not all(math.isfinite(value) for value in values):
+                raise ValueError(
+                    f"collection.start_eef_pose.{side} must be 7 finite values "
+                    "[x,y,z,qw,qx,qy,qz]"
+                )
+            if math.sqrt(sum(value * value for value in values[3:])) <= 1e-12:
+                raise ValueError(
+                    f"collection.start_eef_pose.{side} has a zero quaternion"
+                )
+        if self.start_position_tolerance_m <= 0.0:
+            raise ValueError("start_position_tolerance_m must be positive")
+        if self.start_rotation_tolerance_rad <= 0.0:
+            raise ValueError("start_rotation_tolerance_rad must be positive")
+        if self.start_timeout_s <= 0.0:
+            raise ValueError("start_timeout_s must be positive")
+        if self.start_settle_s < 0.0:
+            raise ValueError("start_settle_s cannot be negative")
+        if self.start_control_ramp_s < 0.0:
+            raise ValueError("start_control_ramp_s cannot be negative")
+
 
 @dataclass
 class EvalCfg:
@@ -352,28 +418,27 @@ class EvalCfg:
     Keeping this independently overrideable lets a changed eval schema start a
     fresh dataset without moving demonstrations."""
 
-    move_to_demo_start: bool = True
-    """Before policy inference, move each controlled arm to the measured joint
-    pose in frame 0 of a randomly selected episode from
-    :attr:`CollectionCfg.repo_id`. Disable only for observation-only/debug evals
-    or controllers that cannot accept joint targets."""
+    move_to_home: bool = True
+    """Before policy inference, move each controlled follower to the task's
+    configured :attr:`CollectionCfg.start_qpos`. Disable only for
+    observation-only/debug evals or controllers that cannot accept joint targets."""
 
-    demo_start_tolerance: float = 0.05
-    """[rad] L-inf convergence tolerance for the demonstration start pose."""
+    home_tolerance: float = 0.05
+    """[rad] L-inf convergence tolerance for the configured follower home pose."""
 
-    demo_start_timeout_s: float = 60.0
-    """Maximum time allowed for all controlled arms to reach the start pose."""
+    home_timeout_s: float = 60.0
+    """Maximum time allowed for all controlled followers to reach home."""
 
-    demo_start_settle_s: float = 0.5
-    """Time the converged pose is continuously re-posted before inference begins."""
+    home_settle_s: float = 0.5
+    """Time the converged home pose is continuously re-posted before inference."""
 
     def __post_init__(self) -> None:
-        if self.demo_start_tolerance <= 0.0:
-            raise ValueError("demo_start_tolerance must be positive")
-        if self.demo_start_timeout_s <= 0.0:
-            raise ValueError("demo_start_timeout_s must be positive")
-        if self.demo_start_settle_s < 0.0:
-            raise ValueError("demo_start_settle_s cannot be negative")
+        if self.home_tolerance <= 0.0:
+            raise ValueError("home_tolerance must be positive")
+        if self.home_timeout_s <= 0.0:
+            raise ValueError("home_timeout_s must be positive")
+        if self.home_settle_s < 0.0:
+            raise ValueError("home_settle_s cannot be negative")
 
     coeffs: ControlCoeffsCfg = field(default_factory=stiff_coeffs)
     """Controller coefficients during eval; baseline stiffness and faster limits.
@@ -412,15 +477,17 @@ class TaskCfg:
 
 @dataclass
 class JointConventionCfg:
-    """Raw FACTR/Dynamixel → canonical DFC/Rizon mapping.
+    """Raw FACTR/Dynamixel → calibrated DFC/Rizon mapping.
 
     This belongs to a DFC ``FactrLeaderCfg``, never an ``ArmCfg``/follower
     setting. ``offsets_deg`` is added
     per-joint after converting the leader's radians to degrees; ``sign_flip_joints``
-    negates those joint indices, wraps the result to ``[-180, 180)``, and converts
-    it back to radians. The canonical branch prevents raw encoder turns from becoming
-    literal multi-revolution follower commands. ``drop_trailing`` discards FACTR's
-    trailing gripper value(s) (its payload is ``DoF+1``).
+    negates those joint indices and converts the result back to radians without
+    wrapping the live sample. The follower command boundary selects the nearest
+    equivalent branch to its current target and then clips it to the live limits,
+    so raw encoder turns never become literal multi-revolution follower commands.
+    ``drop_trailing`` discards FACTR's trailing gripper value(s) (its payload is
+    ``DoF+1``).
 
     ``gripper_open``/``gripper_closed`` calibrate that trailing gripper value. FACTR
     serves it as an un-normalized servo angle in radians. Both endpoints are required
@@ -438,9 +505,9 @@ class JointConventionCfg:
 class FactrTransformCfg:
     """Canonical DFC/Rizon → FACTR model and actuator axis directions.
 
-    The zero offset is deliberately not persisted: FACTR derives it at launch from
-    the captured :attr:`FactrLeaderCfg.home_q_rad` and its authoritative model-home
-    target. This leaves no independently editable derived calibration value.
+    DFC's :class:`JointConventionCfg` already owns the complete raw-encoder
+    calibration.  This transform therefore contains axis directions only; there
+    is no second home-pose-derived offset.
     """
 
     signs: List[float] = field(default_factory=list)
@@ -475,20 +542,22 @@ class FactrForceFeedbackGainsCfg:
     gain: float = 0.0
     damping: float = 0.0
     motor_scalar: float = 94.5652173913
+    max_torque: float = 10.0
+    """Per-joint absolute clip on incoming follower ``tau_ext`` [Nm]."""
 
 
 @dataclass
-class FactrGripperFeedbackGainsCfg:
-    """Follower finger-force reflection coefficients used by a FACTR trigger."""
+class FactrGripperSpringCfg:
+    """Virtual torsional spring coefficients for a FACTR leader trigger."""
 
-    gain_nm_per_n: float = 0.0
-    """Signed-force magnitude gain from Flexiv finger force [N] to trigger torque [Nm]."""
+    stiffness_nm_per_rad: float = 0.0
+    """Angular stiffness ``k`` in ``tau = -k * (theta - theta_open)``."""
 
-    ema_beta: float = 0.95
-    """Per-sample EMA coefficient applied to the signed Flexiv force measurement."""
+    damping_nm_s_per_rad: float = 0.0
+    """Optional angular damping coefficient applied while the spring is engaged."""
 
-    timeout_s: float = 0.5
-    """Age after which a missing follower-gripper sample contributes zero torque."""
+    max_torque_nm: float = 0.05
+    """Absolute safety limit on the spring-plus-damping trigger torque."""
 
 
 @dataclass
@@ -519,8 +588,8 @@ class FactrControlGainsCfg:
             kp=1.03561658022, kd=0.04315069084
         )
     )
-    gripper_feedback: FactrGripperFeedbackGainsCfg = field(
-        default_factory=FactrGripperFeedbackGainsCfg
+    gripper_spring: FactrGripperSpringCfg = field(
+        default_factory=FactrGripperSpringCfg
     )
 
 
@@ -552,9 +621,6 @@ class FactrLeaderCfg:
     """Per-arm-joint final FACTR torque gains in canonical joint order (0..1)."""
 
     raw_to_dfc: JointConventionCfg = field(default_factory=JointConventionCfg)
-    home_q_rad: List[float] = field(default_factory=list)
-    """The leader's calibration/home pose in canonical DFC/Rizon coordinates."""
-
     dfc_to_factr: FactrTransformCfg = field(default_factory=FactrTransformCfg)
     """Conversion used for FACTR's runtime model state and motor torque."""
 
@@ -603,10 +669,10 @@ class GripperCfg:
     """Minimum change in the normalized target (0..1) that triggers a new ``Move``;
     smaller jitter is ignored so the gripper isn't dithered."""
 
-    init_on_start: bool = True
-    """Run ``Gripper.Init()`` (homing) once when a control session first actuates
-    the gripper. Homing is a physical motion — disable if the gripper is already
-    initialized and re-homing at session start is undesirable."""
+    init_on_start: bool = False
+    """Run ``Gripper.Init()`` (homing) when a control session first actuates the
+    gripper. Disabled by default because homing is a physical motion; use the
+    dashboard's explicit Home gripper control instead."""
 
     open_width: Optional[float] = None
     """Override the physical width [m] mapped from normalized 0 (fully open). None
@@ -641,7 +707,11 @@ class ArmCfg:
     # -- control loop (opt-in; off => the legacy read-only telemetry node) -----
     control_enabled: bool = False        # run the merged telemetry+control loop and actuate
     control_rate_hz: float = 200.0       # merged loop rate when control_enabled
-    control_safety_check: bool = True    # L-inf joint-error gate vs measured q (joint kinds)
+    control_bootstrap_safety_check: bool = True
+    """Apply the joint-error gate to the initial MoveJ target. Live rigs may disable
+    this to permit a deliberate long home move without disabling runtime safety."""
+    control_safety_check: bool = True
+    """L-inf joint tracking-error gate during the hot control loop."""
     control_tolerance: float = 0.5       # [rad] L-inf gate threshold (~28 deg)
     control_attach_timeout_s: float = 10.0   # wait for the brain's channels to appear
     control_eager_enable: bool = True    # servo-on (Enable/brake release) BEFORE waiting
@@ -999,8 +1069,9 @@ class SkillCfg:
 
     A skill is a taught joint trajectory saved under :attr:`root` (see
     :mod:`dual_flexiv_control.skills`); a skill run streams it back through the
-    normal ``qpos`` control path. Task-independent — skills live beside the
-    task/rig axes, so this is a top-level config, not a per-task template.
+    normal ``qpos`` control path. The trajectory files live beside the task/rig
+    axes, while each replay still composes its source task so the run records to
+    that task's Storage group with the task's observation schema.
     """
 
     root: str = "skills"
@@ -1054,7 +1125,7 @@ class RuntimeCfg:
     runtime_dir: str = "runtime"   # resolved to absolute against the launch cwd
     sim: bool = False              # use simulated sources (no hardware)
     duration_s: Optional[float] = None   # auto-stop after N seconds (None = run until Ctrl-C)
-    phase: str = "collection"      # collection | eval | skill — selects the run's consumer + coeffs
+    phase: str = "collection"      # collection | eval | skill | home_pose
     #: Shutdown window (s) granted to the recording node to finalize the in-progress
     #: episode's video encode before SIGKILL. Saving a long episode drains a
     #: multi-thousand-frame encode that far exceeds a hardware node's teardown, so

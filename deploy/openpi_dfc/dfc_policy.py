@@ -21,6 +21,64 @@ from dual_flexiv_control.layout import DFCStateActionLayout
 DFC_STATE_ACTION_LAYOUT = DFCStateActionLayout.bimanual_qpos()
 STATE_DIM = DFC_STATE_ACTION_LAYOUT.state_dim
 ACTION_DIM = DFC_STATE_ACTION_LAYOUT.action_dim
+CAMERA_KEYS = ("static_left", "wrist_left", "wrist_right")
+PROPRIO_ARMS = ("left", "right")
+WARMUP_IMAGE_SHAPE = (224, 224, 3)
+
+
+def parse_camera_keys(value: str) -> tuple[str, ...]:
+    """Parse a non-empty, canonically ordered set of DFC model cameras."""
+    requested = {camera.strip() for camera in value.split(",") if camera.strip()}
+    invalid = sorted(requested - set(CAMERA_KEYS))
+    if invalid:
+        raise ValueError(f"unknown policy camera(s): {', '.join(invalid)}")
+    result = tuple(camera for camera in CAMERA_KEYS if camera in requested)
+    if not result:
+        raise ValueError("at least one policy camera must be enabled")
+    return result
+
+
+def parse_proprio_arms(value: str) -> tuple[str, ...]:
+    """Parse a possibly empty, canonically ordered set of masked arms."""
+    requested = {arm.strip() for arm in value.split(",") if arm.strip()}
+    invalid = sorted(requested - set(PROPRIO_ARMS))
+    if invalid:
+        raise ValueError(f"unknown proprioception arm(s): {', '.join(invalid)}")
+    return tuple(arm for arm in PROPRIO_ARMS if arm in requested)
+
+
+def policy_warmup_observation(
+    camera_keys: tuple[str, ...], prompt: str | None = None
+) -> dict[str, object]:
+    """Build a shape-correct synthetic request for server-side JIT warm-up.
+
+    OpenPI resizes every enabled view to its model input size before inference,
+    so a small canonical RGB image is sufficient regardless of the live camera's
+    native resolution.  Keeping this request in the NumPy-only deployment module
+    makes the server readiness contract independently testable.
+    """
+    enabled = parse_camera_keys(",".join(camera_keys))
+    observation: dict[str, object] = {
+        "observation/state": np.zeros(STATE_DIM, dtype=np.float32),
+        "prompt": prompt or "policy server warm-up",
+    }
+    for camera in enabled:
+        observation[f"observation/images/{camera}"] = np.zeros(
+            WARMUP_IMAGE_SHAPE, dtype=np.uint8
+        )
+    return observation
+
+
+def _canonical_proprio_arms(arms: tuple[str, ...]) -> tuple[str, ...]:
+    return parse_proprio_arms(",".join(arms))
+
+
+def _arm_joint_slices(
+    layout: DFCStateActionLayout = DFC_STATE_ACTION_LAYOUT,
+) -> dict[str, tuple[slice, slice]]:
+    return dict(
+        zip(PROPRIO_ARMS, layout.state_to_action_joint_slices(), strict=True)
+    )
 
 
 def _parse_image(value: object, key: str) -> np.ndarray:
@@ -49,6 +107,8 @@ class OpenPIInputs:
     black image with its model mask set to false. This is checkpoint/model
     adaptation, not the DFC endpoint schema.
     """
+
+    action_dim: int = ACTION_DIM
 
     def __call__(self, data: dict) -> dict:
         state = np.asarray(data["observation/state"], dtype=np.float32)
@@ -82,9 +142,10 @@ class OpenPIInputs:
         }
         if "actions" in data:
             actions = np.asarray(data["actions"], dtype=np.float32)
-            if actions.ndim < 1 or actions.shape[-1] != ACTION_DIM:
+            if actions.ndim < 1 or actions.shape[-1] != self.action_dim:
                 raise ValueError(
-                    f"DFC actions must end in {ACTION_DIM} values, got {actions.shape}"
+                    f"DFC actions must end in {self.action_dim} values, "
+                    f"got {actions.shape}"
                 )
             result["actions"] = actions
         if "prompt" in data:
@@ -92,6 +153,36 @@ class OpenPIInputs:
             result["prompt"] = (
                 prompt.decode("utf-8") if isinstance(prompt, bytes) else prompt
             )
+        return result
+
+
+@dataclasses.dataclass(frozen=True)
+class OpenPIProprioMask:
+    """Zero selected normalized arm-state blocks before they reach the model."""
+
+    masked_arms: tuple[str, ...] = ()
+    layout: DFCStateActionLayout = DFC_STATE_ACTION_LAYOUT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "masked_arms", _canonical_proprio_arms(self.masked_arms)
+        )
+
+    def __call__(self, data: dict) -> dict:
+        if not self.masked_arms:
+            return data
+        state = np.asarray(data["state"])
+        if state.shape[-1] < self.layout.state_dim:
+            raise ValueError(
+                f"DFC state must contain {self.layout.state_dim} joints, "
+                f"got {state.shape}"
+            )
+        masked = state.copy()
+        slices = _arm_joint_slices(self.layout)
+        for arm in self.masked_arms:
+            masked[..., slices[arm][0]] = 0
+        result = dict(data)
+        result["state"] = masked
         return result
 
 
@@ -105,7 +196,13 @@ class OpenPIActionDeltas:
     """
 
     inverse: bool = False
+    masked_arms: tuple[str, ...] = ()
     layout: DFCStateActionLayout = DFC_STATE_ACTION_LAYOUT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "masked_arms", _canonical_proprio_arms(self.masked_arms)
+        )
 
     def __call__(self, data: dict) -> dict:
         if "actions" not in data:
@@ -121,22 +218,56 @@ class OpenPIActionDeltas:
                 f"DFC actions must contain {self.layout.action_dim} values, got {actions.shape}"
             )
         sign = 1.0 if self.inverse else -1.0
-        for state_slice, action_slice in self.layout.state_to_action_joint_slices():
+        for arm, (state_slice, action_slice) in zip(
+            PROPRIO_ARMS,
+            self.layout.state_to_action_joint_slices(),
+            strict=True,
+        ):
+            if self.inverse and arm in self.masked_arms:
+                continue
             actions[..., action_slice] += sign * state[..., None, state_slice]
         result = dict(data)
         result["actions"] = actions
         return result
 
 
+def restore_masked_proprio_action_offsets(
+    actions: np.ndarray,
+    state: np.ndarray,
+    masked_arms: tuple[str, ...],
+    layout: DFCStateActionLayout = DFC_STATE_ACTION_LAYOUT,
+) -> np.ndarray:
+    """Restore absolute joint targets omitted by the masked output transform."""
+    masked_arms = _canonical_proprio_arms(masked_arms)
+    restored = np.asarray(actions).copy()
+    state = np.asarray(state)
+    if state.shape[-1] < layout.state_dim:
+        raise ValueError(
+            f"DFC state must contain {layout.state_dim} joints, got {state.shape}"
+        )
+    if restored.shape[-1] < layout.action_dim:
+        raise ValueError(
+            f"DFC actions must contain {layout.action_dim} values, "
+            f"got {restored.shape}"
+        )
+    slices = _arm_joint_slices(layout)
+    for arm in masked_arms:
+        state_slice, action_slice = slices[arm]
+        restored[..., action_slice] += state[..., state_slice]
+    return restored
+
+
 @dataclasses.dataclass(frozen=True)
 class OpenPIOutputs:
     """Crop OpenPI's padded action head to the canonical DFC action width."""
 
+    action_dim: int = ACTION_DIM
+
     def __call__(self, data: dict) -> dict:
         actions = np.asarray(data["actions"])
-        if actions.ndim < 2 or actions.shape[-1] < ACTION_DIM:
+        if actions.ndim < 2 or actions.shape[-1] < self.action_dim:
             raise ValueError(
-                "π0.5 output must be (horizon, >=16), "
+                f"π0.5 output must be (horizon, >={self.action_dim}), "
                 f"got shape {actions.shape}"
             )
-        return {"actions": actions[..., :ACTION_DIM]}
+        return {"actions": actions[..., :self.action_dim]}

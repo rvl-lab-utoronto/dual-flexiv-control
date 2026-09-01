@@ -1,7 +1,7 @@
 """Leader-arm joint-offset calibration for the dashboard's Calibration controls.
 
 The FACTR leader→Rizon follower mapping (:func:`convert_factr_to_rizon`) adds a
-per-joint ``offsets_deg`` before the sign flip and wrap. Those offsets (and the
+per-joint ``offsets_deg`` before the sign flip. Those offsets (and the
 ``sign_flip_joints``) are the part of the convention that drifts per physical leader
 and must be measured (the right arm's especially — do NOT assume symmetry with the
 left). Two measurement flows share this module:
@@ -23,15 +23,11 @@ straight target the follower joint reads 0, and the sign flip multiplies zero, s
 take the one index). Un-captured joints keep their existing config offset, so a
 partial calibration is well-defined.
 
-The same session also captures the physical leader at FACTR's dynamics-model home.
-Once the raw→DFC convention is known, that sample determines the side-specific
-canonical DFC home. FACTR owns the model-home target and derives the affine zero
-offset at process launch; the derived value is never persisted by DFC.
-
 This module reads the FACTR WebSocket cache (honouring ``runtime.sim``); it never
 opens a robot connection or creates a Rerun recording. Its explicit save action
-writes all measured leader fields together in the active DFC ``conf/factr/*.yaml``:
-``raw_to_dfc``, ``home_q_rad``, and ``dfc_to_factr``.
+writes the measured ``raw_to_dfc`` convention into the active DFC
+``conf/factr/*.yaml``. FACTR model-axis directions remain mechanism configuration,
+not a second pose calibration.
 """
 
 from __future__ import annotations
@@ -66,47 +62,6 @@ def current_convention(side: str):
 
     conventions = _arms.discover_conventions()
     return conventions.get(side) or JointConventionCfg()
-
-
-def current_model_signs(side: str) -> list[float]:
-    """Configured DFC→FACTR model-axis signs for one physical leader."""
-    leaders = getattr(_arms.discover_factr(), "leaders", None) or {}
-    leader = leaders.get(side)
-    transform = getattr(leader, "dfc_to_factr", None) if leader is not None else None
-    signs = list(getattr(transform, "signs", []) or [])
-    dof = follower_dof(side)
-    if len(signs) != dof or any(float(v) not in (-1.0, 1.0) for v in signs):
-        raise RuntimeError(
-            f"leaders.{side}.dfc_to_factr.signs must contain {dof} values of ±1"
-        )
-    return [float(v) for v in signs]
-
-
-def factr_model_home(side: str) -> list[float]:
-    """FACTR-owned dynamics-model home from the side's mechanism configuration."""
-    import yaml
-    from pathlib import Path
-
-    dof = follower_dof(side)
-    factr = _arms.discover_factr()
-    workdir = Path(str(factr.launch.workdir)).expanduser().resolve()
-    config_path = (
-        workdir / "src" / "factr_teleop" / "factr_teleop" / "configs"
-        / f"factr_rizon_{side}.yaml"
-    )
-    data = yaml.safe_load(config_path.read_text()) or {}
-    try:
-        values = data["arm_teleop"]["initialization"]["model_home_q_rad"]
-    except (KeyError, TypeError) as exc:
-        raise RuntimeError(
-            f"FACTR {side} config has no arm_teleop.initialization.model_home_q_rad"
-        ) from exc
-    target = np.asarray(values, dtype=np.float64)
-    if target.shape != (dof,) or not np.all(np.isfinite(target)):
-        raise RuntimeError(
-            f"FACTR {side} model_home_q_rad must contain {dof} finite values"
-        )
-    return [float(v) for v in target]
 
 
 def follower_dof(side: str) -> int:
@@ -370,9 +325,10 @@ def solve_from_samples(
 ) -> PoseFit:
     """Solve the whole convention from ``(leader_deg, ref_deg)`` sample pairs.
 
-    Per joint ``j`` the model is ``ref = wrap(sign * (leader + offset))`` (exactly
-    :func:`convert_factr_to_rizon` in degrees), i.e. ``offset = wrap(sign*ref −
-    leader)`` for every sample. Both signs are tried: each candidate's offset is the
+    Per joint ``j`` the periodic calibration relation is
+    ``ref = wrap(sign * (leader + offset))``, i.e.
+    ``offset = wrap(sign*ref − leader)`` for every sample. Both signs are tried:
+    each candidate's offset is the
     *circular mean* of its per-sample estimates and its residual the RMS of the
     wrapped deviations; the lower-residual sign wins. When the two signs fit equally
     well the samples cannot decide (every reference for that joint sat at 0/±180 —
@@ -442,78 +398,6 @@ def solve_pose_samples(side: str, samples: dict[str, list[float]]) -> PoseFit:
     )
 
 
-@dataclass(frozen=True)
-class ModelHomeFit:
-    """Measured DFC pose and axis convention at FACTR model home."""
-
-    home_q_rad: list[float]
-    signs: list[float]
-    target_q_rad: list[float]
-
-    @property
-    def derived_offset_rad(self) -> list[float]:
-        """Non-persisted affine offset, useful only for display/audit."""
-        target = np.asarray(self.target_q_rad, dtype=np.float64)
-        signs = np.asarray(self.signs, dtype=np.float64)
-        home = np.asarray(self.home_q_rad, dtype=np.float64)
-        return [float(v) for v in target - signs * home]
-
-
-def solve_model_home(
-    raw_leader_deg: list[float],
-    offsets_deg: list[float],
-    sign_flip_joints: list[int],
-    model_signs: list[float],
-    target_q_rad: list[float],
-) -> ModelHomeFit:
-    """Convert a raw sample at FACTR's authoritative model home into DFC coordinates.
-
-    The sample is first converted through the *in-progress* raw→DFC convention,
-    so one calibration session owns both coordinate mappings. Model-axis signs are
-    mechanism/URDF facts and remain configured; this capture measures their zero
-    offsets.
-    """
-    raw = np.asarray(raw_leader_deg, dtype=np.float64)
-    offsets = np.asarray(offsets_deg, dtype=np.float64)
-    signs = np.asarray(model_signs, dtype=np.float64)
-    target = np.asarray(target_q_rad, dtype=np.float64)
-    if raw.ndim != 1 or not (raw.shape == offsets.shape == signs.shape == target.shape):
-        raise RuntimeError(
-            "model-home shape mismatch: "
-            f"raw {raw.shape}, offsets {offsets.shape}, signs {signs.shape}, "
-            f"target {target.shape}"
-        )
-    if not np.all(np.isfinite(np.concatenate((raw, offsets, signs, target)))):
-        raise RuntimeError("model-home calibration contains non-finite values")
-    if not np.all(np.isin(signs, (-1.0, 1.0))):
-        raise RuntimeError("DFC-to-FACTR model signs must be -1 or +1")
-    flips = {int(j) for j in sign_flip_joints}
-    if any(j < 0 or j >= len(raw) for j in flips):
-        raise RuntimeError(f"invalid sign-flip joints: {sorted(flips)}")
-
-    q_dfc_deg = raw + offsets
-    for j in flips:
-        q_dfc_deg[j] = -q_dfc_deg[j]
-    q_dfc_deg = _wrap_deg(q_dfc_deg)
-    home_q = np.radians(q_dfc_deg)
-    return ModelHomeFit(
-        home_q_rad=[float(v) for v in home_q],
-        signs=[float(v) for v in signs],
-        target_q_rad=[float(v) for v in target],
-    )
-
-
-def capture_model_home(
-    side: str, offsets_deg: list[float], sign_flip_joints: list[int], samples: int = 5
-) -> tuple[list[float], ModelHomeFit]:
-    """Capture raw arm joints at FACTR model home in canonical DFC coordinates."""
-    raw = read_leader_arm_deg(side, samples)
-    fit = solve_model_home(
-        raw, offsets_deg, sign_flip_joints, current_model_signs(side), factr_model_home(side)
-    )
-    return raw, fit
-
-
 # ---------------------------------------------------------------------------
 # Config formatting (paste into conf/factr)
 # ---------------------------------------------------------------------------
@@ -529,7 +413,6 @@ def format_yaml(
     sign_flip_joints: list[int],
     gripper_open: float | None = None,
     gripper_closed: float | None = None,
-    model_home: ModelHomeFit | None = None,
 ) -> str:
     """A DFC factr-group leader snippet for the measured convention."""
     lines = [
@@ -544,12 +427,6 @@ def format_yaml(
         lines.append(f"      gripper_open: {float(gripper_open):.4f}")
     if gripper_closed is not None:
         lines.append(f"      gripper_closed: {float(gripper_closed):.4f}")
-    if model_home is not None:
-        lines.extend([
-            f"    home_q_rad: {_fmt_list(model_home.home_q_rad, 10)}",
-            "    dfc_to_factr:",
-            f"      signs: {[int(v) for v in model_home.signs]}",
-        ])
     return "\n".join(lines)
 
 
@@ -559,7 +436,6 @@ def format_overrides(
     sign_flip_joints: list[int],
     gripper_open: float | None = None,
     gripper_closed: float | None = None,
-    model_home: ModelHomeFit | None = None,
 ) -> str:
     """Hydra overrides for DFC's selected leader calibration."""
     offsets = "[" + ",".join(f"{v:.2f}" for v in offsets_deg) + "]"
@@ -572,13 +448,6 @@ def format_overrides(
         parts.append(f"factr.leaders.{side}.raw_to_dfc.gripper_open={float(gripper_open):.4f}")
     if gripper_closed is not None:
         parts.append(f"factr.leaders.{side}.raw_to_dfc.gripper_closed={float(gripper_closed):.4f}")
-    if model_home is not None:
-        homes = "[" + ",".join(f"{v:.10f}" for v in model_home.home_q_rad) + "]"
-        signs = "[" + ",".join(str(int(v)) for v in model_home.signs) + "]"
-        parts.extend([
-            f"factr.leaders.{side}.home_q_rad='{homes}'",
-            f"factr.leaders.{side}.dfc_to_factr.signs='{signs}'",
-        ])
     return " ".join(parts)
 
 
@@ -642,7 +511,6 @@ def apply_to_leader(
     *,
     gripper_open: float | None = None,
     gripper_closed: float | None = None,
-    model_home: ModelHomeFit | None = None,
     rig: str | None = None,
 ):
     """Load, update, validate, and atomically save the active DFC factr YAML."""
@@ -673,21 +541,10 @@ def apply_to_leader(
         conv["gripper_open"] = round(float(gripper_open), 4)
     if gripper_closed is not None:
         conv["gripper_closed"] = round(float(gripper_closed), 4)
-    if model_home is not None:
-        dof = len(conv["offsets_deg"])
-        if not (
-            len(model_home.home_q_rad)
-            == len(model_home.signs)
-            == dof
-        ):
-            raise RuntimeError(f"model-home calibration must contain {dof} arm joints")
-        leader["home_q_rad"] = [round(float(v), 10) for v in model_home.home_q_rad]
-        transform = leader.setdefault("dfc_to_factr", {})
-        if not isinstance(transform, dict):
-            raise RuntimeError(
-                f"leaders.{side}.dfc_to_factr is not a YAML object in {path.name}"
-            )
-        transform["signs"] = [int(v) for v in model_home.signs]
+    # Legacy builds persisted a second home-pose calibration for FACTR's model.
+    # raw_to_dfc is the sole affine calibration now, so remove that stale field
+    # whenever this leader is saved.
+    leader.pop("home_q_rad", None)
     transform = leader.get("dfc_to_factr")
     if isinstance(transform, dict):
         transform.pop("offset_rad", None)
@@ -699,15 +556,6 @@ def apply_to_leader(
         raise RuntimeError(
             f"write-back validation failed for leaders.{side}.raw_to_dfc in {path.name}"
         )
-    if model_home is not None:
-        if (
-            got_leader.get("home_q_rad") != leader["home_q_rad"]
-            or got_leader.get("dfc_to_factr") != leader["dfc_to_factr"]
-        ):
-            raise RuntimeError(
-                f"write-back validation failed for leaders.{side} model transform "
-                f"in {path.name}"
-            )
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(

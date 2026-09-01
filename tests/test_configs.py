@@ -65,6 +65,11 @@ def test_live_rigs_explicitly_select_the_gripper_payload_tool():
     for rig in ("left_only", "right_only", "bimanual"):
         cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
         assert all(arm.tool_name == "Flexiv-GN01" for arm in cfg.arms.values())
+        assert all(not arm.gripper.init_on_start for arm in cfg.arms.values())
+        assert all(
+            not arm.control_bootstrap_safety_check for arm in cfg.arms.values()
+        )
+        assert all(arm.control_safety_check for arm in cfg.arms.values())
 
 
 def test_dfc_contract_owns_left_zero_indexed_j6_direction():
@@ -86,23 +91,30 @@ def test_dfc_contract_owns_left_zero_indexed_j6_direction():
 def test_dfc_contract_owns_all_live_factr_gains():
     cfg = OmegaConf.to_object(_compose("rig=bimanual"))
 
-    for side, gravity_gain in (("left", 0.65), ("right", 0.8)):
+    expected = {
+        "left": {"gravity": 0.75, "feedback": 0.5, "clip": 20.0},
+        "right": {"gravity": 0.75, "feedback": 0.5, "clip": 20.0},
+    }
+    for side, values in expected.items():
         gains = cfg.factr.leaders[side].control_gains
-        assert gains.gravity_comp.gain == pytest.approx(gravity_gain)
-        assert gains.torque_feedback.gain == pytest.approx(3.0)
+        assert gains.gravity_comp.gain == pytest.approx(values["gravity"])
+        assert gains.torque_feedback.gain == pytest.approx(values["feedback"])
+        assert gains.torque_feedback.max_torque == pytest.approx(values["clip"])
         assert gains.torque_feedback.motor_scalar == pytest.approx(94.5652173913)
         assert gains.force_feedback_gain_ramp_time == pytest.approx(1.0)
         assert gains.joint_position_control.kp == pytest.approx(1.03561658022)
 
 
-def test_gripper_feedback_contract_uses_physical_units_and_safe_default():
+def test_gripper_spring_contract_uses_angular_units_and_safe_limit():
     cfg = OmegaConf.to_object(_compose("rig=bimanual"))
 
-    for leader in cfg.factr.leaders.values():
-        feedback = leader.control_gains.gripper_feedback
-        assert feedback.gain_nm_per_n == pytest.approx(0.0)
-        assert feedback.ema_beta == pytest.approx(0.95)
-        assert feedback.timeout_s == pytest.approx(0.5)
+    left = cfg.factr.leaders["left"].control_gains.gripper_spring
+    right = cfg.factr.leaders["right"].control_gains.gripper_spring
+    assert left.stiffness_nm_per_rad == pytest.approx(0.08)
+    assert right.stiffness_nm_per_rad == pytest.approx(0.0)
+    for spring in (left, right):
+        assert spring.damping_nm_s_per_rad == pytest.approx(0.0)
+        assert spring.max_torque_nm == pytest.approx(0.05)
 
 
 def test_all_live_factr_profiles_use_three_second_master_torque_ramp():
@@ -207,7 +219,7 @@ def test_composes_to_typed_objects_and_pickles():
 def test_proprio_stream_schema_matches_rdk_dims():
     cfg = _compose("rig=bimanual")
     s = cfg.arms.right.streams
-    assert (s.q.dim, s.dq.dim, s.tau.dim) == (7, 7, 7)
+    assert (s.q.dim, s.dq.dim, s.tau.dim, s.tau_interact.dim) == (7, 7, 7, 7)
     assert (s.ft_sensor_raw.dim, s.wrench.dim, s.eef.dim, s.eef_vel.dim) == (6, 6, 7, 6)
     assert cfg.arms.left.serial != cfg.arms.right.serial  # per-arm override applied
 
@@ -327,15 +339,15 @@ def test_cameras_compose_to_typed_objects():
     obj = OmegaConf.to_object(_compose("rig=bimanual"))
     assert set(obj.cameras) == {"wrist_left", "wrist_right", "static"}
     assert isinstance(obj.cameras["static"], CameraCfg)
-    # Wrist cams: RealSense RGB-D; static cam: ZED 2, stereo RGB + depth.
+    # Wrist cams: RealSense RGB-D; static cam: lower-GPU ZED 2 stereo RGB.
     assert obj.cameras["wrist_left"].backend == "realsense"
     assert obj.cameras["wrist_left"].model == "d4xx"
     assert obj.cameras["wrist_left"].views == ["color", "depth"]
-    assert obj.cameras["wrist_left"].serial == "260322275173"
-    assert obj.cameras["wrist_right"].serial == "260322274508"
+    assert obj.cameras["wrist_left"].serial == "260322274508"
+    assert obj.cameras["wrist_right"].serial == "260322275173"
     assert obj.cameras["static"].model == "zed2"
-    assert obj.cameras["static"].views == ["left", "right", "depth"]
-    assert obj.cameras["static"].depth_mode == "ULTRA"  # depth view needs != NONE
+    assert obj.cameras["static"].views == ["left", "right"]
+    assert obj.cameras["static"].depth_mode == "NONE"
     assert obj.cameras["wrist_left"].placement == "wrist_left"
     # RGB-D overlay extrinsics: static cam anchored to the left arm's URDF base.
     assert obj.cameras["static"].pose_frame == "mount_left"
@@ -358,12 +370,8 @@ def test_camera_stream_specs_derive_image_dims():
 
     static = obj.cameras["static"]
     static_specs = {s.name: s for s in camera_streams_to_specs("static", static)}
-    assert set(static_specs) == {
-        "cam/static/left", "cam/static/right", "cam/static/depth",
-    }
-    depth = static_specs["cam/static/depth"]
-    assert depth.dim == static.width * static.height  # single channel
-    assert depth.dtype == "float32"
+    assert set(static_specs) == {"cam/static/left", "cam/static/right"}
+    assert all(spec.dtype == "uint8" for spec in static_specs.values())
 
 
 def test_camera_cli_overrides():
@@ -385,6 +393,15 @@ def test_task_shared_and_per_phase_templates():
     # shared spec lives on the task node; phase-unique counts on the sub-configs.
     assert isinstance(obj.task.language_instruction, str)
     assert obj.task.collection.num_episodes == 50
+    assert set(obj.task.collection.start_qpos) == {"left", "right"}
+    assert obj.task.collection.start_qpos["left"] == pytest.approx(
+        [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+    )
+    assert set(obj.task.collection.start_eef_pose) == {"left", "right"}
+    assert obj.task.collection.start_position_tolerance_m == pytest.approx(0.5)
+    assert obj.task.collection.start_rotation_tolerance_rad == pytest.approx(0.6)
+    assert not hasattr(obj.task.collection, "start_leader_tolerance_rad")
+    assert obj.task.collection.start_control_ramp_s == pytest.approx(2.0)
     assert obj.task.eval.num_timesteps == 400
 
 
@@ -397,6 +414,45 @@ def test_task_switch_and_field_overrides():
     assert "hand it to the right arm" in cfg.task.language_instruction
     assert cfg.task.collection.num_episodes == 10
     assert cfg.task.eval.num_timesteps == 800
+
+
+def test_replug_home_uses_zero_right_j7_and_matching_rdk_tcp_pose():
+    obj = OmegaConf.to_object(_compose("task=replug"))
+    collection = obj.task.collection
+    assert collection.start_qpos["right"] == pytest.approx(
+        [
+            0.5556194186,
+            -0.7086071372,
+            0.0268635117,
+            1.8783422709,
+            -0.8714709878,
+            0.6721090674,
+            0.0,
+        ]
+    )
+    assert set(collection.start_eef_pose) == {"left", "right"}
+    assert collection.start_eef_pose["left"] == pytest.approx(
+        [
+            0.584405899,
+            0.0411445051,
+            0.1975771189,
+            0.1038551182,
+            0.6566188335,
+            0.7470214963,
+            -0.0049777203,
+        ]
+    )
+    assert collection.start_eef_pose["right"] == pytest.approx(
+        [
+            0.6176389456,
+            0.0495535769,
+            0.1837178469,
+            0.1487000974,
+            -0.5438435653,
+            0.8258758429,
+            0.0071789026,
+        ]
+    )
 
 
 def test_cli_style_overrides():

@@ -81,7 +81,7 @@ class ViserLiveView:
             f"Newest-value polling at **{self.rate_hz:g} Hz**. This viewer is lossy "
             "and non-authoritative; producer rings retain native-rate history."
         )
-        if phase not in ("eval", "skill", "saving"):
+        if phase not in ("collection", "eval", "skill", "saving"):
             self.scene.clear_targets()
 
     def apply_command(self, command: dict) -> None:

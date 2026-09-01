@@ -8,6 +8,8 @@ msgpack round-trip test skips if ``msgpack`` is absent).
 
 from __future__ import annotations
 
+import json
+import subprocess
 from types import SimpleNamespace
 
 import numpy as np
@@ -29,7 +31,10 @@ from dual_flexiv_control.policy import build_policy
 from dual_flexiv_control.policy import build_adapter
 from dual_flexiv_control.policy import eval_repo_id
 from dual_flexiv_control.policy import load_demo_initial_joint_positions
+from dual_flexiv_control.policy.loop import _configured_visualization_stream_names
+from dual_flexiv_control.policy.recording import LiveVisualizationSidecar
 from dual_flexiv_control.streams.ring import Samples
+from dual_flexiv_control.visualization import default_stream_names
 
 
 def _config(*overrides: str):
@@ -522,6 +527,7 @@ def test_eval_loop_records_every_executed_chunk_step():
     brain = Brain()
     policy = _ScriptedPolicy(layout.dim, horizon=3)
     recorded = []
+    recorded_with_snapshots = []
     loop = EvalLoop(
         brain,
         Observer(),
@@ -532,11 +538,16 @@ def test_eval_loop_records_every_executed_chunk_step():
         num_timesteps=4,
         on_step=lambda *values: recorded.append(values),
         horizon_arms={},
+        on_step_snapshot=lambda *values: recorded_with_snapshots.append(values),
     )
 
     loop.run(_StopAfter(100))
 
     assert brain.observations == len(recorded) == 4
+    assert all(len(values) == 6 for values in recorded)
+    assert len(recorded_with_snapshots) == 4
+    assert all(len(values) == 7 for values in recorded_with_snapshots)
+    assert [values[6]["sequence"] for values in recorded_with_snapshots] == [1, 2, 3, 4]
     assert [values[5] for values in recorded] == [0, 1, 2, 0]
     assert [values[4] for values in recorded] == [1, 1, 1, 2]
     np.testing.assert_array_equal(recorded[0][3], np.arange(layout.dim))
@@ -626,7 +637,7 @@ def test_eval_loop_smooths_actions_across_chunks_with_rollout_scoped_ema():
     )
 
 
-def test_eval_moves_to_demo_start_before_first_policy_inference():
+def test_eval_moves_to_task_home_before_first_policy_inference():
     layout = DFCStateActionLayout.bimanual_qpos()
     target = np.linspace(-0.3, 0.3, 7)
     events = []
@@ -762,19 +773,34 @@ def test_load_demo_initial_joint_positions_selects_random_episode_first_frame(tm
     assert (selected1.episode_index, selected1.frame_index) == (1, 0)
     np.testing.assert_array_equal(selected1.q["left"], np.full(7, 50.0))
 
+
+def test_eval_node_uses_task_home_without_reading_demo_dataset(tmp_path):
     cfg = _config()
     cfg.recording.root = str(tmp_path)
-    cfg.task.collection.repo_id = repo_id
+    cfg.task.collection.repo_id = "dfc/dataset-that-does-not-exist"
     node = EvalNode(
         cfg.task, cfg.runtime, cfg.policy, cfg.brain, cfg.recording,
-        "run", cfg.arms, cfg.cameras,
+        "run", cfg.arms, cfg.cameras, factr=cfg.factr,
     )
     assert node.gripper_closed_threshold == pytest.approx(
         cfg.skill.gripper_closed_threshold
     )
-    assert node.initial_episode_index in (0, 1)
-    expected = np.arange(7.0) if node.initial_episode_index == 0 else np.full(7, 50.0)
-    np.testing.assert_array_equal(node.initial_q["left"], expected)
+    np.testing.assert_array_equal(
+        node.initial_q["left"], cfg.task.collection.start_qpos["left"]
+    )
+    np.testing.assert_array_equal(
+        node.initial_q["right"], cfg.task.collection.start_qpos["right"]
+    )
+    assert "left/dq" in node.live_visualization_stream_names
+    assert "factr/left" in node.live_visualization_stream_names
+    assert (
+        "factr/telemetry/left/model_q_rad"
+        in node.live_visualization_stream_names
+    )
+    assert "cam/static/depth" not in node.live_visualization_stream_names
+    assert not any(
+        name.startswith("eval/") for name in node.live_visualization_stream_names
+    )
 
 
 def test_eval_frame_keeps_raw_prediction_and_posted_controller_action():
@@ -816,6 +842,186 @@ def test_eval_frame_keeps_raw_prediction_and_posted_controller_action():
     np.testing.assert_array_equal(frame["eval.raw_prediction"], raw)
     np.testing.assert_array_equal(frame["eval.controller_action.left"], controller)
     assert frame["eval.commanded.left"][0] == 1
+
+
+def test_eval_frame_records_live_visualization_streams_and_timestamps():
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Observer:
+        def recording_features(self):
+            return {
+                "observation.state": {
+                    "dtype": "float32",
+                    "shape": (14,),
+                    "names": layout.state_names,
+                },
+                "observation.images.static": {
+                    "dtype": "image",
+                    "shape": (2, 2, 3),
+                    "names": ["height", "width", "channels"],
+                },
+            }
+
+    metadata = {
+        "left/dq": SimpleNamespace(sample_shape=(2,), dtype="float64"),
+        "factr/left": SimpleNamespace(sample_shape=(3,), dtype="float64"),
+        "cam/static/left": SimpleNamespace(
+            sample_shape=(2, 2, 3), dtype="uint8"
+        ),
+        "cam/static/depth": SimpleNamespace(
+            sample_shape=(2, 2), dtype="float32"
+        ),
+    }
+    builder = EvalFrameBuilder(
+        Observer(),
+        layout,
+        {},
+        live_stream_metadata=metadata,
+        live_stream_aliases={
+            "cam/static/left": "observation.images.static",
+        },
+        eval_stream_shapes={
+            "eval/left/raw_prediction": (8,),
+            "eval/policy_comm": (3,),
+        },
+    )
+
+    features = builder.features()
+    assert features["viz.left.dq"]["shape"] == (2,)
+    assert features["viz.left.dq"]["dtype"] == "float64"
+    assert features["viz.cam.static.depth"]["shape"] == (2, 2)
+    assert "viz.cam.static.left" not in features  # canonical RGB alias, no duplicate
+    assert features["viz.eval.policy_comm"]["shape"] == (3,)
+    manifest = builder.live_stream_manifest()["streams"]
+    assert manifest["cam/static/left"]["feature"] == "observation.images.static"
+    assert manifest["cam/static/left"]["feature_is_alias"] is True
+
+    image = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
+    frame = builder.build(
+        {"observation.state": np.zeros(14, dtype=np.float32),
+         "observation.images.static": image,
+         "task": "test"},
+        np.zeros(layout.dim),
+        {},
+        np.ones(layout.dim),
+        inference_index=1,
+        chunk_step=0,
+        live_snapshot={
+            "left/dq": _samples([1.0, 2.0]),
+            "factr/left": _empty_samples(),
+            "cam/static/left": _samples(np.arange(12), np.uint8),
+            "cam/static/depth": _samples(np.arange(4), np.float32),
+        },
+        live_values={
+            "eval/left/raw_prediction": (np.arange(8), 7),
+            "eval/policy_comm": (np.array([2.0, 1.0, 0.25]), 9),
+        },
+        tick_timestamp_ns=11,
+    )
+
+    np.testing.assert_array_equal(frame["viz.left.dq"], [1.0, 2.0])
+    np.testing.assert_array_equal(
+        frame["viz.cam.static.depth"], np.arange(4).reshape(2, 2)
+    )
+    np.testing.assert_array_equal(frame["viz.factr.left"], np.zeros(3))
+    assert frame["viz_meta.factr.left.valid"][0] == 0
+    assert frame["viz_meta.cam.static.left.valid"][0] == 1
+    assert frame["viz_meta.eval.policy_comm.timestamp_ns"][0] == 9
+    assert frame["viz.tick_timestamp_ns"][0] == 11
+    np.testing.assert_array_equal(frame["observation.images.static"], image)
+    from lerobot.datasets.feature_utils import validate_frame
+
+    validate_frame(frame, features)
+
+
+def test_eval_selects_every_configured_live_visualization_producer_stream():
+    arms = {
+        "left": SimpleNamespace(
+            streams={name: object() for name in (
+                "q", "dq", "tau", "tau_ext", "tau_interact", "ft_sensor_raw",
+                "wrench", "eef", "eef_vel",
+            )},
+            gripper=SimpleNamespace(enabled=True),
+        )
+    }
+    cameras = {
+        "static": SimpleNamespace(views=["left", "right", "depth"]),
+    }
+    factr = SimpleNamespace(servers={"left": SimpleNamespace()})
+
+    names = _configured_visualization_stream_names(arms, cameras, factr)
+    expected = {
+        name for name in default_stream_names(
+            sides=("left",), camera_names=("static",)
+        )
+        if not name.startswith("eval/")
+    }
+
+    assert set(names) == expected
+    assert "left/q" in names
+    assert "left/gripper" in names
+    assert "factr/left" in names
+    assert "factr/raw/left" in names
+    assert "factr/telemetry/left/model_q_rad" in names
+    assert "factr/telemetry/left/leader_torque_gain" in names
+    assert "cam/static/left" in names
+    assert "cam/static/depth" in names
+    assert "cam/static/right" not in names  # not consumed by either live viz backend
+
+
+def test_eval_depth_sidecar_is_uint16_ffv1_aligned_and_rollback_safe(tmp_path):
+    name = "cam/static/depth"
+    metadata = {
+        name: SimpleNamespace(sample_shape=(2, 3), dtype="float32"),
+    }
+    sidecar = LiveVisualizationSidecar(tmp_path, 4, metadata, "run/test")
+    first = np.array(
+        [[0.0, 0.125, np.nan], [np.inf, -1.0, 1234.5]], dtype=np.float32
+    )
+    removed = np.full((2, 3), 9.9, dtype=np.float32)
+    final = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+    sidecar.add_frame({name: _samples(first, np.float32)}, 10)
+    sidecar.add_frame({name: _samples(removed, np.float32)}, 20)
+    sidecar.rollback_last_frame()
+    sidecar.add_frame({name: _samples(final, np.float32)}, 30)
+    sidecar.add_frame({}, 40)
+    relative = sidecar.commit()
+
+    episode_dir = tmp_path / relative
+    manifest = json.loads((episode_dir / "manifest.json").read_text())
+    stream = manifest["streams"][name]
+    assert manifest["format"] == "dfc.live_visualization.v2"
+    assert manifest["episode_index"] == 4
+    assert manifest["frames"] == 3
+    assert manifest["tick_timestamps_ns"] == [10, 30, 40]
+    assert stream["timestamps_ns"] == [1, 1, -1]
+    assert stream["valid"] == [True, True, False]
+    assert stream["codec"] == "ffv1"
+    assert stream["stored_dtype"] == "uint16"
+    assert stream["stored_units"] == "millimetres"
+    assert stream["scale_to_metres"] == pytest.approx(0.001)
+
+    result = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", str(episode_dir / stream["file"]),
+            "-f", "rawvideo", "-pix_fmt", "gray16le", "pipe:1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    decoded = list(
+        np.frombuffer(result.stdout, dtype="<u2").reshape(-1, 2, 3)
+    )
+    assert len(decoded) == 3
+    np.testing.assert_array_equal(
+        decoded[0], [[0, 125, 0], [0, 0, 0]]
+    )
+    np.testing.assert_array_equal(
+        decoded[1], [[0, 1000, 2000], [3000, 4000, 5000]]
+    )
+    np.testing.assert_array_equal(decoded[2], np.zeros((2, 3), np.uint16))
 
 
 def _loop(cfg, brain, policy, layout, num_timesteps, replan_steps=0):
@@ -1148,8 +1354,8 @@ def test_policy_config_composes():
     assert cfg.policy.adapter == "openpi"
     assert cfg.policy.port == 8000
     assert cfg.policy.action_ema_beta == pytest.approx(0.97)
-    assert cfg.task.eval.move_to_demo_start is True
-    assert cfg.task.eval.demo_start_tolerance == pytest.approx(0.05)
+    assert cfg.task.eval.move_to_home is True
+    assert cfg.task.eval.home_tolerance == pytest.approx(0.05)
     assert cfg.task.eval.frequency_hz == pytest.approx(15.0)
 
     cfg2 = _config(

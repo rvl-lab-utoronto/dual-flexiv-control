@@ -14,6 +14,7 @@ from dual_flexiv_control.dashboard.tasks import TaskInfo
 from dual_flexiv_control.dashboard.tasks import discover_policies
 from dual_flexiv_control.dashboard.tasks import discover_rigs
 from dual_flexiv_control.dashboard.tasks import discover_tasks
+from dual_flexiv_control.dashboard.tasks import save_start_qpos
 
 _HAVE_RERUN = importlib.util.find_spec("rerun") is not None
 _needs_rerun = pytest.mark.skipif(not _HAVE_RERUN, reason="rerun-sdk not installed")
@@ -138,7 +139,7 @@ def test_replay_kills_existing_web_port_owner_before_binding(monkeypatch):
     monkeypatch.setattr(rr, "RecordingStream", FakeRecording)
     monkeypatch.setattr(rr, "serve_web_viewer", lambda **kwargs: calls.append(kwargs))
     monkeypatch.setattr(replay, "serve_grpc_checked", lambda serve, port, what: serve())
-    monkeypatch.setattr(replay, "_port_listening", lambda _port: True)
+    monkeypatch.setattr(replay, "_port_listening", lambda port: port == 19093)
     monkeypatch.setattr(
         replay,
         "_await_port",
@@ -169,6 +170,89 @@ def test_replay_kills_existing_web_port_owner_before_binding(monkeypatch):
         "connect_to": "rerun+http://127.0.0.1:19880/proxy",
     }
     assert calls[3] == (19093, True)
+
+
+@_needs_rerun
+def test_replay_restarts_rerun_runtime_when_grpc_listener_survives_disconnect(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import rerun as rr
+
+    from dual_flexiv_control.dashboard import replay
+
+    events = []
+    grpc_busy = False
+
+    class FakeRecording:
+        def __init__(self, _app_id, recording_id):
+            self.recording_id = recording_id
+            events.append(("create", recording_id))
+
+        def serve_grpc(self, **_kwargs):
+            nonlocal grpc_busy
+            grpc_busy = True
+            events.append(("serve", self.recording_id))
+            return "rerun+http://127.0.0.1:19880/proxy"
+
+        def disconnect(self):
+            # Model the bug: the Python handle disconnects, but the native
+            # listener owned by this dashboard remains bound.
+            events.append(("disconnect", self.recording_id))
+
+        def flush(self):
+            events.append(("flush", self.recording_id))
+
+    def shutdown_rerun():
+        nonlocal grpc_busy
+        events.append(("shutdown", "rerun"))
+        grpc_busy = False
+
+    replay.reset()
+    monkeypatch.setattr(rr, "RecordingStream", FakeRecording)
+    monkeypatch.setattr(rr, "serve_web_viewer", lambda **_kwargs: None)
+    monkeypatch.setattr(rr, "rerun_shutdown", shutdown_rerun)
+    monkeypatch.setattr(
+        replay,
+        "serve_grpc_checked",
+        lambda serve, _port, what: serve(),
+    )
+    monkeypatch.setattr(
+        replay,
+        "_port_listening",
+        lambda port: grpc_busy if port == 19880 else False,
+    )
+    monkeypatch.setattr(replay, "_await_port", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(replay, "_WEB_VIEWER_PORT", None)
+    monkeypatch.setattr(replay, "read_episode", lambda _ds, _index: ([{}], []))
+    monkeypatch.setattr(
+        replay,
+        "_log_frames",
+        lambda rec, _frames, _cams: events.append(("log", rec.recording_id)),
+    )
+
+    try:
+        replay.start_replay_viewer(web_port=19093, grpc_port=19880)
+        replay.log_episode(SimpleNamespace(repo_id="dfc/test"), 1)
+    finally:
+        replay.reset()
+
+    episode_id = next(
+        event[1]
+        for event in events
+        if event[0] == "create" and event[1].startswith("ep-dfc/test-1-")
+    )
+    assert events[:6] == [
+        ("create", "replay-host"),
+        ("serve", "replay-host"),
+        ("disconnect", "replay-host"),
+        ("shutdown", "rerun"),
+        ("create", episode_id),
+        ("serve", episode_id),
+    ]
+    assert ("log", episode_id) in events
+    assert ("flush", episode_id) in events
 
 
 def test_dashboard_selects_lazy_rerun_episode_backend():
@@ -217,7 +301,7 @@ def test_storage_replay_previous_next_navigation(
             Column(),
         ),
     )
-    monkeypatch.setattr(app.st, "rerun", lambda: reruns.append(True))
+    monkeypatch.setattr(app.st, "rerun", lambda **_kwargs: reruns.append(True))
 
     app._render_replay_panel(SimpleNamespace(repo_id="dfc/test", num_episodes=3))
 
@@ -280,7 +364,7 @@ def test_dashboard_separates_control_modes_from_content_views():
     assert not set(app.CONTROL_MODES) & set(app.CONTENT_VIEWS)
 
 
-def test_next_run_arm_controls_are_two_side_by_side_toggle_buttons(monkeypatch):
+def test_arm_controls_include_shorter_per_arm_gripper_buttons(monkeypatch):
     from types import SimpleNamespace
 
     from dual_flexiv_control.dashboard import app
@@ -298,15 +382,20 @@ def test_next_run_arm_controls_are_two_side_by_side_toggle_buttons(monkeypatch):
             buttons.append((label, kwargs))
             return False
 
+        def columns(self, count, **_kwargs):
+            return tuple(Column() for _ in range(count))
+
     monkeypatch.setattr(
         app,
         "discover_arms",
         lambda: [
             SimpleNamespace(
                 side="left", name="Lauer", control_enabled=True,
+                gripper_enabled=True,
             ),
             SimpleNamespace(
                 side="right", name="Rogers", control_enabled=False,
+                gripper_enabled=True,
             ),
         ],
     )
@@ -318,7 +407,11 @@ def test_next_run_arm_controls_are_two_side_by_side_toggle_buttons(monkeypatch):
     monkeypatch.setattr(app.st, "markdown", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(app.st, "session_state", {})
 
-    selected = app._render_next_run_arm_controls.__wrapped__()
+    class Registry:
+        def command_gripper(self, _side, _action):
+            return True
+
+    selected = app._render_next_run_arm_controls.__wrapped__(Registry())
 
     assert column_specs == [2]
     assert cards == [
@@ -327,12 +420,24 @@ def test_next_run_arm_controls_are_two_side_by_side_toggle_buttons(monkeypatch):
     ]
     assert [label for label, _ in buttons] == [
         "Control Lauer (left)",
+        "Close gripper",
+        "Open gripper",
+        "Home gripper",
         "Control Rogers (right)",
+        "Close gripper",
+        "Open gripper",
+        "Home gripper",
     ]
     assert selected == {"left": True, "right": False}
     assert [kwargs["key"] for _, kwargs in buttons] == [
         "next_run_control_button_left_enabled",
+        "gripper_control_button_left_close",
+        "gripper_control_button_left_open",
+        "gripper_control_button_left_home",
         "next_run_control_button_right_disabled",
+        "gripper_control_button_right_close",
+        "gripper_control_button_right_open",
+        "gripper_control_button_right_home",
     ]
     assert all(kwargs["use_container_width"] for _, kwargs in buttons)
 
@@ -372,12 +477,13 @@ def test_arm_control_toggle_button_css_uses_the_viewer_arm_colors():
     assert ".st-key-next_run_control_button_left_enabled button" in app._PAGE_CSS
     assert ".st-key-next_run_control_button_right_disabled button" in app._PAGE_CSS
     assert "min-height: 4.6rem" in app._PAGE_CSS
+    assert "min-height: 2.8rem" in app._PAGE_CSS
     assert "var(--dfc-arm-control-color) 32%" in app._PAGE_CSS
     assert "var(--dfc-arm-control-color) 24%" in app._PAGE_CSS
     assert "font-size: 1.2rem" in app._PAGE_CSS
 
 
-def test_control_workspace_has_section_sized_gap_before_arm_buttons():
+def test_control_workspace_spaces_follower_leader_and_task_sections():
     from dual_flexiv_control.dashboard import app
 
     rule = app._PAGE_CSS.split(".st-key-control_workspace {", 1)[1].split(
@@ -387,11 +493,12 @@ def test_control_workspace_has_section_sized_gap_before_arm_buttons():
     arm_rule = app._PAGE_CSS.split(
         ".st-key-next_run_control_section {", 1
     )[1].split("}", 1)[0]
-    assert "margin-bottom: 2.4rem" in arm_rule
+    assert "margin-bottom: 0.75rem" in arm_rule
     leader_rule = app._PAGE_CSS.split(
         ".st-key-factr_leader_control_section {", 1
     )[1].split("}", 1)[0]
-    assert "margin-top: 0.75rem" in leader_rule
+    assert "margin-top: 0" in leader_rule
+    assert "margin-bottom: 2.4rem" in leader_rule
 
 
 def test_launch_buttons_are_green_stop_is_red_and_leader_cards_use_arm_colors():
@@ -414,8 +521,8 @@ def test_launch_buttons_are_green_stop_is_red_and_leader_cards_use_arm_colors():
 @pytest.mark.parametrize(
     ("phase", "label", "key"),
     [
-        ("collection", "■ Stop [S]", "collection_stop"),
-        ("eval", "■ Stop", "run_stop"),
+        ("collection", "■ Stop [Space]", "collection_stop"),
+        ("eval", "■ Stop [Space]", "run_stop"),
     ],
 )
 def test_active_collection_and_eval_stop_live_in_launch_controls(
@@ -457,6 +564,17 @@ def test_active_collection_and_eval_stop_live_in_launch_controls(
     assert calls[0][1]["disabled"] is False
     assert calls[1:] == ["stop", ("rerun", {"scope": "app"})]
     assert not hasattr(app, "_reset_services_button")
+
+
+def test_active_run_stop_keybind_is_space_for_collection_eval_and_skills():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    source = inspect.getsource(app._collection_keybinds)
+    assert "event.code === 'Space' || key === ' '" in source
+    assert "'.st-key-collection_stop button, .st-key-run_stop button'" in source
+    assert "key === 's'" not in source
 
 
 def test_factr_control_colors_are_semitransparent():
@@ -539,6 +657,11 @@ def test_status_viewer_precedes_bottom_left_platform_cards():
     assert 'width="stretch"' in cluster_source
     assert 'horizontal_alignment="distribute"' in cluster_source
     assert "st.columns" not in cluster_source
+    assert 'f"{dot} **User**"' in cluster_source
+    assert '"Cluster user"' in cluster_source
+    assert "configured_cluster_usernames()" in cluster_source
+    assert 'label_visibility="collapsed",\n            width=300,' in cluster_source
+    assert "**Cluster**" not in cluster_source
 
     assert '"⏻"' in inspect.getsource(app._render_platform_restart_card)
     assert ".st-key-platform_restart_card" in app._PAGE_CSS
@@ -654,6 +777,284 @@ def test_policy_learning_is_a_dedicated_content_workspace():
     assert "_render_policy_learning_panel" not in storage_source
     assert 'elif view == "Policy Learning":' in workspace_source
     assert "_render_policy_learning_workspace(registry)" in workspace_source
+
+
+def test_storage_uses_compact_task_header_and_asset_tabs():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    selector_source = inspect.getsource(app._render_storage_task_selector)
+    browser_source = inspect.getsource(app._render_storage_browser)
+    storage_source = inspect.getsource(app._render_storage_tab)
+    rollout_source = inspect.getsource(app._render_storage_rollouts)
+    workspace_source = inspect.getsource(app._render_content_workspace)
+
+    assert '<div class="dfc-storage-task-label">Task</div>' in selector_source
+    assert 'task_cols[2].button(' in selector_source
+    assert "STORAGE_KINDS" in selector_source
+    assert app.STORAGE_KINDS == ("Demo", "Skill", "Eval")
+    assert 'key="storage_kind"' in selector_source
+    assert "default=None" in selector_source
+    assert "required=False" in selector_source
+    assert "Recorded demonstration and evaluation episodes" not in workspace_source
+    assert browser_source.index('key="storage_selector_section"') < browser_source.index(
+        "_render_storage_task_contents(root, group, kind, registry)"
+    )
+    assert "@st.fragment" in browser_source
+    assert "_render_storage_browser(root, groups, registry)" in storage_source
+    assert rollout_source.index('key="stor_rows"') < rollout_source.index(
+        'bar = st.columns([1, 1, 2, 2])'
+    )
+    assert 'st.container(height=1050, key="stor_rows")' in rollout_source
+    assert "_render_selected_episode_download(" in rollout_source
+    download_source = inspect.getsource(app._render_selected_episode_download)
+    annotation_source = inspect.getsource(app._render_oopsie_annotation_dialog)
+    task_annotation_source = inspect.getsource(app._render_task_annotation)
+    task_contents_source = inspect.getsource(app._render_storage_task_contents)
+    move_source = inspect.getsource(app._render_move_rollouts_dialog)
+    assert '"Download format"' in download_source
+    assert 'f"Build selected download ({len(selected)})"' in download_source
+    assert "selected_episode_download(" in download_source
+    assert "cluster_username = _active_cluster_username()" in download_source
+    assert "cluster_username=cluster_username" in download_source
+    assert 'text_input("Operator name"' not in download_source
+    assert "Annotate selected" not in download_source
+    assert "_render_task_annotation(group, registry)" in task_contents_source
+    assert 'f"📝 Annotate task ({rollout_count})"' in task_annotation_source
+    assert "_storage_datasets_for_kind(group, None)" in task_annotation_source
+    assert "_oopsie_annotator.start_task_service(" in task_annotation_source
+    assert "Episode checkbox selection and the rollout filter do not" in (
+        task_annotation_source
+    )
+    assert "components.iframe(" in annotation_source
+    assert "Official OopsieData annotator" in annotation_source
+    assert 'f"↪️ Move selected ({len(selected_rows)})"' in rollout_source
+    assert '"New task name"' in move_source
+    assert "storage_task_destinations(" in move_source
+    assert "move_episodes_to_task(" in move_source
+    assert "this does not create a runnable task YAML" in move_source
+    assert "Annotated · " in rollout_source
+    assert ".st-key-storage_selector_section" in app._PAGE_CSS
+    assert "padding: 1.35rem 1rem 0.7rem" in app._PAGE_CSS
+    assert "background: #090d14" in app._PAGE_CSS
+    assert ".dfc-storage-task-label" in app._PAGE_CSS
+    assert 'button[aria-checked="true"]' in app._PAGE_CSS
+    assert 'data-testid="stBaseButton-segmented_controlActive"' in app._PAGE_CSS
+    assert "border-bottom-color: var(--dfc-storage-kind-accent)" in app._PAGE_CSS
+    assert "--dfc-storage-kind-accent: #4ea1ff" in app._PAGE_CSS
+    assert "--dfc-storage-kind-accent: #22c55e" in app._PAGE_CSS
+    assert "--dfc-storage-kind-accent: #a78bfa" in app._PAGE_CSS
+    assert "Collected {collected_date}" in rollout_source
+    assert '.st-key-stor_rows [data-testid="stCheckbox"]' in app._PAGE_CSS
+    assert "width: 2rem !important" in app._PAGE_CSS
+    assert ".dfc-storage-column-header" in app._PAGE_CSS
+    assert "font-size: 1rem !important" in app._PAGE_CSS
+    assert "color: #ffffff !important" in app._PAGE_CSS
+    assert "font-weight: 400 !important" in app._PAGE_CSS
+    assert '("Select", "Episode", "Replay", "Teach", "Delete")' in rollout_source
+    assert rollout_source.index('key="stor_rows"') < rollout_source.index(
+        '("Select", "Episode", "Replay", "Teach", "Delete")'
+    )
+    assert "for ds, episode in rows:" in rollout_source
+    assert "_render_storage_dataset" not in rollout_source
+    assert ':blue[Demo]' in rollout_source
+    assert ':violet[Eval ·' in rollout_source
+    assert ':green[Skill rollout ·' in rollout_source
+
+
+def test_storage_asset_selection_subsets_rendered_recordings(monkeypatch):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    demo = SimpleNamespace(repo_id="dfc/demo")
+    skill = SimpleNamespace(repo_id="dfc/skill")
+    evaluation = SimpleNamespace(repo_id="dfc/eval")
+    group = app._StorageTaskGroup(
+        key="task:pick",
+        label="pick",
+        demonstrations=(demo,),
+        skill_recordings=(skill,),
+        evaluations=(evaluation,),
+    )
+    rendered = []
+    annotated = []
+    monkeypatch.setattr(
+        app,
+        "_render_task_annotation",
+        lambda selected_group, registry: annotated.append(
+            (selected_group, registry)
+        ),
+    )
+    monkeypatch.setattr(
+        app,
+        "_render_storage_rollouts",
+        lambda datasets, registry, *, kind, task_name=None: rendered.append(
+            (datasets, registry, kind, task_name)
+        ),
+    )
+    registry = object()
+
+    for kind, expected in (
+        (None, [((demo, skill, evaluation), registry, None, "pick")]),
+        ("Demo", [((demo,), registry, "Demo", "pick")]),
+        ("Eval", [((evaluation,), registry, "Eval", "pick")]),
+        ("Skill", [((skill,), registry, "Skill", "pick")]),
+    ):
+        rendered.clear()
+        annotated.clear()
+        app._render_storage_task_contents("/data", group, kind, registry)
+        assert annotated == [(group, registry)]
+        assert rendered == expected
+
+
+def test_storage_bulk_selection_updates_widget_state_before_render(monkeypatch):
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    state = {"stor_sel::dfc/other::4": True}
+    monkeypatch.setattr(app.st, "session_state", state)
+
+    app._select_all_rollouts(
+        (("dfc/pick", 0), ("dfc/pick", 2), ("dfc/pick", 5))
+    )
+    assert [
+        index
+        for index in (0, 1, 2, 5)
+        if state.get(app._sel_key("dfc/pick", index))
+    ] == [0, 2, 5]
+    app._clear_rollout_selection(
+        (("dfc/pick", 0), ("dfc/pick", 2), ("dfc/pick", 5))
+    )
+    assert state == {"stor_sel::dfc/other::4": True}
+
+    source = inspect.getsource(app._render_storage_rollouts)
+    assert "on_click=_select_all_rollouts" in source
+    assert "on_click=_clear_rollout_selection" in source
+
+
+def test_storage_groups_recorded_skill_replays_under_their_task(tmp_path):
+    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard.storage import DatasetInfo
+
+    task = TaskInfo(
+        name="pick",
+        language_instruction="Pick the cube.",
+        num_episodes=10,
+        num_timesteps=100,
+        path=tmp_path / "pick.yaml",
+        collection_repo_id="dfc/pick",
+        eval_repo_id="dfc/pick_eval",
+    )
+    replay = DatasetInfo(
+        repo_id="dfc/pick_skill_pick-ep0",
+        path=str(tmp_path / "datasets" / "dfc" / "pick_skill_pick-ep0"),
+        num_episodes=1,
+        num_frames=12,
+        fps=15.0,
+        video_keys=(),
+        size_bytes=100,
+        kind="skill",
+        metadata={
+            "dataset": {
+                "task": {
+                    "instruction": "Pick the cube.",
+                    "collection_repo_id": "dfc/pick",
+                }
+            }
+        },
+    )
+    groups = app._storage_task_groups([task], [replay])
+
+    assert len(groups) == 1
+    assert groups[0].key == "task:pick"
+    assert groups[0].skill_recordings == (replay,)
+
+
+def test_storage_keeps_moved_task_identity_despite_matching_instruction(tmp_path):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    instruction = "Unplug the charger and plug it into the middle outlet."
+    task = TaskInfo(
+        name="replug",
+        language_instruction=instruction,
+        num_episodes=50,
+        num_timesteps=2_000,
+        path=tmp_path / "replug.yaml",
+        collection_repo_id="dfc/replug",
+        eval_repo_id="dfc/replug_eval",
+    )
+
+    def recording(repo_id, kind, task_name, collection_repo_id):
+        return SimpleNamespace(
+            repo_id=repo_id,
+            kind=kind,
+            metadata={
+                "dataset": {
+                    "task": {
+                        "name": task_name,
+                        "instruction": instruction,
+                        "collection_repo_id": collection_repo_id,
+                    }
+                }
+            },
+        )
+
+    original = recording("dfc/replug", "collection", "replug", "dfc/replug")
+    moved_demo = recording(
+        "dfc/replug_archive",
+        "collection",
+        "replug_archive",
+        "dfc/replug_archive",
+    )
+    moved_eval = recording(
+        "dfc/replug_archive_eval",
+        "eval",
+        "replug_archive",
+        "dfc/replug_archive",
+    )
+    moved_skill = recording(
+        "dfc/replug_archive_skill_moved",
+        "skill",
+        "replug_archive",
+        "dfc/replug_archive",
+    )
+
+    groups = {
+        group.key: group
+        for group in app._storage_task_groups(
+            [task],
+            [original, moved_demo, moved_eval, moved_skill],
+        )
+    }
+
+    assert set(groups) == {"task:replug", "repo:dfc/replug_archive"}
+    assert groups["task:replug"].demonstrations == (original,)
+    moved = groups["repo:dfc/replug_archive"]
+    assert moved.label == "replug_archive"
+    assert moved.demonstrations == (moved_demo,)
+    assert moved.evaluations == (moved_eval,)
+    assert moved.skill_recordings == (moved_skill,)
+
+
+def test_taught_skill_definitions_do_not_create_storage_groups(tmp_path):
+    from dual_flexiv_control.dashboard import app
+
+    task = TaskInfo(
+        name="pick",
+        language_instruction="Pick the cube.",
+        num_episodes=10,
+        num_timesteps=100,
+        path=tmp_path / "pick.yaml",
+        collection_repo_id="dfc/pick",
+        eval_repo_id="dfc/pick_eval",
+    )
+
+    assert app._storage_task_groups([task], []) == []
 
 
 def test_calibration_has_no_viewer_or_rerun_feed():
@@ -784,12 +1185,12 @@ def test_hardware_statuses_share_one_row_and_leader_controls_are_in_experiment()
     assert "st.divider()" not in status_source
     assert "_run_status_panel(registry)" not in status_source
     assert "_run_status_panel(registry)" in mode_source
-    assert controls_source.index("_render_factr_section(registry)") > controls_source.index(
-        "_render_active_run_stop(registry)"
-    )
-    assert 'key="factr_leader_control_section"' in controls_source
-    assert controls_source.index("_render_skill_bar(registry)") < controls_source.index(
+    assert controls_source.index("_render_next_run_arm_controls(") < controls_source.index(
         "_render_factr_section(registry)"
+    ) < controls_source.index("task_cols = st.columns(")
+    assert 'key="factr_leader_control_section"' in controls_source
+    assert controls_source.index("_render_factr_section(registry)") < controls_source.index(
+        "_render_skill_bar(registry)"
     )
     assert "st.columns" not in leader_rows_source
     assert "horizontal=True" in leader_rows_source
@@ -807,9 +1208,10 @@ def test_task_and_skill_labels_share_inline_control_styling():
     assert '<h4 class="dfc-inline-control-label">Skill</h4>' in skills
     assert 'label_visibility="collapsed"' in controls
     assert 'label_visibility="collapsed"' in skills
-    assert "CONTROL_ROW_COLUMNS" in controls
+    assert "TASK_ROW_COLUMNS" in controls
     assert "CONTROL_ROW_COLUMNS" in skills
     assert app.CONTROL_ROW_COLUMNS == (0.55, 2.45, 1.1, 0.55, 0.55)
+    assert app.TASK_ROW_COLUMNS == (0.55, 1.75, 1.05, 1.45, 0.45)
     assert ".dfc-inline-control-label" in app._PAGE_CSS
     assert "margin: 0 !important" in app._PAGE_CSS
     assert 'height: 2.5rem' in app._PAGE_CSS
@@ -821,14 +1223,88 @@ def test_arm_controls_precede_task_and_collect_shares_the_task_row():
     from dual_flexiv_control.dashboard import app
 
     controls = inspect.getsource(app._render_controls)
-    arm_controls = controls.index("_render_next_run_arm_controls()")
+    arm_controls = controls.index("_render_next_run_arm_controls(")
+    leader_controls = controls.index("_render_factr_section(registry)")
     task_row = controls.index("task_cols = st.columns(")
     skill_row = controls.index("_render_skill_bar(registry)")
-    assert arm_controls < task_row < skill_row
+    assert arm_controls < leader_controls < task_row < skill_row
     assert 'collect_clicked = task_cols[2].button(' in controls
     assert '"⇄ Collect" if switching else "▶ Collect"' in controls
     assert 'key="collection_launch"' in controls
-    assert 'task_cols[3].button(' in controls
+    assert 'home_pose_clicked = task_cols[3].button(' in controls
+    assert '"Save home pose" if home_pose_for_task else "Record home pose"' in controls
+    assert 'task_cols[4].button(' in controls
+
+
+def test_save_start_qpos_updates_only_its_yaml_block(tmp_path):
+    path = tmp_path / "task.yaml"
+    path.write_text(
+        "defaults:\n"
+        "  - base_task\n"
+        "# task comment must survive\n"
+        "language_instruction: test\n"
+        "collection:\n"
+        "  repo_id: dfc/test\n"
+        "  start_qpos:\n"
+        "    left: [0.0, 0.0]\n"
+        "    right: [1.0, 1.0]\n"
+        "  # next-field comment must survive\n"
+        "  num_episodes: 2\n"
+        "eval:\n"
+        "  num_timesteps: 3\n"
+    )
+
+    assert save_start_qpos(path, {"left": [0.123456789012, -0.5]}) == path
+
+    text = path.read_text()
+    assert "# task comment must survive" in text
+    assert "# next-field comment must survive" in text
+    assert "left: [0.123456789, -0.5]" in text
+    assert "right: [1.0, 1.0]" in text
+    assert "num_timesteps: 3" in text
+
+
+def test_record_task_home_pose_reads_raw_follower_q_and_saves(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dual_flexiv_control.dashboard import app
+
+    task_path = tmp_path / "pick.yaml"
+    task_path.write_text(
+        "language_instruction: pick\n"
+        "collection:\n"
+        "  repo_id: dfc/pick\n"
+        "  num_episodes: 1\n"
+    )
+    task = TaskInfo("pick", "pick", 1, 10, task_path)
+    monkeypatch.setattr(
+        app,
+        "discover_arms",
+        lambda: [SimpleNamespace(side="left", name="Left", dof=3)],
+    )
+    monkeypatch.setattr(
+        app,
+        "read_live_joint_positions",
+        lambda side: np.array([0.1, -0.2, 0.3]) if side == "left" else None,
+    )
+    monkeypatch.setattr(
+        app,
+        "read_live_stream",
+        lambda name: (
+            np.array([0.5, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0])
+            if name == "left/eef" else None
+        ),
+    )
+
+    poses = app._record_task_home_pose(task, ("left",))
+
+    assert poses == {"left": [0.1, -0.2, 0.3]}
+    saved = task_path.read_text()
+    assert "left: [0.1, -0.2, 0.3]" in saved
+    assert "start_eef_pose:" in saved
+    assert "left: [0.5, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0]" in saved
 
 
 def test_eval_has_an_aligned_text_header():
@@ -926,6 +1402,8 @@ def test_discover_tasks_reads_phase_fields():
     assert handover.language_instruction.startswith("Pick up")
     assert handover.num_episodes == 100
     assert handover.num_timesteps == 600
+    assert handover.collection_repo_id == "dfc/handover_bimanual_v2"
+    assert handover.eval_repo_id == "dfc/handover_bimanual_v2_eval"
 
 
 def test_discover_tasks_every_entry_has_an_instruction():
@@ -1181,6 +1659,16 @@ def test_external_joint_torque_is_a_dashboard_metric():
     assert ("tau_ext", "tau_ext", None) in runner._VIEW_STREAMS
 
 
+def test_interaction_joint_torque_is_a_dashboard_metric():
+    from dual_flexiv_control.dashboard import blueprints
+    from dual_flexiv_control.dashboard import runner
+
+    assert "tau_interact" in blueprints.PROPRIO_SERIES
+    assert blueprints.PROPRIO_DIMS["tau_interact"] == 7
+    assert "Interaction joint torque" in blueprints.PROPRIO_TITLES["tau_interact"]
+    assert ("tau_interact", "tau_interact", None) in runner._VIEW_STREAMS
+
+
 def test_raw_flange_ft_sensor_is_a_dashboard_metric():
     from dual_flexiv_control.dashboard import blueprints
     from dual_flexiv_control.dashboard import runner
@@ -1420,46 +1908,6 @@ def test_calibration_solve_residual_flags_inconsistent_joint():
 
 
 
-def test_calibration_model_home_solves_dfc_pose_and_derives_audit_offset():
-    import numpy as np
-
-    from dual_flexiv_control.dashboard.calibration import solve_model_home
-
-    fit = solve_model_home(
-        raw_leader_deg=[10.0, -20.0, 30.0, 40.0],
-        offsets_deg=[5.0, 2.0, -3.0, 4.0],
-        sign_flip_joints=[1],
-        model_signs=[1.0, -1.0, 1.0, -1.0],
-        target_q_rad=[0.0, 0.0, 0.0, 1.57],
-    )
-    expected_home = np.radians([15.0, 18.0, 27.0, 44.0])
-    assert fit.home_q_rad == pytest.approx(expected_home)
-    assert fit.derived_offset_rad == pytest.approx(
-        np.asarray(fit.target_q_rad) - np.asarray(fit.signs) * expected_home
-    )
-
-
-def test_calibration_model_home_target_is_read_from_factr(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from dual_flexiv_control.dashboard import calibration
-
-    config_dir = tmp_path / "src" / "factr_teleop" / "factr_teleop" / "configs"
-    config_dir.mkdir(parents=True)
-    (config_dir / "factr_rizon_left.yaml").write_text(
-        "arm_teleop:\n"
-        "  initialization:\n"
-        "    model_home_q_rad: [0.1, 0.2, 1.3]\n"
-    )
-    monkeypatch.setattr(calibration, "follower_dof", lambda _side: 3)
-    monkeypatch.setattr(
-        calibration._arms,
-        "discover_factr",
-        lambda: SimpleNamespace(launch=SimpleNamespace(workdir=str(tmp_path))),
-    )
-
-    assert calibration.factr_model_home("left") == pytest.approx([0.1, 0.2, 1.3])
-
 def test_calibration_solve_pose_samples_ignores_stale_entries():
     # The UI wrapper drops samples whose pose name vanished or whose length no longer
     # matches the follower DoF, instead of crashing the solve.
@@ -1529,40 +1977,8 @@ def test_apply_to_rig_merges_existing_gripper(tmp_path, monkeypatch):
     assert conv["offsets_deg"] == [round(o, 2) for o in offsets]
     assert conv["sign_flip_joints"] == [1, 3]           # sorted+deduped
     assert conv["gripper_open"] == 0.1 and conv["gripper_closed"] == 1.2  # preserved
-    assert data["leaders"]["left"]["home_q_rad"] == [1, 2, 3]
+    assert "home_q_rad" not in data["leaders"]["left"]
     assert "offset_rad" not in data["leaders"]["left"]["dfc_to_factr"]
-
-
-
-def test_apply_to_rig_saves_complete_measured_leader_calibration(tmp_path, monkeypatch):
-    import yaml
-
-    from dual_flexiv_control.dashboard import calibration
-
-    factr_file = tmp_path / "factr.yaml"
-    factr_file.write_text(
-        "leaders:\n"
-        "  left:\n"
-        "    raw_to_dfc: {}\n"
-        "    home_q_rad: [9, 9, 9]\n"
-        "    dfc_to_factr: { signs: [1, 1, 1], offset_rad: [9, 9, 9] }\n"
-    )
-    monkeypatch.setattr(calibration, "factr_path", lambda *_a, **_k: factr_file)
-    offsets = [1.0, 2.0, 3.0]
-    model = calibration.solve_model_home(
-        [10.0, -20.0, 30.0], offsets, [1], [1.0, -1.0, 1.0], [0.0, 0.0, 1.57]
-    )
-
-    calibration.apply_to_rig("left", offsets, [1], model_home=model)
-
-    leader = yaml.safe_load(factr_file.read_text())["leaders"]["left"]
-    assert leader["home_q_rad"] == pytest.approx(model.home_q_rad)
-    assert leader["dfc_to_factr"]["signs"] == [1, -1, 1]
-    assert "offset_rad" not in leader["dfc_to_factr"]
-    preview = calibration.format_yaml("left", offsets, [1], model_home=model)
-    assert "home_q_rad:" in preview and "dfc_to_factr:" in preview
-    overrides = calibration.format_overrides("left", offsets, [1], model_home=model)
-    assert "dfc_to_factr.offset_rad" not in overrides
 
 def test_apply_to_rig_rejects_missing_side(tmp_path, monkeypatch):
     from dual_flexiv_control.dashboard import calibration
@@ -2018,7 +2434,7 @@ def test_factr_torque_hover_lists_every_contributor_per_leader():
         joint_limit_barrier=SimpleNamespace(kp=0.0, kd=0.0),
         null_space_regulation=SimpleNamespace(kp=0.1, kd=0.01),
         torque_feedback=SimpleNamespace(gain=0.5),
-        gripper_feedback=SimpleNamespace(gain_nm_per_n=0.001),
+        gripper_spring=SimpleNamespace(stiffness_nm_per_rad=0.08),
     )
     config = SimpleNamespace(
         leaders={"left": SimpleNamespace(control_gains=gains)}
@@ -2040,12 +2456,12 @@ def test_factr_torque_hover_lists_every_contributor_per_leader():
         "Gravity compensation",
         "Static-friction compensation",
         "Follower torque feedback",
-        "Gripper force feedback",
+        "Gripper torsional spring",
     ):
         assert torque in help_text
     assert "Joint-limit barrier — :gray[●] disabled" in help_text
     assert "Follower torque feedback — :orange[●] enabling" in help_text
-    assert "Gripper force feedback — :orange[●] enabling" in help_text
+    assert "Gripper torsional spring — :green[●] enabled" in help_text
 
 
 def test_factr_torque_hover_does_not_call_unavailable_disabled():

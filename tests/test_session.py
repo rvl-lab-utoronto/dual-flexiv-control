@@ -50,11 +50,47 @@ def test_classify_outcome_matrix():
     assert classify_outcome("eval", 0, stopping=False)[0] == "finished"
     assert classify_outcome("skill", 0, stopping=True)[0] == "stopped"
     assert classify_outcome("skill", 0, stopping=False)[0] == "finished"
+    assert classify_outcome("home_pose", 0, stopping=True)[0] == "stopped"
+    assert classify_outcome("home_pose", 0, stopping=False)[0] == "finished"
     assert classify_outcome("collection", 3, stopping=False)[0] == "crashed"
     outcome, detail = classify_outcome("skill", 1, stopping=False)
     assert outcome == "crashed" and "start pose" in detail
     outcome, detail = classify_outcome("collection", 2, stopping=True)
     assert outcome == "stopped-error" and "code 2" in detail
+
+
+def test_dropout_watchdog_distinguishes_finalizing_from_real_dropout(
+    tmp_path, monkeypatch
+):
+    """An intentional arm handoff may precede a long recording finalization."""
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    config, overrides = _compose_config(tmp_path)
+    daemon = sess.SessionDaemon(config, overrides)
+    released = threading.Event()
+    daemon.run = sess._ActiveRun(
+        phase="eval",
+        task="t",
+        proc=None,
+        stop_event=threading.Event(),
+        command_sides=["left"],
+        control_released_event=released,
+        watchdog_armed=True,
+        active_sides={"left"},
+    )
+    monkeypatch.setattr(daemon, "_arm_status", lambda _side: [0.0, 0.0, 0.0])
+    stops = []
+    monkeypatch.setattr(daemon, "_handle_stop", lambda: stops.append(True))
+
+    released.set()
+    daemon._watch_arm_dropout()
+    assert stops == []
+
+    released.clear()
+    daemon._watch_arm_dropout()
+    assert stops == [True]
 
 
 def test_run_overrides_repin_task_and_phase():
@@ -67,6 +103,14 @@ def test_run_overrides_repin_task_and_phase():
     # Value overrides under task.* are session-wide and survive the re-pin.
     got = run_overrides(["task.eval.num_timesteps=10"], task="t", phase="eval")
     assert got == ["task.eval.num_timesteps=10", "task=t", "runtime.phase=eval"]
+
+
+def test_home_pose_is_a_valid_task_run_phase():
+    from dual_flexiv_control.session import SessionDaemon
+
+    assert SessionDaemon._validate_start(
+        {"cmd": "start", "phase": "home_pose", "task": "handover"}
+    ) is None
 
 
 def test_run_overrides_extra_repins_matching_session_override():
@@ -158,6 +202,56 @@ def test_force_feedback_command_fans_out_to_every_factr_leader(monkeypatch):
     daemon._handle_grav_comp(enable=True, side="middle")
     assert requests == []
     assert "unknown leader side" in daemon.state.message
+
+
+def test_explicit_gripper_command_is_queued_only_while_idle():
+    import queue
+
+    from dual_flexiv_control import session as sess
+    from dual_flexiv_control.interfaces.flexiv.interface import GripperCommand
+
+    daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+    arm = SimpleNamespace(
+        name="Lauer",
+        gripper=SimpleNamespace(enabled=True, name="Flexiv-GN01"),
+    )
+    daemon.config = SimpleNamespace(arms={"left": arm})
+    daemon.state = SimpleNamespace(message=None)
+    daemon.run = None
+    daemon.pending = None
+    daemon.session_qs = {"left": queue.Queue()}
+    daemon._arms_still_in_control = lambda: []
+    daemon._down_sides = lambda: set()
+
+    daemon._handle_gripper({"cmd": "gripper", "side": "left", "action": "home"})
+    assert daemon.session_qs["left"].get_nowait() == GripperCommand(action="home")
+    assert daemon.state.message == "home gripper requested for Lauer (left)"
+
+    daemon.run = object()
+    daemon._handle_gripper({"cmd": "gripper", "side": "left", "action": "open"})
+    assert "during a run" in daemon.state.message
+    assert daemon.session_qs["left"].empty()
+
+
+def test_interface_executes_manual_gripper_actions_without_automatic_home():
+    from dual_flexiv_control.configs import GripperCfg
+    from dual_flexiv_control.interfaces.flexiv.interface import FlexivInterface
+    from dual_flexiv_control.interfaces.flexiv.interface import GripperCommand
+    from dual_flexiv_control.interfaces.flexiv.source import FakeFlexivSource
+
+    source = FakeFlexivSource("sim")
+    node = FlexivInterface.__new__(FlexivInterface)
+    node.name = "flexiv:left"
+    node._source = source
+    node.arm = SimpleNamespace(gripper=GripperCfg(enabled=True, name="G"))
+
+    node._run_gripper_command(GripperCommand("close"))
+    assert source.last_gripper == 1.0
+    assert source.gripper_home_count == 0
+
+    node._run_gripper_command(GripperCommand("home"))
+    assert source.gripper_home_count == 1
+    assert source.last_gripper is None
 
 
 # ---------------------------------------------------------------------------
@@ -275,8 +369,8 @@ def test_session_daemon_full_lifecycle_sim(tmp_path):
         assert raw["last_outcome"]["outcome"] == "saved", raw["last_outcome"]
         assert raw["last_outcome"]["phase"] == "collection"
         # The dataset landed under the session's recording root (task default →
-        # repo_id dfc/default) and the arm is back IDLE with telemetry flowing.
-        assert (tmp_path / "datasets" / "dfc" / "default").is_dir()
+        # repo_id dfc/bimanual) and the arm is back IDLE with telemetry flowing.
+        assert (tmp_path / "datasets" / "dfc" / "bimanual").is_dir()
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and _left_control_active(runtime_dir) is not False:
             time.sleep(0.2)
@@ -301,15 +395,23 @@ def test_session_daemon_full_lifecycle_sim(tmp_path):
             skills_mod.Skill(name="taught", fps=15.0, q={"left": traj}),
             tmp_path / "skills",
         )
-        _send(proc, {"cmd": "start", "phase": "skill", "skill": "taught"})
+        _send(proc, {
+            "cmd": "start", "phase": "skill", "task": "default", "skill": "taught"
+        })
         _wait_state(runtime_dir, "skill", 30.0, log_path)
-        assert read_state(runtime_dir)["task"] == "taught"  # labelled by skill
+        assert read_state(runtime_dir)["task"] == "default"
         raw = _wait_state(runtime_dir, "viewing", 60.0, log_path)
         assert raw["last_outcome"]["outcome"] == "finished", raw["last_outcome"]
         assert raw["last_outcome"]["phase"] == "skill"
+        assert (
+            tmp_path / "datasets" / "dfc" / "bimanual_skill_taught"
+        ).is_dir()
 
         # -- an unknown skill is refused with a message; the session survives ----
-        _send(proc, {"cmd": "start", "phase": "skill", "skill": "no_such_skill"})
+        _send(proc, {
+            "cmd": "start", "phase": "skill", "task": "default",
+            "skill": "no_such_skill",
+        })
         deadline = time.monotonic() + 15.0
         msg = None
         while time.monotonic() < deadline:
@@ -539,6 +641,7 @@ def test_preflight_run_gates(tmp_path):
 
     cfg_col, _ = _compose_config(tmp_path, extra=["runtime.phase=collection"])
     assert preflight_run(cfg_col, "collection") is None  # stream gate lives elsewhere
+    assert preflight_run(cfg_col, "home_pose") is None
 
 
 def test_factr_stale_sides_judges_the_leader_streams(tmp_path):
@@ -652,7 +755,8 @@ def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
         name = "eval"
         drive_sides = None
 
-    def _build(run_config, _run_id):
+    def _build(run_config, _run_id, *, task_name=None):
+        assert task_name == "default"
         built.append(run_config)
         return _Consumer()
 
@@ -685,9 +789,10 @@ def test_validate_start_matrix():
         "cmd": "start", "phase": "eval", "task": "t",
         "control_enabled": {"left": True, "right": False},
     }) is None
-    assert v({"cmd": "start", "phase": "skill", "skill": "s1"}) is None  # task defaults
+    assert v({"cmd": "start", "phase": "skill", "task": "t", "skill": "s1"}) is None
     assert "bad start" in v({"cmd": "start", "phase": "bogus", "task": "t"})
     assert "bad start" in v({"cmd": "start", "phase": "collection"})  # no task
+    assert "bad start" in v({"cmd": "start", "phase": "skill", "skill": "s1"})
     assert "skill" in v({"cmd": "start", "phase": "skill"})  # no skill name
     assert "port" in v({"cmd": "start", "phase": "eval", "task": "t", "port": 99999})
     assert "host" in v({"cmd": "start", "phase": "eval", "task": "t", "host": "bad host"})

@@ -2,8 +2,8 @@
 
 The dashboard owns one long-lived **session daemon** (see
 :mod:`dual_flexiv_control.session`) via :class:`~.session.SessionManager`: the
-daemon holds the arms + cameras for the dashboard's whole lifespan and runs a
-VIEWING ↔ COLLECTION ↔ EVAL state machine. This module is the glue:
+daemon holds the arms + cameras for the dashboard's whole lifespan and runs the
+viewing, collection, eval, skill, and home-pose modes. This module is the glue:
 
 * :class:`RunRegistry` — the UI-facing facade: launch/stop are JSON commands to
   the daemon; run state, outcomes, and alerts come from its ``session.json``.
@@ -13,8 +13,8 @@ this UI facade neither reads telemetry nor owns the viewer's polling loop.  The
 old :class:`SessionMirror` remains below only as a deprecated Rerun compatibility
 implementation and is never constructed by :class:`RunRegistry`.
 
-A run is **one episode** (collection = one teleop demo, eval = one policy
-rollout); launch one at a time, matching the single bimanual rig. Stopping is
+A recording run is **one episode** (collection = one teleop demo, eval = one
+policy rollout); launch one mode at a time, matching the single bimanual rig. Stopping is
 asynchronous: the daemon gives the recording consumer a generous save window
 (``RuntimeCfg.save_grace_s``) while the UI shows *saving*.
 """
@@ -57,7 +57,7 @@ rr = _LazyModule("rerun")
 blueprints = _LazyModule("dual_flexiv_control.dashboard.blueprints")
 robot_view = _LazyModule("dual_flexiv_control.dashboard.robot_view")
 
-PHASES = ("collection", "eval", "skill")
+PHASES = ("collection", "eval", "skill", "home_pose")
 
 #: Deprecated Rerun compatibility mirror rate. Primary Viser uses the same rate.
 _MIRROR_HZ = 3.0
@@ -146,6 +146,8 @@ class RunRegistry:
         """Live state of the active run, or ``None`` when idle."""
         view = self.manager.view()
         if view.state == "saving":
+            if view.phase == "home_pose":
+                return CollectionStatus("saving", "stopping home-pose control…")
             return CollectionStatus(
                 "saving", "saving episode — finalizing the video encode (can take a while)…"
             )
@@ -158,6 +160,10 @@ class RunRegistry:
             return CollectionStatus("running", "policy rollout recording in progress.")
         if view.state == "skill":
             return CollectionStatus("running", "skill replay in progress.")
+        if view.state == "home_pose":
+            return CollectionStatus(
+                "running", "home-pose control active — position the followers, then save."
+            )
         return None
 
     def take_alert(self) -> dict | None:
@@ -264,28 +270,37 @@ class RunRegistry:
         verb = "switch to" if switch else "launch"
         _log_event(f"{verb} {phase} · task={task.name} · rig={rig}{detail}")
 
-    def launch_skill(self, skill: str, rig: str) -> None:
+    def launch_skill(self, skill: str, rig: str, *, task: str) -> None:
         """Ask the daemon to repeat a taught skill; raises on a refusal.
 
-        A skill run is task-independent (the daemon composes the default task to
-        satisfy the schema) and camera-independent (only arm proprio is observed),
-        so the only gates are the shared launchability ones.
+        ``task`` is resolved from the skill's teaching provenance by the UI. The
+        daemon composes it so the replay is recorded with that task's observation
+        schema and stored under that task in Storage.
         """
         self._check_launchable(rig)
-        if not self.manager.start_run("skill", "default", skill=skill):
+        if not self.manager.start_run("skill", task, skill=skill):
             raise RuntimeError("could not reach the session daemon — see the Logs tab")
-        _log_event(f"launch skill · {skill} · rig={rig}")
+        _log_event(f"launch skill · {skill} · task={task} · rig={rig}")
 
-    def stop_active(self) -> None:
+    def stop_active(self) -> bool:
         """Ask the daemon to stop the active run (non-blocking; episode saves)."""
-        if self.manager.stop_run():
-            _log_event("stop requested — saving episode…")
+        ok = self.manager.stop_run()
+        if ok:
+            _log_event("stop requested — run winding down…")
+        return ok
 
     def reconnect_arm(self, side: str) -> bool:
         """Ask the daemon to replace one arm node now (fresh RDK connection)."""
         ok = self.manager.reconnect_arm(side)
         if ok:
             _log_event(f"reconnect requested for arm {side}")
+        return ok
+
+    def command_gripper(self, side: str, action: str) -> bool:
+        """Ask the daemon to close, open, or home one idle follower gripper."""
+        ok = self.manager.command_gripper(side, action)
+        if ok:
+            _log_event(f"gripper {action} requested for arm {side}")
         return ok
 
     def respawn_camera(self, name: str) -> bool:
@@ -397,6 +412,7 @@ _MODE_READMES = {
         "_**Eval** — recorded policy rollout; purple ghost = the policy's horizon target._"
     ),
     "skill": "_**Skill** — teach-and-repeat replay; purple ghost = the skill's end pose._",
+    "home_pose": "_**Home pose** — leader control is active; no episode is recording._",
     "saving": "_**Saving** — finalizing the episode's video encode…_",
 }
 
@@ -632,6 +648,7 @@ _VIEW_STREAMS = (
     ("dq", "dq", None),
     ("tau", "tau", None),
     ("tau_ext", "tau_ext", None),
+    ("tau_interact", "tau_interact", None),
     ("ft_sensor_raw", "ft_sensor_raw", None),
     ("wrench", "wrench", None),
     ("eef_vel", "eef_vel", None),
@@ -655,9 +672,10 @@ def _layout_key(view: SessionView) -> tuple:
         label = (
             view.pending.get("skill") if phase == "skill" else view.pending.get("task")
         )
-        return (phase, label)
+        return ("collection" if phase == "home_pose" else phase, label)
     if view.state in RUN_STATES:
-        return (view.phase or "collection", view.task)
+        phase = view.phase or "collection"
+        return ("collection" if phase == "home_pose" else phase, view.task)
     if view.state == "viewing":
         return ("viewing", None)
     return ("welcome", None)

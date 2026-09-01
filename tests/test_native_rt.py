@@ -15,7 +15,15 @@ from dual_flexiv_control.streams.ring import SharedRingBuffer
 
 def _arm():
     channel = SimpleNamespace(deadman_ms=100.0, deadman_hard_ms=500.0)
-    control = SimpleNamespace(channel=channel)
+    control = SimpleNamespace(
+        channel=channel,
+        mode="NRT_JOINT_IMPEDANCE",
+        joint_impedance=SimpleNamespace(
+            K_q_fraction=1.0,
+            K_q=[],
+            Z_q=[0.8] * 7,
+        ),
+    )
     gripper = SimpleNamespace(
         enabled=True,
         name="Flexiv-GN01",
@@ -23,7 +31,7 @@ def _arm():
         force=40.0,
         move_rate_hz=15.0,
         deadband=0.02,
-        init_on_start=True,
+        init_on_start=False,
         open_width=None,
         closed_width=0.0,
     )
@@ -34,15 +42,21 @@ def _arm():
         control=control,
         wrench_frame="local",
         control_safety_check=False,
+        control_bootstrap_safety_check=True,
         control_tolerance=0.5,
         verbose_rdk=False,
         rt_priority=0,
+        control_rate_hz=200.0,
         gripper=gripper,
     )
 
 
 def _coeffs():
-    return SimpleNamespace(max_joint_vel=1.5, max_joint_acc=2.0)
+    return SimpleNamespace(
+        max_joint_vel=1.5,
+        max_joint_acc=2.0,
+        joint_stiffness_scale=1.0 / 3.0,
+    )
 
 
 def test_controller_argv_contains_all_ipc_and_safety_inputs():
@@ -51,6 +65,7 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
         "dq": "dq",
         "tau": "tau",
         "tau_ext": "tau_ext",
+        "tau_interact": "tau_interact",
         "ft_sensor_raw": "ft_sensor_raw",
         "wrench": "wrench",
         "eef": "eef",
@@ -68,6 +83,9 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
         command_shm="command",
         telemetry_shm=telemetry,
         gripper_shm="gripper",
+        factr_shm="factr_left",
+        command_eef_shm="command_eef",
+        command_q_shm="command_q",
     )
     pairs = dict(zip(args[1::2], args[2::2], strict=True))
 
@@ -75,15 +93,26 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
     assert pairs["--tool-name"] == "Flexiv-GN01"
     assert pairs["--setpoint-shm"] == "setpoint"
     assert pairs["--q-shm"] == "q"
+    assert pairs["--tau-interact-shm"] == "tau_interact"
     assert pairs["--ft-sensor-raw-shm"] == "ft_sensor_raw"
     assert pairs["--status-shm"] == "status"
     assert pairs["--safety-check"] == "0"
+    assert pairs["--bootstrap-safety-check"] == "1"
     assert pairs["--deadman-hard-ms"] == "500.0"
     assert pairs["--max-joint-vel"] == "1.5"
     assert pairs["--max-joint-acc"] == "2.0"
+    assert pairs["--control-mode"] == "NRT_JOINT_IMPEDANCE"
+    assert pairs["--control-rate"] == "200.0"
+    assert pairs["--joint-k-fraction"] == "1.0"
+    assert pairs["--joint-z"] == "0.8,0.8,0.8,0.8,0.8,0.8,0.8"
+    assert float(pairs["--joint-stiffness-scale"]) == pytest.approx(1.0 / 3.0)
+    assert pairs["--factr-shm"] == "factr_left"
+    assert pairs["--command-eef-shm"] == "command_eef"
+    assert pairs["--command-q-shm"] == "command_q"
     assert pairs["--gripper-name"] == "Flexiv-GN01"
     assert pairs["--gripper-state-shm"] == "gripper_state"
     assert pairs["--gripper-state-rate"] == "20.0"
+    assert pairs["--gripper-init"] == "0"
     assert pairs["--gripper-closed-width"] == "0.0"
     assert "--gripper-open-width" not in pairs
 

@@ -4,8 +4,10 @@
 
 * both arms posed in 3D at the recorded joint state (solid), with the recorded
   *action* joint target as a translucent ghost (joint-position kinds only),
-* every camera view as video, and
-* the ``observation.state`` / ``action`` channels as time series.
+* every camera view as video,
+* the ``observation.state`` / ``action`` channels as time series, and
+* every numeric live-visualization stream persisted as ``viz.*`` (including
+  follower torque and FACTR telemetry), gated by its recorded validity field.
 
 It reuses :mod:`~dual_flexiv_control.dashboard.robot_view` for the arm geometry +
 FK posing and logs everything on that module's ``"elapsed"`` timeline so the 3D
@@ -41,6 +43,8 @@ import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 
+from ..datasets import EpisodeRef
+from ..visualization import schema as visualization_schema
 from . import robot_view
 from .robot_view import _POSE_TIMELINE  # shared timeline so arms + images + plots scrub together
 from .storage import _hub_offline
@@ -61,6 +65,90 @@ REPLAY_JPEG_QUALITY = 90
 
 #: Canonical camera-image key prefix in a LeRobot frame.
 _IMAGE_PREFIX = "observation.images."
+_VIZ_PREFIX = "viz."
+_VIZ_META_PREFIX = "viz_meta."
+_VIZ_TICK_KEY = "viz.tick_timestamp_ns"
+
+# Storage replay mirrors the old main Rerun viewer's bimanual organization:
+# every section has a left column beside a matching right column, and each
+# signal gets its own row.  These sections are deliberately more specific than
+# the broad live-plot tabs so a replay does not collapse unrelated units into a
+# single wall of charts.
+_RECORDED_SECTIONS = {
+    "follower": (
+        ("joint_motion", "Joint motion", ("q", "dq")),
+        ("joint_torque", "Joint torque", ("tau", "tau_ext", "tau_interact")),
+        ("tcp_kinematics", "TCP kinematics", ("eef", "eef_vel")),
+        ("force_torque", "Force / torque", ("wrench", "ft_sensor_raw")),
+        ("gripper", "Gripper", ("gripper",)),
+    ),
+    "leader": (
+        (
+            "joint_readings",
+            "Joint readings",
+            ("leader", "raw", "raw_q_rad", "model_q_rad", "model_dq_rad_s"),
+        ),
+        (
+            "torque_components",
+            "Torque components",
+            (
+                "limit_torque_nm",
+                "null_torque_nm",
+                "gravity_torque_nm",
+                "friction_torque_nm",
+                "force_feedback_torque_nm",
+            ),
+        ),
+        (
+            "torque_outputs",
+            "Torque commands / estimates",
+            (
+                "calculated_torque_nm",
+                "commanded_torque_nm",
+                "current_estimated_torque_nm",
+                "applied_torque_nm",
+            ),
+        ),
+        ("current", "Motor current", ("present_current_raw",)),
+        (
+            "calibration",
+            "Calibration / targets",
+            (
+                "home_error_rad",
+                "joint_offsets_rad",
+                "model_signs",
+                "null_space_target_rad",
+            ),
+        ),
+        (
+            "gains",
+            "Gains / state",
+            (
+                "friction_gain",
+                "null_space_gain",
+                "leader_torque_gain",
+                "leader_torque_gain_target",
+                "leader_torque_enabled",
+                "grav_comp_gain",
+                "grav_comp_gain_target",
+                "force_feedback_gain",
+                "force_feedback_gain_target",
+            ),
+        ),
+        ("timing", "Timing", ("stamp_monotonic_ns",)),
+    ),
+    "policy": (
+        ("horizons", "Commanded horizons", ("q_horizon", "eef_horizon")),
+        ("communications", "Communications", ("comm",)),
+    ),
+}
+
+_RECORDED_CATEGORY_TITLES = {
+    "follower": "Follower telemetry",
+    "leader": "Leader (FACTR) telemetry",
+    "policy": "Policy",
+    "other": "Other recorded streams",
+}
 
 _LOCK = threading.Lock()
 _VIEWER: "ReplayViewer | None" = None
@@ -119,6 +207,99 @@ def _names(feature) -> list[str]:
     return list(names) if isinstance(names, (list, tuple)) else []
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordedRoute:
+    """Replay hierarchy for one persisted live-visualization stream."""
+
+    category: str
+    signal: str
+    side: str
+    title: str
+
+    @property
+    def entity_path(self) -> str:
+        return f"replay/recorded/{self.category}/{self.signal}/{self.side}"
+
+    @property
+    def view_origin(self) -> str:
+        return f"replay/recorded/{self.category}/{self.signal}"
+
+
+def _recorded_route(stream_name: str) -> _RecordedRoute | None:
+    """Map a recorded stream into stable follower/leader/policy replay tabs.
+
+    Unknown numeric streams remain visible under ``Other`` so newly added
+    recorder fields do not require another replay implementation change.
+    Camera streams are excluded here: RGB has its canonical image feature and
+    depth is stored in the separate lossless sidecar, neither is a scalar plot.
+    """
+    try:
+        route = visualization_schema.parse_stream_name(stream_name)
+    except ValueError:
+        parts = [part for part in stream_name.split("/") if part]
+        signal = (
+            "/".join(parts[:-1])
+            if len(parts) > 1
+            else (parts[0] if parts else "value")
+        )
+        side = parts[-1] if len(parts) > 1 else "global"
+        return _RecordedRoute(
+            category="other",
+            signal=signal,
+            side=side,
+            title=stream_name.replace("/", " · ").replace("_", " "),
+        )
+
+    if route.kind == "camera":
+        return None
+    category = {
+        "proprio": "follower",
+        "factr": "leader",
+        "horizon": "policy",
+        "policy": "policy",
+    }.get(route.kind, "other")
+    return _RecordedRoute(
+        category=category,
+        signal=route.signal,
+        side=route.side or "global",
+        title=visualization_schema.plot_title(route),
+    )
+
+
+def _recorded_feature_layout(features) -> dict[str, tuple[str, str]]:
+    """``stream -> (value feature, valid feature)`` for plottable ``viz.*`` fields."""
+    layout: dict[str, tuple[str, str]] = {}
+    for feature_key in sorted(features):
+        if not feature_key.startswith(_VIZ_PREFIX) or feature_key == _VIZ_TICK_KEY:
+            continue
+        stream_suffix = feature_key[len(_VIZ_PREFIX):]
+        stream_name = stream_suffix.replace(".", "/")
+        if _recorded_route(stream_name) is None:
+            continue
+        valid_key = f"{_VIZ_META_PREFIX}{stream_suffix}.valid"
+        layout[stream_name] = (feature_key, valid_key)
+    return layout
+
+
+def _recorded_values(
+    item, layout: dict[str, tuple[str, str]]
+) -> dict[str, np.ndarray]:
+    """Extract only valid numeric samples from one decoded LeRobot row."""
+    values: dict[str, np.ndarray] = {}
+    for stream_name, (feature_key, valid_key) in layout.items():
+        if feature_key not in item:
+            continue
+        if valid_key in item and not bool(np.asarray(item[valid_key]).ravel().any()):
+            continue
+        value = np.asarray(item[feature_key])
+        if value.size and (
+            np.issubdtype(value.dtype, np.number)
+            or np.issubdtype(value.dtype, np.bool_)
+        ):
+            values[stream_name] = value.ravel().copy()
+    return values
+
+
 # --------------------------------------------------------------------------- #
 # Episode reading
 # --------------------------------------------------------------------------- #
@@ -136,25 +317,38 @@ def _to_hwc_uint8(img) -> np.ndarray:
     return np.ascontiguousarray(a)
 
 
-def read_episode(ds_info, episode_index: int):
+def _ref(ds_info_or_ref, episode_index: int | None = None) -> EpisodeRef:
+    if isinstance(ds_info_or_ref, EpisodeRef):
+        if episode_index is not None:
+            raise TypeError("episode_index must be omitted when passing EpisodeRef")
+        return ds_info_or_ref
+    if episode_index is None:
+        raise TypeError("episode_index is required when passing DatasetInfo")
+    return EpisodeRef.from_dataset(ds_info_or_ref, episode_index)
+
+
+def read_episode(ds_info, episode_index: int | None = None):
     """Read one episode into per-frame dicts + the camera-view names.
 
     Returns ``(frames, cam_names)`` where each frame is
     ``{"t", "real_q": {side: (dof,)}, "ghost_q": {side: (dof,)}, "images": {name: HWC uint8},
-       "action": {side: {"cmd": [...], "gripper": float}}}``.
+       "action": {side: {"cmd": [...], "gripper": float}},
+       "recorded": {stream_name: numeric_array}}``.
     The per-arm ``q`` / action split comes from the dataset's stored column names, so
     it reflects exactly what was recorded. Purely local (never contacts the Hub).
     """
+    ref = _ref(ds_info, episode_index)
     with _hub_offline():
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-        ds = LeRobotDataset(ds_info.repo_id, root=ds_info.path)
-        row = ds.meta.episodes[int(episode_index)]
+        ds = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+        row = ds.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
 
         feats = ds.meta.features
         q_index = _state_q_index(_names(feats.get("observation.state")))
         action_blk = _action_layout(_names(feats.get("action")))
+        recorded_layout = _recorded_feature_layout(feats)
         cam_keys = [k for k in feats if k.startswith(_IMAGE_PREFIX)]
         cam_names = [k[len(_IMAGE_PREFIX):] for k in cam_keys]
 
@@ -177,11 +371,20 @@ def read_episode(ds_info, episode_index: int):
                     blocks[side] = {"cmd": cmd.tolist(), "gripper": grip}
                     if blk["field"] == "q_d" and side in real_q:   # joint-position -> ghost arm
                         ghost_q[side] = cmd
-            images = {name: _to_hwc_uint8(item[key]) for name, key in zip(cam_names, cam_keys)}
-            frames.append({
-                "t": float(np.asarray(item["timestamp"]).item()),
-                "real_q": real_q, "ghost_q": ghost_q, "images": images, "action": blocks,
-            })
+            images = {
+                name: _to_hwc_uint8(item[key])
+                for name, key in zip(cam_names, cam_keys)
+            }
+            frames.append(
+                {
+                    "t": float(np.asarray(item["timestamp"]).item()),
+                    "real_q": real_q,
+                    "ghost_q": ghost_q,
+                    "images": images,
+                    "action": blocks,
+                    "recorded": _recorded_values(item, recorded_layout),
+                }
+            )
         return frames, cam_names
 
 
@@ -190,13 +393,27 @@ def read_episode(ds_info, episode_index: int):
 # --------------------------------------------------------------------------- #
 
 
-def log_episode(ds_info, episode_index: int) -> int:
+def log_episode(ds_info, episode_index: int | None = None) -> int:
     """Stream one episode as its OWN Rerun recording to the replay server; frame count.
 
     A fresh ``recording_id`` per call means each episode has an isolated timeline
     (from 0) — no leftover frames from a previously-replayed (longer) episode.
     """
     global _HOST, _SERVER_URI, _LAST_REC, _GEN
+    if isinstance(ds_info, EpisodeRef):
+        if episode_index is not None:
+            raise TypeError("episode_index must be omitted when passing EpisodeRef")
+        repo_id = ds_info.repo_id
+        ref_index = ds_info.episode_index
+    else:
+        if episode_index is None:
+            raise TypeError("episode_index is required when passing DatasetInfo")
+        repo_id = str(ds_info.repo_id)
+        ref_index = int(episode_index)
+
+    # Keep the legacy call shape here so dashboard tests and downstream callers
+    # that patch ``read_episode(dataset, index)`` remain compatible. The reader
+    # itself canonicalizes real DatasetInfo values to EpisodeRef.
     frames, cam_names = read_episode(ds_info, episode_index)
 
     with _LOCK:
@@ -207,11 +424,18 @@ def log_episode(ds_info, episode_index: int) -> int:
         # "background recordings" in the browser. Stop the old per-replay server
         # and rebind the same port with this episode as the sole recording.
         old_host = _HOST
-        old_host.disconnect()
-        _GEN += 1
-        recording_id = f"ep-{ds_info.repo_id}-{episode_index}-{_GEN}"
-        rec = rr.RecordingStream(REPLAY_APP_ID, recording_id=recording_id)
+        try:
+            old_host.disconnect()
+        except Exception:  # noqa: BLE001 - force-restart Rerun below if needed
+            log.exception("replay: recording disconnect failed")
         gp = _SERVER_PORT
+        # A native listener can outlive its RecordingStream handle after an
+        # interrupted Streamlit rerun.  Restart Rerun itself and carry on with
+        # the requested episode instead of asking the operator to reset services.
+        _restart_rerun_if_grpc_port_busy(gp)
+        _GEN += 1
+        recording_id = f"ep-{repo_id}-{ref_index}-{_GEN}"
+        rec = rr.RecordingStream(REPLAY_APP_ID, recording_id=recording_id)
         # Rerun 0.33.1 can deadlock inside serve_grpc when a default blueprint
         # is supplied. Start the server without one; _log_frames sends and
         # activates the episode-specific blueprint after the listener is live.
@@ -265,33 +489,173 @@ def _log_frames(rec, frames, cam_names) -> None:
         for side, blk in fr["action"].items():
             rec.log(f"replay/action/{side}/cmd", rr.Scalars(blk["cmd"]))
             rec.log(f"replay/action/{side}/gripper", rr.Scalars([blk["gripper"]]))
+        for stream_name, value in fr.get("recorded", {}).items():
+            route = _recorded_route(stream_name)
+            if route is not None:
+                rec.log(route.entity_path, rr.Scalars(np.asarray(value).ravel().tolist()))
 
     try:
-        rec.send_blueprint(replay_blueprint(cam_names))
+        recorded_stream_names = sorted(
+            {name for fr in frames for name in fr.get("recorded", {})}
+        )
+        rec.send_blueprint(replay_blueprint(cam_names, recorded_stream_names))
     except Exception:                          # noqa: BLE001 - blueprint is cosmetic
         log.exception("replay: could not send tailored blueprint")
 
 
-def replay_blueprint(cam_names) -> rrb.Blueprint:
-    """3D arms + a grid of camera views + state/action time series."""
-    cam_views = [rrb.Spatial2DView(origin=f"replay/cam/{n}", name=n) for n in cam_names]
+def _recorded_section(category: str, signal: str) -> tuple[str, str, tuple[str, ...]]:
+    """Return the configured replay section for ``signal`` or a fallback."""
+    for key, title, signals in _RECORDED_SECTIONS.get(category, ()):
+        if signal in signals:
+            return key, title, signals
+    return "other", "Other", ()
+
+
+def _recorded_section_layout(
+    category: str,
+    title: str,
+    signal_order: tuple[str, ...],
+    routes: list[_RecordedRoute],
+):
+    """One section with matching left/right time-series columns.
+
+    Both columns contain the same signal rows even for a one-arm dataset; the
+    absent arm simply stays empty. This is the stable bimanual layout used by
+    the former main Rerun viewer and makes side-to-side comparison immediate.
+    """
+    by_signal: dict[str, _RecordedRoute] = {}
+    for route in routes:
+        by_signal.setdefault(route.signal, route)
+    order = {signal: index for index, signal in enumerate(signal_order)}
+    signals = sorted(by_signal, key=lambda signal: (order.get(signal, len(order)), signal))
+
+    sided_signals = [
+        signal
+        for signal in signals
+        if any(
+            route.signal == signal and route.side in ("left", "right")
+            for route in routes
+        )
+    ]
+    contents = []
+    if sided_signals:
+        columns = []
+        for side in ("left", "right"):
+            views = [
+                rrb.TimeSeriesView(
+                    origin=(
+                        f"replay/recorded/{category}/{signal}/{side}"
+                    ),
+                    name=f"{by_signal[signal].title} · {side}",
+                )
+                for signal in sided_signals
+            ]
+            columns.append(
+                rrb.Vertical(*views, name=f"{side.capitalize()} column")
+            )
+        contents.append(
+            rrb.Horizontal(
+                *columns,
+                column_shares=[1, 1],
+                name=f"{title} · left | right",
+            )
+        )
+
+    unsided_routes = [route for route in routes if route.side not in ("left", "right")]
+    if unsided_routes:
+        contents.append(
+            rrb.Grid(
+                *[
+                    rrb.TimeSeriesView(
+                        origin=route.entity_path,
+                        name=route.title,
+                    )
+                    for route in unsided_routes
+                ],
+                grid_columns=2,
+                name=f"{title} · global",
+            )
+        )
+
+    if len(contents) == 1:
+        return rrb.Vertical(contents[0], name=title)
+    return rrb.Vertical(*contents, name=title)
+
+
+def _recorded_category_layout(category: str, routes: list[_RecordedRoute]):
+    """Nested section tabs for one recorded-stream category."""
+    grouped: dict[str, tuple[str, tuple[str, ...], list[_RecordedRoute]]] = {}
+    section_order = {
+        key: index
+        for index, (key, _title, _signals) in enumerate(
+            _RECORDED_SECTIONS.get(category, ())
+        )
+    }
+    for route in routes:
+        key, title, signals = _recorded_section(category, route.signal)
+        if key not in grouped:
+            grouped[key] = (title, signals, [])
+        grouped[key][2].append(route)
+
+    sections = [
+        _recorded_section_layout(category, title, signals, section_routes)
+        for key, (title, signals, section_routes) in sorted(
+            grouped.items(),
+            key=lambda item: (section_order.get(item[0], len(section_order)), item[0]),
+        )
+    ]
+    return rrb.Tabs(
+        *sections,
+        active_tab=0,
+        name=_RECORDED_CATEGORY_TITLES[category],
+    )
+
+
+def replay_blueprint(cam_names, recorded_stream_names=()) -> rrb.Blueprint:
+    """Episode overview plus sectioned left/right recorded-telemetry tabs."""
+    cam_views = [
+        rrb.Spatial2DView(origin=f"replay/cam/{n}", name=n) for n in cam_names
+    ]
     right = rrb.Vertical(
-        rrb.Grid(*cam_views) if cam_views else rrb.Spatial2DView(origin="replay/cam", name="cameras"),
+        rrb.Grid(*cam_views)
+        if cam_views
+        else rrb.Spatial2DView(origin="replay/cam", name="cameras"),
         rrb.Horizontal(
             rrb.TimeSeriesView(origin="replay/state", name="state (q)"),
             rrb.TimeSeriesView(origin="replay/action", name="action"),
         ),
         row_shares=[3, 2],
     )
-    return rrb.Blueprint(
-        rrb.Horizontal(
-            rrb.Spatial3DView(
-                origin="/robot",
-                name="Replay — recorded state (solid) · action target (ghost)",
-            ),
-            right,
-            column_shares=[2, 3],
+    overview = rrb.Horizontal(
+        rrb.Spatial3DView(
+            origin="/robot",
+            name="Replay — recorded state (solid) · action target (ghost)",
         ),
+        right,
+        column_shares=[2, 3],
+        name="Overview",
+    )
+
+    routes_by_category: dict[str, list[_RecordedRoute]] = {}
+    for stream_name in recorded_stream_names:
+        route = _recorded_route(stream_name)
+        if route is not None:
+            routes_by_category.setdefault(route.category, []).append(route)
+
+    tabs = [overview]
+    for category in ("follower", "leader", "policy", "other"):
+        routes = routes_by_category.get(category, [])
+        if not routes:
+            continue
+        tabs.append(_recorded_category_layout(category, routes))
+
+    contents = (
+        rrb.Tabs(*tabs, active_tab=0, name="Episode replay")
+        if len(tabs) > 1
+        else overview
+    )
+    return rrb.Blueprint(
+        contents,
         collapse_panels=True,
     )
 
@@ -350,6 +714,29 @@ def _kill_web_port_owner(port: int) -> None:
         )
 
 
+def _restart_rerun_if_grpc_port_busy(port: int) -> None:
+    """Release a leaked in-process replay listener by restarting Rerun.
+
+    ``RecordingStream.disconnect()`` normally releases its served gRPC port, but
+    an interrupted Streamlit rerun can lose the Python handle while the native
+    Rerun runtime keeps listening. Killing the port owner with ``fuser`` would
+    kill this dashboard process too. Shut down only Rerun's in-process runtime;
+    the caller creates and serves a fresh recording immediately afterward.
+    """
+    if not _port_listening(port):
+        return
+    log.warning(
+        "replay: gRPC port %d is still bound; restarting the Rerun runtime",
+        port,
+    )
+    rr.rerun_shutdown()
+    if not _await_port(port, listening=False):
+        raise RuntimeError(
+            f"port {port} is still in use after restarting Rerun; "
+            "another dashboard may own it"
+        )
+
+
 def start_replay_viewer(
     web_port: int | None = None, grpc_port: int | None = None
 ) -> ReplayViewer:
@@ -368,6 +755,9 @@ def start_replay_viewer(
         wp = web_port or web_port_from_env()
         if _WEB_VIEWER_PORT is None and _port_listening(wp):
             _kill_web_port_owner(wp)
+        # Recover a listener leaked by an interrupted Streamlit source rerun.
+        # This stops only the native Rerun runtime, never the dashboard process.
+        _restart_rerun_if_grpc_port_busy(gp)
         _SERVER_PORT = gp
         _HOST = rr.RecordingStream(REPLAY_APP_ID, recording_id="replay-host")
         # Do not install a default blueprint here: Rerun 0.33.1 can bind the

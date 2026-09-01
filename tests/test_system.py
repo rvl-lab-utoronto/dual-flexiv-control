@@ -57,10 +57,9 @@ def test_build_nodes_wires_per_phase_coeffs(tmp_path):
         assert n.coeffs.max_joint_vel == cfg_c.task.collection.coeffs.max_joint_vel
         assert n.arm.control == cfg_c.policy.control
 
-    # This construction-only unit has no demonstration dataset. Runtime evals
-    # keep the default and load episode 0/frame 0 before entering control.
+    # Disable the physical home bootstrap in this construction-only unit.
     cfg_e = _make_config(
-        tmp_path, "runtime.phase=eval", "task.eval.move_to_demo_start=false"
+        tmp_path, "runtime.phase=eval", "task.eval.move_to_home=false"
     )
     arms_e = [n for n in build_nodes(cfg_e, make_run_id()) if isinstance(n, FlexivInterface)]
     for n in arms_e:  # eval -> the same compliant follower dynamics as GT replay
@@ -75,6 +74,18 @@ def test_build_nodes_rejects_bad_phase(tmp_path):
     cfg = _make_config(tmp_path, "runtime.phase=bogus")
     with pytest.raises(ValueError):
         build_nodes(cfg, make_run_id())
+
+
+def test_home_pose_uses_collection_coeffs_and_non_recording_teleop(tmp_path):
+    from dual_flexiv_control.system import active_coeffs
+    from dual_flexiv_control.system import build_consumer
+
+    cfg = _make_config(tmp_path, "runtime.phase=home_pose")
+
+    assert active_coeffs(cfg) == cfg.task.collection.coeffs
+    consumer = build_consumer(cfg, make_run_id())
+    assert isinstance(consumer, BrainNode)
+    assert consumer.stream_names == default_stream_names(cfg.arms)
 
 
 def test_control_session_actuates_gripper_from_mailbox(tmp_path):
@@ -174,7 +185,10 @@ def test_flexiv_sim_streams_cross_process(tmp_path):
         reg = StreamRegistry(tmp_path, run_id)
         # Proprio streams (from config) + the dashboard status stream (declared by
         # the interface, not part of arm.streams) — the arm must publish both.
-        names = [f"left/{sig}" for sig in arm.streams] + ["left/status"]
+        names = [f"left/{sig}" for sig in arm.streams] + [
+            "left/status",
+            "left/joint_limits",
+        ]
         entries = reg.wait_for(names, timeout_s=10.0)
         readers = {n: StreamReader.attach(entries[n]) for n in names}
 
@@ -187,6 +201,10 @@ def test_flexiv_sim_streams_cross_process(tmp_path):
         assert readers["left/eef"].latest().newest.shape == (POSE_SIZE,)
         assert readers["left/ft_sensor_raw"].dim == 6
         assert readers["left/wrench"].dim == 6
+        limits = readers["left/joint_limits"].latest()
+        assert limits.n > 0
+        np.testing.assert_allclose(limits.newest[: arm.dof], -np.pi)
+        np.testing.assert_allclose(limits.newest[arm.dof :], np.pi)
         win = readers["left/q"].last(10)
         assert np.all(np.diff(win.t_ns) >= 0)
 
@@ -257,6 +275,8 @@ def test_zed_sim_camera_streams_cross_process(tmp_path):
         "cameras.static.width=64",
         "cameras.static.height=48",
         "cameras.static.capacity=8",
+        "cameras.static.views=[left,right,depth]",
+        "cameras.static.depth_mode=ULTRA",
     )
     cam_name = "static"
     cam = config.cameras[cam_name]

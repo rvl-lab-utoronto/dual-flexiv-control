@@ -33,9 +33,12 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import datetime
+from datetime import timezone
 from pathlib import Path
 
 import numpy as np
@@ -44,14 +47,21 @@ from .action_execution import ActionExecutor
 from .brain import Brain
 from .configs import ArmCfg
 from .configs import BrainCfg
+from .configs import FactrCfg
+from .configs import RecordingCfg
 from .configs import RuntimeCfg
 from .configs import SkillCfg
+from .configs import TaskCfg
 from .control import GRIPPER
 from .control import control_specs
 from .control import gripper_spec
+from .datasets import EpisodeRef
 from .layout import DFCStateActionLayout
+from .policy.observation import ObservationBuilder
 from .process import ProcessNode
 from .process import RateLimiter
+from .recording import EpisodeRecorder
+from .recording import configured_visualization_stream_names
 from .streams.registry import AttachAborted
 from .streams.registry import StreamRegistry
 from .streams.spec import StreamSpec
@@ -318,15 +328,15 @@ def _gripper_index(action_names: list[str]) -> dict[str, int]:
     return out
 
 
-def _read_episode_arrays(ds_root: str, repo_id: str, episode_index: int):
+def _read_episode_ref_arrays(ref: EpisodeRef):
     """One episode's non-video columns: ``(state_names, action_names, states,
     actions, fps, tasks)``. Reads the underlying parquet directly (never decodes
     video — teaching needs only the proprio columns). Purely local."""
     with _hub_offline():
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-        ds = LeRobotDataset(repo_id, root=ds_root)
-        row = ds.meta.episodes[int(episode_index)]
+        ds = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+        row = ds.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
         feats = ds.meta.features
         state_names = [str(n) for n in (feats.get("observation.state") or {}).get("names") or []]
@@ -338,9 +348,12 @@ def _read_episode_arrays(ds_root: str, repo_id: str, episode_index: int):
         return state_names, action_names, states, actions, float(ds.meta.fps), tasks
 
 
-def skill_from_episode(
-    ds_root: str, repo_id: str, episode_index: int, name: str
-) -> Skill:
+def _read_episode_arrays(ds_root: str, repo_id: str, episode_index: int):
+    """Compatibility wrapper around the canonical :class:`EpisodeRef` reader."""
+    return _read_episode_ref_arrays(EpisodeRef(ds_root, repo_id, episode_index))
+
+
+def skill_from_episode_ref(ref: EpisodeRef, name: str) -> Skill:
     """Teach type 1: a skill from one recorded episode's MEASURED trajectory.
 
     The joint trajectory is the ``<side>.q.*`` slice of ``observation.state`` —
@@ -349,13 +362,11 @@ def skill_from_episode(
     ``<side>.gripper`` action. Which sides exist comes from the dataset's stored
     column names, so a single-arm episode teaches a single-arm skill.
     """
-    state_names, action_names, states, actions, fps, tasks = _read_episode_arrays(
-        ds_root, repo_id, episode_index
-    )
+    state_names, action_names, states, actions, fps, tasks = _read_episode_ref_arrays(ref)
     q_index = _state_q_index(state_names)
     if not q_index:
         raise ValueError(
-            f"episode {episode_index} of {repo_id!r} has no per-side q columns in "
+            f"episode {ref.episode_index} of {ref.repo_id!r} has no per-side q columns in "
             "observation.state — nothing to teach from"
         )
     grip_index = _gripper_index(action_names)
@@ -372,14 +383,109 @@ def skill_from_episode(
         gripper=gripper,
         source={
             "type": "episode",
-            "repo_id": repo_id,
-            "episode_index": int(episode_index),
+            "repo_id": ref.repo_id,
+            "episode_index": ref.episode_index,
             "task": tasks[0] if tasks else "",
         },
         created=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     skill.validate()
     return skill
+
+
+def skill_from_episode(
+    ds_root: str, repo_id: str, episode_index: int, name: str
+) -> Skill:
+    """Compatibility entry point accepting the historical three-part reference."""
+    return skill_from_episode_ref(EpisodeRef(ds_root, repo_id, episode_index), name)
+
+
+# --------------------------------------------------------------------------- #
+# Recorded replay schema + provenance
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class _SkillRecordingCfg:
+    """Dataset identity consumed by the shared :class:`EpisodeRecorder`."""
+
+    repo_id: str
+    frequency_hz: float
+
+
+def skill_replay_repo_id(task: TaskCfg, skill: Skill) -> str:
+    """One append-safe replay dataset per task and taught trajectory.
+
+    Different skills can drive different arm subsets, which changes the action
+    schema. Keeping the skill name in the repo id prevents those schemas from
+    ever being mixed while the DFC sidecar still groups every replay under the
+    task's single Skill view.
+    """
+    return f"{task.collection.repo_id}_skill_{skill.name}"
+
+
+class SkillFrameBuilder:
+    """Synchronized task observation plus the canonical action actually applied."""
+
+    def __init__(self, observer: ObservationBuilder, layout: DFCStateActionLayout):
+        self.observer = observer
+        self.layout = layout
+
+    def features(self) -> dict:
+        features = self.observer.recording_features()
+        features["action"] = {
+            "dtype": "float32",
+            "shape": (self.layout.dim,),
+            "names": self.layout.action_names,
+        }
+        features["skill.source_index"] = {
+            "dtype": "int64",
+            "shape": (1,),
+            "names": ["source_frame_index"],
+        }
+        return features
+
+    def build(self, observation: dict, action, source_index: int = 0) -> dict:
+        frame = dict(observation)
+        frame["action"] = np.asarray(action, dtype=np.float32).ravel()
+        frame["skill.source_index"] = np.array([source_index], dtype=np.int64)
+        return frame
+
+
+def skill_replay_metadata(
+    *,
+    task: TaskCfg,
+    task_name: str | None,
+    skill: Skill,
+    run_id: str,
+    control_sides: list[str],
+    frequency_hz: float,
+    recorded_frames: int,
+    completed: bool,
+    error: BaseException | None,
+) -> dict:
+    """One skill-replay episode annotation stored in the DFC sidecar."""
+    return {
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
+        "task": {
+            "name": task_name,
+            "instruction": task.language_instruction,
+            "collection_repo_id": task.collection.repo_id,
+        },
+        "skill": {
+            "name": skill.name,
+            "source": dict(skill.source),
+        },
+        "replay": {
+            "frequency_hz": float(frequency_hz),
+            "source_frames": int(skill.frames),
+            "recorded_frames": int(recorded_frames),
+            "control_sides": list(control_sides),
+            "completed": bool(completed),
+            "error": None if error is None else f"{type(error).__name__}: {error}",
+        },
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -417,6 +523,7 @@ class SkillLoop:
         start_tolerance: float = 0.1,
         start_timeout_s: float = 60.0,
         settle_s: float = 1.0,
+        on_step=None,
     ) -> None:
         self.brain = brain
         self.skill = skill
@@ -433,6 +540,7 @@ class SkillLoop:
         self.start_tolerance = float(start_tolerance)
         self.start_timeout_s = float(start_timeout_s)
         self.settle_s = float(settle_s)
+        self.on_step = on_step
         self.frames_posted = 0
 
         # Repeat defines the ground-truth control behavior. Its recorded q/gripper
@@ -454,6 +562,7 @@ class SkillLoop:
             gripper_sides=self._gripper_sides,
         )
         self._last_processed_index = -1
+        self._last_executed_action: np.ndarray | None = None
 
     def _action(self, index: int) -> np.ndarray:
         return self.layout.pack_action(
@@ -465,7 +574,7 @@ class SkillLoop:
             dtype=np.float64,
         )
 
-    def _post(self, index: int) -> None:
+    def _post(self, index: int) -> np.ndarray:
         index = min(int(index), self.skill.frames - 1)
         if index < self._last_processed_index:
             raise ValueError(
@@ -474,13 +583,19 @@ class SkillLoop:
             )
         if index == self._last_processed_index:
             self.action_executor.repost()
-            return
+            if self._last_executed_action is None:
+                raise RuntimeError("skill action state is unavailable for repost")
+            return self._last_executed_action.copy()
 
         # Advance across every recorded frame so an elapsed-time skip cannot alter
         # EMA semantics. Only the newest target is posted to the hardware.
         for frame in range(self._last_processed_index + 1, index + 1):
-            self.action_executor.step(self._action(frame), post=frame == index)
+            executed, _commands = self.action_executor.step(
+                self._action(frame), post=frame == index
+            )
+            self._last_executed_action = executed
         self._last_processed_index = index
+        return self._last_executed_action.copy()
 
     def _far_sides(self, index: int) -> list[str]:
         """Driven sides whose measured ``q`` is missing or > tolerance from frame
@@ -537,8 +652,10 @@ class SkillLoop:
         while not stop_event.is_set():
             elapsed = time.monotonic() - t0
             index = min(int(elapsed * self.fps), n - 1)
-            self._post(index)
+            executed = self._post(index)
             if index != last_index:
+                if self.on_step is not None:
+                    self.on_step(index, executed)
                 self.frames_posted += index - last_index
                 last_index = index
             if elapsed >= end_t:
@@ -569,9 +686,14 @@ class SkillNode(ProcessNode):
         brain_cfg: BrainCfg,
         run_id: str,
         arms: dict[str, ArmCfg],
+        cameras: dict,
+        task: TaskCfg,
+        recording: RecordingCfg,
+        task_name: str | None,
         skill: Skill,
         action_ema_beta: float = 0.97,
         gripper_closed_threshold: float = 0.65,
+        factr: FactrCfg | None = None,
     ) -> None:
         self.name = "skill"
         self.skill_cfg = skill_cfg
@@ -579,7 +701,15 @@ class SkillNode(ProcessNode):
         self.brain_cfg = brain_cfg
         self.run_id = run_id
         self.arms = arms
+        self.cameras = cameras
+        self.task = task
+        self.recording = recording
+        self.task_name = task_name
         self.skill = skill
+        self.factr = factr
+        self.live_visualization_stream_names = (
+            configured_visualization_stream_names(arms, cameras, factr)
+        )
         self.action_ema_beta = float(action_ema_beta)
         self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.drive_sides = [
@@ -589,6 +719,13 @@ class SkillNode(ProcessNode):
         ]
 
     def run(self, stop_event) -> None:
+        live_visualization_stream_names = getattr(
+            self,
+            "live_visualization_stream_names",
+            configured_visualization_stream_names(
+                self.arms, self.cameras, getattr(self, "factr", None)
+            ),
+        )
         skipped = [s for s in self.skill.sides if s not in self.drive_sides]
         if skipped:
             log.warning(
@@ -601,10 +738,21 @@ class SkillNode(ProcessNode):
                 f"skill {self.skill.name!r} has no driveable side on this rig"
             )
 
+        observer = ObservationBuilder(
+            self.arms,
+            self.cameras,
+            self.task.language_instruction,
+            self.task.state_signals,
+            video=self.recording.video,
+        )
         registry = StreamRegistry(self.runtime.runtime_dir, self.run_id)
         brain = Brain(
             registry,
-            [f"{side}/q" for side in self.drive_sides],
+            list(dict.fromkeys([
+                *observer.stream_names,
+                *(f"{side}/q" for side in self.drive_sides),
+                *live_visualization_stream_names,
+            ])),
             self.brain_cfg.attach_timeout_s,
         )
         try:
@@ -613,6 +761,16 @@ class SkillNode(ProcessNode):
             log.info("skill attach aborted by shutdown")
             brain.close()
             return
+        observer.bind_stream_metadata(brain.stream_metadata)
+        live_stream_metadata = {
+            name: brain.stream_metadata[name]
+            for name in live_visualization_stream_names
+        }
+        live_aliases = {
+            name: feature
+            for name, feature in observer.image_stream_features.items()
+            if name in live_stream_metadata
+        }
 
         control_registry = StreamRegistry(self.runtime.runtime_dir, self.run_id, sub="control")
         specs_by_side = {}
@@ -628,6 +786,7 @@ class SkillNode(ProcessNode):
         # same stream the eval horizon uses (the dashboard mirror already poses a
         # purple ghost from it in every mode).
         horizon_writers: dict[str, StreamWriter] = {}
+        latest_skill_visualization: dict[str, tuple[np.ndarray, int]] = {}
         for side in self.drive_sides:
             name = _HORIZON_STREAM.format(side=side)
             writer = StreamWriter.create(
@@ -638,9 +797,19 @@ class SkillNode(ProcessNode):
                 self.run_id,
                 registry,
             )
-            writer.write(np.ascontiguousarray(self.skill.q[side][-1], dtype=np.float64))
+            value = np.ascontiguousarray(
+                self.skill.q[side][-1], dtype=np.float64
+            )
+            t_ns = time.monotonic_ns()
+            writer.write(value, t_ns=t_ns)
             horizon_writers[side] = writer
+            latest_skill_visualization[name] = (value.copy(), t_ns)
 
+        recorder = None
+        loop = None
+        recorded_frames = 0
+        completed = False
+        replay_hz = float(self.skill_cfg.frequency_hz or self.skill.fps)
         try:
             loop = SkillLoop(
                 brain,
@@ -660,8 +829,84 @@ class SkillNode(ProcessNode):
                 start_timeout_s=self.skill_cfg.start_timeout_s,
                 settle_s=self.skill_cfg.settle_s,
             )
-            loop.run(stop_event)
+            frame_builder = SkillFrameBuilder(observer, loop.layout)
+            recorder = EpisodeRecorder.create(
+                _SkillRecordingCfg(
+                    repo_id=skill_replay_repo_id(self.task, self.skill),
+                    frequency_hz=replay_hz,
+                ),
+                self.recording,
+                frame_builder.features(),
+                dataset_kind="skill",
+                dataset_metadata={
+                    "task": {
+                        "name": self.task_name,
+                        "instruction": self.task.language_instruction,
+                        "collection_repo_id": self.task.collection.repo_id,
+                    },
+                    "skill": {
+                        "name": self.skill.name,
+                        "source": dict(self.skill.source),
+                    },
+                },
+                run_id=self.run_id,
+                live_stream_metadata=live_stream_metadata,
+                live_stream_aliases=live_aliases,
+                derived_stream_shapes={
+                    _HORIZON_STREAM.format(side=side): (
+                        int(self.skill.q[side].shape[1]),
+                    )
+                    for side in self.drive_sides
+                },
+            )
+
+            def record_step(index: int, action: np.ndarray) -> None:
+                nonlocal recorded_frames
+                snapshot = brain.observe()
+                observation = observer.build(snapshot)
+                if observation is None:
+                    raise RuntimeError(
+                        "skill replay observation is incomplete; missing "
+                        f"{observer.missing(snapshot)}"
+                    )
+                recorder.add_frame(
+                    frame_builder.build(observation, action, source_index=index),
+                    live_snapshot=snapshot,
+                    live_values=latest_skill_visualization,
+                    tick_timestamp_ns=time.monotonic_ns(),
+                )
+                recorded_frames += 1
+
+            loop.on_step = record_step
+            completed = loop.run(stop_event)
         finally:
+            error = sys.exc_info()[1]
+            # Release physical control before the potentially long video drain.
+            self.mark_control_released()
+            brain.stop_arms()
+            recording_error = None
+            if recorder is not None:
+                try:
+                    if recorded_frames:
+                        recorder.save_episode(
+                            skill_replay_metadata(
+                                task=self.task,
+                                task_name=self.task_name,
+                                skill=self.skill,
+                                run_id=self.run_id,
+                                control_sides=self.drive_sides,
+                                frequency_hz=replay_hz,
+                                recorded_frames=recorded_frames,
+                                completed=completed and error is None,
+                                error=error,
+                            )
+                        )
+                    else:
+                        recorder.discard_episode()
+                except Exception as exc:  # noqa: BLE001 - finish IPC teardown first
+                    recording_error = exc
+                finally:
+                    recorder.finalize()
             for side, writer in horizon_writers.items():
                 try:
                     writer.close()
@@ -669,7 +914,6 @@ class SkillNode(ProcessNode):
                 except Exception:  # noqa: BLE001 - teardown must not raise
                     log.exception("error releasing horizon stream for %s", side)
                 registry.remove(_HORIZON_STREAM.format(side=side))
-            # Hand control back cleanly: STOP the arms (immediate exit from their
-            # control session instead of riding the deadman), then unlink channels.
-            brain.stop_arms()
             brain.close()
+            if recording_error is not None:
+                raise recording_error

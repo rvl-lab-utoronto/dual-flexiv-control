@@ -2,7 +2,8 @@
 
 A run (collection or eval) is **one episode** and its placeholder metrics are
 **proprioception** — the same per-arm signals the Flexiv interfaces stream
-(`q`, `dq`, `tau`, `tau_ext`, `ft_sensor_raw`, `wrench`, `eef`, `eef_vel`). The **3D panel is the robot scene**
+(`q`, `dq`, `tau`, `tau_ext`, `tau_interact`, `ft_sensor_raw`, `wrench`, `eef`,
+`eef_vel`). The **3D panel is the robot scene**
 (both arms on the Vention pedestal, from :mod:`~.robot_view`): solid arms at the
 measured joint state, a translucent ghost at the commanded teleop config, and —
 during eval — the policy horizon target in purple. It replaces the old end-effector
@@ -100,7 +101,8 @@ README = "readme"
 #: robot scene rather than a series, but its position (``eef_pos`` = ``eef[:3]``) is
 #: plotted here — first, so the requested TCP-position metric is the top-left panel.
 PROPRIO_SERIES: tuple[str, ...] = (
-    "eef_pos", "q", "dq", "tau", "tau_ext", "ft_sensor_raw", "wrench", "eef_vel",
+    "eef_pos", "q", "dq", "tau", "tau_ext", "tau_interact", "ft_sensor_raw",
+    "wrench", "eef_vel",
 )
 
 #: Human titles + dimensionality for each time-series signal (matches the RDK mapping;
@@ -111,6 +113,7 @@ PROPRIO_TITLES = {
     "dq": "Joint velocity dq (rad/s)",
     "tau": "Measured joint torque τ (Nm)",
     "tau_ext": "External joint torque τ_ext (Nm)",
+    "tau_interact": "Interaction joint torque τ_interact (Nm)",
     "ft_sensor_raw": "Raw flange FT sensor (N, Nm)",
     "wrench": "Estimated TCP wrench (N, Nm)",
     "eef": "TCP pose",
@@ -118,6 +121,7 @@ PROPRIO_TITLES = {
 }
 PROPRIO_DIMS = {
     "eef_pos": 3, "q": 7, "dq": 7, "tau": 7, "tau_ext": 7,
+    "tau_interact": 7,
     "ft_sensor_raw": 6, "wrench": 6, "eef": 7, "eef_vel": 6,
 }
 

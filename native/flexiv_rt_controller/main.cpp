@@ -1,7 +1,9 @@
 #include <flexiv/rdk/gripper.hpp>
+#include <flexiv/rdk/model.hpp>
 #include <flexiv/rdk/robot.hpp>
 #include <flexiv/rdk/tool.hpp>
 
+#include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -233,6 +236,20 @@ struct Args
         return it == values.end() ? fallback : std::stod(it->second);
     }
 
+    std::vector<double> numbers(const std::string& key) const
+    {
+        const auto value = get(key);
+        std::vector<double> result;
+        std::stringstream stream(value);
+        std::string token;
+        while (std::getline(stream, token, ',')) {
+            if (!token.empty()) {
+                result.push_back(std::stod(token));
+            }
+        }
+        return result;
+    }
+
     bool boolean(const std::string& key, bool fallback = false) const
     {
         const auto it = values.find(key);
@@ -249,6 +266,7 @@ struct Telemetry
     Ring dq;
     Ring tau;
     Ring tau_ext;
+    Ring tau_interact;
     Ring ft_sensor_raw;
     Ring wrench;
     Ring eef;
@@ -261,6 +279,7 @@ struct Telemetry
     , dq(args.get("--dq-shm"))
     , tau(args.get("--tau-shm"))
     , tau_ext(args.get("--tau-ext-shm"))
+    , tau_interact(args.get("--tau-interact-shm"))
     , ft_sensor_raw(args.get("--ft-sensor-raw-shm"))
     , wrench(args.get("--wrench-shm"))
     , eef(args.get("--eef-shm"))
@@ -277,6 +296,7 @@ struct Telemetry
         dq.Append(states.dq, now_ns);
         tau.Append(states.tau, now_ns);
         tau_ext.Append(states.tau_ext, now_ns);
+        tau_interact.Append(states.tau_interact, now_ns);
         ft_sensor_raw.Append(states.ft_sensor_raw, now_ns);
         wrench.Append(world_wrench ? states.ext_wrench_in_world : states.ext_wrench_in_tcp, now_ns);
         eef.Append(states.tcp_pose, now_ns);
@@ -294,6 +314,100 @@ struct Telemetry
     }
 };
 
+std::vector<double> ResolveAndClipJointTarget(const std::vector<double>& desired_q,
+    const std::vector<double>& reference_q, const std::vector<double>& q_min,
+    const std::vector<double>& q_max);
+
+class CommandEefPublisher
+{
+public:
+    CommandEefPublisher(flexiv::rdk::Robot& robot, const Args& args, std::size_t dof)
+    : dof_(dof)
+    {
+        const auto has_factr = args.has("--factr-shm");
+        const auto has_output = args.has("--command-eef-shm");
+        if (has_factr != has_output) {
+            throw std::invalid_argument(
+                "--factr-shm and --command-eef-shm must be provided together");
+        }
+        if (!has_factr) {
+            return;
+        }
+        factr_ = std::make_unique<Ring>(args.get("--factr-shm"));
+        output_ = std::make_unique<Ring>(args.get("--command-eef-shm"));
+        if (factr_->dim() < dof_) {
+            throw std::runtime_error("FACTR command ring is narrower than robot DoF");
+        }
+        if (output_->dim() != flexiv::rdk::kPoseSize) {
+            throw std::runtime_error("commanded EEF ring must have pose dimension 7");
+        }
+        model_ = std::make_unique<flexiv::rdk::Model>(robot);
+        const auto info = robot.info();
+        q_min_ = info.q_min;
+        q_max_ = info.q_max;
+        reference_q_ = robot.states().q;
+        const auto links = model_->link_names();
+        link_ = std::find(links.begin(), links.end(), "tool") != links.end()
+            ? "tool"
+            : "flange";
+        zero_velocity_.assign(dof_, 0.0);
+        std::cout << "commanded EEF FK uses RDK link '" << link_ << "'\n";
+    }
+
+    void PublishLatest()
+    {
+        if (!model_) {
+            return;
+        }
+        const auto write_count = factr_->write_count();
+        if (write_count <= 0 || write_count == last_write_count_) {
+            return;
+        }
+        std::vector<double> command;
+        std::int64_t timestamp = 0;
+        if (!factr_->Latest(command, timestamp)) {
+            return;
+        }
+        if (command.size() < dof_) {
+            throw std::runtime_error("FACTR command sample is narrower than robot DoF");
+        }
+        command.resize(dof_); // trailing calibrated gripper value is not part of FK
+        if (!std::all_of(command.begin(), command.end(),
+                [](double value) { return std::isfinite(value); })) {
+            throw std::runtime_error("FACTR command sample contains a non-finite joint");
+        }
+        command = ResolveAndClipJointTarget(
+            command, reference_q_, q_min_, q_max_);
+        reference_q_ = command;
+        model_->Update(command, zero_velocity_);
+        const auto transform = model_->T(link_);
+        const Eigen::Quaterniond quaternion(transform.rotation());
+        const std::array<double, flexiv::rdk::kPoseSize> pose{
+            transform.translation().x(),
+            transform.translation().y(),
+            transform.translation().z(),
+            quaternion.w(),
+            quaternion.x(),
+            quaternion.y(),
+            quaternion.z(),
+        };
+        output_->Append(pose, timestamp);
+        last_write_count_ = write_count;
+    }
+
+private:
+    std::size_t dof_;
+    std::unique_ptr<Ring> factr_;
+    std::unique_ptr<Ring> output_;
+    std::unique_ptr<flexiv::rdk::Model> model_;
+    std::vector<double> zero_velocity_;
+    std::vector<double> q_min_;
+    std::vector<double> q_max_;
+    std::vector<double> reference_q_;
+    std::string link_;
+    std::int64_t last_write_count_{-1};
+};
+
 class GripperWorker
 {
 public:
@@ -308,7 +422,7 @@ public:
         }
         gripper_ = std::make_unique<flexiv::rdk::Gripper>(robot);
         gripper_->Enable(args.get("--gripper-name"));
-        if (args.boolean("--gripper-init", true)) {
+        if (args.boolean("--gripper-init", false)) {
             gripper_->Init();
         }
         const auto params = gripper_->params();
@@ -549,13 +663,24 @@ std::vector<double> ResolveAndClipJointTarget(const std::vector<double>& desired
         if (q_min[i] > q_max[i]) {
             throw std::invalid_argument("joint lower limit exceeds upper limit");
         }
-        double turns = 0.0;
-        if (std::abs(desired_q[i]) <= M_PI) {
-            const auto turn_delta = (reference_q[i] - desired_q[i]) / two_pi;
-            // Pick the strictly nearer branch, keeping the input branch on an exact tie.
-            turns = std::copysign(std::ceil(std::abs(turn_delta) - 0.5), turn_delta);
+        auto canonical = std::fmod(desired_q[i] + M_PI, two_pi);
+        if (canonical < 0.0) {
+            canonical += two_pi;
         }
-        const auto nearest_branch = desired_q[i] + turns * two_pi;
+        canonical -= M_PI;
+        // Preserve the sign of an exact positive half turn; modulo otherwise maps
+        // both +pi and -pi to -pi and makes the fallback direction arbitrary.
+        if (std::abs(canonical + M_PI) <= 8.0 * std::numeric_limits<double>::epsilon()
+            && desired_q[i] > 0.0) {
+            canonical = M_PI;
+        }
+        const auto turn_delta = (reference_q[i] - canonical) / two_pi;
+        // Pick the strictly nearer branch, keeping the canonical branch on an exact tie.
+        const auto turns = std::copysign(std::ceil(std::abs(turn_delta) - 0.5), turn_delta);
+        // Preserve continuity before enforcing limits. Searching for a different
+        // equivalent branch just because it lies inside the limits can turn a
+        // small outward motion at +q_max into a nearly 2*pi jump toward -q_max.
+        const auto nearest_branch = canonical + turns * two_pi;
         resolved[i] = std::clamp(nearest_branch, q_min[i], q_max[i]);
     }
     return resolved;
@@ -622,10 +747,42 @@ int ValidateJointClipping()
         {3.08636934522591}, {-2.9137985706329346}, q_min, q_max);
     const auto direct_clip = ResolveAndClipJointTarget({4.0}, {0.0}, q_min, q_max);
     const auto half_turn = ResolveAndClipJointTarget({M_PI}, {0.0}, q_min, q_max);
+    const auto clipped_nearest = ResolveAndClipJointTarget(
+        {2.63062143}, {-2.967263}, {-2.9673}, {2.9673});
+    // Episode 18 (2026-09-01): J7 crossed the value where its negative equivalent
+    // first entered the limits. It must remain saturated at +q_max, not jump by
+    // almost 2*pi to the negative branch.
+    const auto positive_limit_crossing = ResolveAndClipJointTarget(
+        {3.3195345401763916}, {2.965831995010376},
+        {-2.9670567512512207}, {2.9670567512512207});
+    const auto incident = ResolveAndClipJointTarget(
+        {-18.984375 * M_PI / 180.0, 316.044921875 * M_PI / 180.0,
+            364.130859375 * M_PI / 180.0, 31.162109375 * M_PI / 180.0,
+            5.2734375 * M_PI / 180.0, 401.30859375 * M_PI / 180.0,
+            440.33203125 * M_PI / 180.0},
+        {-18.984375 * M_PI / 180.0, -43.955078125 * M_PI / 180.0,
+            4.130859375 * M_PI / 180.0, 31.162109375 * M_PI / 180.0,
+            5.2734375 * M_PI / 180.0, 41.30859375 * M_PI / 180.0,
+            80.33203125 * M_PI / 180.0},
+        {-2.8798, -2.3562, -3.0543, -1.9548, -3.0543, -1.4835, -3.0543},
+        {2.8798, 2.3562, 3.0543, 2.7751, 3.0543, 4.6251, 3.0543});
+    const std::vector<double> incident_expected{
+        -18.984375 * M_PI / 180.0, -43.955078125 * M_PI / 180.0,
+        4.130859375 * M_PI / 180.0, 31.162109375 * M_PI / 180.0,
+        5.2734375 * M_PI / 180.0, 41.30859375 * M_PI / 180.0,
+        80.33203125 * M_PI / 180.0};
+    auto incident_error = 0.0;
+    for (std::size_t i = 0; i < incident.size(); ++i) {
+        incident_error = std::max(
+            incident_error, std::abs(incident[i] - incident_expected[i]));
+    }
     if (std::abs(positive_limit[0] - q_max[0]) > 1e-12
         || std::abs(negative_limit[0] - q_min[0]) > 1e-12
-        || std::abs(direct_clip[0] - q_max[0]) > 1e-12
-        || std::abs(half_turn[0] - q_max[0]) > 1e-12) {
+        || std::abs(direct_clip[0] - (4.0 - 2.0 * M_PI)) > 1e-12
+        || std::abs(half_turn[0] - q_max[0]) > 1e-12
+        || std::abs(clipped_nearest[0] - (-2.9673)) > 1e-12
+        || std::abs(positive_limit_crossing[0] - 2.9670567512512207) > 1e-12
+        || incident_error > 1e-12) {
         throw std::runtime_error("joint clipping self-test selected the wrong branch");
     }
     std::cout << "ok joint clipping\n";
@@ -661,6 +818,13 @@ int Run(const Args& args)
     if (setpoints.dim() < dof) {
         throw std::runtime_error("setpoint ring is narrower than robot DoF");
     }
+    std::unique_ptr<Ring> command_q;
+    if (args.has("--command-q-shm")) {
+        command_q = std::make_unique<Ring>(args.get("--command-q-shm"));
+        if (command_q->dim() != dof) {
+            throw std::runtime_error("commanded-joint ring dimension does not match robot DoF");
+        }
+    }
 
     flexiv::rdk::Robot robot(args.get("--serial"), {}, args.boolean("--verbose", false));
     RobotStopGuard stop_guard(robot);
@@ -689,6 +853,7 @@ int Run(const Args& args)
     // Deterministic payload/TCP selection happens once, while stationary in
     // IDLE, before reading the first target or issuing any motion command.
     EnsureConfiguredTool(robot, args);
+    CommandEefPublisher command_eef(robot, args, dof);
 
     std::vector<double> setpoint;
     std::int64_t setpoint_time = 0;
@@ -699,7 +864,7 @@ int Run(const Args& args)
     auto measured = robot.states();
     setpoint = ResolveAndClipJointTarget(
         setpoint, measured.q, robot_info.q_min, robot_info.q_max);
-    if (args.boolean("--safety-check", true)) {
+    if (args.boolean("--bootstrap-safety-check", true)) {
         double worst = 0;
         for (std::size_t i = 0; i < dof; ++i) {
             worst = std::max(worst, std::abs(setpoint[i] - measured.q.at(i)));
@@ -736,7 +901,48 @@ int Run(const Args& args)
         std::cerr << "gripper disabled: " << error.what() << '\n';
     }
 
-    robot.SwitchMode(flexiv::rdk::Mode::RT_JOINT_POSITION);
+    const auto control_mode = args.get("--control-mode", "NRT_JOINT_POSITION");
+    const auto nrt_impedance = control_mode == "NRT_JOINT_IMPEDANCE";
+    if (!nrt_impedance && control_mode != "NRT_JOINT_POSITION") {
+        throw std::invalid_argument("unsupported qpos control mode " + control_mode);
+    }
+    if (nrt_impedance) {
+        robot.SwitchMode(flexiv::rdk::Mode::NRT_JOINT_IMPEDANCE);
+        const auto stiffness_scale = args.number("--joint-stiffness-scale", 1.0);
+        if (stiffness_scale <= 0.0 || stiffness_scale > 1.0) {
+            throw std::invalid_argument("joint stiffness scale must be in (0, 1]");
+        }
+        std::vector<double> stiffness;
+        if (args.has("--joint-k-fraction")) {
+            const auto fraction = args.number("--joint-k-fraction", 1.0);
+            if (fraction < 0.0 || fraction > 1.0) {
+                throw std::invalid_argument("joint stiffness fraction must be in [0, 1]");
+            }
+            stiffness.reserve(dof);
+            for (const auto nominal : robot_info.K_q_nom) {
+                stiffness.push_back(stiffness_scale * fraction * nominal);
+            }
+        } else {
+            stiffness = args.numbers("--joint-k");
+            for (auto& value : stiffness) {
+                value *= stiffness_scale;
+            }
+        }
+        const auto damping = args.numbers("--joint-z");
+        if (stiffness.size() != dof || (!damping.empty() && damping.size() != dof)) {
+            throw std::invalid_argument("joint impedance vectors do not match robot DoF");
+        }
+        robot.SetJointImpedance(stiffness, damping);
+    } else {
+        robot.SwitchMode(flexiv::rdk::Mode::RT_JOINT_POSITION);
+    }
+    // Deliberately publish nothing until MoveJ has reached the configured home
+    // target. Collection treats the first commanded-EEF sample as proof that the
+    // follower bootstrap completed before evaluating leader/home alignment.
+    command_eef.PublishLatest();
+    if (command_q) {
+        command_q->Append(setpoint, MonotonicNs());
+    }
     std::vector<double> desired_q = setpoint;
     std::vector<double> target_q = setpoint;
     std::vector<double> target_dq(dof, 0.0);
@@ -750,17 +956,29 @@ int Run(const Args& args)
     if (max_joint_vel <= 0.0 || max_joint_acc <= 0.0) {
         throw std::invalid_argument("joint velocity/acceleration limits must be positive");
     }
-    const auto rt_priority = static_cast<int>(args.number("--rt-priority", 0));
-    TryRealtimeScheduling(rt_priority);
+    const std::vector<double> max_joint_velocities(dof, max_joint_vel);
+    const std::vector<double> max_joint_accelerations(dof, max_joint_acc);
+    const auto control_rate = args.number("--control-rate", 200.0);
+    if (control_rate <= 0.0) {
+        throw std::invalid_argument("control rate must be positive");
+    }
+    const auto loop_period = nrt_impedance
+        ? std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / control_rate))
+        : kLoopPeriod;
+    if (!nrt_impedance) {
+        const auto rt_priority = static_cast<int>(args.number("--rt-priority", 0));
+        TryRealtimeScheduling(rt_priority);
+    }
 
     auto next_tick = std::chrono::steady_clock::now();
     std::uint64_t loop_count = 0;
     auto last_setpoint_time = setpoint_time;
     while (!g_stop.load(std::memory_order_relaxed)) {
-        next_tick += kLoopPeriod;
+        next_tick += loop_period;
         const auto now = MonotonicNs();
         const auto states = robot.states();
         telemetry.Publish(states, robot, now, loop_count % 100 == 0);
+        command_eef.PublishLatest();
         if (robot.fault() || StopCommandPending(commands, command_cursor)) {
             break;
         }
@@ -783,11 +1001,16 @@ int Run(const Args& args)
             }
         }
 
-        // RDK's RT mode has no internal NRT trajectory generator. Turn each
-        // latest-wins position step into a bounded 1 kHz trajectory, including
-        // physically meaningful velocity and acceleration feedforward.
-        AdvanceTrajectory(desired_q, target_q, target_dq, target_ddq,
-            max_joint_vel, max_joint_acc);
+        if (nrt_impedance) {
+            // Preserve the Python NRT controller semantics: RDK's internal motion
+            // generator smooths each discrete target with the configured bounds.
+            target_q = desired_q;
+        } else {
+            // RT mode has no internal trajectory generator. Turn each latest-wins
+            // step into a bounded 1 kHz trajectory.
+            AdvanceTrajectory(desired_q, target_q, target_dq, target_ddq,
+                max_joint_vel, max_joint_acc);
+        }
         if (safety_check) {
             double worst = 0;
             for (std::size_t i = 0; i < dof; ++i) {
@@ -798,7 +1021,17 @@ int Run(const Args& args)
                 break;
             }
         }
-        robot.StreamJointPosition(target_q, target_dq, target_ddq);
+        if (nrt_impedance) {
+            robot.SendJointPosition(target_q, target_dq,
+                max_joint_velocities, max_joint_accelerations);
+        } else {
+            robot.StreamJointPosition(target_q, target_dq, target_ddq);
+        }
+        // Publish only after RDK accepted the command. Collection then records
+        // the effective target actually sent, never a rejected attempt.
+        if (command_q) {
+            command_q->Append(target_q, now);
+        }
         ++loop_count;
         std::this_thread::sleep_until(next_tick);
         if (std::chrono::steady_clock::now() - next_tick > std::chrono::milliseconds(10)) {

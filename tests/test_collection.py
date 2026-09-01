@@ -18,6 +18,7 @@ from omegaconf import OmegaConf
 from dual_flexiv_control.collection import CollectionLoop
 from dual_flexiv_control.collection import FrameBuilder
 from dual_flexiv_control.collection import keyboard
+from dual_flexiv_control.collection.loop import _collection_visualization_stream_shapes
 from dual_flexiv_control.cameras import view_shape
 from dual_flexiv_control.configs import register_configs
 from dual_flexiv_control.streams.ring import Samples
@@ -73,6 +74,22 @@ def _builder(cfg, teleop_sides=("left",)):
         )
     builder.bind_stream_metadata(metadata)
     return builder
+
+
+def test_collection_visualization_schema_is_stable_across_control_sides():
+    cfg = _config()
+
+    shapes = _collection_visualization_stream_shapes(
+        cfg.arms,
+        cfg.task.collection.start_qpos,
+    )
+
+    assert shapes == {
+        "eval/left/q_horizon": (7,),
+        "eval/left/eef_horizon": (7,),
+        "eval/right/q_horizon": (7,),
+        "eval/right/eef_horizon": (7,),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -240,8 +257,10 @@ class _FakeRecorder:
         self.episodes = []
         self.discarded = 0
         self.finalized = False
+        self.last_frame = None
 
     def add_frame(self, frame):
+        self.last_frame = frame
         self.frames += 1
         self.pending += 1
 
@@ -285,6 +304,13 @@ def _loop(cfg, brain, recorder, events=None, num_episodes=1, leaders=None):
     )
 
 
+def _rizon_joint_limits():
+    return (
+        np.array([-2.8798, -2.3562, -3.0543, -1.9548, -3.0543, -1.4835, -3.0543]),
+        np.array([2.8798, 2.3562, 3.0543, 2.7751, 3.0543, 4.6251, 3.0543]),
+    )
+
+
 def test_loop_commands_arm_and_records_and_saves_on_stop():
     cfg = _config()
     b = _builder(cfg)
@@ -299,6 +325,70 @@ def test_loop_commands_arm_and_records_and_saves_on_stop():
     assert rec.episodes and sum(rec.episodes) == rec.frames
     assert loop.episodes_done == 1
     assert rec.finalized
+
+
+def test_collection_uses_configured_task_vector_for_null_space_lifecycle():
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    task_target = np.array([0.1, -0.2, 0.3, 1.4, -0.1, 0.2, -0.3])
+    calls = []
+
+    def set_null_space(targets, *, enabled):
+        calls.append((
+            {side: np.asarray(q).copy() for side, q in targets.items()},
+            enabled,
+        ))
+
+    loop = CollectionLoop(
+        brain, b, rec,
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        # Deliberately different: activation must never snapshot this vector.
+        leaders=lambda: {"left": np.concatenate((task_target + 0.4, [0.5]))},
+        frequency_hz=1000.0,
+        command_frequency_hz=1000.0,
+        null_space_targets={"left": task_target},
+        set_null_space=set_null_space,
+    )
+
+    loop.run(_StopAfter(3))
+
+    assert [enabled for _, enabled in calls] == [True, False]
+    np.testing.assert_allclose(calls[0][0]["left"], task_target)
+    np.testing.assert_allclose(calls[1][0]["left"], task_target)
+
+
+def test_null_space_disable_failure_does_not_invalidate_finalized_collection(caplog):
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    task_target = np.zeros(7)
+
+    def set_null_space(_targets, *, enabled):
+        if not enabled:
+            raise FactrError("FACTR null space left failed: broken pipe")
+
+    loop = CollectionLoop(
+        brain,
+        b,
+        rec,
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        leaders=lambda: {"left": np.concatenate((task_target, [0.5]))},
+        frequency_hz=1000.0,
+        command_frequency_hz=1000.0,
+        null_space_targets={"left": task_target},
+        set_null_space=set_null_space,
+    )
+
+    loop.run(_StopAfter(3))
+
+    assert rec.finalized
+    assert loop.episodes_done == 1
+    assert "leader torque state is unknown" in caplog.text
 
 
 def test_loop_posts_gripper_command_from_leader():
@@ -337,6 +427,28 @@ def test_recording_tick_does_not_throttle_or_post_follower_commands():
     loop.command_tick()
     assert len(brain.commands) == 1
     assert brain.gripper_commands == [("left", pytest.approx(0.8))]
+
+
+def test_recording_uses_follower_resolved_command_not_multiturn_leader_branch():
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    leader_q = np.deg2rad([10.0, 316.0, 364.0, 20.0, 5.0, 401.0, 440.0])
+    resolved_q = np.deg2rad([10.0, -44.0, 4.0, 20.0, 5.0, 41.0, 80.0])
+    loop = CollectionLoop(
+        brain,
+        b,
+        rec,
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        leaders=lambda: {"left": np.concatenate((leader_q, [0.6]))},
+        commanded_q=lambda: {"left": resolved_q},
+    )
+
+    assert loop.tick()
+    np.testing.assert_allclose(rec.last_frame["action"][:7], resolved_q)
+    assert rec.last_frame["action"][7] == pytest.approx(0.6)
 
 
 def test_loop_saves_and_discards_on_keyboard_events():
@@ -406,3 +518,173 @@ def test_loop_stops_after_target_episode_count():
     loop = _loop(cfg, brain, rec, events=events, num_episodes=2)
     loop.run(_StopAfter(1000))
     assert loop.episodes_done == 2  # reached num_episodes and exited
+
+
+def test_episode_start_qpos_moves_follower_before_leader_control():
+    """Only home reaches the follower until the commanded leader EEF matches."""
+    cfg = _config()
+    b = _builder(cfg)
+    target = np.array([0.1, -0.2, 0.3, 1.4, -0.1, 0.2, -0.3])
+    target_eef = np.array([0.5, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0])
+
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    command_reads = {"n": 0}
+
+    def leaders():
+        # Deliberately nowhere near home in joint space: there is no joint guard.
+        return {"left": np.concatenate((target + 1.0, [0.4]))}
+
+    def commanded_eef():
+        command_reads["n"] += 1
+        pose = (
+            np.array([0.9, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0])
+            if command_reads["n"] < 3
+            else target_eef
+        )
+        return {"left": pose}
+
+    loop = CollectionLoop(
+        brain, b, rec,
+        command_arms={"left": cfg.arms["left"]},
+        conventions={}, leaders=leaders,
+        commanded_eef=commanded_eef,
+        frequency_hz=1000.0, command_frequency_hz=1000.0,
+        start_qpos={"left": target}, start_eef_pose={"left": target_eef},
+        start_settle_s=0.0,
+        start_control_ramp_s=0.0,
+    )
+
+    assert loop._prepare_episode(_StopAfter(1000))
+    assert command_reads["n"] >= 3
+    # Every command issued by the gate is the configured qpos, never a mismatched
+    # leader sample. The first actual teleop tick is allowed only afterward.
+    for side, setpoint in brain.commands:
+        assert side == "left"
+        np.testing.assert_allclose(setpoint[:7], target)
+    teleop = target + 0.2
+    loop._leaders = lambda: {"left": np.concatenate((teleop, [0.6]))}
+    loop.command_tick()
+    np.testing.assert_allclose(brain.commands[-1][1][:7], teleop)
+
+
+def test_start_eef_errors_use_rdk_pose_position_and_shortest_quaternion_angle():
+    target = np.array([0.5, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0])
+    angle = 0.2
+    measured = np.array([
+        0.56,
+        -0.1,
+        0.3,
+        np.cos(angle / 2.0),
+        0.0,
+        0.0,
+        np.sin(angle / 2.0),
+    ])
+
+    position_error, rotation_error = CollectionLoop._eef_errors(measured, target)
+
+    assert position_error == pytest.approx(0.06)
+    assert rotation_error == pytest.approx(angle)
+    # Quaternion sign is not an orientation difference.
+    assert CollectionLoop._eef_errors(-target, target)[1] == pytest.approx(0.0)
+
+
+def test_leader_control_blends_in_after_start_pose_match(monkeypatch):
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    home = np.zeros(7)
+    leader = np.full(7, 0.2)
+    now = {"value": 11.0}
+    monkeypatch.setattr(
+        "dual_flexiv_control.collection.loop.time.monotonic",
+        lambda: now["value"],
+    )
+    loop = CollectionLoop(
+        brain, b, _FakeRecorder(),
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        leaders=lambda: {"left": np.concatenate((leader, [0.4]))},
+        commanded_eef=lambda: {
+            "left": np.array([0.5, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0])
+        },
+        start_qpos={"left": home},
+        start_eef_pose={"left": [0.5, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0]},
+        start_control_ramp_s=2.0,
+        joint_limits={"left": _rizon_joint_limits()},
+    )
+    loop._control_ramp_from = {"left": home.copy()}
+    loop._control_ramp_started_at = 10.0
+
+    loop.command_tick()
+    np.testing.assert_allclose(brain.commands[-1][1][:7], leader * 0.5)
+
+    now["value"] = 12.0
+    loop.command_tick()
+    np.testing.assert_allclose(brain.commands[-1][1][:7], leader)
+    assert loop._control_ramp_started_at is None
+
+
+def test_start_ramp_resolves_multiturn_target_before_interpolation(monkeypatch):
+    """Regression: never interpolate home directly toward 335°..513° encoders."""
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    home = np.deg2rad([31.83, -40.60, 1.54, 107.62, -49.93, 38.51, 151.37])
+    leader = np.deg2rad([36.74, 335.63, 381.62, 462.30, -33.22, 5.80, 512.84])
+    resolved = np.deg2rad([36.74, -24.37, 21.62, 102.30, -33.22, 5.80, 152.84])
+    monkeypatch.setattr(
+        "dual_flexiv_control.collection.loop.time.monotonic", lambda: 11.0
+    )
+    loop = CollectionLoop(
+        brain,
+        b,
+        _FakeRecorder(),
+        command_arms={"left": cfg.arms["left"]},
+        conventions={},
+        leaders=lambda: {"left": np.concatenate((leader, [0.4]))},
+        commanded_eef=lambda: {
+            "left": np.array([0.5, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0])
+        },
+        start_qpos={"left": home},
+        start_eef_pose={"left": [0.5, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0]},
+        start_control_ramp_s=2.0,
+        joint_limits={"left": _rizon_joint_limits()},
+    )
+    loop._control_ramp_from = {"left": home.copy()}
+    loop._control_ramp_started_at = 10.0
+
+    loop.command_tick()
+
+    np.testing.assert_allclose(
+        brain.commands[-1][1][:7], home + 0.5 * (resolved - home), atol=1e-9
+    )
+
+
+def test_operator_episode_boundary_runs_start_gate_again():
+    cfg = _config()
+    b = _builder(cfg)
+    brain = _FakeBrain(cfg, b)
+    rec = _FakeRecorder()
+    scripted = [[keyboard.END], [keyboard.END]]
+
+    class CountingLoop(CollectionLoop):
+        def __init__(self):
+            super().__init__(
+                brain, b, rec, command_arms={}, conventions={},
+                leaders=brain.factr_joint_positions,
+                frequency_hz=1000.0, command_frequency_hz=1000.0,
+                num_episodes=2,
+                events=lambda: scripted.pop(0) if scripted else [],
+            )
+            self.prepares = 0
+
+        def _prepare_episode(self, stop_event):
+            self.prepares += 1
+            return True
+
+    loop = CountingLoop()
+    loop.run(_StopAfter(1000))
+
+    assert loop.episodes_done == 2
+    assert loop.prepares == 2

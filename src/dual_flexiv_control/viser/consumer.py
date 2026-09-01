@@ -205,7 +205,9 @@ class ViserConsumer(ProcessNode):
         view.scene.update_commands(command_q)
         view.scene.update_factr(factr_q)
         phase = (state or {}).get("phase") or (state or {}).get("state")
-        if phase in ("eval", "skill"):
+        # Collection publishes its configured episode start_qpos on the joint
+        # target stream, so it uses the same purple ghost as eval/skill intent.
+        if phase in ("collection", "eval", "skill"):
             view.scene.update_targets(
                 target_q, follower_q, q_paths=horizon_paths,
                 target_eef=target_eef, real_eef=follower_eef,

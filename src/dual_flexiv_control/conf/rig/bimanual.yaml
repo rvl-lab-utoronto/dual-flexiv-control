@@ -23,9 +23,10 @@ arms:
     # Elements tool profile (payload + TCP), not the gripper device identifier.
     tool_name: "Flexiv-GN01"
     control_enabled: true
-    # Allow the deliberately slow MoveJ boots>trap to align the follower from an
-    # arbitrary starting pose. The target/measured delta is still logged.
-    control_safety_check: false
+    # Allow the deliberate MoveJ home transition, but keep the runtime tracking
+    # guard enabled once streaming begins.
+    control_bootstrap_safety_check: false
+    control_safety_check: true
     gripper:
       enabled: true
       name: "Flexiv-GN01"
@@ -34,7 +35,7 @@ arms:
       deadband: 0.005          # require a 50%-of-stroke change since the last Move
       # open_width: 0.10     # override physical width [m] at 0.0 (default: params max_width)
       # closed_width: 0.0    # override physical width [m] at 1.0 (default: params min_width)
-      # move_rate_hz: 15.0   # max Move rate; init_on_start defaults to true
+      # move_rate_hz: 15.0   # max Move rate; init_on_start defaults to false
   right:
     control: ${policy.control}
     name: "Rogers"
@@ -42,9 +43,10 @@ arms:
     # Elements tool profile (payload + TCP), not the gripper device identifier.
     tool_name: "Flexiv-GN01"
     control_enabled: true
-    # Allow the deliberately slow MoveJ bootstrap to align the follower from an
-    # arbitrary starting pose. The target/measured delta is still logged.
-    control_safety_check: false
+    # Allow the deliberate MoveJ home transition, but keep the runtime tracking
+    # guard enabled once streaming begins.
+    control_bootstrap_safety_check: false
+    control_safety_check: true
     gripper:
       enabled: true
       name: "Flexiv-GN01"
@@ -53,7 +55,7 @@ arms:
       deadband: 0.005          # require a 50%-of-stroke change since the last Move
       # open_width: 0.10     # override physical width [m] at 0.0 (default: params max_width)
       # closed_width: 0.0    # override physical width [m] at 1.0 (default: params m
-      # move_rate_hz: 15.0   # max Move rate; init_on_start defaults to true
+      # move_rate_hz: 15.0   # max Move rate; init_on_start defaults to false
 # `serial` "" opens the first available camera; set each camera's real (numeric)
 # ZED serial to bind a process to a specific device. `auto_serial: true` binds to
 # whatever single ZED is connected (overrides `serial`).
@@ -63,10 +65,10 @@ cameras:
   # the camera streams between boots.
   wrist_left:
     placement: wrist_left
-    serial: "260322275173"  # librealsense serial, USB4 port 8-1
+    serial: "260322274508"  # librealsense serial, USB4 port 8-2
   wrist_right:
     placement: wrist_right
-    serial: "260322274508"  # librealsense serial, USB4 port 8-2
+    serial: "260322275173"  # librealsense serial, USB4 port 8-1
   static:
     placement: static
     serial: ""

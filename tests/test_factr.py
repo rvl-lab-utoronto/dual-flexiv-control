@@ -45,7 +45,6 @@ def _factr_cfg(left_addr, right_addr):
     )
     leader = FactrLeaderCfg(
         raw_to_dfc=convention,
-        home_q_rad=[0.0] * 6,
         dfc_to_factr=FactrTransformCfg(
             signs=[1.0] * 6
         ),
@@ -324,6 +323,101 @@ def test_sim_send_gripper_feedback_is_noop():
     c.close()
 
 
+def test_set_null_space_posts_atomic_dfc_target_and_enable(monkeypatch):
+    c = _server_client(side="left")  # fixture: six arm joints + gripper
+    posted = []
+    monkeypatch.setattr(
+        c,
+        "_post_http_json",
+        lambda path, payload: posted.append((path, payload)) or {
+            "side": "left", **payload,
+        },
+    )
+    target = np.linspace(-0.3, 0.3, 6)
+
+    response = c.set_null_space(target, enabled=True)
+
+    assert posted == [(
+        "/null_space_left",
+        {"enabled": True, "target_dfc_rad": target.tolist()},
+    )]
+    assert response["enabled"] is True
+    c.close()
+
+
+def test_http_post_reconnects_once_after_broken_keepalive(monkeypatch):
+    class Response:
+        status = 200
+
+        @staticmethod
+        def read():
+            return b'{"enabled":false}'
+
+    class Connection:
+        def __init__(self, *, broken=False):
+            self.broken = broken
+            self.requests = []
+            self.closed = False
+
+        def request(self, method, path, body=None, headers=None):
+            self.requests.append((method, path, body, headers))
+            if self.broken:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        @staticmethod
+        def getresponse():
+            return Response()
+
+        def close(self):
+            self.closed = True
+
+    c = _server_client(side="left")
+    stale = Connection(broken=True)
+    replacement = Connection()
+    c._http_conn = stale
+    monkeypatch.setattr(c, "_connect_http", lambda: setattr(c, "_http_conn", replacement))
+
+    response = c._post_http_json("/null_space_left", {"enabled": False})
+
+    assert response == {"enabled": False}
+    assert stale.closed
+    assert len(stale.requests) == 1
+    assert len(replacement.requests) == 1
+    assert replacement.requests[0][:2] == ("POST", "/null_space_left")
+    c.close()
+
+
+@pytest.mark.parametrize("target", (np.zeros(7), [0.0] * 5, [float("nan")] * 6))
+def test_set_null_space_rejects_bad_target_before_network(target):
+    c = _server_client()
+    with pytest.raises(FactrError, match="target must be"):
+        c.set_null_space(target, enabled=True)
+    c.close()
+
+
+def test_group_set_null_space_attempts_every_side(monkeypatch):
+    client = FactrClient.from_config(
+        _factr_cfg(("localhost", 5000), ("localhost", 5001)), sim=True
+    )
+    calls = []
+    for side in client.sides:
+        monkeypatch.setattr(
+            client.server(side),
+            "set_null_space",
+            lambda target, *, enabled, _side=side: calls.append(
+                (_side, list(target), enabled)
+            ) or {},
+        )
+
+    client.set_null_space({"left": [0.1] * 6, "right": [-0.2] * 6}, enabled=False)
+
+    assert calls == [
+        ("left", [0.1] * 6, False),
+        ("right", [-0.2] * 6, False),
+    ]
+    client.close()
+
+
 def test_unreachable_server_raises():
     # Bind then immediately shut down to get a port nothing is listening on.
     server = _serve("left", [])
@@ -553,15 +647,15 @@ def test_factr_interface_forwards_each_fresh_gripper_force_sample_once(tmp_path)
         registry,
     )
     try:
-        writer.write([0.03, -12.5, 0.0])
+        writer.write([0.03, 12.5, 0.0])
         node._forward_gripper_feedback("right")
-        assert client.sent == [("right", -12.5)]
+        assert client.sent == [("right", 12.5)]
 
         node._forward_gripper_feedback("right")
         assert len(client.sent) == 1
 
         writer.write(
-            [0.02, -20.0, 0.0], time.monotonic_ns() - int(2e9)
+            [0.02, 20.0, 0.0], time.monotonic_ns() - int(2e9)
         )
         node._forward_gripper_feedback("right")
         assert len(client.sent) == 1
@@ -571,19 +665,22 @@ def test_factr_interface_forwards_each_fresh_gripper_force_sample_once(tmp_path)
         writer.unlink()
 
 
-def test_flexiv_state_mapping_exposes_external_joint_torque_and_raw_ft_sensor():
+def test_flexiv_state_mapping_exposes_joint_torques_and_raw_ft_sensor():
     from dual_flexiv_control.interfaces.flexiv.states import map_states
 
     tau_ext = np.linspace(-3.0, 3.0, 7)
+    tau_interact = np.linspace(7.0, 1.0, 7)
     ft_sensor_raw = np.linspace(-6.0, 6.0, 6)
     states = SimpleNamespace(
         q=np.zeros(7), dq=np.zeros(7), tau=np.ones(7), tau_ext=tau_ext,
+        tau_interact=tau_interact,
         ft_sensor_raw=ft_sensor_raw,
         ext_wrench_in_tcp=np.zeros(6), ext_wrench_in_world=np.zeros(6),
         tcp_pose=np.zeros(7), tcp_vel=np.zeros(6),
     )
     mapped = map_states(states, "local")
     np.testing.assert_allclose(mapped["tau_ext"], tau_ext)
+    np.testing.assert_allclose(mapped["tau_interact"], tau_interact)
     np.testing.assert_allclose(mapped["ft_sensor_raw"], ft_sensor_raw)
     assert not np.shares_memory(mapped["tau_ext"], mapped["tau"])
 

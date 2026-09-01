@@ -15,10 +15,16 @@ installed it raises an actionable :class:`RecorderUnavailable` at construction.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
+from datetime import timezone
+import inspect
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
+import threading
+import time
 from typing import Protocol
 
 from .dataset_metadata import add_episode_metadata
@@ -26,6 +32,9 @@ from .dataset_metadata import initialize_dataset_metadata
 from .dataset_metadata import read_dataset_metadata
 
 log = logging.getLogger(__name__)
+
+
+_LEROBOT_METADATA_LOAD_LOCK = threading.Lock()
 
 
 class RecorderUnavailable(RuntimeError):
@@ -66,6 +75,78 @@ def _disk_features(dataset_dir: str) -> dict:
     return feats if isinstance(feats, dict) else {}
 
 
+def _load_projected_episodes(local_dir):
+    """Load only append-routing columns from LeRobot episode metadata.
+
+    LeRobot 0.6.1's ``load_episodes`` loads every parquet column through
+    ``datasets.Dataset.from_parquet`` and calls ``select_columns`` afterwards.
+    DFC recordings have ten statistics columns for every feature, so a rich
+    visualization schema turns that into thousands of columns and makes resume
+    take many seconds.  The writer only needs the non-``stats/`` columns to
+    choose the next data/video/metadata files.  Projecting at the parquet scan
+    preserves the same ``datasets.Dataset`` return type without materializing
+    the statistics schema.
+    """
+    import pyarrow as pa  # noqa: PLC0415 - optional collection dependency
+    import pyarrow.parquet as pq  # noqa: PLC0415
+    from datasets import Dataset  # noqa: PLC0415
+
+    episode_dir = Path(local_dir) / "meta" / "episodes"
+    paths = sorted(episode_dir.glob("*/*.parquet"))
+    if not paths:
+        raise FileNotFoundError(
+            f"Provided directory does not contain any parquet file: {episode_dir}"
+        )
+
+    started = time.perf_counter()
+    columns = [
+        name
+        for name in pq.ParquetFile(paths[0]).schema_arrow.names
+        if not name.startswith("stats/")
+    ]
+    tables = [pq.read_table(path, columns=columns) for path in paths]
+    table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+    episodes = Dataset(table)
+    log.info(
+        "loaded %d LeRobot episode route(s), %d/%d metadata columns in %.3fs",
+        len(episodes),
+        len(columns),
+        pq.ParquetFile(paths[0]).metadata.num_columns,
+        time.perf_counter() - started,
+    )
+    return episodes
+
+
+@contextlib.contextmanager
+def _project_lerobot_episode_metadata(lerobot_dataset):
+    """Use DFC's projected loader while an official local resume is built.
+
+    This is deliberately scoped to the synchronous ``resume`` call.  It keeps
+    all writer/video construction in LeRobot while fixing the order of its
+    episode-column projection.  The lock prevents another in-process metadata
+    construction from observing the temporary loader replacement.
+    """
+    resume = getattr(lerobot_dataset, "resume", None)
+    resume_fn = getattr(resume, "__func__", resume)
+    metadata_cls = getattr(resume_fn, "__globals__", {}).get(
+        "LeRobotDatasetMetadata"
+    )
+    metadata_module = inspect.getmodule(metadata_cls)
+    if metadata_module is None or not hasattr(metadata_module, "load_episodes"):
+        # Older/fake LeRobot implementations do not expose the v3 metadata
+        # loader. Preserve their normal resume behavior.
+        yield
+        return
+
+    with _LEROBOT_METADATA_LOAD_LOCK:
+        original = metadata_module.load_episodes
+        metadata_module.load_episodes = _load_projected_episodes
+        try:
+            yield
+        finally:
+            metadata_module.load_episodes = original
+
+
 def _schema_mismatches(existing: dict, expected: dict) -> list[str]:
     """Differences between an existing dataset's features and this run's (empty =
     safe to append).
@@ -83,16 +164,27 @@ def _schema_mismatches(existing: dict, expected: dict) -> list[str]:
         if have is None:
             diffs.append(f"{key}: not in the existing dataset")
             continue
+        want_dtype = str(spec.get("dtype", ""))
+        have_dtype = str(have.get("dtype", ""))
         want_shape = [int(x) for x in spec.get("shape", ())]
         have_shape = [int(x) for x in have.get("shape", ())]
-        if have_shape != want_shape:
+        if have_dtype != want_dtype:
+            diffs.append(
+                f"{key}: dtype {have_dtype!r} on disk vs {want_dtype!r} in this run"
+            )
+        elif have_shape != want_shape:
             diffs.append(f"{key}: shape {have_shape} on disk vs {want_shape} in this run")
         elif (have.get("names") and spec.get("names")
               and list(have["names"]) != list(spec["names"])):
             diffs.append(f"{key}: same shape but a different layout (names differ)")
     for key in existing:
         if (
-            key == "action" or key.startswith("observation.") or key.startswith("eval.")
+            key == "action"
+            or key.startswith("observation.")
+            or key.startswith("eval.")
+            or key.startswith("skill.")
+            or key.startswith("viz.")
+            or key.startswith("viz_meta.")
         ) and key not in expected:
             diffs.append(f"{key}: in the existing dataset but not produced by this run")
     return diffs
@@ -118,7 +210,14 @@ def _resumable(dataset_dir: str) -> bool:
 class Recorder(Protocol):
     """What the collection loop needs from a recording sink."""
 
-    def add_frame(self, frame: dict) -> None: ...
+    def add_frame(
+        self,
+        frame: dict,
+        *,
+        live_snapshot: dict | None = None,
+        live_values: dict | None = None,
+        tick_timestamp_ns: int | None = None,
+    ) -> None: ...
     def save_episode(self, metadata: dict | None = None) -> None: ...
     def discard_episode(self) -> None: ...
     def finalize(self) -> None: ...
@@ -203,7 +302,10 @@ class LeRobotRecorder:
             log.info("resuming LeRobot dataset at %s", dataset_dir)
             # resume() (not the read-only constructor) opens the dataset in WRITE mode
             # with the async image writer + streaming encoder — same kwargs as create().
-            with _hub_offline():   # local-only; never fall back to the Hub (401)
+            # LeRobot otherwise constructs a 2,000+ column HF episode dataset
+            # before dropping its stats columns. Project those columns at the
+            # parquet scan so this synchronous pre-control step stays subsecond.
+            with _hub_offline(), _project_lerobot_episode_metadata(LeRobotDataset):
                 self._ds = LeRobotDataset.resume(cfg.repo_id, root=dataset_dir, **create_kwargs)
         else:
             # A COMPLETE dataset only lands here when resume is disabled; recorded
@@ -261,18 +363,33 @@ class LeRobotRecorder:
     def dataset_dir(self) -> str:
         return self._dataset_dir
 
-    def add_frame(self, frame: dict) -> None:
+    def add_frame(
+        self,
+        frame: dict,
+        *,
+        live_snapshot: dict | None = None,
+        live_values: dict | None = None,
+        tick_timestamp_ns: int | None = None,
+    ) -> None:
+        # The raw sink accepts the shared recorder's call surface for backwards
+        # compatibility, but only EpisodeRecorder interprets synchronization data.
         self._ds.add_frame(frame)
 
     def save_episode(self, metadata: dict | None = None) -> None:
+        if metadata is not None and self._dataset_kind is None:
+            raise RuntimeError(
+                "episode metadata requires dataset_kind when constructing the recorder"
+            )
+        episode_metadata = None
+        if self._dataset_kind is not None:
+            episode_metadata = dict(metadata or {})
+            episode_metadata.setdefault(
+                "recorded_at", datetime.now(timezone.utc).isoformat()
+            )
         episode_index = int(getattr(self._ds.meta, "total_episodes", 0))
         self._ds.save_episode()
-        if metadata is not None:
-            if self._dataset_kind is None:
-                raise RuntimeError(
-                    "episode metadata requires dataset_kind when constructing the recorder"
-                )
-            add_episode_metadata(self._dataset_dir, episode_index, metadata)
+        if episode_metadata is not None:
+            add_episode_metadata(self._dataset_dir, episode_index, episode_metadata)
         self._episodes += 1
         if getattr(self._recording, "push_to_hub", False):
             try:

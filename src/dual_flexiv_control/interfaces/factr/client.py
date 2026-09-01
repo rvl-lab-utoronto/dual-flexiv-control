@@ -23,13 +23,15 @@ The receiver reconnects after an outage; a stale/missing reading raises
 The socket is duplex: :meth:`send_force_feedback` pushes the follower's external
 joint torques back up the same connection as ``force_feedback`` frames, and
 :meth:`send_gripper_feedback` carries the Flexiv gripper's measured finger force
-as a signed ``force_n`` scalar. The relay republishes both to the leader teleop.
+as a ``force_n`` scalar. The relay republishes both to the leader teleop.
 Arm feedback is joint-space today (``"space": "joint"``, one torque per arm
 joint); a task-space variant would swap the payload to a 6-D TCP wrench under
 ``"space": "tcp"`` without changing the transport.
 
 Gravity-comp status and enable/disable commands remain HTTP request/response
-operations. ``sim=True`` returns synthetic positions with no network.
+operations. Collection's atomic null-space target/enable command also uses HTTP;
+its target stays in canonical DFC/Rizon joint coordinates until FACTR converts it
+to model coordinates. ``sim=True`` returns synthetic positions with no network.
 """
 
 from __future__ import annotations
@@ -50,6 +52,19 @@ log = logging.getLogger(__name__)
 #: Keys under which a flat joint-position list may be nested in a JSON object.
 #: ``joint_pos`` is the reading key emitted by the real FACTR WebSocket server.
 _POSITION_KEYS = ("joint_pos", "positions", "q", "joint_positions", "joints", "data")
+
+# A keep-alive connection can be closed by the FACTR relay between requests.  All
+# HTTP operations here are state reads or idempotent state assignments, so it is
+# safe to reconnect and repeat them once when the transport itself fails.  Do not
+# include the HTTPException base class: a real non-200 response is not a stale
+# connection and must still surface immediately.
+_HTTP_TRANSPORT_ERRORS = (
+    OSError,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.IncompleteRead,
+    http.client.ResponseNotReady,
+)
 
 
 class FactrError(RuntimeError):
@@ -172,6 +187,39 @@ class FactrServerClient:
             raise FactrError(f"FACTR status {self.side} returned non-object JSON")
         return payload
 
+    def set_null_space(self, target_dfc_rad, *, enabled: bool) -> dict:
+        """Atomically set the DFC-coordinate null-space target and activation.
+
+        The relay publishes one ROS message containing both fields, so FACTR never
+        observes an enabled gain with a stale target. The arm target excludes the
+        trailing gripper value carried by the leader reading.
+        """
+        target = np.asarray(target_dfc_rad, dtype=np.float64)
+        expected = self.dof - 1
+        if target.shape != (expected,) or not np.all(np.isfinite(target)):
+            raise FactrError(
+                f"FACTR null space {self.side}: target must be ({expected},) "
+                f"finite DFC radians, got {target.shape}"
+            )
+        if self.sim:
+            return {
+                "side": self.side,
+                "enabled": bool(enabled),
+                "target_dfc_rad": target.tolist(),
+            }
+        path = f"/null_space_{self.side}"
+        try:
+            payload = self._post_http_json(path, {
+                "enabled": bool(enabled),
+                "target_dfc_rad": target.tolist(),
+            })
+        except (OSError, http.client.HTTPException, ValueError, json.JSONDecodeError) as exc:
+            self._reset_http_conn()
+            raise FactrError(f"FACTR null space {self.side} failed: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise FactrError(f"FACTR null space {self.side} returned non-object JSON")
+        return payload
+
     def send_force_feedback(self, tau) -> None:
         """Push follower external joint torques ``(num_arm_joints,)`` to this leader.
 
@@ -199,12 +247,13 @@ class FactrServerClient:
         self._send_feedback_frame(frame, "force feedback")
 
     def send_gripper_feedback(self, force_n: float) -> None:
-        """Push one signed Flexiv finger-force measurement to this leader.
+        """Push one Flexiv finger-force measurement to this leader.
 
-        ``force_n`` follows the Flexiv RDK convention and is measured in newtons:
-        positive opens the fingers and negative closes them. FACTR owns the EMA,
-        N-to-Nm gain, direction, and stale-sample timeout; this transport preserves
-        the measured value and sends each fresh sample once.
+        ``force_n`` follows the Flexiv RDK convention and is measured in newtons.
+        FACTR treats positive values as contact-force magnitude, rejects negative
+        sensor noise from the torque term, and derives opening direction from the
+        leader's calibrated endpoints. This transport preserves the measurement
+        and sends each fresh sample once.
         """
         if self.sim:
             return
@@ -356,16 +405,42 @@ class FactrServerClient:
         self._http_conn = None
 
     def _get_http_json(self, path: str):
-        if self._http_conn is None:
-            self._connect_http()
-        self._http_conn.request("GET", path)
-        resp = self._http_conn.getresponse()
-        body = resp.read()  # must fully read to reuse the keep-alive connection
-        if resp.status != 200:
-            raise http.client.HTTPException(
-                f"HTTP {resp.status} from http://{self.host}:{self.port}{path}"
-            )
-        return json.loads(body)
+        return self._request_http_json("GET", path)
+
+    def _post_http_json(self, path: str, payload: dict):
+        return self._request_http_json("POST", path, payload)
+
+    def _request_http_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+    ):
+        """Issue one HTTP request, reconnecting once after transport failure."""
+        body = (
+            json.dumps(payload, separators=(",", ":"))
+            if payload is not None
+            else None
+        )
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        for attempt in range(2):
+            try:
+                if self._http_conn is None:
+                    self._connect_http()
+                self._http_conn.request(method, path, body=body, headers=headers)
+                resp = self._http_conn.getresponse()
+                response_body = resp.read()
+                if resp.status != 200:
+                    raise http.client.HTTPException(
+                        f"HTTP {resp.status} from "
+                        f"http://{self.host}:{self.port}{path}"
+                    )
+                return json.loads(response_body)
+            except _HTTP_TRANSPORT_ERRORS:
+                self._reset_http_conn()
+                if attempt:
+                    raise
+        raise AssertionError("unreachable")
 
     # -- parsing --------------------------------------------------------------
 
@@ -444,6 +519,25 @@ class FactrClient:
     def get_status_for(self, side: str) -> dict:
         """One leader's live grav-comp state."""
         return self._servers[side].get_status()
+
+    def set_null_space_for(
+        self, side: str, target_dfc_rad, *, enabled: bool
+    ) -> dict:
+        """Set one leader's task-defined null-space target and activation."""
+        return self._servers[side].set_null_space(
+            target_dfc_rad, enabled=enabled
+        )
+
+    def set_null_space(self, targets_dfc_rad: dict, *, enabled: bool) -> None:
+        """Set null-space state for every listed side, attempting all sides."""
+        failures: list[str] = []
+        for side, target in targets_dfc_rad.items():
+            try:
+                self.set_null_space_for(side, target, enabled=enabled)
+            except (FactrError, KeyError) as exc:
+                failures.append(str(exc))
+        if failures:
+            raise FactrError("; ".join(failures))
 
     def send_force_feedback_for(self, side: str, tau) -> None:
         """Push one follower's external joint torques to its leader (joint-space)."""

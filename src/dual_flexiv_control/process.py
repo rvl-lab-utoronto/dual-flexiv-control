@@ -107,6 +107,23 @@ class ProcessNode(abc.ABC):
 
     name: str
 
+    def bind_control_released_event(self, event) -> None:
+        """Bind the session signal used before an intentional control handoff.
+
+        Session consumers call :meth:`mark_control_released` immediately before
+        asking the arms to leave control.  The parent can then distinguish that
+        expected transition from a deadman/fault dropout while the child is still
+        finalizing a recording.  One-shot runs do not bind an event, so both
+        methods deliberately remain no-ops outside the session daemon.
+        """
+        self._control_released_event = event
+
+    def mark_control_released(self) -> None:
+        """Tell the session watchdog that any following IDLE state is expected."""
+        event = getattr(self, "_control_released_event", None)
+        if event is not None:
+            event.set()
+
     @abc.abstractmethod
     def run(self, stop_event) -> None:
         """Run until ``stop_event`` is set. Called inside the child process."""

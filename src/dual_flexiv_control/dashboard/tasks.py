@@ -18,9 +18,14 @@ resolve these values, swap :func:`discover_tasks` to use ``hydra.compose``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import os
 from pathlib import Path
+import re
+import tempfile
 
 from omegaconf import OmegaConf
+import yaml
 
 import dual_flexiv_control
 
@@ -49,6 +54,12 @@ class TaskInfo:
 
     path: Path
     """The source YAML, for display / click-through."""
+
+    collection_repo_id: str | None = None
+    """Demonstration recording repo configured for this task, if declared."""
+
+    eval_repo_id: str | None = None
+    """Evaluation recording repo (explicit, or the standard ``_eval`` companion)."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +91,10 @@ def discover_tasks(task_dir: Path = TASK_GROUP_DIR) -> list[TaskInfo]:
             continue
         collection = cfg.get("collection") or {}
         evaluation = cfg.get("eval") or {}
+        collection_repo_id = _maybe_str(collection, "repo_id")
+        eval_repo_id = _maybe_str(evaluation, "repo_id")
+        if eval_repo_id is None and collection_repo_id is not None:
+            eval_repo_id = f"{collection_repo_id}_eval"
         tasks.append(
             TaskInfo(
                 name=path.stem,
@@ -87,6 +102,8 @@ def discover_tasks(task_dir: Path = TASK_GROUP_DIR) -> list[TaskInfo]:
                 num_episodes=_maybe_int(collection, "num_episodes"),
                 num_timesteps=_maybe_int(evaluation, "num_timesteps"),
                 path=path,
+                collection_repo_id=collection_repo_id,
+                eval_repo_id=eval_repo_id,
             )
         )
     return tasks
@@ -117,6 +134,182 @@ def discover_policies(policy_dir: Path = POLICY_GROUP_DIR) -> list[str]:
         path.stem for path in sorted(policy_dir.glob("*.yaml"))
         if path.stem != "base_policy"
     ]
+
+
+def save_start_qpos(
+    path: str | Path,
+    start_qpos: dict[str, object],
+    start_eef_pose: dict[str, object] | None = None,
+) -> Path:
+    """Atomically save measured qpos and RDK TCP pose into one task YAML.
+
+    Only ``collection.start_qpos`` is rewritten, so task comments and formatting
+    outside that small block survive a dashboard capture. Sides not included in
+    ``start_qpos`` retain their previously configured pose.
+    """
+    path = Path(path)
+    if path.suffix.lower() not in {".yaml", ".yml"}:
+        raise ValueError(f"task config must be YAML, got {path}")
+    if not start_qpos:
+        raise ValueError("at least one arm pose is required")
+
+    source = path.read_text()
+    data = yaml.safe_load(source) or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"task config {path.name} is not a YAML object")
+    collection = data.get("collection")
+    if not isinstance(collection, dict):
+        raise RuntimeError(f"no `collection` object in {path.name}")
+    existing = collection.get("start_qpos") or {}
+    if not isinstance(existing, dict):
+        raise RuntimeError(f"`collection.start_qpos` is not an object in {path.name}")
+
+    poses = dict(existing)
+    for side, values in start_qpos.items():
+        if not isinstance(side, str) or not side:
+            raise ValueError(f"invalid arm side {side!r}")
+        try:
+            q = [float(value) for value in values]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"home pose for {side} must be a numeric vector") from exc
+        if not q or not all(math.isfinite(value) for value in q):
+            raise ValueError(f"home pose for {side} must contain finite joint values")
+        poses[side] = [round(value, 10) for value in q]
+
+    rendered = _replace_start_qpos_block(source, poses, path.name)
+    eef_poses = None
+    if start_eef_pose is not None:
+        existing_eef = collection.get("start_eef_pose") or {}
+        if not isinstance(existing_eef, dict):
+            raise RuntimeError(
+                f"`collection.start_eef_pose` is not an object in {path.name}"
+            )
+        eef_poses = dict(existing_eef)
+        for side, values in start_eef_pose.items():
+            if side not in start_qpos:
+                raise ValueError(
+                    f"RDK TCP pose for {side} has no matching captured qpos"
+                )
+            try:
+                pose = [float(value) for value in values]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"RDK TCP pose for {side} must be a numeric vector"
+                ) from exc
+            if len(pose) != 7 or not all(math.isfinite(value) for value in pose):
+                raise ValueError(
+                    f"RDK TCP pose for {side} must be 7 finite values"
+                )
+            quat_norm = math.sqrt(sum(value * value for value in pose[3:]))
+            if quat_norm <= 1e-12:
+                raise ValueError(f"RDK TCP pose for {side} has a zero quaternion")
+            eef_poses[side] = [round(value, 10) for value in pose]
+        rendered = _replace_collection_pose_block(
+            rendered, "start_eef_pose", eef_poses, path.name
+        )
+    reparsed = yaml.safe_load(rendered) or {}
+    saved = (reparsed.get("collection") or {}).get("start_qpos")
+    if saved != poses:
+        raise RuntimeError(
+            f"write-back validation failed for collection.start_qpos in {path.name}"
+        )
+    if eef_poses is not None:
+        saved_eef = (reparsed.get("collection") or {}).get("start_eef_pose")
+        if saved_eef != eef_poses:
+            raise RuntimeError(
+                f"write-back validation failed for collection.start_eef_pose "
+                f"in {path.name}"
+            )
+
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as tmp:
+            temp_path = tmp.name
+            tmp.write(rendered)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
+    return path
+
+
+def _replace_start_qpos_block(source: str, poses: dict[str, list[float]], name: str) -> str:
+    """Render just the conventional top-level ``collection.start_qpos`` block."""
+    return _replace_collection_pose_block(source, "start_qpos", poses, name)
+
+
+def _replace_collection_pose_block(
+    source: str, key: str, poses: dict[str, list[float]], name: str
+) -> str:
+    """Render one conventional side-keyed pose block under ``collection``."""
+    lines = source.splitlines(keepends=True)
+    collection_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"^collection:\s*(?:#.*)?(?:\r?\n)?$", line)
+        ),
+        None,
+    )
+    if collection_index is None:
+        raise RuntimeError(f"no top-level `collection` block in {name}")
+    collection_end = next(
+        (
+            index
+            for index in range(collection_index + 1, len(lines))
+            if lines[index].strip()
+            and not lines[index].lstrip().startswith("#")
+            and not lines[index][0].isspace()
+        ),
+        len(lines),
+    )
+    start_index = None
+    child_indent = "  "
+    for index in range(collection_index + 1, collection_end):
+        match = re.match(
+            rf"^(\s+){re.escape(key)}:\s*(?:#.*)?(?:\r?\n)?$", lines[index]
+        )
+        if match:
+            start_index = index
+            child_indent = match.group(1)
+            break
+
+    block = [f"{child_indent}{key}:\n"]
+    for side, q in poses.items():
+        vector = yaml.safe_dump(q, default_flow_style=True, width=10_000).strip()
+        block.append(f"{child_indent}  {side}: {vector}\n")
+
+    if start_index is None:
+        insert_at = collection_end
+        while insert_at > collection_index + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines[insert_at:insert_at] = block
+    else:
+        start_indent = len(child_indent)
+        block_end = next(
+            (
+                index
+                for index in range(start_index + 1, collection_end)
+                if lines[index].strip()
+                and not lines[index].lstrip().startswith("#")
+                and len(lines[index]) - len(lines[index].lstrip()) <= start_indent
+            ),
+            collection_end,
+        )
+        # Comments immediately preceding the next collection key belong to that
+        # key, not to start_qpos; retain them along with blank separators.
+        replace_end = block_end
+        while replace_end > start_index + 1 and (
+            not lines[replace_end - 1].strip()
+            or lines[replace_end - 1].lstrip().startswith("#")
+        ):
+            replace_end -= 1
+        lines[start_index:replace_end] = block
+    return "".join(lines)
 
 
 def _head_comment(path: Path) -> str:

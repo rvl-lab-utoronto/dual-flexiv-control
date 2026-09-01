@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..datasets import EpisodeRef
 from .scene import RobotScene
 
 log = logging.getLogger(__name__)
@@ -57,15 +58,26 @@ def _to_hwc_uint8(image) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
-def read_episode(ds_info, episode_index: int):
+def _ref(ds_info_or_ref, episode_index: int | None = None) -> EpisodeRef:
+    if isinstance(ds_info_or_ref, EpisodeRef):
+        if episode_index is not None:
+            raise TypeError("episode_index must be omitted when passing EpisodeRef")
+        return ds_info_or_ref
+    if episode_index is None:
+        raise TypeError("episode_index is required when passing DatasetInfo")
+    return EpisodeRef.from_dataset(ds_info_or_ref, episode_index)
+
+
+def read_episode(ds_info, episode_index: int | None = None):
     """Read one local LeRobot episode using its stored column-name layout."""
     from ..dashboard.storage import _hub_offline
 
+    ref = _ref(ds_info, episode_index)
     with _hub_offline():
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-        dataset = LeRobotDataset(ds_info.repo_id, root=ds_info.path)
-        row = dataset.meta.episodes[int(episode_index)]
+        dataset = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+        row = dataset.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
         features = dataset.meta.features
         q_index = _state_q_index(_names(features.get("observation.state")))
@@ -286,7 +298,7 @@ def start_replay_viewer(port: int | None = None) -> ReplayViewer:
         return _VIEWER
 
 
-def log_episode(ds_info, episode_index: int) -> int:
+def log_episode(ds_info, episode_index: int | None = None) -> int:
     frames, camera_names = read_episode(ds_info, episode_index)
     viewer = start_replay_viewer()
     del viewer

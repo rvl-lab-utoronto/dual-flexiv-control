@@ -1,4 +1,4 @@
-r"""The session daemon: persistent hardware + a VIEWING ↔ COLLECTION ↔ EVAL state machine.
+r"""The session daemon: persistent hardware + task/control run state machine.
 
 One long-lived process owns the rig for the dashboard's lifespan::
 
@@ -9,8 +9,8 @@ camera) exactly once. Arms idle **read-only** (VIEWING: telemetry + status strea
 flow, no control of any kind). A ``start`` command composes the selected task's
 config, hands each control-enabled arm that phase's coefficients (an
 :class:`~.interfaces.flexiv.EnterControl` on its session queue), and spawns the
-phase's consumer (:class:`~.collection.CollectionNode` or
-:class:`~.policy.EvalNode`) — the same node the one-shot CLI runs. When the
+phase's consumer (collection, eval, skill replay, or the control-only home-pose
+recorder) — the same node the one-shot CLI runs. When the
 consumer exits (user stop, self-finish, or crash) its outcome is recorded and the
 session drops back to VIEWING with the hardware untouched.
 
@@ -35,7 +35,9 @@ session drops back to VIEWING with the hardware untouched.
   torque mode over ~3s),
   ``{"cmd": "enable_force_feedback"}`` /
   ``{"cmd": "disable_force_feedback"}`` (ramp follower-force feedback on every
-  leader independently of gravity compensation),
+  leader independently of gravity compensation), ``{"cmd": "gripper",
+  "side": "<side>", "action": "close|open|home"}`` (an explicit idle-time
+  follower-gripper action),
   ``{"cmd": "shutdown"}``. stdin EOF == shutdown, so a dead dashboard can
   never leave an orphaned daemon holding robots.
 * state — ``<runtime_dir>/session.json``, atomically replaced (same pattern as the
@@ -101,6 +103,7 @@ from .system import build_consumer
 from .system import build_hardware_nodes
 from .system import make_run_id
 from .interfaces.flexiv.interface import EnterControl
+from .interfaces.flexiv.interface import GripperCommand
 
 log = logging.getLogger(__name__)
 
@@ -109,9 +112,10 @@ VIEWING = "viewing"
 COLLECTION = "collection"
 EVAL = "eval"
 SKILL = "skill"
+HOME_POSE = "home_pose"
 SAVING = "saving"
 
-PHASES = (COLLECTION, EVAL, SKILL)
+PHASES = (COLLECTION, EVAL, SKILL, HOME_POSE)
 
 #: Main supervise-loop cadence.
 _TICK_S = 0.05
@@ -188,12 +192,16 @@ def classify_outcome(phase: str, exitcode: int | None, stopping: bool) -> tuple[
             if phase == COLLECTION:
                 return "saved", "collection stopped — episode saved to the dataset."
             if phase == SKILL:
-                return "stopped", "skill replay stopped."
+                return "stopped", "skill replay stopped — partial episode saved."
+            if phase == HOME_POSE:
+                return "stopped", "home-pose control stopped."
             return "stopped", "eval stopped — partial episode saved to the dataset."
         if phase == COLLECTION:
             return "finished", "collection finished (target episodes reached)."
         if phase == SKILL:
-            return "finished", "skill replay finished."
+            return "finished", "skill replay finished — episode saved to the dataset."
+        if phase == HOME_POSE:
+            return "finished", "home-pose control finished."
         return "finished", "eval finished — rollout episode saved to the dataset."
     if stopping:
         return (
@@ -360,6 +368,8 @@ def preflight_run(run_config: Config, phase: str) -> str | None:
       the backstop for servers that accept then fail. Non-remote kinds (e.g.
       ``hold``) need no server.
     * skill — nothing external (arm proprio only).
+    * home_pose — the same live FACTR stream/grav-comp checks as collection,
+      applied by the daemon immediately before control starts.
     """
     if phase == EVAL:
         policy = run_config.policy
@@ -429,6 +439,7 @@ class _ActiveRun:
     proc: mp.process.BaseProcess
     stop_event: object                      # the consumer's own mp Event
     command_sides: list[str]
+    control_released_event: object | None = None
     stopping: bool = False
     #: Dropout watchdog arms once every commanded side has reported control_active=1.
     watchdog_armed: bool = False
@@ -515,11 +526,12 @@ class SessionDaemon:
         #: Session-wide stop for _shutdown's escalation; every hardware unit ALSO
         #: has its own event (set first in _teardown) so its crash stays contained.
         self.hw_stop = self.ctx.Event()
-        #: side -> session queue, for every control-enabled arm.
+        #: side -> session queue, for every arm that accepts episode-control or
+        #: explicit gripper commands.
         self.session_qs = {
             side: self.ctx.Queue()
             for side, arm in config.arms.items()
-            if arm.control_enabled
+            if arm.control_enabled or arm.gripper.enabled
         }
         self.arms: list[_ArmUnit] = []
         self.cameras: list[_CameraUnit] = []
@@ -775,6 +787,8 @@ class SessionDaemon:
                 self._handle_force_feedback(enable=True, side=cmd.get("side"))
             elif kind == "disable_force_feedback":
                 self._handle_force_feedback(enable=False, side=cmd.get("side"))
+            elif kind == "gripper":
+                self._handle_gripper(cmd)
             else:
                 self.state.message = f"unknown command {kind!r}"
                 log.warning("unknown command: %r", cmd)
@@ -790,10 +804,6 @@ class SessionDaemon:
         execution time — a queued switch re-passes them when it actually fires.
         """
         phase, task = cmd.get("phase"), cmd.get("task")
-        # A skill replay is task-independent; any composable task satisfies the
-        # schema, so a missing task just takes the default.
-        if phase == SKILL and not task:
-            task = "default"
         if phase not in PHASES or not task:
             return f"bad start command (phase={phase!r}, task={task!r})"
         skill_name = cmd.get("skill")
@@ -844,8 +854,6 @@ class SessionDaemon:
             )
             return
         phase, task = cmd.get("phase"), cmd.get("task")
-        if phase == SKILL and not task:
-            task = "default"
         skill_name = cmd.get("skill")
         port = cmd.get("port")
         host = cmd.get("host")
@@ -861,11 +869,12 @@ class SessionDaemon:
                 f"start queued (fires when idle, waits ≤{_PENDING_WINDDOWN_S:.0f}s)"
             )
             return
-        if self.state.cameras_down and phase != SKILL:
+        if self.state.cameras_down and phase != HOME_POSE:
             # Recording/eval sample every rig camera; a missing view would stall
             # the run at frame 0 (or record holes). Refuse with the reason —
             # "still starting" (boot window) reads differently from "down".
-            # A skill replay observes only arm proprio, so it is not camera-gated.
+            # Collection, eval, and recorded skill replay sample every rig camera.
+            # Home-pose control alone is camera-independent.
             names = ", ".join(self.state.cameras_down)
             booting_only = all(
                 not unit.announced_down
@@ -883,10 +892,10 @@ class SessionDaemon:
                     "a rig without it."
                 )
             return
-        if self.state.arms_down and phase != SKILL:
-            # Collection/eval observe EVERY rig arm's proprio, so a missing arm
-            # would stall the consumer at attach. A skill run touches only the
-            # sides it drives — gated below, after drive_sides narrowing.
+        if self.state.arms_down:
+            # Every recording observes every rig arm's task-level proprio, so a
+            # missing arm would stall the consumer at attach. Skill drive sides
+            # are narrowed separately below, after composition.
             names = ", ".join(self.state.arms_down)
             booting_only = all(
                 not unit.announced_down
@@ -948,7 +957,7 @@ class SessionDaemon:
             coeffs = active_coeffs(run_config)
             # For a skill run this also loads the skill file, so a missing/corrupt
             # skill surfaces here as a refused start, not a crashed run.
-            consumer = build_consumer(run_config, self.run_id)
+            consumer = build_consumer(run_config, self.run_id, task_name=task)
         except Exception as exc:  # noqa: BLE001 - bad task/config must not kill the session
             log.exception("start %s task=%s failed to compose", phase, task)
             self.state.message = f"start failed: {exc}"
@@ -957,7 +966,7 @@ class SessionDaemon:
         # policy server) BEFORE any arm is told to enter control: a refusal here
         # leaves the arms IDLE and the session instantly ready for the next try.
         refusal = preflight_run(run_config, phase)
-        if refusal is None and phase == COLLECTION:
+        if refusal is None and phase in (COLLECTION, HOME_POSE):
             # Teleop needs live leader data, judged on the SAME factr/<side>
             # streams the run will read (not a separate HTTP probe that can
             # disagree with them). Stale = server down OR serving without its
@@ -979,7 +988,7 @@ class SessionDaemon:
                 # the leaders are energized. Grav comp OFF (or ramping) means the
                 # leaders are limp/sagging; a recording started against them would
                 # drag the followers. Require every server to report the leader
-                # actually holding full grav comp before allowing collection.
+                # actually holding full grav comp before allowing leader control.
                 limp = self._factr_grav_comp_disabled_sides()
                 if limp:
                     refusal = (
@@ -1025,16 +1034,17 @@ class SessionDaemon:
                 )
             )
         stop_event = self.ctx.Event()
+        control_released_event = self.ctx.Event()
+        consumer.bind_control_released_event(control_released_event)
         proc = self.ctx.Process(target=run_node, args=(consumer, stop_event), name=consumer.name)
         proc.start()
-        # A skill run is labelled by its skill (the composed task is incidental).
-        label = skill_name if phase == SKILL else task
         self.run = _ActiveRun(
-            phase=phase, task=label, proc=proc,
+            phase=phase, task=task, proc=proc,
             stop_event=stop_event, command_sides=command_sides,
+            control_released_event=control_released_event,
         )
         self.state.state = phase
-        self.state.task = label
+        self.state.task = task
         self.state.phase = phase
         self.state.run_seq += 1
         self.state.run_started_ts = time.time()
@@ -1174,19 +1184,57 @@ class SessionDaemon:
         )
         log.info("reconnect_arm %s: node respawned (IDLE, read-only)", side)
 
+    def _handle_gripper(self, cmd: dict) -> None:
+        """Queue one explicit gripper action for an idle follower arm."""
+        side, action = cmd.get("side"), cmd.get("action")
+        if not isinstance(action, str) or action not in {"close", "open", "home"}:
+            self.state.message = f"unknown gripper action {action!r}"
+            return
+        if not isinstance(side, str):
+            self.state.message = f"unknown arm side {side!r}"
+            return
+        arm = self.config.arms.get(side)
+        if arm is None:
+            self.state.message = f"unknown arm side {side!r}"
+            return
+        if not arm.gripper.enabled or not arm.gripper.name:
+            self.state.message = f"arm {side} has no configured gripper"
+            return
+        if self.run is not None or self.pending is not None:
+            self.state.message = (
+                "cannot command a gripper during a run or queued switch — stop it first"
+            )
+            return
+        if side in self._arms_still_in_control():
+            self.state.message = (
+                f"arm {side} is still winding down a control session — retry shortly"
+            )
+            return
+        if side in self._down_sides():
+            self.state.message = f"arm {side} is down — wait for it to reconnect"
+            return
+        command_q = self.session_qs.get(side)
+        if command_q is None:
+            self.state.message = f"arm {side} cannot accept gripper commands"
+            return
+        command_q.put(GripperCommand(action=action))
+        name = str(getattr(arm, "name", "") or side)
+        self.state.message = f"{action} gripper requested for {name} ({side})"
+        log.info("operator requested gripper %s for %s (%s)", action, name, side)
+
     def _handle_respawn_camera(self, cmd: dict) -> None:
         """Replace a camera node NOW (the "I replugged it" button).
 
         Skips the ``_CAMERA_RESPAWN_S`` pacing of the automatic watchdog.
-        Refused during a recording/eval run (they sample every camera); a skill
-        run observes only arm proprio, so it does not block this.
+        Refused during collection/eval/skill recording (they sample every camera);
+        home-pose control alone does not block this.
         """
         name = cmd.get("name")
         unit = next((u for u in self.cameras if u.node.name == name), None)
         if unit is None:
             self.state.message = f"unknown camera {name!r}"
             return
-        if self.run is not None and self.run.phase != SKILL:
+        if self.run is not None and self.run.phase != HOME_POSE:
             self.state.message = (
                 "cannot respawn a camera during a recording/eval run — stop it first"
             )
@@ -1232,16 +1280,17 @@ class SessionDaemon:
     def _handle_stop_factr(self) -> None:
         """Stop the FACTR-Server processes (SIGINT: the leaders de-energize).
 
-        Refused mid-collection — teleop is being fed by these very leaders, so
+        Refused during leader control — teleop is being fed by these very leaders, so
         stopping them would freeze the followers on their last target while the
-        recording keeps rolling. Eval/skill runs don't read the leaders.
+        recording keeps rolling. Eval/skill only record the leader streams for
+        diagnostics, so they tolerate those streams becoming stale.
         """
         if self.factr_servers is None:
             self.state.message = "FACTR launch is not managed by this session"
             return
-        if self.run is not None and self.run.phase == COLLECTION:
+        if self.run is not None and self.run.phase in (COLLECTION, HOME_POSE):
             self.state.message = (
-                "cannot stop the FACTR servers during a collection run — teleop "
+                "cannot stop the FACTR servers during leader control — teleop "
                 "is fed by the leaders; stop the run first"
             )
             return
@@ -1317,18 +1366,18 @@ class SessionDaemon:
         # the arms directly during a run (the consumer does), so its one lever
         # over follower motion is the run itself: stopping it cuts the setpoint
         # stream and each follower deadman-holds its last target, then Stop()s
-        # back to IDLE. Only collection tracks the leader; eval/skill runs don't,
-        # so they are left alone. Best-effort — a halt failure must never crash
-        # the command loop, and no active collection run is a safe no-op.
+        # back to IDLE. Collection and home-pose capture track the leader;
+        # eval/skill runs don't, so they are left alone. Best-effort — a halt
+        # failure must never crash the command loop.
         halted = False
         if (not enable and self.run is not None
-                and self.run.phase == COLLECTION and not self.run.stopping):
+                and self.run.phase in (COLLECTION, HOME_POSE) and not self.run.stopping):
             try:
                 self._handle_stop()
                 halted = True
             except Exception:  # noqa: BLE001 - halt is best-effort on the command loop
                 log.exception("grav comp disable: follower halt failed")
-        halt_note = " — collection halted (followers holding)" if halted else ""
+        halt_note = " — leader control halted (followers holding)" if halted else ""
         if failed:
             self.state.message = (
                 f"grav comp {verb}: {', '.join(ok) or 'none'} ok; "
@@ -1426,14 +1475,16 @@ class SessionDaemon:
         prev = self.state.factr_servers
         if status == prev:
             return False
-        if self.run is not None and self.run.phase == COLLECTION and not self.run.stopping:
+        if (self.run is not None
+                and self.run.phase in (COLLECTION, HOME_POSE)
+                and not self.run.stopping):
             newly_down = set(status.get("down", ())) - set((prev or {}).get("down", ()))
             teleops = sorted(n for n in newly_down if n.startswith("teleop:"))
             if teleops:
                 # The followers hold their last real target on stale streams; the
                 # operator decides whether the episode is still worth keeping.
                 self.state.message = (
-                    f"FACTR {', '.join(teleops)} died mid-collection — the "
+                    f"FACTR {', '.join(teleops)} died during leader control — the "
                     "follower(s) hold their last target; stop the run, then "
                     "relaunch the leaders"
                 )
@@ -1504,6 +1555,9 @@ class SessionDaemon:
         run = self.run
         if run is None or run.stopping or not run.command_sides:
             return
+        if (run.control_released_event is not None
+                and run.control_released_event.is_set()):
+            return
         for side in run.command_sides:
             vec = self._arm_status(side)
             active = vec is not None and len(vec) >= 3 and vec[2] >= 0.5
@@ -1558,9 +1612,10 @@ class SessionDaemon:
     def _drain_session_q(self, side: str) -> None:
         """Discard queued session messages for ``side``.
 
-        Called when the side's arm node died: a stale ``EnterControl`` left in
-        the queue would otherwise fire the moment the respawned arm reaches its
-        session loop — a respawned arm must come back IDLE, never in control.
+        Called when the side's arm node died: a stale ``EnterControl`` or manual
+        gripper command left in the queue would otherwise fire the moment the
+        respawned arm reaches its session loop — it must come back IDLE with no
+        deferred operator action.
         """
         q = self.session_qs.get(side)
         if q is None:
@@ -1596,7 +1651,7 @@ class SessionDaemon:
         # Commanded sides lose their controller outright; collection/eval also
         # observe every arm's proprio, so a dead read-only arm would freeze the
         # recording. Either way the run cannot continue meaningfully.
-        if unit.side in run.command_sides or run.phase != SKILL:
+        if unit.side in run.command_sides or run.phase != HOME_POSE:
             self.state.message = f"arm {unit.side} node died mid-run; run stopped"
             log.error("arm %s node died mid-run; stopping the %s run",
                       unit.side, run.phase)

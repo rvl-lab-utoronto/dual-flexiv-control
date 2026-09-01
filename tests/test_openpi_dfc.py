@@ -10,11 +10,45 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from deploy.openpi_dfc.dfc_policy import ACTION_DIM
+from deploy.openpi_dfc.dfc_policy import CAMERA_KEYS
 from deploy.openpi_dfc.dfc_policy import OpenPIActionDeltas
 from deploy.openpi_dfc.dfc_policy import OpenPIInputs
 from deploy.openpi_dfc.dfc_policy import OpenPIOutputs
+from deploy.openpi_dfc.dfc_policy import OpenPIProprioMask
+from deploy.openpi_dfc.dfc_policy import PROPRIO_ARMS
 from deploy.openpi_dfc.dfc_policy import STATE_DIM
+from deploy.openpi_dfc.dfc_policy import parse_camera_keys
+from deploy.openpi_dfc.dfc_policy import parse_proprio_arms
+from deploy.openpi_dfc.dfc_policy import policy_warmup_observation
+from deploy.openpi_dfc.dfc_policy import restore_masked_proprio_action_offsets
 from deploy.openpi_dfc import train_dfc_policy
+
+
+def test_policy_camera_keys_are_shared_validated_and_canonically_ordered():
+    assert CAMERA_KEYS == ("static_left", "wrist_left", "wrist_right")
+    assert train_dfc_policy.CAMERA_KEYS == CAMERA_KEYS
+    assert parse_camera_keys("wrist_right, static_left") == (
+        "static_left",
+        "wrist_right",
+    )
+    with pytest.raises(ValueError, match="unknown policy camera"):
+        parse_camera_keys("static_left,overhead")
+    with pytest.raises(ValueError, match="at least one policy camera"):
+        parse_camera_keys("")
+
+
+def test_policy_warmup_observation_matches_enabled_server_contract():
+    observation = policy_warmup_observation(
+        ("static_left", "wrist_right"), "replug the connector"
+    )
+
+    assert observation["observation/state"].shape == (STATE_DIM,)
+    assert observation["observation/state"].dtype == np.float32
+    assert observation["prompt"] == "replug the connector"
+    assert observation["observation/images/static_left"].shape == (224, 224, 3)
+    assert observation["observation/images/static_left"].dtype == np.uint8
+    assert observation["observation/images/wrist_right"].shape == (224, 224, 3)
+    assert "observation/images/wrist_left" not in observation
 
 
 def test_training_cli_enables_wandb_by_default_and_allows_opt_out(
@@ -34,9 +68,38 @@ def test_training_cli_enables_wandb_by_default_and_allows_opt_out(
 
     monkeypatch.setattr(sys, "argv", required)
     assert train_dfc_policy._parse_args().wandb is True
+    assert train_dfc_policy._parse_args().masked_proprio == ""
+    assert train_dfc_policy._parse_args().freeze_paligemma_backbone is False
 
-    monkeypatch.setattr(sys, "argv", [*required, "--no-wandb"])
-    assert train_dfc_policy._parse_args().wandb is False
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*required, "--no-wandb", "--freeze-paligemma-backbone"],
+    )
+    options = train_dfc_policy._parse_args()
+    assert options.wandb is False
+    assert options.freeze_paligemma_backbone is True
+
+
+def test_proprio_arm_masks_allow_either_or_both_arms():
+    assert PROPRIO_ARMS == ("left", "right")
+    assert parse_proprio_arms("") == ()
+    assert parse_proprio_arms("right,left") == ("left", "right")
+    with pytest.raises(ValueError, match="unknown proprioception arm"):
+        parse_proprio_arms("torso")
+
+
+def test_proprio_mask_zeros_selected_normalized_state_without_mutating_input():
+    state = np.arange(STATE_DIM, dtype=np.float32) + 1
+    original = {"state": state}
+
+    left_masked = OpenPIProprioMask(("left",))(original)
+    both_masked = OpenPIProprioMask(("left", "right"))(original)
+
+    assert not np.any(left_masked["state"][:7])
+    np.testing.assert_array_equal(left_masked["state"][7:], state[7:])
+    assert not np.any(both_masked["state"])
+    np.testing.assert_array_equal(original["state"], state)
 
 
 def test_dfc_inputs_use_base_view_and_mask_nonexistent_wrist_cameras():
@@ -132,6 +195,24 @@ def test_dfc_joint_delta_transform_round_trips_interleaved_grippers():
     np.testing.assert_allclose(delta["actions"][:, 8:15], actions[:, 8:15] - state[7:14])
     np.testing.assert_allclose(delta["actions"][:, [7, 15]], actions[:, [7, 15]])
     np.testing.assert_allclose(original["actions"], actions)  # input was not mutated
+
+
+def test_masked_proprio_actions_are_restored_with_raw_arm_state():
+    state = np.arange(STATE_DIM, dtype=np.float64) + 10
+    actions = np.tile(np.arange(ACTION_DIM, dtype=np.float64), (4, 1))
+    delta = OpenPIActionDeltas()({"state": state, "actions": actions})
+    model_output = OpenPIActionDeltas(
+        inverse=True,
+        masked_arms=("left", "right"),
+    )(delta)
+
+    restored = restore_masked_proprio_action_offsets(
+        model_output["actions"],
+        state,
+        ("left", "right"),
+    )
+
+    np.testing.assert_allclose(restored, actions)
 
 
 def test_dfc_contract_rejects_aloha_sized_actions():

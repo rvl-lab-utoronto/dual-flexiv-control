@@ -12,6 +12,7 @@ streams:
   dq:      { dummy: true }
   tau:     { dummy: true }
   tau_ext: { dummy: true }
+  tau_interact: { dummy: true }
   ft_sensor_raw: { dummy: true }
   wrench:  { dummy: true }
   eef:     { dummy: true }

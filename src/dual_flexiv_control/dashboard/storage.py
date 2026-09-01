@@ -1,11 +1,13 @@
-"""Recorded-episode storage: discover, download, and delete saved episodes.
+"""Recorded-episode storage: discover, download, move, and delete saved episodes.
 
 Backs the dashboard's **Storage** tab. Collection and eval write episodes as
 LeRobot datasets under ``recording.root`` (one folder per ``repo_id``,
 possibly namespaced, e.g. ``dfc/pick``). This module:
 
 * finds every dataset under that root (any folder with a ``meta/info.json``),
-* lists each dataset's episodes (index, frame count, duration, task, MP4 files),
+* lists each dataset's episodes (index, frame count, duration, task, data + MP4s),
+* builds portable, episode-scoped download manifests,
+* moves selected episodes into a newly named task while preserving annotations,
 * deletes episodes — single or in bulk.
 
 Deletion detail: LeRobot's :func:`dataset_tools.delete_episodes` is an *immutable*
@@ -17,19 +19,35 @@ self-consistent (contiguous ``episode_index`` / frame index, updated meta + stat
 
 from __future__ import annotations
 
+import atexit
+from collections.abc import Mapping
+import copy
 import contextlib
+from datetime import datetime
+from datetime import timezone
 import json
 import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..collection.dataset_metadata import read_dataset_metadata
 from ..collection.dataset_metadata import remap_episode_metadata
+from ..collection.dataset_metadata import set_episode_annotation
 from ..collection.dataset_metadata import write_dataset_metadata
+from ..datasets import EpisodeRef
+from ..datasets import DfcGripperPositionTransform
+from ..datasets import LeRobotEpisodeReader
+from ..datasets import OopsieIdentity
+from ..datasets import OopsieSink
+from ..datasets import convert_episodes
+from ..datasets import export_lerobot_subset
+from ..datasets import oopsie_annotation_attrs
+from ..datasets import read_oopsie_annotation_attrs
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +75,16 @@ def _hub_offline():
 
 _LOCK = threading.Lock()
 _ROOT: str | None = None
+_EXPORT_LOCK = threading.Lock()
+_EXPORT_ROOT: Path | None = None
+_MUTATION_LOCK = threading.RLock()
+
+_STORAGE_TASK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+DOWNLOAD_FORMATS = {
+    "lerobot": "LeRobot",
+    "oopsie": "HDF5 (OopsieData)",
+}
 
 
 @dataclass(frozen=True)
@@ -71,15 +99,62 @@ class EpisodeVideo:
 
 
 @dataclass(frozen=True)
-class EpisodeInfo:
-    """One recorded episode within a dataset."""
+class EpisodeDownloadFile:
+    """One existing file included in an episode download archive."""
 
-    index: int
+    path: str
+    archive_path: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class EpisodeDownload:
+    """A portable archive description for one committed episode."""
+
+    filename: str
+    manifest_path: str
+    manifest: bytes
+    files: tuple[EpisodeDownloadFile, ...]
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class SelectedEpisodeDownload:
+    """One format-specific archive containing all selected episodes."""
+
+    format: str
+    filename: str
+    files: tuple[EpisodeDownloadFile, ...]
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class MoveEpisodesResult:
+    """Completed task move, after source and destination datasets are committed."""
+
+    task_name: str
+    moved_episodes: int
+    destinations: tuple[str, ...]
+    removed_sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EpisodeInfo:
+    """One recorded episode within a dataset, including its stable reference."""
+
+    ref: EpisodeRef
     length: int              # frames
     duration_s: float        # length / fps
     tasks: tuple[str, ...]   # language instruction(s)
+    data_path: str | None = None
     videos: tuple[EpisodeVideo, ...] = ()
     metadata: dict | None = None   # DFC eval annotation; None for demonstrations
+    recorded_at: str | None = None  # ISO timestamp; file-mtime fallback for legacy data
+
+    @property
+    def index(self) -> int:
+        """Compatibility shorthand for ``ref.episode_index``."""
+        return self.ref.episode_index
 
 
 @dataclass(frozen=True)
@@ -93,8 +168,126 @@ class DatasetInfo:
     fps: float
     video_keys: tuple[str, ...]
     size_bytes: int
-    kind: str = "collection"      # collection | eval
+    kind: str = "collection"      # collection | eval | skill
     metadata: dict | None = None
+    features: dict | None = None
+
+    def episode_ref(self, episode_index: int) -> EpisodeRef:
+        """Return the stable reference for one episode in this dataset."""
+        return EpisodeRef.from_dataset(self, episode_index)
+
+
+def episode_revision(episode: EpisodeInfo) -> tuple:
+    """Fingerprint immutable episode payloads for stale-dialog detection."""
+    files = []
+    if episode.data_path:
+        files.append(episode.data_path)
+    files.extend(video.path for video in episode.videos)
+    payloads = []
+    for raw_path in files:
+        path = Path(raw_path).absolute()
+        try:
+            stat = path.stat()
+        except OSError:
+            payloads.append((str(path), None, None, None))
+        else:
+            payloads.append(
+                (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            )
+    return (
+        episode.ref.to_dict()["dataset_path"],
+        episode.index,
+        episode.length,
+        tuple(episode.tasks),
+        tuple(payloads),
+    )
+
+
+def episode_oopsie_annotation(
+    ds: DatasetInfo,
+    episode_index: int,
+    annotator: str,
+) -> dict | None:
+    """Return one user's current Oopsie annotation from fresh sidecar data."""
+    metadata = read_dataset_metadata(ds.path)
+    episode = (metadata.get("episodes") or {}).get(str(int(episode_index)), {})
+    return oopsie_annotation_from_metadata(episode, annotator)
+
+
+def oopsie_annotation_attrs_from_metadata(
+    metadata: Mapping[str, object] | None,
+    annotator: str,
+) -> dict | None:
+    """Read native attrs, with compatibility for the first DFC integration."""
+    metadata = metadata or {}
+    stored = metadata.get("episode_annotations") or {}
+    if not isinstance(stored, Mapping):
+        raise ValueError("episode_annotations must be a mapping")
+    raw = stored.get(str(annotator))
+    if isinstance(raw, Mapping):
+        return dict(raw)
+
+    legacy_root = metadata.get("annotations") or {}
+    if not isinstance(legacy_root, Mapping):
+        raise ValueError("annotations must be a mapping")
+    legacy_oopsie = legacy_root.get("oopsie") or {}
+    if not isinstance(legacy_oopsie, Mapping):
+        raise ValueError("annotations.oopsie must be a mapping")
+    legacy = legacy_oopsie.get(str(annotator))
+    if not isinstance(legacy, Mapping):
+        return None
+    return oopsie_annotation_attrs(
+        legacy,
+        annotated_at=str(
+            legacy.get("annotated_at") or legacy.get("timestamp") or ""
+        ) or None,
+    )
+
+
+def oopsie_annotation_from_metadata(
+    metadata: Mapping[str, object] | None,
+    annotator: str,
+) -> dict | None:
+    """Decode one user's native OopsieData attrs for display in a form."""
+    attrs = oopsie_annotation_attrs_from_metadata(metadata, annotator)
+    return read_oopsie_annotation_attrs(attrs) if attrs is not None else None
+
+
+def save_episode_oopsie_annotation(
+    ds: DatasetInfo,
+    episode: EpisodeInfo,
+    annotator: str,
+    payload: Mapping[str, object],
+    *,
+    expected_revision: tuple,
+) -> dict:
+    """Validate and atomically persist one human annotation.
+
+    The payload files must still be the exact files shown when the dialog
+    opened. A deletion/reindex therefore fails visibly instead of attaching a
+    human label to a different episode that inherited the same integer index.
+    """
+    if episode.ref.dataset_path != Path(ds.path).absolute() or (
+        episode.ref.repo_id != ds.repo_id
+    ):
+        raise ValueError("episode does not belong to the requested dataset")
+    annotator = str(annotator).strip()
+    if not annotator:
+        raise ValueError("annotator username must not be empty")
+    if episode_revision(episode) != tuple(expected_revision):
+        raise RuntimeError(
+            "the episode changed after the annotation dialog opened; close and "
+            "reselect it before saving"
+        )
+    annotation_attrs = oopsie_annotation_attrs(payload)
+    set_episode_annotation(
+        ds.path,
+        episode.index,
+        annotator=annotator,
+        annotation_attrs=annotation_attrs,
+        kind=ds.kind,
+    )
+    return read_oopsie_annotation_attrs(annotation_attrs)
 
 
 # --------------------------------------------------------------------------- #
@@ -148,6 +341,12 @@ def discover_datasets(root: str | None = None) -> list[DatasetInfo]:
     out: list[DatasetInfo] = []
     for info_path in Path(root).rglob("meta/info.json"):
         ds_dir = info_path.parent.parent
+        try:
+            relative_parts = ds_dir.relative_to(root).parts
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in relative_parts):
+            continue
         repo_id = os.path.relpath(ds_dir, root).replace(os.sep, "/")
         try:
             out.append(_read_dataset(repo_id, str(ds_dir), info_path))
@@ -180,26 +379,35 @@ def _read_dataset(repo_id: str, ds_dir: str, info_path: Path) -> DatasetInfo:
         size_bytes=_dir_size(ds_dir),
         kind=str(dfc_metadata.get("kind", "collection")),
         metadata=dfc_metadata or None,
+        features=dict(info.get("features", {}) or {}),
     )
 
 
 def list_episodes(ds: DatasetInfo) -> list[EpisodeInfo]:
     """Per-episode index / frame count / duration / task, oldest → newest.
 
-    Purely local (never contacts the Hub). An empty/partial dataset (no committed
-    episodes — e.g. a crashed run) returns ``[]``. A genuinely unreadable dataset
-    raises :class:`ValueError` with the underlying local cause (the caller offers
-    to delete it) rather than a misleading Hub 401.
+    Purely local (never contacts the Hub). Storage deliberately reads the
+    LeRobot metadata files directly instead of constructing
+    ``LeRobotDatasetMetadata``: Hugging Face expands and repeatedly validates
+    every per-feature statistics column before LeRobot drops those columns. A
+    dataset with hundreds of DFC visualization features can therefore take
+    seconds to list even though this table needs only a handful of scalar
+    fields. Projecting those fields at the Parquet layer keeps the operation
+    proportional to the number of episodes rather than the width of the
+    training schema.
+
+    An empty/partial dataset (no committed episodes — e.g. a crashed run)
+    returns ``[]``. A genuinely unreadable dataset raises :class:`ValueError`
+    with the underlying local cause (the caller offers to delete it).
     """
     if ds.num_episodes <= 0:
         return []  # nothing committed yet; skip the metadata load entirely
     try:
-        with _hub_offline():
-            from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-
-            meta = LeRobotDatasetMetadata(ds.repo_id, root=ds.path)
-            fps = float(meta.fps) or 1.0
-            rows = list(meta.episodes)
+        info = json.loads(
+            (Path(ds.path) / "meta" / "info.json").read_text(encoding="utf-8")
+        )
+        fps = float(info.get("fps", ds.fps) or 1.0)
+        rows = _episode_metadata_rows(ds)
     except Exception as exc:  # noqa: BLE001 - surface a clean local error
         raise ValueError(
             f"dataset metadata is unreadable (likely an incomplete/corrupt "
@@ -209,17 +417,27 @@ def list_episodes(ds: DatasetInfo) -> list[EpisodeInfo]:
     episodes = []
     for row in rows:
         index = int(row["episode_index"])
-        length = int(row["length"])
-        tasks = row.get("tasks") or []
+        length = int(
+            row.get("length")
+            or int(row.get("dataset_to_index", 0))
+            - int(row.get("dataset_from_index", 0))
+        )
+        raw_tasks = row.get("tasks") or []
+        tasks = [raw_tasks] if isinstance(raw_tasks, str) else raw_tasks
+        data_path = _episode_data_path(ds, info, row)
+        videos = _episode_videos(ds, info, row)
+        episode_metadata = (ds.metadata or {}).get("episodes", {}).get(str(index))
         episodes.append(
             EpisodeInfo(
-                index=index,
+                ref=ds.episode_ref(index),
                 length=length,
                 duration_s=length / fps,
                 tasks=tuple(str(t) for t in tasks),
-                videos=_episode_videos(ds, meta, index),
-                metadata=(
-                    (ds.metadata or {}).get("episodes", {}).get(str(index))
+                data_path=data_path,
+                videos=videos,
+                metadata=episode_metadata,
+                recorded_at=_episode_recorded_at(
+                    episode_metadata, data_path, videos
                 ),
             )
         )
@@ -227,13 +445,129 @@ def list_episodes(ds: DatasetInfo) -> list[EpisodeInfo]:
     return episodes
 
 
-def _episode_videos(ds: DatasetInfo, meta, episode_index: int) -> tuple[EpisodeVideo, ...]:
-    """Resolve every finalized MP4 for one episode through LeRobot metadata."""
+def _episode_metadata_rows(ds: DatasetInfo) -> list[dict]:
+    """Read only the episode columns used by Storage from LeRobot v2/v3 metadata."""
+    meta_root = Path(ds.path) / "meta"
+    parquet_paths = sorted((meta_root / "episodes").glob("chunk-*/*.parquet"))
+    if parquet_paths:
+        # Import lazily so non-Storage dashboard views do not pay PyArrow's
+        # import cost. Unlike datasets.Dataset.from_parquet, this projection is
+        # pushed into the Parquet reader before its wide stats schema is built.
+        import pyarrow.dataset as pa_dataset
+
+        wanted = {
+            "episode_index",
+            "tasks",
+            "length",
+            "dataset_from_index",
+            "dataset_to_index",
+            "data/chunk_index",
+            "data/file_index",
+        }
+        for key in ds.video_keys:
+            prefix = f"videos/{key}/"
+            wanted.update(
+                {
+                    prefix + "chunk_index",
+                    prefix + "file_index",
+                }
+            )
+        episode_dataset = pa_dataset.dataset(
+            [str(path) for path in parquet_paths],
+            format="parquet",
+        )
+        columns = sorted(wanted & set(episode_dataset.schema.names))
+        if "episode_index" not in columns:
+            raise ValueError(
+                f"episode metadata has no episode_index: {parquet_paths[0]}"
+            )
+        return episode_dataset.to_table(columns=columns).to_pylist()
+
+    # LeRobot v2 stores one JSON object per episode. Retaining this small
+    # fallback keeps old recordings visible without importing LeRobot/HF.
+    jsonl_path = meta_root / "episodes.jsonl"
+    if jsonl_path.is_file():
+        return [
+            json.loads(line)
+            for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    json_path = meta_root / "episodes.json"
+    if json_path.is_file():
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            return [dict(row) for row in payload]
+        if isinstance(payload, dict):
+            source = payload.get("episodes", payload)
+            if isinstance(source, dict):
+                return [dict(row) for row in source.values()]
+    raise FileNotFoundError(f"no episode metadata below {meta_root}")
+
+
+def _episode_template_path(
+    ds: DatasetInfo,
+    info: dict,
+    row: dict,
+    template_key: str,
+    *,
+    prefix: str,
+    video_key: str | None = None,
+) -> Path:
+    """Expand one LeRobot v2/v3 data or video path from a projected row."""
+    episode_index = int(row["episode_index"])
+    chunks_size = max(1, int(info.get("chunks_size", 1000) or 1000))
+    chunk_index = int(row.get(prefix + "chunk_index", episode_index // chunks_size))
+    file_index = int(row.get(prefix + "file_index", episode_index))
+    template = str(info.get(template_key) or "").strip()
+    if not template:
+        raise ValueError(f"meta/info.json has no {template_key}")
+    relative = template.format(
+        chunk_index=chunk_index,
+        file_index=file_index,
+        episode_chunk=chunk_index,
+        episode_index=episode_index,
+        video_key=video_key or "",
+    )
+    path = Path(relative)
+    return path if path.is_absolute() else Path(ds.path) / path
+
+
+def _episode_data_path(ds: DatasetInfo, info: dict, row: dict) -> str | None:
+    """Resolve the finalized Parquet data file for one committed episode."""
+    episode_index = int(row["episode_index"])
+    try:
+        path = _episode_template_path(ds, info, row, "data_path", prefix="data/")
+        path = path.resolve(strict=True)
+        if not path.is_file():
+            raise ValueError(f"not a regular file: {path}")
+    except Exception as exc:  # noqa: BLE001 - keep other episodes discoverable
+        log.warning(
+            "saved data unavailable for %s episode %d: %s",
+            ds.repo_id,
+            episode_index,
+            exc,
+        )
+        return None
+    if path.suffix.lower() != ".parquet":
+        log.warning("saved episode data is not Parquet; skipping download: %s", path)
+        return None
+    return str(path)
+
+
+def _episode_videos(ds: DatasetInfo, info: dict, row: dict) -> tuple[EpisodeVideo, ...]:
+    """Resolve every finalized MP4 from local LeRobot path templates."""
+    episode_index = int(row["episode_index"])
     videos = []
     for key in ds.video_keys:
         try:
-            rel = Path(meta.get_video_file_path(episode_index, key))
-            path = rel if rel.is_absolute() else Path(ds.path) / rel
+            path = _episode_template_path(
+                ds,
+                info,
+                row,
+                "video_path",
+                prefix=f"videos/{key}/",
+                video_key=key,
+            )
             path = path.resolve(strict=True)
             size_bytes = path.stat().st_size
         except Exception as exc:  # noqa: BLE001 - one missing video must not hide the episode
@@ -261,10 +595,208 @@ def _episode_videos(ds: DatasetInfo, meta, episode_index: int) -> tuple[EpisodeV
     return tuple(videos)
 
 
+def _episode_recorded_at(
+    metadata: dict | None,
+    data_path: str | None,
+    videos: tuple[EpisodeVideo, ...],
+) -> str | None:
+    """Return a persisted timestamp, or infer one for legacy recordings.
+
+    New DFC recordings store ``recorded_at`` per episode. Older demonstration
+    datasets predate that sidecar field, so their episode-scoped Parquet/video
+    modification time is the best available collection-date signal.
+    """
+    recorded_at = (metadata or {}).get("recorded_at")
+    if recorded_at:
+        return str(recorded_at)
+    paths = ([data_path] if data_path else []) + [video.path for video in videos]
+    for path in paths:
+        try:
+            modified = Path(path).stat().st_mtime
+        except OSError:
+            continue
+        return datetime.fromtimestamp(modified, timezone.utc).isoformat()
+    return None
+
+
+def episode_collected_date(episode: EpisodeInfo) -> str:
+    """Format an episode's local collection date and time for Storage."""
+    if not episode.recorded_at:
+        return "time unavailable"
+    value = episode.recorded_at.strip()
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value[:16] if len(value) >= 16 else "time unavailable"
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone()
+    return stamp.strftime("%Y-%m-%d %H:%M")
+
+
+def episode_download(ds: DatasetInfo, episode: EpisodeInfo) -> EpisodeDownload:
+    """Describe a self-contained raw-data archive for one committed episode.
+
+    The archive is intentionally episode-scoped instead of pretending to be a
+    re-indexed LeRobot dataset. It contains the episode's Parquet rows unchanged,
+    every finalized camera MP4, and a manifest carrying the feature schema, task,
+    original episode index, and DFC evaluation annotation.
+    """
+    if episode.data_path is None:
+        raise ValueError(
+            f"episode {episode.index} has no finalized Parquet data file"
+        )
+
+    stem = _episode_filename_stem(ds.repo_id, episode.index)
+    data_path = Path(episode.data_path).resolve(strict=True)
+    files = [
+        EpisodeDownloadFile(
+            path=str(data_path),
+            archive_path=f"{stem}/data/episode.parquet",
+            size_bytes=data_path.stat().st_size,
+        )
+    ]
+    video_manifest = {}
+    for video in episode.videos:
+        archive_path = f"{stem}/videos/{_portable_component(video.key)}.mp4"
+        video_manifest[video.key] = archive_path.removeprefix(f"{stem}/")
+        files.append(
+            EpisodeDownloadFile(
+                path=video.path,
+                archive_path=archive_path,
+                size_bytes=video.size_bytes,
+            )
+        )
+
+    manifest_value = {
+        "archive_format": "dual-flexiv-control-episode",
+        "archive_version": 1,
+        "dataset": {
+            "repo_id": ds.repo_id,
+            "kind": ds.kind,
+            "fps": ds.fps,
+            "features": ds.features or {},
+        },
+        "episode": {
+            "index": episode.index,
+            "length": episode.length,
+            "duration_s": episode.duration_s,
+            "tasks": list(episode.tasks),
+            "metadata": episode.metadata,
+        },
+        "files": {
+            "data": "data/episode.parquet",
+            "videos": video_manifest,
+        },
+    }
+    manifest = (json.dumps(manifest_value, indent=2, sort_keys=True) + "\n").encode()
+    files_tuple = tuple(files)
+    return EpisodeDownload(
+        filename=f"{stem}.tar.gz",
+        manifest_path=f"{stem}/manifest.json",
+        manifest=manifest,
+        files=files_tuple,
+        size_bytes=len(manifest) + sum(item.size_bytes for item in files_tuple),
+    )
+
+
+def selected_episode_download(
+    ds: DatasetInfo,
+    episodes: list[EpisodeInfo] | tuple[EpisodeInfo, ...],
+    format: str,
+    *,
+    cluster_username: str = "",
+) -> SelectedEpisodeDownload:
+    """Build a format-specific archive tree for selected committed episodes.
+
+    LeRobot output is a self-contained, reindexed dataset. OopsieData output is
+    written and validated by the official toolkit; its contributor ``lab_id`` is
+    read from the user's Oopsie config, while ``operator_name`` is the dashboard's
+    cluster-auth username. Conversion artifacts live in a process-owned temporary
+    workspace until the dashboard download server shuts down.
+    """
+    format = str(format)
+    if format not in DOWNLOAD_FORMATS:
+        raise ValueError(
+            f"unknown download format {format!r}; choose from {sorted(DOWNLOAD_FORMATS)}"
+        )
+    episodes = tuple(episodes)
+    if not episodes:
+        raise ValueError("no episodes selected")
+    refs = tuple(episode.ref for episode in episodes)
+    if any(
+        ref.dataset_path != Path(ds.path).absolute() or ref.repo_id != ds.repo_id
+        for ref in refs
+    ):
+        raise ValueError("selected episodes do not belong to the requested dataset")
+    if len({ref.episode_index for ref in refs}) != len(refs):
+        raise ValueError("selected episodes contain duplicate indices")
+
+    session = Path(tempfile.mkdtemp(prefix="export-", dir=_export_root()))
+    root_name = f"{_portable_component(ds.repo_id)}-{format}"
+    destination = session / root_name
+    try:
+        if format == "lerobot":
+            export_lerobot_subset(refs, destination)
+        else:
+            identity = OopsieIdentity.from_contributor_config(cluster_username)
+            convert_episodes(
+                refs,
+                reader=LeRobotEpisodeReader(decode_videos=False),
+                transforms=[DfcGripperPositionTransform()],
+                sink=OopsieSink(destination, identity=identity),
+            )
+        files = tuple(
+            EpisodeDownloadFile(
+                path=str(path),
+                archive_path=(Path(root_name) / path.relative_to(destination)).as_posix(),
+                size_bytes=path.stat().st_size,
+            )
+            for path in sorted(destination.rglob("*"))
+            if path.is_file()
+        )
+        if not files:
+            raise RuntimeError(f"{DOWNLOAD_FORMATS[format]} export produced no files")
+    except BaseException:
+        shutil.rmtree(session, ignore_errors=True)
+        raise
+    count = len(episodes)
+    filename = (
+        f"{_portable_component(ds.repo_id)}-{count}-episode"
+        f"{'s' if count != 1 else ''}-{format}.tar.gz"
+    )
+    return SelectedEpisodeDownload(
+        format=format,
+        filename=filename,
+        files=files,
+        size_bytes=sum(item.size_bytes for item in files),
+    )
+
+
+def _export_root() -> Path:
+    """Process-owned workspace whose files remain valid for streamed downloads."""
+    global _EXPORT_ROOT
+    with _EXPORT_LOCK:
+        if _EXPORT_ROOT is None:
+            _EXPORT_ROOT = Path(tempfile.mkdtemp(prefix="dfc-downloads-"))
+            atexit.register(shutil.rmtree, _EXPORT_ROOT, ignore_errors=True)
+        return _EXPORT_ROOT
+
+
+def _episode_filename_stem(repo_id: str, episode_index: int) -> str:
+    """Portable archive/directory stem identifying one dataset episode."""
+    clean_repo = _portable_component(repo_id)
+    return f"{clean_repo}-episode-{episode_index:04d}"
+
+
+def _portable_component(value: str) -> str:
+    """Convert an identifier to one safe, readable archive path component."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip(".-") or "item"
+
+
 def _video_filename(repo_id: str, episode_index: int, label: str) -> str:
     """Stable, portable exported filename identifying dataset/episode/camera."""
-    clean_repo = re.sub(r"[^A-Za-z0-9._-]+", "-", repo_id).strip(".-") or "dataset"
-    clean_label = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip(".-") or "camera"
+    clean_repo = _portable_component(repo_id)
+    clean_label = _portable_component(label)
     return f"{clean_repo}-episode-{episode_index:04d}-{clean_label}.mp4"
 
 
@@ -327,6 +859,375 @@ def delete_episodes(ds: DatasetInfo, indices) -> str:
         shutil.rmtree(backup, ignore_errors=True)
     log.info("deleted %d episode(s) from %s; reindexed", len(indices), ds.repo_id)
     return "reindexed"
+
+
+def validate_storage_task_name(task_name: str) -> str:
+    """Validate one new Storage task name without silently changing it."""
+    task_name = str(task_name).strip()
+    if not task_name:
+        raise ValueError("task name must not be empty")
+    if not _STORAGE_TASK_NAME.fullmatch(task_name):
+        raise ValueError(
+            "task name must start with a letter or number and contain only letters, "
+            "numbers, underscores, or hyphens (80 characters maximum)"
+        )
+    return task_name
+
+
+def storage_task_destinations(
+    datasets: list[DatasetInfo] | tuple[DatasetInfo, ...],
+    task_name: str,
+) -> dict[str, str]:
+    """Return the canonical destination repo for each selected rollout kind."""
+    task_name = validate_storage_task_name(task_name)
+    datasets = tuple(datasets)
+    if not datasets:
+        raise ValueError("no source datasets selected")
+    namespaces = {
+        dataset.repo_id.rsplit("/", 1)[0]
+        if "/" in dataset.repo_id
+        else ""
+        for dataset in datasets
+    }
+    if len(namespaces) != 1:
+        raise ValueError(
+            "selected datasets span multiple namespaces; move one namespace at a time"
+        )
+    namespace = namespaces.pop()
+
+    def repo(leaf: str) -> str:
+        return f"{namespace}/{leaf}" if namespace else leaf
+
+    suffix = {
+        "collection": task_name,
+        "eval": f"{task_name}_eval",
+        "skill": f"{task_name}_skill_moved",
+    }
+    unknown = sorted({dataset.kind for dataset in datasets} - set(suffix))
+    if unknown:
+        raise ValueError(f"unsupported rollout kinds: {unknown}")
+    return {kind: repo(suffix[kind]) for kind in sorted({ds.kind for ds in datasets})}
+
+
+def _retarget_task_metadata(
+    value: dict,
+    *,
+    task_name: str,
+    collection_repo_id: str,
+) -> dict:
+    """Copy one metadata object and point its task identity at the new group."""
+    out = copy.deepcopy(dict(value))
+    task = out.get("task") or {}
+    if not isinstance(task, dict):
+        task = {}
+    task = dict(task)
+    task["name"] = task_name
+    task["collection_repo_id"] = collection_repo_id
+    out["task"] = task
+    return out
+
+
+def _moved_dataset_metadata(
+    moves: list[dict],
+    *,
+    kind: str,
+    task_name: str,
+    collection_repo_id: str,
+) -> dict:
+    """Merge source sidecars in the same order as LeRobot merges their subsets."""
+    base = copy.deepcopy(moves[0]["metadata"] or {})
+    base["schema_version"] = int(base.get("schema_version", 1))
+    base["kind"] = kind
+    dataset_metadata = base.get("dataset") or {}
+    if not isinstance(dataset_metadata, dict):
+        dataset_metadata = {}
+    base["dataset"] = _retarget_task_metadata(
+        dataset_metadata,
+        task_name=task_name,
+        collection_repo_id=collection_repo_id,
+    )
+    moved_episodes = {}
+    next_index = 0
+    for move in moves:
+        old_episodes = (move["metadata"] or {}).get("episodes") or {}
+        if not isinstance(old_episodes, dict):
+            raise ValueError(
+                f"DFC metadata for {move['dataset'].repo_id!r} has invalid episodes"
+            )
+        for old_index in move["indices"]:
+            old_value = old_episodes.get(str(old_index))
+            if isinstance(old_value, dict):
+                moved_episodes[str(next_index)] = _retarget_task_metadata(
+                    old_value,
+                    task_name=task_name,
+                    collection_repo_id=collection_repo_id,
+                )
+            next_index += 1
+    base["episodes"] = moved_episodes
+    return base
+
+
+def move_episodes_to_task(
+    root: str | os.PathLike[str],
+    selections: list[tuple[DatasetInfo, list[int] | tuple[int, ...]]]
+    | tuple[tuple[DatasetInfo, list[int] | tuple[int, ...]], ...],
+    task_name: str,
+) -> MoveEpisodesResult:
+    """Move selected episodes into a newly named Storage task.
+
+    Every destination and every partially retained source is built and validated
+    before any live dataset path changes. The commit uses same-filesystem renames,
+    retains source backups until all destinations are promoted, and rolls back on
+    promotion failure. Existing destinations are never overwritten.
+    """
+    task_name = validate_storage_task_name(task_name)
+    root_path = Path(os.path.abspath(os.fspath(root)))
+    if not root_path.is_dir():
+        raise FileNotFoundError(f"recording root does not exist: {root_path}")
+    selections = tuple(selections)
+    if not selections:
+        raise ValueError("no episodes selected")
+
+    moves: list[dict] = []
+    seen_repos = set()
+    for dataset, raw_indices in selections:
+        if not isinstance(dataset, DatasetInfo):
+            raise TypeError("each move source must be a DatasetInfo")
+        if dataset.repo_id in seen_repos:
+            raise ValueError(f"duplicate move source {dataset.repo_id!r}")
+        seen_repos.add(dataset.repo_id)
+        expected_path = root_path.joinpath(*dataset.repo_id.split("/"))
+        if Path(os.path.abspath(dataset.path)) != expected_path:
+            raise ValueError(
+                f"dataset {dataset.repo_id!r} is not inside recording root {root_path}"
+            )
+        indices = sorted({int(index) for index in raw_indices})
+        if not indices:
+            raise ValueError(f"no episodes selected from {dataset.repo_id!r}")
+        invalid = [
+            index for index in indices if index < 0 or index >= dataset.num_episodes
+        ]
+        if invalid:
+            raise ValueError(
+                f"invalid episode indices for {dataset.repo_id!r}: {invalid}"
+            )
+        metadata = read_dataset_metadata(dataset.path)
+        kind = str(metadata.get("kind", dataset.kind))
+        if kind != dataset.kind:
+            raise RuntimeError(
+                f"dataset {dataset.repo_id!r} changed kind while Storage was open"
+            )
+        moves.append(
+            {
+                "dataset": dataset,
+                "indices": indices,
+                "metadata": metadata,
+                "kind": kind,
+            }
+        )
+    moves.sort(key=lambda move: move["dataset"].repo_id)
+
+    destinations = storage_task_destinations(
+        [move["dataset"] for move in moves], task_name
+    )
+    collection_repo_id = next(
+        (
+            repo
+            for kind, repo in destinations.items()
+            if kind == "collection"
+        ),
+        None,
+    )
+    if collection_repo_id is None:
+        sample_repo = next(iter(destinations.values()))
+        namespace = sample_repo.rsplit("/", 1)[0] if "/" in sample_repo else ""
+        collection_repo_id = (
+            f"{namespace}/{task_name}" if namespace else task_name
+        )
+    source_repos = {move["dataset"].repo_id for move in moves}
+    collisions = sorted(source_repos & set(destinations.values()))
+    if collisions:
+        raise ValueError(
+            f"new task resolves to selected source dataset(s): {collisions}"
+        )
+    destination_paths = {
+        kind: root_path.joinpath(*repo_id.split("/"))
+        for kind, repo_id in destinations.items()
+    }
+    existing = sorted(
+        repo_id
+        for kind, repo_id in destinations.items()
+        if destination_paths[kind].exists()
+    )
+    if existing:
+        raise FileExistsError(
+            "new task destination already exists: " + ", ".join(existing)
+        )
+
+    with _MUTATION_LOCK:
+        stage = Path(tempfile.mkdtemp(prefix=".dfc-move-", dir=root_path))
+        source_states: list[dict] = []
+        promoted_targets: list[Path] = []
+        try:
+            with _hub_offline():
+                from lerobot.datasets import dataset_tools
+                from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+                loaded_sources = {}
+                for ordinal, move in enumerate(moves):
+                    dataset = move["dataset"]
+                    source = LeRobotDataset(dataset.repo_id, root=dataset.path)
+                    total = int(source.meta.total_episodes)
+                    if total != dataset.num_episodes:
+                        raise RuntimeError(
+                            f"dataset {dataset.repo_id!r} changed while Storage was open"
+                        )
+                    loaded_sources[dataset.repo_id] = source
+                    subset_path = stage / "subsets" / f"{ordinal:04d}"
+                    export_lerobot_subset(
+                        [dataset.episode_ref(index) for index in move["indices"]],
+                        subset_path,
+                    )
+                    move["subset_path"] = subset_path
+
+                for kind, destination_repo in destinations.items():
+                    kind_moves = [move for move in moves if move["kind"] == kind]
+                    subset_datasets = [
+                        LeRobotDataset(
+                            move["dataset"].repo_id,
+                            root=move["subset_path"],
+                        )
+                        for move in kind_moves
+                    ]
+                    destination_build = stage.joinpath(
+                        "destinations", *destination_repo.split("/")
+                    )
+                    destination_build.parent.mkdir(parents=True, exist_ok=True)
+                    merged = dataset_tools.merge_datasets(
+                        subset_datasets,
+                        destination_repo,
+                        output_dir=destination_build,
+                    )
+                    expected_episodes = sum(
+                        len(move["indices"]) for move in kind_moves
+                    )
+                    if int(merged.meta.total_episodes) != expected_episodes:
+                        raise RuntimeError(
+                            f"destination {destination_repo!r} has an unexpected "
+                            "episode count"
+                        )
+                    write_dataset_metadata(
+                        destination_build,
+                        _moved_dataset_metadata(
+                            kind_moves,
+                            kind=kind,
+                            task_name=task_name,
+                            collection_repo_id=collection_repo_id,
+                        ),
+                    )
+                    move_check = LeRobotDataset(
+                        destination_repo,
+                        root=destination_build,
+                    )
+                    if int(move_check.meta.total_episodes) != expected_episodes:
+                        raise RuntimeError(
+                            f"could not validate destination {destination_repo!r}"
+                        )
+
+                for move in moves:
+                    dataset = move["dataset"]
+                    total = dataset.num_episodes
+                    if len(move["indices"]) >= total:
+                        move["remainder_path"] = None
+                        continue
+                    remainder = stage.joinpath(
+                        "remainders", *dataset.repo_id.split("/")
+                    )
+                    remainder.parent.mkdir(parents=True, exist_ok=True)
+                    dataset_tools.delete_episodes(
+                        loaded_sources[dataset.repo_id],
+                        move["indices"],
+                        output_dir=remainder,
+                        repo_id=dataset.repo_id,
+                    )
+                    kept = [
+                        index for index in range(total) if index not in set(move["indices"])
+                    ]
+                    if move["metadata"]:
+                        write_dataset_metadata(
+                            remainder,
+                            remap_episode_metadata(move["metadata"], kept),
+                        )
+                    remainder_check = LeRobotDataset(
+                        dataset.repo_id,
+                        root=remainder,
+                    )
+                    if int(remainder_check.meta.total_episodes) != len(kept):
+                        raise RuntimeError(
+                            f"could not validate remainder for {dataset.repo_id!r}"
+                        )
+                    move["remainder_path"] = remainder
+                loaded_sources.clear()
+
+            # Commit sources first, but retain each original under the hidden staging
+            # tree until every new destination has been promoted successfully.
+            for move in moves:
+                dataset = move["dataset"]
+                source_path = Path(dataset.path)
+                backup = stage.joinpath("backups", *dataset.repo_id.split("/"))
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(source_path, backup)
+                state = {"source": source_path, "backup": backup, "replacement": False}
+                source_states.append(state)
+                remainder = move["remainder_path"]
+                if remainder is not None:
+                    source_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(remainder, source_path)
+                    state["replacement"] = True
+
+            for kind, destination_repo in destinations.items():
+                destination_path = destination_paths[kind]
+                if destination_path.exists():
+                    raise FileExistsError(
+                        f"new task destination appeared during move: {destination_repo}"
+                    )
+                destination_path.parent.mkdir(parents=True, exist_ok=True)
+                destination_build = stage.joinpath(
+                    "destinations", *destination_repo.split("/")
+                )
+                os.replace(destination_build, destination_path)
+                promoted_targets.append(destination_path)
+        except BaseException:
+            for ordinal, target in enumerate(reversed(promoted_targets)):
+                if target.exists():
+                    rollback_target = stage / "rollback-targets" / f"{ordinal:04d}"
+                    rollback_target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(target, rollback_target)
+            for ordinal, state in enumerate(reversed(source_states)):
+                source_path = state["source"]
+                backup = state["backup"]
+                if source_path.exists():
+                    discarded = stage / "rollback-remainders" / f"{ordinal:04d}"
+                    discarded.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(source_path, discarded)
+                if backup.exists():
+                    source_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(backup, source_path)
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        shutil.rmtree(stage, ignore_errors=True)
+
+    removed_sources = tuple(
+        move["dataset"].repo_id
+        for move in moves
+        if len(move["indices"]) >= move["dataset"].num_episodes
+    )
+    return MoveEpisodesResult(
+        task_name=task_name,
+        moved_episodes=sum(len(move["indices"]) for move in moves),
+        destinations=tuple(destinations.values()),
+        removed_sources=removed_sources,
+    )
 
 
 # --------------------------------------------------------------------------- #

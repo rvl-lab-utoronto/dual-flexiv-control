@@ -7,12 +7,16 @@ building a tiny real dataset and exercising re-index + folder-removal.
 
 from __future__ import annotations
 
+from datetime import datetime
+from datetime import timezone
 import json
 import os
 
 import numpy as np
 import pytest
 
+from dual_flexiv_control.collection import read_dataset_metadata
+from dual_flexiv_control.collection import write_dataset_metadata
 from dual_flexiv_control.dashboard import storage
 
 
@@ -32,6 +36,272 @@ def test_video_download_filename_is_stable_and_portable():
         storage._video_filename("dfc/tape measure", 7, "static left")
         == "dfc-tape-measure-episode-0007-static-left.mp4"
     )
+
+
+def test_episode_collected_date_prefers_metadata_and_falls_back_to_file(tmp_path):
+    data = tmp_path / "episode.parquet"
+    data.write_bytes(b"parquet")
+    legacy_stamp = datetime(2026, 8, 24, 12, tzinfo=timezone.utc).timestamp()
+    os.utime(data, (legacy_stamp, legacy_stamp))
+
+    inferred = storage._episode_recorded_at(None, str(data), ())
+    legacy = storage.EpisodeInfo(
+        storage.EpisodeRef(tmp_path, "dfc/pick", 0),
+        4,
+        4 / 15,
+        ("pick",),
+        recorded_at=inferred,
+    )
+    persisted = storage.EpisodeInfo(
+        storage.EpisodeRef(tmp_path, "dfc/pick", 1),
+        4,
+        4 / 15,
+        ("pick",),
+        recorded_at="2026-08-27T14:36:06.245466+00:00",
+    )
+
+    legacy_expected = datetime.fromtimestamp(
+        legacy_stamp, timezone.utc
+    ).astimezone().strftime("%Y-%m-%d %H:%M")
+    persisted_expected = datetime.fromisoformat(
+        "2026-08-27T14:36:06.245466+00:00"
+    ).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert storage.episode_collected_date(legacy) == legacy_expected
+    assert storage.episode_collected_date(persisted) == persisted_expected
+
+
+def test_episode_download_contains_data_videos_schema_and_eval_metadata(tmp_path):
+    data = tmp_path / "episode.parquet"
+    video = tmp_path / "camera.mp4"
+    data.write_bytes(b"parquet")
+    video.write_bytes(b"mp4")
+    ds = storage.DatasetInfo(
+        repo_id="dfc/pick eval",
+        path=str(tmp_path),
+        num_episodes=1,
+        num_frames=4,
+        fps=15.0,
+        video_keys=("observation.images.static_left",),
+        size_bytes=10,
+        kind="eval",
+        features={"observation.state": {"dtype": "float32", "shape": [14]}},
+    )
+    episode = storage.EpisodeInfo(
+        ref=storage.EpisodeRef(tmp_path, "dfc/pick eval", 7),
+        length=4,
+        duration_s=4 / 15,
+        tasks=("pick",),
+        data_path=str(data),
+        videos=(
+            storage.EpisodeVideo(
+                key="observation.images.static_left",
+                label="static_left",
+                path=str(video),
+                filename="camera.mp4",
+                size_bytes=3,
+            ),
+        ),
+        metadata={"rollout": {"completed": True}},
+    )
+
+    download = storage.episode_download(ds, episode)
+    manifest = json.loads(download.manifest)
+
+    assert download.filename == "dfc-pick-eval-episode-0007.tar.gz"
+    assert download.manifest_path == "dfc-pick-eval-episode-0007/manifest.json"
+    assert [item.archive_path for item in download.files] == [
+        "dfc-pick-eval-episode-0007/data/episode.parquet",
+        "dfc-pick-eval-episode-0007/videos/observation.images.static_left.mp4",
+    ]
+    assert manifest["dataset"]["features"]["observation.state"]["shape"] == [14]
+    assert manifest["episode"]["metadata"]["rollout"]["completed"] is True
+    assert manifest["files"]["videos"] == {
+        "observation.images.static_left": "videos/observation.images.static_left.mp4"
+    }
+    assert download.size_bytes == len(download.manifest) + 7 + 3
+
+
+def test_episode_download_requires_finalized_parquet(tmp_path):
+    ds = storage.DatasetInfo(
+        repo_id="dfc/eval",
+        path=str(tmp_path),
+        num_episodes=1,
+        num_frames=4,
+        fps=15.0,
+        video_keys=(),
+        size_bytes=0,
+    )
+    episode = storage.EpisodeInfo(
+        storage.EpisodeRef(tmp_path, "dfc/eval", 0),
+        4,
+        4 / 15,
+        (),
+        data_path=None,
+    )
+
+    with pytest.raises(ValueError, match="no finalized Parquet"):
+        storage.episode_download(ds, episode)
+
+
+def test_save_episode_oopsie_annotation_uses_cluster_user_and_detects_stale_files(
+    tmp_path,
+):
+    dataset = tmp_path / "dataset"
+    data = dataset / "episode.parquet"
+    data.parent.mkdir()
+    data.write_bytes(b"first version")
+    ds = storage.DatasetInfo(
+        repo_id="dfc/pick",
+        path=str(dataset),
+        num_episodes=1,
+        num_frames=4,
+        fps=15,
+        video_keys=(),
+        size_bytes=data.stat().st_size,
+    )
+    episode = storage.EpisodeInfo(
+        ds.episode_ref(0),
+        4,
+        4 / 15,
+        ("pick",),
+        data_path=str(data),
+    )
+    revision = storage.episode_revision(episode)
+
+    saved = storage.save_episode_oopsie_annotation(
+        ds,
+        episode,
+        "kutyash",
+        {"outcome": "success"},
+        expected_revision=revision,
+    )
+
+    assert saved["outcome"] == "success"
+    assert storage.episode_oopsie_annotation(ds, 0, "kutyash") == saved
+
+    data.write_bytes(b"a different payload version")
+    with pytest.raises(RuntimeError, match="episode changed"):
+        storage.save_episode_oopsie_annotation(
+            ds,
+            episode,
+            "kutyash",
+            {"outcome": "failure"},
+            expected_revision=revision,
+        )
+
+
+def test_selected_episode_download_builds_format_archive_tree(tmp_path, monkeypatch):
+    dataset_path = tmp_path / "dataset"
+    dataset_path.mkdir()
+    ds = storage.DatasetInfo(
+        repo_id="dfc/pick",
+        path=str(dataset_path),
+        num_episodes=2,
+        num_frames=8,
+        fps=15,
+        video_keys=(),
+        size_bytes=0,
+    )
+    episodes = [
+        storage.EpisodeInfo(ds.episode_ref(index), 4, 4 / 15, ("pick",))
+        for index in (0, 1)
+    ]
+    monkeypatch.setattr(storage, "_EXPORT_ROOT", tmp_path / "exports")
+    storage._EXPORT_ROOT.mkdir()
+
+    def fake_export(refs, destination):
+        assert [ref.episode_index for ref in refs] == [0, 1]
+        destination.mkdir()
+        (destination / "meta.json").write_bytes(b"metadata")
+
+    monkeypatch.setattr(storage, "export_lerobot_subset", fake_export)
+
+    bundle = storage.selected_episode_download(ds, episodes, "lerobot")
+
+    assert bundle.format == "lerobot"
+    assert bundle.filename == "dfc-pick-2-episodes-lerobot.tar.gz"
+    assert [item.archive_path for item in bundle.files] == [
+        "dfc-pick-lerobot/meta.json"
+    ]
+    assert bundle.size_bytes == len(b"metadata")
+
+
+def test_oopsie_download_uses_cluster_username_as_operator(tmp_path, monkeypatch):
+    dataset_path = tmp_path / "dataset"
+    dataset_path.mkdir()
+    ds = storage.DatasetInfo(
+        repo_id="dfc/pick",
+        path=str(dataset_path),
+        num_episodes=1,
+        num_frames=4,
+        fps=15,
+        video_keys=(),
+        size_bytes=0,
+    )
+    episodes = [storage.EpisodeInfo(ds.episode_ref(0), 4, 4 / 15, ("pick",))]
+    monkeypatch.setattr(storage, "_EXPORT_ROOT", tmp_path / "exports")
+    storage._EXPORT_ROOT.mkdir()
+    observed = {}
+
+    def fake_identity(username):
+        observed["username"] = username
+        return object()
+
+    class FakeSink:
+        def __init__(self, destination, *, identity):
+            self.destination = destination
+            self.identity = identity
+
+    def fake_convert(refs, *, reader, transforms, sink):
+        assert [ref.episode_index for ref in refs] == [0]
+        assert sink.identity is not None
+        sink.destination.mkdir()
+        (sink.destination / "episode.h5").write_bytes(b"hdf5")
+
+    monkeypatch.setattr(
+        storage.OopsieIdentity,
+        "from_contributor_config",
+        staticmethod(fake_identity),
+    )
+    monkeypatch.setattr(storage, "OopsieSink", FakeSink)
+    monkeypatch.setattr(storage, "convert_episodes", fake_convert)
+
+    bundle = storage.selected_episode_download(
+        ds,
+        episodes,
+        "oopsie",
+        cluster_username="jross02",
+    )
+
+    assert observed["username"] == "jross02"
+    assert bundle.format == "oopsie"
+    assert [item.archive_path for item in bundle.files] == [
+        "dfc-pick-oopsie/episode.h5"
+    ]
+
+
+def test_selected_episode_download_rejects_unknown_format_and_foreign_ref(tmp_path):
+    ds = storage.DatasetInfo(
+        repo_id="dfc/pick",
+        path=str(tmp_path / "pick"),
+        num_episodes=1,
+        num_frames=4,
+        fps=15,
+        video_keys=(),
+        size_bytes=0,
+    )
+    episode = storage.EpisodeInfo(ds.episode_ref(0), 4, 4 / 15, ())
+    with pytest.raises(ValueError, match="unknown download format"):
+        storage.selected_episode_download(ds, [episode], "csv")
+
+    foreign = storage.EpisodeInfo(
+        storage.EpisodeRef(tmp_path / "other", "dfc/other", 0),
+        4,
+        4 / 15,
+        (),
+    )
+    with pytest.raises(ValueError, match="do not belong"):
+        storage.selected_episode_download(ds, [foreign], "lerobot")
 
 
 def _write_fake_dataset(root, repo_id, *, episodes, frames, fps=15, videos=()):
@@ -91,6 +361,134 @@ def test_discover_datasets_derives_v3_video_keys_from_features(tmp_path):
 
     ds = storage.discover_datasets(str(tmp_path))[0]
     assert ds.video_keys == ("observation.images.left",)
+
+
+def test_list_episodes_projects_wide_v3_metadata_without_huggingface(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ds_dir = tmp_path / "dfc" / "wide"
+    metadata_dir = ds_dir / "meta" / "episodes" / "chunk-000"
+    data_path = ds_dir / "data" / "chunk-000" / "file-000.parquet"
+    video_path = (
+        ds_dir
+        / "videos"
+        / "observation.images.static_left"
+        / "chunk-000"
+        / "file-000.mp4"
+    )
+    metadata_dir.mkdir(parents=True)
+    data_path.parent.mkdir(parents=True)
+    video_path.parent.mkdir(parents=True)
+    data_path.write_bytes(b"data")
+    video_path.write_bytes(b"video")
+    info = {
+        "codebase_version": "v3.0",
+        "total_episodes": 1,
+        "total_frames": 9,
+        "fps": 15,
+        "chunks_size": 1000,
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": (
+            "videos/{video_key}/chunk-{chunk_index:03d}/"
+            "file-{file_index:03d}.mp4"
+        ),
+        "features": {
+            "observation.images.static_left": {"dtype": "video"},
+        },
+    }
+    (ds_dir / "meta" / "info.json").write_text(json.dumps(info))
+    columns = {
+        "episode_index": pa.array([0], type=pa.int64()),
+        "tasks": pa.array([["replug"]], type=pa.list_(pa.string())),
+        "length": pa.array([9], type=pa.int64()),
+        "dataset_from_index": pa.array([0], type=pa.int64()),
+        "dataset_to_index": pa.array([9], type=pa.int64()),
+        "data/chunk_index": pa.array([0], type=pa.int64()),
+        "data/file_index": pa.array([0], type=pa.int64()),
+        "videos/observation.images.static_left/chunk_index": pa.array(
+            [0], type=pa.int64()
+        ),
+        "videos/observation.images.static_left/file_index": pa.array(
+            [0], type=pa.int64()
+        ),
+    }
+    # These deliberately wide stats fields are irrelevant to Storage and must
+    # remain outside the projected read.
+    columns.update(
+        {
+            f"stats/viz.signal_{index}/mean": pa.array(
+                [[float(index)]], type=pa.list_(pa.float64())
+            )
+            for index in range(256)
+        }
+    )
+    pq.write_table(pa.table(columns), metadata_dir / "file-000.parquet")
+
+    dataset = storage.discover_datasets(str(tmp_path))[0]
+    episodes = storage.list_episodes(dataset)
+
+    assert [(episode.index, episode.length, episode.tasks) for episode in episodes] == [
+        (0, 9, ("replug",))
+    ]
+    assert episodes[0].data_path == str(data_path)
+    assert [video.path for video in episodes[0].videos] == [str(video_path)]
+
+
+def test_list_episodes_reads_legacy_v2_jsonl_and_path_templates(tmp_path):
+    ds_dir = tmp_path / "dfc" / "legacy"
+    meta_dir = ds_dir / "meta"
+    data_path = ds_dir / "data" / "chunk-000" / "episode_000007.parquet"
+    video_path = (
+        ds_dir
+        / "videos"
+        / "chunk-000"
+        / "observation.images.static_left"
+        / "episode_000007.mp4"
+    )
+    meta_dir.mkdir(parents=True)
+    data_path.parent.mkdir(parents=True)
+    video_path.parent.mkdir(parents=True)
+    data_path.write_bytes(b"data")
+    video_path.write_bytes(b"video")
+    (meta_dir / "info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v2.1",
+                "total_episodes": 1,
+                "total_frames": 5,
+                "fps": 10,
+                "chunks_size": 1000,
+                "video_keys": ["observation.images.static_left"],
+                "data_path": (
+                    "data/chunk-{episode_chunk:03d}/"
+                    "episode_{episode_index:06d}.parquet"
+                ),
+                "video_path": (
+                    "videos/chunk-{episode_chunk:03d}/{video_key}/"
+                    "episode_{episode_index:06d}.mp4"
+                ),
+            }
+        )
+    )
+    (meta_dir / "episodes.jsonl").write_text(
+        json.dumps(
+            {
+                "episode_index": 7,
+                "tasks": ["legacy"],
+                "length": 5,
+            }
+        )
+        + "\n"
+    )
+
+    dataset = storage.discover_datasets(str(tmp_path))[0]
+    episode = storage.list_episodes(dataset)[0]
+
+    assert episode.ref == dataset.episode_ref(7)
+    assert episode.duration_s == pytest.approx(0.5)
+    assert episode.data_path == str(data_path)
+    assert [video.path for video in episode.videos] == [str(video_path)]
 
 
 def test_discover_empty_and_missing_root(tmp_path):
@@ -171,6 +569,7 @@ def test_list_and_partial_delete_reindexes(tmp_path):
     ds = storage.discover_datasets(root)[0]
     eps = storage.list_episodes(ds)
     assert [e.index for e in eps] == [0, 1, 2]
+    assert [e.ref for e in eps] == [ds.episode_ref(i) for i in range(3)]
     assert all(e.length == 6 for e in eps)
     assert eps[0].duration_s == pytest.approx(6 / 15)
     assert eps[0].tasks and eps[0].tasks[0]
@@ -186,3 +585,150 @@ def test_list_and_partial_delete_reindexes(tmp_path):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     reloaded = LeRobotDataset(ds2.repo_id, root=ds2.path)
     assert reloaded.num_episodes == 2 and reloaded.num_frames == 12
+
+
+def test_move_selected_episodes_creates_named_task_and_reindexes_source(tmp_path):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    root = str(tmp_path)
+    source_path = tmp_path / "dfc" / "source_task"
+    dataset = LeRobotDataset.create(
+        repo_id="dfc/source_task",
+        fps=15,
+        root=source_path,
+        robot_type="test",
+        use_videos=False,
+        features={
+            "observation.state": {
+                "dtype": "float32",
+                "shape": (2,),
+                "names": ["q0", "q1"],
+            },
+            "action": {
+                "dtype": "float32",
+                "shape": (2,),
+                "names": ["a0", "a1"],
+            },
+        },
+    )
+    for episode_index in range(3):
+        for frame_index in range(6):
+            dataset.add_frame(
+                {
+                    "observation.state": np.asarray(
+                        [episode_index, frame_index], dtype=np.float32
+                    ),
+                    "action": np.asarray(
+                        [frame_index, episode_index], dtype=np.float32
+                    ),
+                    "task": "Original instruction.",
+                }
+            )
+        dataset.save_episode()
+    dataset.finalize()
+    marker_annotations = {
+        str(index): {
+            "recorded_at": f"2026-08-31T12:0{index}:00+00:00",
+            "marker": f"source-{index}",
+            "task": {
+                "instruction": "Original instruction.",
+                "collection_repo_id": "dfc/source_task",
+            },
+            "episode_annotations": {
+                "kutyash": {"schema": "test", "taxonomy": f"episode-{index}"}
+            },
+        }
+        for index in range(3)
+    }
+    write_dataset_metadata(
+        source_path,
+        {
+            "schema_version": 1,
+            "kind": "collection",
+            "dataset": {
+                "task": {
+                    "instruction": "Original instruction.",
+                    "collection_repo_id": "dfc/source_task",
+                }
+            },
+            "episodes": marker_annotations,
+        },
+    )
+    source = next(
+        dataset
+        for dataset in storage.discover_datasets(root)
+        if dataset.repo_id == "dfc/source_task"
+    )
+
+    result = storage.move_episodes_to_task(
+        root,
+        [(source, [2, 0])],
+        "sorted_task",
+    )
+
+    assert result.task_name == "sorted_task"
+    assert result.moved_episodes == 2
+    assert result.destinations == ("dfc/sorted_task",)
+    assert result.removed_sources == ()
+    by_repo = {dataset.repo_id: dataset for dataset in storage.discover_datasets(root)}
+    assert set(by_repo) == {"dfc/source_task", "dfc/sorted_task"}
+    assert by_repo["dfc/source_task"].num_episodes == 1
+    assert by_repo["dfc/sorted_task"].num_episodes == 2
+
+    source_metadata = read_dataset_metadata(by_repo["dfc/source_task"].path)
+    assert source_metadata["episodes"]["0"]["marker"] == "source-1"
+    moved_metadata = read_dataset_metadata(by_repo["dfc/sorted_task"].path)
+    assert moved_metadata["dataset"]["task"] == {
+        "instruction": "Original instruction.",
+        "collection_repo_id": "dfc/sorted_task",
+        "name": "sorted_task",
+    }
+    assert [
+        moved_metadata["episodes"][str(index)]["marker"] for index in range(2)
+    ] == ["source-0", "source-2"]
+    assert moved_metadata["episodes"]["1"]["episode_annotations"] == (
+        marker_annotations["2"]["episode_annotations"]
+    )
+    assert moved_metadata["episodes"]["0"]["task"] == {
+        "instruction": "Original instruction.",
+        "collection_repo_id": "dfc/sorted_task",
+        "name": "sorted_task",
+    }
+    assert not any(path.name.startswith(".dfc-move-") for path in tmp_path.iterdir())
+
+    reloaded_source = LeRobotDataset(
+        "dfc/source_task", root=by_repo["dfc/source_task"].path
+    )
+    reloaded_destination = LeRobotDataset(
+        "dfc/sorted_task", root=by_repo["dfc/sorted_task"].path
+    )
+    assert reloaded_source.num_episodes == 1
+    assert reloaded_destination.num_episodes == 2
+
+
+def test_move_refuses_existing_task_without_touching_source(tmp_path):
+    source_path = tmp_path / "dfc" / "source"
+    target_path = tmp_path / "dfc" / "taken"
+    source_path.mkdir(parents=True)
+    target_path.mkdir()
+    (source_path / "sentinel").write_text("source")
+    (target_path / "sentinel").write_text("target")
+    source = storage.DatasetInfo(
+        repo_id="dfc/source",
+        path=str(source_path),
+        num_episodes=1,
+        num_frames=1,
+        fps=1,
+        video_keys=(),
+        size_bytes=6,
+    )
+
+    with pytest.raises(FileExistsError, match="dfc/taken"):
+        storage.move_episodes_to_task(
+            tmp_path,
+            [(source, [0])],
+            "taken",
+        )
+
+    assert (source_path / "sentinel").read_text() == "source"
+    assert (target_path / "sentinel").read_text() == "target"

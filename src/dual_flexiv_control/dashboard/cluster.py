@@ -24,8 +24,32 @@ from typing import Sequence
 
 DEFAULT_CLUSTER_HOST = "killarney.alliancecan.ca"
 DEFAULT_CLUSTER_USER = "jross02"
+DEFAULT_CLUSTER_USERS = (DEFAULT_CLUSTER_USER, "kutyash", "qtcc")
 DEFAULT_CONTROL_PERSIST = "yes"
 DEFAULT_AUTH_TIMEOUT_S = 180.0
+_CLUSTER_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def validate_cluster_username(value: str) -> str:
+    """Return one username safe for SSH targets and per-user socket names."""
+    username = str(value).strip()
+    if not _CLUSTER_USER_RE.fullmatch(username):
+        raise ValueError(f"invalid cluster username: {value!r}")
+    return username
+
+
+def configured_cluster_usernames() -> tuple[str, ...]:
+    """Cluster accounts offered by the dashboard, active/default account first."""
+    configured = os.environ.get("DFC_CLUSTER_USER", DEFAULT_CLUSTER_USER)
+    extras = re.split(r"[,\s]+", os.environ.get("DFC_CLUSTER_USERS", "").strip())
+    result = []
+    for candidate in (configured, *DEFAULT_CLUSTER_USERS, *extras):
+        if not candidate:
+            continue
+        username = validate_cluster_username(candidate)
+        if username not in result:
+            result.append(username)
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -68,27 +92,51 @@ class ClusterSocketManager:
         identity_file: str | Path | None = None,
     ) -> None:
         self.host = host or os.environ.get("DFC_CLUSTER_HOST", DEFAULT_CLUSTER_HOST)
-        self.user = user or os.environ.get("DFC_CLUSTER_USER", DEFAULT_CLUSTER_USER)
+        selected_user = (
+            user
+            if user is not None
+            else os.environ.get("DFC_CLUSTER_USER", DEFAULT_CLUSTER_USER)
+        )
+        self.user = validate_cluster_username(selected_user)
         self.target = f"{self.user}@{self.host}"
         default_socket = (
             Path.home()
             / ".cache"
             / "dual-flexiv-control"
             / "ssh"
-            / "cluster.sock"
+            / f"cluster-{self.user}.sock"
         )
-        self.socket_path = Path(
-            socket_path or os.environ.get("DFC_CLUSTER_SOCKET", str(default_socket))
-        ).expanduser()
+        environment_socket = os.environ.get("DFC_CLUSTER_SOCKET")
+        configured_socket = socket_path or environment_socket or default_socket
+        configured_socket = str(configured_socket)
+        if "{user}" in configured_socket:
+            configured_socket = configured_socket.replace("{user}", self.user)
+        elif socket_path is None and environment_socket:
+            # Preserve an environment-selected directory/stem while making the
+            # resulting control socket account-specific. Explicit constructor
+            # paths remain exact for callers that manage scoping themselves.
+            base = Path(configured_socket)
+            configured_socket = str(
+                base.with_name(f"{base.stem}-{self.user}{base.suffix}")
+            )
+        self.socket_path = Path(configured_socket).expanduser()
         self.control_persist = str(control_persist)
         self.auth_timeout_s = float(auth_timeout_s)
         self.ssh_executable = ssh_executable or shutil.which("ssh") or "ssh"
         self.terminal_executable = terminal_executable
-        configured_identity = identity_file or os.environ.get("DFC_CLUSTER_IDENTITY")
+        per_user_identity_name = (
+            "DFC_CLUSTER_IDENTITY_"
+            + re.sub(r"[^A-Za-z0-9]", "_", self.user).upper()
+        )
+        configured_identity = (
+            identity_file
+            or os.environ.get(per_user_identity_name)
+            or os.environ.get("DFC_CLUSTER_IDENTITY")
+        )
         workstation_identity = Path.home() / ".ssh" / "id_ed25519_claude"
         if configured_identity:
             self.identity_file: Path | None = Path(configured_identity).expanduser()
-        elif workstation_identity.is_file():
+        elif self.user == DEFAULT_CLUSTER_USER and workstation_identity.is_file():
             self.identity_file = workstation_identity
         else:
             self.identity_file = None
@@ -182,9 +230,11 @@ class ClusterSocketManager:
             terminal = self._terminal()
             command = [
                 terminal,
-                "--title=DFC Cluster Login",
+                f"--title=DFC Cluster Login · {self.target}",
                 "--",
-                *self._master_command(),
+                "/bin/bash",
+                "-c",
+                self._interactive_master_script(),
             ]
             try:
                 subprocess.Popen(
@@ -322,7 +372,7 @@ class ClusterSocketManager:
             self.target,
         ]
 
-    def _master_command(self) -> list[str]:
+    def _master_command(self, *, use_identity: bool = True) -> list[str]:
         command = [
             self.ssh_executable,
             "-M",
@@ -341,7 +391,7 @@ class ClusterSocketManager:
             "-o",
             "ExitOnForwardFailure=yes",
         ]
-        if self.identity_file is not None:
+        if use_identity and self.identity_file is not None:
             command.extend(
                 [
                     "-i",
@@ -352,3 +402,28 @@ class ClusterSocketManager:
             )
         command.extend(["-fN", self.target])
         return command
+
+    def _interactive_master_script(self) -> str:
+        """Authenticate with a key fallback while preserving failures onscreen."""
+        lines = [
+            shlex.join(self._master_command()),
+            "status=$?",
+        ]
+        if self.identity_file is not None:
+            lines.extend([
+                'if [ "$status" -eq 255 ]; then',
+                "  printf '\\nThe configured SSH identity was not accepted. "
+                "Retrying with interactive authentication...\\n\\n'",
+                f"  {shlex.join(self._master_command(use_identity=False))}",
+                "  status=$?",
+                "fi",
+            ])
+        lines.extend([
+            'if [ "$status" -ne 0 ]; then',
+            "  printf '\\nSSH authentication did not complete. "
+            "The error above has been kept visible.\\n'",
+            "  read -r -p 'Press Enter to close this window...' _",
+            "fi",
+            'exit "$status"',
+        ])
+        return "\n".join(lines)

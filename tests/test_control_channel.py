@@ -289,8 +289,8 @@ def test_fake_source_gripper_setup_declines_when_disabled_or_unnamed():
     assert src.last_gripper is None
 
 
-def test_flexiv_source_setup_gripper_reads_params_and_clamps():
-    """setup_gripper enables/homes once, maps widths from params(), clamps vel/force."""
+def test_flexiv_source_setup_gripper_does_not_home_until_explicitly_requested():
+    """Setup maps/clamps without homing; an explicit home reuses the handle."""
     pytest.importorskip("flexivrdk")
     from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
@@ -312,9 +312,11 @@ def test_flexiv_source_setup_gripper_reads_params_and_clamps():
         ok = src.setup_gripper(GripperCfg(enabled=True, name="G", velocity=999.0, force=1.0))
         assert ok is True
         assert src.setup_gripper(GripperCfg(enabled=True, name="G")) is True  # idempotent
+        handle.Init.assert_not_called()
+        assert src.setup_gripper(GripperCfg(enabled=True, name="G"), home=True) is True
     GripperCls.assert_called_once_with(src._robot)
     handle.Enable.assert_called_once_with("G")
-    handle.Init.assert_called_once()  # homed (init_on_start default True)
+    handle.Init.assert_called_once()
     assert (src._gripper_open_w, src._gripper_closed_w) == (0.11, 0.01)  # open=max, closed=min
     assert src._gripper_vel == pytest.approx(0.15)  # clamped down to max_vel
     assert src._gripper_force == pytest.approx(5.0)  # clamped up to min_force
@@ -650,19 +652,51 @@ def test_joint_target_clipping_preserves_in_range_target():
     )
     np.testing.assert_allclose(actual, desired)
 
-    # A raw, non-canonical target is a direct command: clip it without wrapping
-    # to the opposite side. Exact half-turn ties likewise retain their sign.
+    # Every follower-boundary input is periodic, including a multi-turn target.
+    # Exact positive half-turn ties retain their sign.
     direct = resolve_and_clip_joint_target(
         np.array([4.0, np.pi]),
         np.zeros(2),
         np.full(2, -3.0543),
         np.full(2, 3.0543),
     )
-    np.testing.assert_allclose(direct, np.full(2, 3.0543))
+    np.testing.assert_allclose(direct, [4.0 - 2.0 * np.pi, 3.0543])
 
 
-def test_joint_target_chooses_valid_original_when_nearer_branch_is_out_of_range():
-    """A valid recorded pose must not become an unreachable clipped branch."""
+def test_joint_target_resolves_logged_right_multiturn_incident_at_follower():
+    """Regression: never send the 2026-08-05 316°..440° branch to MoveJ."""
+    from dual_flexiv_control.interfaces.flexiv.source import (
+        resolve_and_clip_joint_target,
+    )
+
+    desired = np.deg2rad([
+        -18.984375,
+        316.044921875,
+        364.130859375,
+        31.162109375,
+        5.2734375,
+        401.30859375,
+        440.33203125,
+    ])
+    expected = np.deg2rad([
+        -18.984375,
+        -43.955078125,
+        4.130859375,
+        31.162109375,
+        5.2734375,
+        41.30859375,
+        80.33203125,
+    ])
+    lower = np.array([-2.8798, -2.3562, -3.0543, -1.9548, -3.0543, -1.4835, -3.0543])
+    upper = np.array([2.8798, 2.3562, 3.0543, 2.7751, 3.0543, 4.6251, 3.0543])
+
+    actual = resolve_and_clip_joint_target(desired, expected, lower, upper)
+
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_joint_target_clips_nearest_branch_without_searching_for_valid_equivalent():
+    """Limit saturation must not replace continuity with another turn."""
     from dual_flexiv_control.interfaces.flexiv.source import (
         resolve_and_clip_joint_target,
     )
@@ -674,9 +708,27 @@ def test_joint_target_chooses_valid_original_when_nearer_branch_is_out_of_range(
 
     actual = resolve_and_clip_joint_target(desired, measured, lower, upper)
 
-    # The nominally nearer branch is -4.0056 rad, outside the live limits. The
-    # original +2.2776 rad branch is valid and is therefore the only correct target.
-    np.testing.assert_allclose(actual, desired)
+    # The continuous branch is -4.0056 rad. Saturate it at the nearby negative
+    # limit; selecting the in-range +2.2776 equivalent would command a 4.5 rad jump.
+    np.testing.assert_allclose(actual, lower)
+
+
+def test_joint_target_clips_logged_replug_j7_limit_crossing_without_wrap_jump():
+    """Episode 18: crossing +J7's limit must keep saturating on the positive side."""
+    from dual_flexiv_control.interfaces.flexiv.source import (
+        resolve_and_clip_joint_target,
+    )
+
+    lower = np.array([-2.9670567512512207])
+    upper = np.array([2.9670567512512207])
+    actual = resolve_and_clip_joint_target(
+        np.array([3.3195345401763916]),
+        np.array([2.965831995010376]),
+        lower,
+        upper,
+    )
+
+    np.testing.assert_allclose(actual, upper)
 
 
 def test_qvel_saturation_holds_limit_and_blocks_outward_velocity():
