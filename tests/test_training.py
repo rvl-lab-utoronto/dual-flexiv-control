@@ -1015,8 +1015,42 @@ def test_pull_cluster_policy_syncs_with_progress_then_persists_on_policy_shelf(
         def status():
             return SimpleNamespace(connected=True, detail="connected")
 
-    def mirror(_manager, source, destination, *, timeout_s, progress=None):
-        transfers.append((source, destination, timeout_s))
+        @staticmethod
+        def run_login(command, *, timeout):
+            assert command == [
+                "find",
+                "/scratch/jross02/jobs/cluster-job/output/checkpoints",
+                "-type",
+                "f",
+                "-name",
+                "_CHECKPOINT_METADATA",
+                "-print",
+            ]
+            assert timeout == 60
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "/scratch/jross02/jobs/cluster-job/output/checkpoints/"
+                    "config/run/400/_CHECKPOINT_METADATA\n"
+                    "/scratch/jross02/jobs/cluster-job/output/checkpoints/"
+                    "config/run/900/_CHECKPOINT_METADATA\n"
+                    "/scratch/jross02/jobs/cluster-job/output/checkpoints/"
+                    "config/run/900.orbax-checkpoint-tmp/"
+                    "_CHECKPOINT_METADATA\n"
+                ),
+                stderr="",
+            )
+
+    def mirror(
+        _manager,
+        source,
+        destination,
+        *,
+        timeout_s,
+        progress=None,
+        exclude=(),
+    ):
+        transfers.append((source, destination, timeout_s, exclude))
         if progress is not None:
             progress(
                 training.ArtifactTransferProgress(
@@ -1026,9 +1060,8 @@ def test_pull_cluster_policy_syncs_with_progress_then_persists_on_policy_shelf(
                     elapsed="0:00:01",
                 )
             )
-        checkpoint = destination / "checkpoints" / "config" / "run" / "900"
-        _make_complete_checkpoint(checkpoint)
-        stats = destination / "assets" / "config" / "dual_flexiv" / "norm_stats.json"
+        _make_complete_checkpoint(destination)
+        stats = destination / "assets" / "dual_flexiv" / "norm_stats.json"
         stats.parent.mkdir(parents=True)
         stats.write_text("{}")
 
@@ -1040,9 +1073,10 @@ def test_pull_cluster_policy_syncs_with_progress_then_persists_on_policy_shelf(
 
     assert transfers == [
         (
-            "/scratch/jross02/jobs/cluster-job/output/",
-            output_dir / "cluster_output",
+            "/scratch/jross02/jobs/cluster-job/output/checkpoints/config/run/900/",
+            output_dir / "cluster_output" / "checkpoints" / "config" / "run" / "900",
             1800,
+            ("/train_state/",),
         )
     ]
     assert policy.checkpoint.endswith("/cluster_output/checkpoints/config/run/900")
@@ -1541,31 +1575,29 @@ def test_active_checkpoint_pull_recovers_stale_cluster_record(
         state="interrupted",
         started_at="2026-08-31T18:47:22-04:00",
     )
-    synced = []
     pulled = []
     sentinel = object()
     monkeypatch.setattr(app, "_policy_checkpoint_steps", lambda _job: (14_000,))
-    monkeypatch.setattr(
-        training,
-        "_sync_cluster_artifacts",
-        lambda recovered, destination: synced.append((recovered, destination)),
-    )
+
+    def pull_policy(recovered, *, checkpoint_step=None):
+        pulled.append((recovered, checkpoint_step))
+        return sentinel
+
     monkeypatch.setattr(
         training,
         "pull_policy",
-        lambda recovered: pulled.append(recovered) or sentinel,
+        pull_policy,
     )
 
     result = app._pull_policy_checkpoint(job)
 
     assert result is sentinel
-    recovered, destination = synced[0]
+    recovered, checkpoint_step = pulled[0]
     assert recovered.backend == "cluster"
     assert recovered.cluster_target == "jross02@killarney.alliancecan.ca"
     assert recovered.remote_output_dir == f"{remote_root}/output"
-    assert destination == output / "cluster_output"
-    assert pulled[0].state == "succeeded"
-    assert pulled[0].backend == "cluster"
+    assert recovered.state == "succeeded"
+    assert checkpoint_step == 14_000
 
 
 def test_policy_job_eta_uses_openpi_remaining_duration():

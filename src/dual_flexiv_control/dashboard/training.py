@@ -1257,6 +1257,7 @@ def _rsync_from_cluster(
     *,
     timeout_s: float = 30,
     progress: Callable[[ArtifactTransferProgress], None] | None = None,
+    exclude: tuple[str, ...] = (),
 ) -> None:
     """Mirror one absolute cluster file through the authenticated SSH socket."""
     normalized_source = source.rstrip("/")
@@ -1287,13 +1288,19 @@ def _rsync_from_cluster(
         "rsync",
         "-a",
         "--partial",
-        "-e",
-        transport,
-        f"{manager.target}:{source}",
-        str(destination),
     ]
     if progress is not None:
-        command[3:3] = ["--info=progress2", "--outbuf=L"]
+        command.extend(["--info=progress2", "--outbuf=L"])
+    command.extend(f"--exclude={pattern}" for pattern in exclude)
+    command.extend(
+        [
+            "-e",
+            transport,
+            f"{manager.target}:{source}",
+            str(destination),
+        ]
+    )
+    if progress is not None:
         _run_rsync_with_progress(command, timeout_s=timeout_s, progress=progress)
         return
     result = subprocess.run(
@@ -1402,25 +1409,14 @@ def _checkpoint_is_complete(checkpoint: Path) -> bool:
     )
 
 
-def _find_server_artifacts(root: Path) -> tuple[Path, Path] | None:
-    """Find the newest OpenPI checkpoint and its matching normalization stats."""
-    checkpoints = {
-        params.parent
-        for params in root.rglob("params")
-        if _checkpoint_is_complete(params.parent)
-    } if root.is_dir() else set()
-    if not checkpoints:
+def _checkpoint_server_artifacts(
+    checkpoint: Path,
+    *,
+    root: Path,
+) -> tuple[Path, Path] | None:
+    """Resolve one committed checkpoint and its normalization stats."""
+    if not _checkpoint_is_complete(checkpoint):
         return None
-
-    def checkpoint_order(path: Path) -> tuple[int, int]:
-        step = int(path.name) if path.name.isdigit() else -1
-        try:
-            modified = path.stat().st_mtime_ns
-        except OSError:
-            modified = 0
-        return step, modified
-
-    checkpoint = max(checkpoints, key=checkpoint_order)
     # Modern OpenPI snapshots copy the matching assets into each committed
     # checkpoint. Prefer that exact pair. The root-wide fallback supports older
     # local runs whose immutable norm stats live beside ``checkpoints/``.
@@ -1433,12 +1429,120 @@ def _find_server_artifacts(root: Path) -> tuple[Path, Path] | None:
     return checkpoint, norm_stats
 
 
+def _find_server_artifacts(
+    root: Path,
+    *,
+    checkpoint_step: int | None = None,
+) -> tuple[Path, Path] | None:
+    """Find the requested or newest OpenPI serving checkpoint and its stats."""
+    checkpoints = {
+        params.parent
+        for params in root.rglob("params")
+        if _checkpoint_is_complete(params.parent)
+    } if root.is_dir() else set()
+    if checkpoint_step is not None:
+        checkpoints = {
+            checkpoint
+            for checkpoint in checkpoints
+            if checkpoint.name == str(checkpoint_step)
+        }
+    if not checkpoints:
+        return None
+
+    def checkpoint_order(path: Path) -> tuple[int, int]:
+        step = int(path.name) if path.name.isdigit() else -1
+        try:
+            modified = path.stat().st_mtime_ns
+        except OSError:
+            modified = 0
+        return step, modified
+
+    return _checkpoint_server_artifacts(
+        max(checkpoints, key=checkpoint_order),
+        root=root,
+    )
+
+
+@dataclass(frozen=True)
+class _RemoteCheckpoint:
+    step: int
+    path: str
+    relative_path: str
+
+
+def _latest_remote_checkpoint(
+    manager: _cluster.ClusterSocketManager,
+    remote_output_dir: str,
+) -> _RemoteCheckpoint:
+    """Find the newest committed remote checkpoint without mirroring the job."""
+    remote_root = remote_output_dir.rstrip("/")
+    remote_parts = remote_root.split("/")[1:]
+    if not remote_root.startswith("/") or not remote_parts or any(
+        not re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in remote_parts
+    ):
+        raise ValueError(
+            f"cluster output must be an absolute safe path: {remote_output_dir!r}"
+        )
+    result = manager.run_login(
+        [
+            "find",
+            f"{remote_root}/checkpoints",
+            "-type",
+            "f",
+            "-name",
+            "_CHECKPOINT_METADATA",
+            "-print",
+        ],
+        timeout=60,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(
+            "could not list remote checkpoints"
+            + (f": {detail}" if detail else "")
+        )
+
+    prefix = remote_root + "/"
+    candidates: list[_RemoteCheckpoint] = []
+    for raw_path in result.stdout.splitlines():
+        metadata_path = raw_path.strip()
+        if not metadata_path.endswith("/_CHECKPOINT_METADATA"):
+            continue
+        checkpoint_path = metadata_path.removesuffix("/_CHECKPOINT_METADATA")
+        if not checkpoint_path.startswith(prefix):
+            continue
+        relative_path = checkpoint_path.removeprefix(prefix)
+        parts = relative_path.split("/")
+        if not parts or any(
+            not re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in parts
+        ):
+            continue
+        if not parts[-1].isdigit():
+            # Orbax writes temporary checkpoints under non-numeric directory
+            # names and atomically promotes them only after commit.
+            continue
+        candidates.append(
+            _RemoteCheckpoint(
+                step=int(parts[-1]),
+                path=checkpoint_path,
+                relative_path=relative_path,
+            )
+        )
+    if not candidates:
+        raise FileNotFoundError(
+            f"no committed checkpoint was found under {remote_root!r}"
+        )
+
+    return max(candidates, key=lambda checkpoint: (checkpoint.step, checkpoint.path))
+
+
 def _sync_cluster_artifacts(
     job: PolicyTrainingJob,
     destination: Path,
     *,
     progress: Callable[[ArtifactTransferProgress], None] | None = None,
-) -> None:
+) -> Path:
+    """Download one committed serving checkpoint, never the full training tree."""
     if not job.remote_output_dir:
         raise RuntimeError("training job has no remote output directory")
     target_user, separator, target_host = job.cluster_target.rpartition("@")
@@ -1453,17 +1557,51 @@ def _sync_cluster_artifacts(
             "training cluster is not connected; reconnect before syncing the "
             f"checkpoint ({status.detail})"
         )
-    source = job.remote_output_dir.rstrip("/") + "/"
+    remote_checkpoint = _latest_remote_checkpoint(
+        manager,
+        job.remote_output_dir,
+    )
+    checkpoint = destination.joinpath(*remote_checkpoint.relative_path.split("/"))
+    source = remote_checkpoint.path + "/"
     if progress is None:
-        _rsync_from_cluster(manager, source, destination, timeout_s=1800)
+        _rsync_from_cluster(
+            manager,
+            source,
+            checkpoint,
+            timeout_s=1800,
+            exclude=("/train_state/",),
+        )
     else:
         _rsync_from_cluster(
             manager,
             source,
-            destination,
+            checkpoint,
             timeout_s=1800,
             progress=progress,
+            exclude=("/train_state/",),
         )
+    if not _checkpoint_is_complete(checkpoint):
+        raise RuntimeError(
+            f"downloaded checkpoint {remote_checkpoint.step} is incomplete"
+        )
+
+    # Pre-snapshot OpenPI runs kept normalization stats only at output/assets.
+    # Copy that small tree only when the selected checkpoint does not contain
+    # its own immutable assets.
+    if not list(checkpoint.rglob("norm_stats.json")):
+        remote_assets = job.remote_output_dir.rstrip("/") + "/assets"
+        assets_status = manager.run_login(
+            ["test", "-d", remote_assets],
+            timeout=30,
+        )
+        if assets_status.returncode == 0:
+            _rsync_from_cluster(
+                manager,
+                remote_assets + "/",
+                destination / "assets",
+                timeout_s=300,
+            )
+    return checkpoint
 
 
 def policy_server_artifacts(
@@ -1471,11 +1609,12 @@ def policy_server_artifacts(
     *,
     sync_cluster: bool = False,
     force_cluster_sync: bool = False,
+    checkpoint_step: int | None = None,
     progress: Callable[[ArtifactTransferProgress], None] | None = None,
 ) -> tuple[Path, Path] | None:
-    """Resolve local serving artifacts, optionally mirroring cluster output."""
+    """Resolve local serving artifacts, optionally pulling one remote checkpoint."""
     root = _server_artifact_root(job)
-    found = _find_server_artifacts(root)
+    found = _find_server_artifacts(root, checkpoint_step=checkpoint_step)
     should_sync = (
         job.backend == "cluster"
         and sync_cluster
@@ -1484,13 +1623,14 @@ def policy_server_artifacts(
     if not should_sync:
         return found
     root.mkdir(parents=True, exist_ok=True)
-    _sync_cluster_artifacts(job, root, progress=progress)
-    return _find_server_artifacts(root)
+    checkpoint = _sync_cluster_artifacts(job, root, progress=progress)
+    return _checkpoint_server_artifacts(checkpoint, root=root)
 
 
 def pull_policy(
     job: PolicyTrainingJob,
     *,
+    checkpoint_step: int | None = None,
     progress: Callable[[ArtifactTransferProgress], None] | None = None,
 ) -> PulledPolicy:
     """Make the newest finalized checkpoint locally available and register it."""
@@ -1501,6 +1641,7 @@ def pull_policy(
         # previous partial/stale mirror must not suppress the rsync merely
         # because an older complete checkpoint is already available locally.
         force_cluster_sync=job.backend == "cluster",
+        checkpoint_step=checkpoint_step,
         progress=progress,
     )
     if artifacts is None:

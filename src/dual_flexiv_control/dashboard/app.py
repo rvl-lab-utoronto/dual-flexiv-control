@@ -4349,30 +4349,21 @@ def _pull_policy_checkpoint(
     """Pull a retained checkpoint without requiring the active job to finish."""
     pull_job = _job_with_cluster_launch_metadata(job)
     checkpoints = _policy_checkpoint_steps(job)
-    active_checkpoint = bool(checkpoints) and job.state != "succeeded"
-    if active_checkpoint and pull_job.backend == "cluster":
-        destination = (
-            Path(pull_job.output_dir).expanduser().resolve() / "cluster_output"
-        )
-        destination.mkdir(parents=True, exist_ok=True)
-        sync = getattr(_training, "_sync_cluster_artifacts", None)
-        if sync is None:
-            raise RuntimeError(
-                "the live dashboard cannot sync an active checkpoint; reload its "
-                "training module or wait for the job to finish"
-            )
-        if progress is None:
-            sync(pull_job, destination)
-        else:
-            sync(pull_job, destination, progress=progress)
+    checkpoint_step = max(checkpoints, default=None)
 
-    # A live pre-upgrade training module still enforces the former terminal-job
-    # gate. The artifact itself is finalized and immutable, so present a terminal
-    # snapshot to that compatibility path without altering the persisted job.
+    # A committed checkpoint is immutable even while the job is active. Present
+    # a terminal snapshot to the pull path without altering the persisted job.
     compatible_job = replace(pull_job, state="succeeded", returncode=0)
     if progress is None:
-        return _training.pull_policy(compatible_job)
-    return _training.pull_policy(compatible_job, progress=progress)
+        return _training.pull_policy(
+            compatible_job,
+            checkpoint_step=checkpoint_step,
+        )
+    return _training.pull_policy(
+        compatible_job,
+        checkpoint_step=checkpoint_step,
+        progress=progress,
+    )
 
 
 @st.fragment(run_every="1s")
@@ -4400,7 +4391,9 @@ def _render_policy_pull_control(
         key=f"policy_pull::{job.job_id}",
         disabled=not pullable or pulled_is_current or pulling,
         help=(
-            "Download the newest retained checkpoint and add it to Policies. "
+            "Download only the newest retained checkpoint's serving artifacts "
+            "(parameters and normalization stats) and add it to Policies. "
+            "Optimizer/training state and older checkpoints stay remote. "
             "Other checkpoint pulls can run at the same time."
         ),
         use_container_width=True,
