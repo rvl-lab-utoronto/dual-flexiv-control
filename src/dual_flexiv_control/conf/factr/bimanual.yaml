@@ -66,6 +66,7 @@ leaders:
       null_space_regulation:
         kp: 0.1
         kd: 0.01
+        torque_gain: [1.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
       joint_position_control:
         kp: 1.03561658022
         kd: 0.04315069084
@@ -113,6 +114,7 @@ leaders:
       null_space_regulation:
         kp: 0.1
         kd: 0.01
+        torque_gain: [1.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
       joint_position_control:
         kp: 1.03561658022
         kd: 0.04315069084

@@ -200,6 +200,9 @@ def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
     assert payload["dfc_to_factr"]["signs"][2] == -1.0
     assert payload["control_gains"]["gravity_comp"]["gain"] == 0.0
     assert payload["control_gains"]["static_friction_comp"]["gain"] == [0.0] * 7
+    assert payload["control_gains"]["null_space_regulation"]["torque_gain"] == [
+        1.0
+    ] * 7
     assert payload["control_gains"]["torque_feedback"]["motor_scalar"] == pytest.approx(
         94.5652173913
     )

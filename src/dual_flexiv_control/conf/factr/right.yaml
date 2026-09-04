@@ -35,7 +35,10 @@ leaders:
         # Per-joint multipliers in J1..J7 order.
         gain: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       joint_limit_barrier: { kp: 0.0, kd: 0.0 }
-      null_space_regulation: { kp: 0.0, kd: 0.0 }
+      null_space_regulation:
+        kp: 0.0
+        kd: 0.0
+        torque_gain: [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
       joint_position_control: { kp: 1.03561658022, kd: 0.04315069084 }
       # Flexiv signed finger force [N] -> leader trigger torque [Nm]. Start at
       # zero and tune upward on hardware; transport/filtering can be tested first.

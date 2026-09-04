@@ -522,6 +522,26 @@ class FactrPDGainsCfg:
 
 
 @dataclass
+class FactrNullSpaceGainsCfg:
+    """Null-space PD gains plus a per-joint posture-torque weighting."""
+
+    kp: float = 0.0
+    kd: float = 0.0
+    torque_gain: List[float] = field(default_factory=lambda: [1.0] * 7)
+    """J1..J7 weights applied to the PD objective before null-space projection."""
+
+    def __post_init__(self) -> None:
+        values = self.torque_gain
+        if len(values) != 7 or not all(
+            math.isfinite(float(value)) and float(value) >= 0.0
+            for value in values
+        ):
+            raise ValueError(
+                "null-space torque_gain must contain 7 finite non-negative values"
+            )
+
+
+@dataclass
 class FactrScalarGainCfg:
     """One physical FACTR torque multiplier."""
 
@@ -582,7 +602,9 @@ class FactrControlGainsCfg:
         default_factory=FactrPerJointGainCfg
     )
     joint_limit_barrier: FactrPDGainsCfg = field(default_factory=FactrPDGainsCfg)
-    null_space_regulation: FactrPDGainsCfg = field(default_factory=FactrPDGainsCfg)
+    null_space_regulation: FactrNullSpaceGainsCfg = field(
+        default_factory=FactrNullSpaceGainsCfg
+    )
     joint_position_control: FactrPDGainsCfg = field(
         default_factory=lambda: FactrPDGainsCfg(
             kp=1.03561658022, kd=0.04315069084

@@ -15,6 +15,7 @@ from dual_flexiv_control.configs import ArmCfg
 from dual_flexiv_control.configs import CameraCfg
 from dual_flexiv_control.configs import Config
 from dual_flexiv_control.configs import ControlCfg
+from dual_flexiv_control.configs import FactrNullSpaceGainsCfg
 from dual_flexiv_control.configs import StreamCfg
 from dual_flexiv_control.configs import TaskCfg
 from dual_flexiv_control.configs import register_configs
@@ -155,6 +156,26 @@ def test_base_joint_torque_gain_for_every_live_leader_profile():
             assert leader.joint_torque_gain == [
                 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
             ]
+
+
+def test_null_space_torque_gain_biases_base_joint_for_every_live_profile():
+    base_gain_by_rig = {
+        "left_only": 1.5,
+        "right_only": 1.5,
+        "bimanual": 1.2,
+    }
+    for rig in ("left_only", "right_only", "bimanual"):
+        cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
+        for leader in cfg.factr.leaders.values():
+            assert leader.control_gains.null_space_regulation.torque_gain == [
+                base_gain_by_rig[rig], 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            ]
+
+
+def test_null_space_torque_gain_defaults_to_neutral_and_validates_shape():
+    assert FactrNullSpaceGainsCfg().torque_gain == [1.0] * 7
+    with pytest.raises(ValueError, match="7 finite non-negative"):
+        FactrNullSpaceGainsCfg(torque_gain=[1.0] * 6)
 
 
 def test_right_only_rig_single_real_arm():
