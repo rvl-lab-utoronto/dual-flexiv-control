@@ -2965,34 +2965,80 @@ def _render_move_rollouts_dialog(
     selections: dict[str, list[int]],
     registry: _runner.RunRegistry,
 ) -> None:
-    """Confirm a selected-rollout move into a newly named Storage task."""
+    """Confirm a selected-rollout move into a new or existing Storage task."""
     sources = [dataset_by_repo[repo_id] for repo_id in selections]
     count = sum(len(indices) for indices in selections.values())
     st.write(
-        f"Move **{count} rollout(s)** from {len(sources)} recording(s) into a new "
-        "Storage task. Source recordings are reindexed after the move."
+        f"Move **{count} rollout(s)** from {len(sources)} recording(s). Source "
+        "recordings are reindexed after the move."
     )
-    task_name = st.text_input(
-        "New task name",
-        key="stor_move_task_name",
-        placeholder="example_task",
-        help=(
-            "Used as the Storage task and dataset name. The original rollout language "
-            "instruction is retained; this does not create a runnable task YAML."
-        ),
+    destination_mode = st.segmented_control(
+        "Destination type",
+        ("Existing storage path", "New storage path"),
+        default="Existing storage path",
+        key="stor_move_destination_mode",
+        selection_mode="single",
+        required=True,
+        width="stretch",
     )
 
     destinations = None
+    existing_destinations = None
+    task_name = None
     name_error = ""
-    if task_name.strip():
-        try:
-            destinations = _storage.storage_task_destinations(sources, task_name)
-        except (TypeError, ValueError) as exc:
-            name_error = str(exc)
-            st.error(name_error, icon="⚠️")
-        else:
+    if destination_mode == "New storage path":
+        task_name = st.text_input(
+            "New task name",
+            key="stor_move_task_name",
+            placeholder="example_task",
+            help=(
+                "Used as the Storage task and dataset name. The original rollout "
+                "language instruction is retained; this does not create a runnable task YAML."
+            ),
+        )
+        if task_name.strip():
+            try:
+                destinations = _storage.storage_task_destinations(sources, task_name)
+            except (TypeError, ValueError) as exc:
+                name_error = str(exc)
+                st.error(name_error, icon="⚠️")
+            else:
+                st.caption(
+                    "New recording(s): "
+                    + ", ".join(f"`{repo_id}`" for repo_id in destinations.values())
+                )
+    else:
+        all_datasets = _storage.discover_datasets(_storage.collection_root())
+        source_repos = {source.repo_id for source in sources}
+        existing_destinations = {}
+        for kind in sorted({source.kind for source in sources}):
+            candidates = [
+                dataset
+                for dataset in all_datasets
+                if dataset.kind == kind and dataset.repo_id not in source_repos
+            ]
+            selected_destination = st.selectbox(
+                f"Existing {kind} storage path",
+                candidates,
+                key=f"stor_move_existing_{kind}",
+                index=None,
+                placeholder=(
+                    f"Select an existing {kind} recording…"
+                    if candidates
+                    else f"No other {kind} recordings available"
+                ),
+                disabled=not candidates,
+                format_func=lambda dataset: dataset.repo_id.removeprefix("dfc/"),
+            )
+            if selected_destination is not None:
+                existing_destinations[kind] = selected_destination
+        if len(existing_destinations) == len({source.kind for source in sources}):
+            destinations = {
+                kind: dataset.repo_id
+                for kind, dataset in existing_destinations.items()
+            }
             st.caption(
-                "New recording(s): "
+                "Append to: "
                 + ", ".join(f"`{repo_id}`" for repo_id in destinations.values())
             )
 
@@ -3024,6 +3070,7 @@ def _render_move_rollouts_dialog(
                         for repo_id, indices in selections.items()
                     ],
                     task_name,
+                    existing_destinations=existing_destinations,
                 )
         except Exception as exc:  # noqa: BLE001 - keep the dialog open with context
             st.error(f"Could not move selected rollouts: {exc}", icon="⚠️")
@@ -3035,7 +3082,7 @@ def _render_move_rollouts_dialog(
         if replay_target and replay_target[0] in selections:
             st.session_state.pop("replay_target", None)
             st.session_state.pop("replay_logged", None)
-        st.session_state["_stor_clear_move_task_name"] = True
+        st.session_state["_stor_clear_move_destination"] = True
         _storage.reset()
         st.toast(
             f"Moved {result.moved_episodes} rollout(s) to `{result.task_name}`.",
@@ -3046,8 +3093,12 @@ def _render_move_rollouts_dialog(
 
 def _apply_staged_storage_state() -> None:
     """Apply widget-state cleanup before the unified table is instantiated."""
-    if st.session_state.pop("_stor_clear_move_task_name", False):
+    if st.session_state.pop("_stor_clear_move_destination", False):
         st.session_state.pop("stor_move_task_name", None)
+        st.session_state.pop("stor_move_destination_mode", None)
+        for key in tuple(st.session_state):
+            if key.startswith("stor_move_existing_"):
+                st.session_state.pop(key, None)
     for repo_id in st.session_state.pop("_stor_clear_repos", ()):
         _clear_selection(repo_id)
 

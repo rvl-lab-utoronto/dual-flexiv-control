@@ -830,6 +830,11 @@ def test_storage_uses_compact_task_header_and_asset_tabs():
     assert "components.iframe(" in annotation_source
     assert "Official OopsieData annotator" in annotation_source
     assert 'f"↪️ Move selected ({len(selected_rows)})"' in rollout_source
+    assert '"Existing storage path"' in move_source
+    assert '"New storage path"' in move_source
+    assert "discover_datasets(" in move_source
+    assert 'dataset.repo_id.removeprefix("dfc/")' in move_source
+    assert "dataset.num_episodes" not in move_source
     assert '"New task name"' in move_source
     assert "storage_task_destinations(" in move_source
     assert "move_episodes_to_task(" in move_source

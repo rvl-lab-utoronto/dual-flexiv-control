@@ -7,7 +7,7 @@ possibly namespaced, e.g. ``dfc/pick``). This module:
 * finds every dataset under that root (any folder with a ``meta/info.json``),
 * lists each dataset's episodes (index, frame count, duration, task, data + MP4s),
 * builds portable, episode-scoped download manifests,
-* moves selected episodes into a newly named task while preserving annotations,
+* moves selected episodes into a new or existing task while preserving annotations,
 * deletes episodes — single or in bulk.
 
 Deletion detail: LeRobot's :func:`dataset_tools.delete_episodes` is an *immutable*
@@ -80,6 +80,11 @@ _EXPORT_ROOT: Path | None = None
 _MUTATION_LOCK = threading.RLock()
 
 _STORAGE_TASK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+_EPISODE_SIDECAR_PATHS = {
+    "live_visualization": "live_visualization/episode-{episode_index:06d}",
+    "full_rate_proprio": "full_rate_proprio/episode_{episode_index:06d}",
+}
 
 DOWNLOAD_FORMATS = {
     "lerobot": "LeRobot",
@@ -847,9 +852,15 @@ def delete_episodes(ds: DatasetInfo, indices) -> str:
             )
         if dfc_metadata:
             kept = [i for i in range(total) if i not in set(indices)]
-            write_dataset_metadata(
-                tmp, remap_episode_metadata(dfc_metadata, kept)
+            rebuilt_metadata = remap_episode_metadata(dfc_metadata, kept)
+            _copy_episode_sidecars(
+                ds.path,
+                tmp,
+                dfc_metadata,
+                rebuilt_metadata,
+                [(old_index, new_index) for new_index, old_index in enumerate(kept)],
             )
+            write_dataset_metadata(tmp, rebuilt_metadata)
         # Swap in the rebuilt dataset: move the old aside, promote the temp, then
         # drop the old. Rename within one directory is atomic on POSIX.
         os.replace(ds.path, backup)
@@ -933,9 +944,12 @@ def _moved_dataset_metadata(
     kind: str,
     task_name: str,
     collection_repo_id: str,
+    existing: DatasetInfo | None = None,
 ) -> dict:
     """Merge source sidecars in the same order as LeRobot merges their subsets."""
-    base = copy.deepcopy(moves[0]["metadata"] or {})
+    base = copy.deepcopy(
+        (existing.metadata if existing is not None else moves[0]["metadata"]) or {}
+    )
     base["schema_version"] = int(base.get("schema_version", 1))
     base["kind"] = kind
     dataset_metadata = base.get("dataset") or {}
@@ -946,8 +960,12 @@ def _moved_dataset_metadata(
         task_name=task_name,
         collection_repo_id=collection_repo_id,
     )
-    moved_episodes = {}
-    next_index = 0
+    moved_episodes = copy.deepcopy(base.get("episodes") or {}) if existing else {}
+    if not isinstance(moved_episodes, dict):
+        raise ValueError(
+            "DFC metadata for the existing destination has invalid episodes"
+        )
+    next_index = existing.num_episodes if existing is not None else 0
     for move in moves:
         old_episodes = (move["metadata"] or {}).get("episodes") or {}
         if not isinstance(old_episodes, dict):
@@ -967,20 +985,130 @@ def _moved_dataset_metadata(
     return base
 
 
+def _copy_or_link_file(source: str, destination: str) -> str:
+    """Hard-link an immutable sidecar file when possible, otherwise copy it."""
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+    return destination
+
+
+def _copy_episode_sidecars(
+    source_root: str | os.PathLike[str],
+    destination_root: str | os.PathLike[str],
+    source_metadata: Mapping,
+    destination_metadata: dict,
+    episode_mapping: list[tuple[int, int]],
+) -> None:
+    """Copy DFC-owned per-episode payloads and rewrite their relative paths."""
+    source_root = Path(source_root).resolve()
+    destination_root = Path(destination_root)
+    source_episodes = source_metadata.get("episodes") or {}
+    destination_episodes = destination_metadata.setdefault("episodes", {})
+    if not isinstance(source_episodes, Mapping) or not isinstance(
+        destination_episodes, dict
+    ):
+        raise ValueError("DFC metadata has invalid episodes")
+
+    for old_index, new_index in episode_mapping:
+        source_episode = source_episodes.get(str(old_index))
+        destination_episode = destination_episodes.get(str(new_index))
+        if not isinstance(source_episode, Mapping) or not isinstance(
+            destination_episode, dict
+        ):
+            continue
+        for key, path_template in _EPISODE_SIDECAR_PATHS.items():
+            sidecar = source_episode.get(key)
+            if not isinstance(sidecar, Mapping) or not sidecar.get("path"):
+                continue
+            relative_source = Path(str(sidecar["path"]))
+            if relative_source.is_absolute():
+                raise ValueError(f"{key} path must be relative: {relative_source}")
+            source_path = (source_root / relative_source).resolve()
+            try:
+                source_path.relative_to(source_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{key} path escapes its dataset: {relative_source}"
+                ) from exc
+            if not source_path.is_dir():
+                # Old versions of Storage could leave stale references after a move.
+                # Do not propagate those broken references into the rebuilt dataset.
+                destination_episode.pop(key, None)
+                log.warning("dropping missing %s sidecar at %s", key, source_path)
+                continue
+            relative_destination = Path(
+                path_template.format(episode_index=new_index)
+            )
+            destination_path = destination_root / relative_destination
+            destination_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                source_path,
+                destination_path,
+                copy_function=_copy_or_link_file,
+            )
+            copied_sidecar = copy.deepcopy(dict(sidecar))
+            copied_sidecar["path"] = relative_destination.as_posix()
+            destination_episode[key] = copied_sidecar
+
+
+def _existing_destination_identity(
+    destinations: Mapping[str, DatasetInfo],
+) -> tuple[str, str]:
+    """Return the shared task name and collection repo for existing targets."""
+    identities = []
+    for kind, dataset in destinations.items():
+        metadata = dataset.metadata or read_dataset_metadata(dataset.path)
+        dataset_metadata = metadata.get("dataset") or {}
+        task = dataset_metadata.get("task") or {}
+        if not isinstance(task, Mapping):
+            task = {}
+        leaf = dataset.repo_id.rsplit("/", 1)[-1]
+        inferred_name = leaf
+        if kind == "eval" and leaf.endswith("_eval"):
+            inferred_name = leaf[:-5]
+        elif kind == "skill" and "_skill_" in leaf:
+            inferred_name = leaf.split("_skill_", 1)[0]
+        task_name = str(task.get("name") or inferred_name)
+        collection_repo_id = str(task.get("collection_repo_id") or "")
+        if not collection_repo_id:
+            namespace = (
+                dataset.repo_id.rsplit("/", 1)[0]
+                if "/" in dataset.repo_id
+                else ""
+            )
+            collection_repo_id = (
+                f"{namespace}/{task_name}" if namespace else task_name
+            )
+        identities.append((task_name, collection_repo_id))
+    if len(set(identities)) != 1:
+        raise ValueError("existing destinations must belong to the same Storage task")
+    return identities[0]
+
+
 def move_episodes_to_task(
     root: str | os.PathLike[str],
     selections: list[tuple[DatasetInfo, list[int] | tuple[int, ...]]]
     | tuple[tuple[DatasetInfo, list[int] | tuple[int, ...]], ...],
-    task_name: str,
+    task_name: str | None = None,
+    *,
+    existing_destinations: Mapping[str, DatasetInfo] | None = None,
 ) -> MoveEpisodesResult:
-    """Move selected episodes into a newly named Storage task.
+    """Move selected episodes into a new task or append to existing datasets.
 
     Every destination and every partially retained source is built and validated
     before any live dataset path changes. The commit uses same-filesystem renames,
     retains source backups until all destinations are promoted, and rolls back on
-    promotion failure. Existing destinations are never overwritten.
+    promotion failure. Pass exactly one of ``task_name`` or
+    ``existing_destinations`` (one destination per selected rollout kind).
     """
-    task_name = validate_storage_task_name(task_name)
+    if (task_name is None) == (existing_destinations is None):
+        raise ValueError(
+            "provide either a new task name or existing destinations, but not both"
+        )
+    if task_name is not None:
+        task_name = validate_storage_task_name(task_name)
     root_path = Path(os.path.abspath(os.fspath(root)))
     if not root_path.is_dir():
         raise FileNotFoundError(f"recording root does not exist: {root_path}")
@@ -1027,47 +1155,74 @@ def move_episodes_to_task(
         )
     moves.sort(key=lambda move: move["dataset"].repo_id)
 
-    destinations = storage_task_destinations(
-        [move["dataset"] for move in moves], task_name
-    )
-    collection_repo_id = next(
-        (
-            repo
-            for kind, repo in destinations.items()
-            if kind == "collection"
-        ),
-        None,
-    )
-    if collection_repo_id is None:
-        sample_repo = next(iter(destinations.values()))
-        namespace = sample_repo.rsplit("/", 1)[0] if "/" in sample_repo else ""
-        collection_repo_id = (
-            f"{namespace}/{task_name}" if namespace else task_name
+    selected_kinds = {move["kind"] for move in moves}
+    existing_by_kind: dict[str, DatasetInfo] = {}
+    if existing_destinations is None:
+        assert task_name is not None
+        destinations = storage_task_destinations(
+            [move["dataset"] for move in moves], task_name
         )
+        collection_repo_id = next(
+            (repo for kind, repo in destinations.items() if kind == "collection"),
+            None,
+        )
+        if collection_repo_id is None:
+            sample_repo = next(iter(destinations.values()))
+            namespace = sample_repo.rsplit("/", 1)[0] if "/" in sample_repo else ""
+            collection_repo_id = f"{namespace}/{task_name}" if namespace else task_name
+    else:
+        existing_by_kind = dict(existing_destinations)
+        if set(existing_by_kind) != selected_kinds:
+            raise ValueError(
+                "existing destinations must contain exactly one dataset for each "
+                f"selected rollout kind: {sorted(selected_kinds)}"
+            )
+        for kind, dataset in existing_by_kind.items():
+            if not isinstance(dataset, DatasetInfo):
+                raise TypeError("each existing destination must be a DatasetInfo")
+            if dataset.kind != kind:
+                raise ValueError(
+                    f"destination {dataset.repo_id!r} is {dataset.kind!r}, not {kind!r}"
+                )
+            expected_path = root_path.joinpath(*dataset.repo_id.split("/"))
+            if Path(os.path.abspath(dataset.path)) != expected_path:
+                raise ValueError(
+                    f"destination {dataset.repo_id!r} is not inside recording root "
+                    f"{root_path}"
+                )
+            if not expected_path.is_dir():
+                raise FileNotFoundError(
+                    f"existing destination no longer exists: {dataset.repo_id}"
+                )
+        task_name, collection_repo_id = _existing_destination_identity(
+            existing_by_kind
+        )
+        destinations = {
+            kind: dataset.repo_id for kind, dataset in sorted(existing_by_kind.items())
+        }
     source_repos = {move["dataset"].repo_id for move in moves}
     collisions = sorted(source_repos & set(destinations.values()))
     if collisions:
         raise ValueError(
-            f"new task resolves to selected source dataset(s): {collisions}"
+            f"a destination is also a selected source dataset: {collisions}"
         )
     destination_paths = {
         kind: root_path.joinpath(*repo_id.split("/"))
         for kind, repo_id in destinations.items()
     }
-    existing = sorted(
-        repo_id
-        for kind, repo_id in destinations.items()
-        if destination_paths[kind].exists()
+    unexpected_existing = sorted(
+        repo_id for kind, repo_id in destinations.items()
+        if kind not in existing_by_kind and destination_paths[kind].exists()
     )
-    if existing:
+    if unexpected_existing:
         raise FileExistsError(
-            "new task destination already exists: " + ", ".join(existing)
+            "new task destination already exists: " + ", ".join(unexpected_existing)
         )
 
     with _MUTATION_LOCK:
         stage = Path(tempfile.mkdtemp(prefix=".dfc-move-", dir=root_path))
         source_states: list[dict] = []
-        promoted_targets: list[Path] = []
+        destination_states: list[dict] = []
         try:
             with _hub_offline():
                 from lerobot.datasets import dataset_tools
@@ -1092,13 +1247,29 @@ def move_episodes_to_task(
 
                 for kind, destination_repo in destinations.items():
                     kind_moves = [move for move in moves if move["kind"] == kind]
-                    subset_datasets = [
+                    existing_destination = existing_by_kind.get(kind)
+                    subset_datasets = []
+                    if existing_destination is not None:
+                        current_destination = LeRobotDataset(
+                            destination_repo,
+                            root=existing_destination.path,
+                        )
+                        if (
+                            int(current_destination.meta.total_episodes)
+                            != existing_destination.num_episodes
+                        ):
+                            raise RuntimeError(
+                                f"destination {destination_repo!r} changed while "
+                                "Storage was open"
+                            )
+                        subset_datasets.append(current_destination)
+                    subset_datasets.extend(
                         LeRobotDataset(
                             move["dataset"].repo_id,
                             root=move["subset_path"],
                         )
                         for move in kind_moves
-                    ]
+                    )
                     destination_build = stage.joinpath(
                         "destinations", *destination_repo.split("/")
                     )
@@ -1108,7 +1279,12 @@ def move_episodes_to_task(
                         destination_repo,
                         output_dir=destination_build,
                     )
-                    expected_episodes = sum(
+                    existing_count = (
+                        existing_destination.num_episodes
+                        if existing_destination is not None
+                        else 0
+                    )
+                    expected_episodes = existing_count + sum(
                         len(move["indices"]) for move in kind_moves
                     )
                     if int(merged.meta.total_episodes) != expected_episodes:
@@ -1116,15 +1292,41 @@ def move_episodes_to_task(
                             f"destination {destination_repo!r} has an unexpected "
                             "episode count"
                         )
-                    write_dataset_metadata(
-                        destination_build,
-                        _moved_dataset_metadata(
-                            kind_moves,
-                            kind=kind,
-                            task_name=task_name,
-                            collection_repo_id=collection_repo_id,
-                        ),
+                    destination_metadata = _moved_dataset_metadata(
+                        kind_moves,
+                        kind=kind,
+                        task_name=task_name,
+                        collection_repo_id=collection_repo_id,
+                        existing=existing_destination,
                     )
+                    if (
+                        existing_destination is not None
+                        and existing_destination.metadata
+                    ):
+                        _copy_episode_sidecars(
+                            existing_destination.path,
+                            destination_build,
+                            existing_destination.metadata,
+                            destination_metadata,
+                            [
+                                (episode_index, episode_index)
+                                for episode_index in range(existing_count)
+                            ],
+                        )
+                    next_index = existing_count
+                    for move in kind_moves:
+                        _copy_episode_sidecars(
+                            move["dataset"].path,
+                            destination_build,
+                            move["metadata"],
+                            destination_metadata,
+                            [
+                                (old_index, next_index + offset)
+                                for offset, old_index in enumerate(move["indices"])
+                            ],
+                        )
+                        next_index += len(move["indices"])
+                    write_dataset_metadata(destination_build, destination_metadata)
                     move_check = LeRobotDataset(
                         destination_repo,
                         root=destination_build,
@@ -1150,14 +1352,23 @@ def move_episodes_to_task(
                         output_dir=remainder,
                         repo_id=dataset.repo_id,
                     )
-                    kept = [
-                        index for index in range(total) if index not in set(move["indices"])
-                    ]
+                    removed = set(move["indices"])
+                    kept = [index for index in range(total) if index not in removed]
                     if move["metadata"]:
-                        write_dataset_metadata(
-                            remainder,
-                            remap_episode_metadata(move["metadata"], kept),
+                        remainder_metadata = remap_episode_metadata(
+                            move["metadata"], kept
                         )
+                        _copy_episode_sidecars(
+                            dataset.path,
+                            remainder,
+                            move["metadata"],
+                            remainder_metadata,
+                            [
+                                (old_index, new_index)
+                                for new_index, old_index in enumerate(kept)
+                            ],
+                        )
+                        write_dataset_metadata(remainder, remainder_metadata)
                     remainder_check = LeRobotDataset(
                         dataset.repo_id,
                         root=remainder,
@@ -1187,22 +1398,46 @@ def move_episodes_to_task(
 
             for kind, destination_repo in destinations.items():
                 destination_path = destination_paths[kind]
-                if destination_path.exists():
+                existing_destination = existing_by_kind.get(kind)
+                if existing_destination is None and destination_path.exists():
                     raise FileExistsError(
                         f"new task destination appeared during move: {destination_repo}"
                     )
+                destination_state = {
+                    "target": destination_path,
+                    "backup": None,
+                    "promoted": False,
+                }
+                destination_states.append(destination_state)
+                if existing_destination is not None:
+                    if not destination_path.exists():
+                        raise FileNotFoundError(
+                            f"existing destination disappeared during move: "
+                            f"{destination_repo}"
+                        )
+                    backup = stage.joinpath(
+                        "destination-backups", *destination_repo.split("/")
+                    )
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(destination_path, backup)
+                    destination_state["backup"] = backup
                 destination_path.parent.mkdir(parents=True, exist_ok=True)
                 destination_build = stage.joinpath(
                     "destinations", *destination_repo.split("/")
                 )
                 os.replace(destination_build, destination_path)
-                promoted_targets.append(destination_path)
+                destination_state["promoted"] = True
         except BaseException:
-            for ordinal, target in enumerate(reversed(promoted_targets)):
-                if target.exists():
+            for ordinal, state in enumerate(reversed(destination_states)):
+                target = state["target"]
+                if state["promoted"] and target.exists():
                     rollback_target = stage / "rollback-targets" / f"{ordinal:04d}"
                     rollback_target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(target, rollback_target)
+                backup = state["backup"]
+                if backup is not None and backup.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(backup, target)
             for ordinal, state in enumerate(reversed(source_states)):
                 source_path = state["source"]
                 backup = state["backup"]

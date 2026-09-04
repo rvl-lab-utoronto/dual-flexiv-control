@@ -732,3 +732,109 @@ def test_move_refuses_existing_task_without_touching_source(tmp_path):
 
     assert (source_path / "sentinel").read_text() == "source"
     assert (target_path / "sentinel").read_text() == "target"
+
+
+def test_move_appends_to_existing_storage_path_and_preserves_sidecars(tmp_path):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    def build(repo_id, episode_count):
+        path = tmp_path.joinpath(*repo_id.split("/"))
+        dataset = LeRobotDataset.create(
+            repo_id=repo_id,
+            fps=15,
+            root=path,
+            robot_type="test",
+            use_videos=False,
+            features={
+                "observation.state": {"dtype": "float32", "shape": (1,)},
+                "action": {"dtype": "float32", "shape": (1,)},
+            },
+        )
+        for episode_index in range(episode_count):
+            for frame_index in range(2):
+                dataset.add_frame(
+                    {
+                        "observation.state": np.asarray(
+                            [episode_index], dtype=np.float32
+                        ),
+                        "action": np.asarray([frame_index], dtype=np.float32),
+                        "task": "instruction",
+                    }
+                )
+            dataset.save_episode()
+        dataset.finalize()
+        return path
+
+    source_path = build("dfc/source", 2)
+    destination_path = build("dfc/target", 1)
+
+    def metadata(repo_id, markers):
+        return {
+            "schema_version": 1,
+            "kind": "collection",
+            "dataset": {
+                "task": {
+                    "name": repo_id.rsplit("/", 1)[-1],
+                    "collection_repo_id": repo_id,
+                }
+            },
+            "episodes": {
+                str(index): {
+                    "marker": marker,
+                    "task": {"collection_repo_id": repo_id},
+                    "full_rate_proprio": {
+                        "format": "test",
+                        "path": f"full_rate_proprio/episode_{index:06d}",
+                    },
+                }
+                for index, marker in enumerate(markers)
+            },
+        }
+
+    write_dataset_metadata(source_path, metadata("dfc/source", ["source-0", "source-1"]))
+    write_dataset_metadata(destination_path, metadata("dfc/target", ["target-0"]))
+    for path, values in (
+        (source_path, ["source-0", "source-1"]),
+        (destination_path, ["target-0"]),
+    ):
+        for index, value in enumerate(values):
+            sidecar = path / "full_rate_proprio" / f"episode_{index:06d}"
+            sidecar.mkdir(parents=True)
+            (sidecar / "samples.txt").write_text(value)
+
+    by_repo = {
+        dataset.repo_id: dataset
+        for dataset in storage.discover_datasets(str(tmp_path))
+    }
+    result = storage.move_episodes_to_task(
+        tmp_path,
+        [(by_repo["dfc/source"], [1])],
+        existing_destinations={"collection": by_repo["dfc/target"]},
+    )
+
+    assert result.task_name == "target"
+    assert result.destinations == ("dfc/target",)
+    refreshed = {
+        dataset.repo_id: dataset
+        for dataset in storage.discover_datasets(str(tmp_path))
+    }
+    assert refreshed["dfc/source"].num_episodes == 1
+    assert refreshed["dfc/target"].num_episodes == 2
+    target_metadata = read_dataset_metadata(destination_path)
+    assert [target_metadata["episodes"][str(i)]["marker"] for i in range(2)] == [
+        "target-0",
+        "source-1",
+    ]
+    assert target_metadata["episodes"]["1"]["task"] == {
+        "collection_repo_id": "dfc/target",
+        "name": "target",
+    }
+    assert (
+        destination_path
+        / "full_rate_proprio"
+        / "episode_000001"
+        / "samples.txt"
+    ).read_text() == "source-1"
+    assert (
+        source_path / "full_rate_proprio" / "episode_000000" / "samples.txt"
+    ).read_text() == "source-0"
