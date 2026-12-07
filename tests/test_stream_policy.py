@@ -672,7 +672,8 @@ def test_policy_stream_composes_as_a_serverless_qpos_policy():
     assert cfg.policy.stream.max_age_ms == 50.0 and cfg.policy.stream.jump_guard is True
     assert policy_is_local("stream")  # the dashboard offers no host/port and probes nothing
     assert "start it first" in policy_local_note("stream")
-    assert policy_local_note("code") == "local, no server"
+    assert not policy_is_local("openpi") and not policy_is_local("does_not_exist")
+    assert policy_local_note("openpi") == "local, no server"  # the generic fallback
     assert advertised_policy_profile(cfg) == (None, "stream")
 
 
@@ -814,7 +815,7 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
         assert served["slow_command_ticks"] < 20, served
         assert first["rollout"]["completed"] and first["rollout"]["recorded_timesteps"] == 60
         assert first["rollout"]["stop_reason"] is None
-        assert program.poll() is None, "the program outlives the run and waits for the next"
+        assert program.poll() is None, f"the program must outlive the run:\n{tail()}"
         assert "episode ended: finished" in program_log.read_text()
 
         # 3. Same program, next run; it is killed mid-episode.

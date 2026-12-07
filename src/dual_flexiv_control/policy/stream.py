@@ -337,6 +337,9 @@ def run_stream_rollout(loop, stop_event) -> None:
     finally:
         gateway.send_status()
         gateway.end(*end)
+        # Stop listening at once (not at node teardown, seconds of video saving
+        # later): a program reconnecting for the next run must not find this one.
+        gateway.close()
         loop.inferences = gateway.accepted
         log.info(
             "stream rollout finished: %d/%d frames, %d target(s) accepted, %d rejected, "

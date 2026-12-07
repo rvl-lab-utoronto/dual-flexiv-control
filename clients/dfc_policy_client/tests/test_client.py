@@ -133,6 +133,66 @@ def test_waiting_for_a_run_times_out_when_none_starts(rig):
     assert list(rig.client.episodes(timeout_s=0.05)) == []
 
 
+def test_a_gateway_that_drops_the_connection_mid_handshake_means_keep_waiting(rig):
+    """A run that just ended still has its socket for an instant: it accepts and
+    hangs up. The program must go on waiting, not crash."""
+    import socket
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(rig.path)
+    listener.listen(4)
+    stop = threading.Event()
+
+    def hang_up() -> None:
+        listener.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                conn, _addr = listener.accept()
+            except OSError:
+                continue
+            conn.close()
+
+    thread = threading.Thread(target=hang_up, daemon=True)
+    thread.start()
+    try:
+        assert rig.client.wait_for_episode(timeout_s=0.3) is None  # several attempts, no raise
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+        listener.close()
+        os.unlink(rig.path)
+    # ...and the same program then joins the next run normally.
+    gw = rig.gateway()
+    with rig.client.wait_for_episode(3.0) as episode:
+        assert episode.active and gw.client_hello["name"] == "test-program"
+
+
+def test_a_peer_that_is_not_a_gateway_at_all_means_keep_waiting(rig):
+    import socket
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(rig.path)
+    listener.listen(4)
+
+    def garbage() -> None:
+        try:
+            conn, _addr = listener.accept()
+            conn.recv(4096)
+            conn.sendall(b"this is not HTTP\r\n\r\n")
+            conn.close()
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=garbage, daemon=True)
+    thread.start()
+    try:
+        assert rig.client._try_connect() is None
+    finally:
+        thread.join(timeout=2.0)
+        listener.close()
+        os.unlink(rig.path)
+
+
 def test_connects_when_a_run_starts_later(rig):
     found: list = []
     thread = threading.Thread(target=lambda: found.append(rig.client.wait_for_episode(5.0)))

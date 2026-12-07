@@ -28,7 +28,7 @@ import time
 
 import numpy as np
 from websockets.exceptions import ConnectionClosed
-from websockets.exceptions import InvalidHandshake
+from websockets.exceptions import WebSocketException
 from websockets.sync.client import unix_connect
 
 from . import protocol
@@ -367,8 +367,11 @@ class PolicyClient:
     def _try_connect(self) -> Episode | None:
         try:
             ws = self._open()
-        except (OSError, InvalidHandshake, TimeoutError):
-            return None  # no run is listening right now
+        except (OSError, WebSocketException, TimeoutError, EOFError):
+            # No run is listening right now. That includes a gateway caught in the
+            # middle of shutting down (the previous run just ended), which accepts
+            # the connection and drops it before the handshake completes.
+            return None
         try:
             ws.send(protocol.encode({
                 "type": protocol.HELLO, "protocol": protocol.PROTOCOL_VERSION,
@@ -388,7 +391,7 @@ class PolicyClient:
         except protocol.ProtocolError:
             ws.close()
             raise
-        except (ConnectionClosed, TimeoutError, OSError):
+        except (WebSocketException, TimeoutError, OSError, EOFError):
             try:
                 ws.close()
             except Exception:  # noqa: BLE001

@@ -1756,7 +1756,7 @@ def _render_controls(
         ),
     )
     policy = None if policy_choice == "default" else policy_choice
-    # Local policy types (e.g. code-as-policy) run in the eval process: no
+    # Local policy types (e.g. a streaming policy program) have no policy
     # server, so no host/port override and no server probe.
     local_policy = policy is not None and policy_is_local(policy)
     local_help = f"Unused: the '{policy}' policy runs locally, without a server."

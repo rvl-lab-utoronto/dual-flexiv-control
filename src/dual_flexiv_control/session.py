@@ -434,11 +434,6 @@ def advertised_policy_profile(run_config: Config) -> tuple[str | None, str]:
     """
     policy = run_config.policy
     fallback_name = str(getattr(policy, "name", None) or policy.kind or "policy")
-    if getattr(policy, "kind", None) == "code":
-        from .policy.code import code_policy_name
-
-        # One eval dataset per program, not one shared "code" dataset.
-        return None, code_policy_name(policy)
     if getattr(policy, "kind", None) != "remote":
         return None, fallback_name
 

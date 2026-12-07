@@ -317,34 +317,38 @@ joint state to `POST /act`, then accepts only finite `(horizon, 16)` absolute-qp
 actions (seven joints plus gripper for each arm). The default server is
 `borabora:8777`; override `policy.host` or `policy.port` for another deployment.
 
-**Code as policy** (`policy=code`) replaces the server with a local Python
-program. Its `run(robot)` generator yields one canonical `(16,)` action row per
-eval tick from the primitives in
-[policy/code.py](src/dual_flexiv_control/policy/code.py) (`robot.hold_home()`,
-`robot.hold()`, `robot.action(q, gripper)`, `robot.q(side)`, `robot.home(side)`).
-`CodePolicy` serves those rows through the same `Policy.infer` interface, so the
-executor, recording, visualization, and arm guardrails are unchanged. Primitives
-emit absolute joint targets (a `qpos` controller is required). The built-in
-`hold_home` program holds each driven arm at `task.collection.start_qpos` with its
-gripper open. Pick another built-in or a file with `policy.code.program`:
-
-```bash
-dual-flexiv-control runtime.phase=eval policy=code
-dual-flexiv-control runtime.phase=eval policy=code policy.code.program=~/my_program.py
-```
+**Streaming policies** (`policy=stream`) are programs you run yourself, as their
+own process on the rig machine. A program reads the live streams straight from
+shared memory and pushes absolute joint-position targets to the eval run over a
+local socket; it never imports this package. Write one with the standalone
+client in [clients/dfc_policy_client](clients/dfc_policy_client/README.md):
 
 ```python
-def run(robot):                     # ~/my_program.py
-    yield from robot.hold_home(seconds=2.0)
-    yield from robot.hold()
+from dfc_policy_client import PolicyClient
+
+client = PolicyClient("~/dual-flexiv-control/runtime", name="hold_home")
+for episode in client.episodes():            # waits for an eval run
+    rate = episode.rate()
+    while episode.active:
+        episode.command(q={side: episode.home(side) for side in episode.sides})
+        rate.sleep()
 ```
 
-Programs run with restricted builtins (no `import`) and see only `robot`, `np`,
-and `math`. This guards against mistakes; it is not a sandbox for untrusted code.
-A program exception ends the rollout instead of being retried, and a program that
-returns holds its last target. Each program records into its own eval dataset
-(`code_<program>`). In the dashboard, local policy types disable the host/port
-overrides and skip the server probe.
+Start the program first, then the eval (`policy=stream`, or pick **stream** in
+the dashboard's Eval row). The run moves to the task home, holds while it waits
+`policy.stream.ready_timeout_s` for the program, then follows the newest valid
+target at `brain.rate_hz` and records one frame per eval tick whose action is
+the target in force. Every target is validated in
+[policy/stream_gateway.py](src/dual_flexiv_control/policy/stream_gateway.py)
+(shape, finiteness, age, and a jump guard derived from
+`task.eval.coeffs.max_joint_vel`) before
+[policy/stream.py](src/dual_flexiv_control/policy/stream.py) posts it through
+the same executor and arm guardrails as every other policy. The run ends at the
+horizon, on stop, when the program reports `done`, disconnects, or sends no
+valid target for `policy.stream.silence_timeout_s`; the episode is saved each
+time, with the program's name and its accepted/rejected/late target counts in
+the episode metadata. All streaming programs record into the task's
+`…_eval_stream` dataset.
 
 For online RL consumers, `EvalLoop(..., on_rl_step=callback)` emits one `RLStep`
 per exact source policy waypoint. Each step contains per-arm `q`/`dq`, external

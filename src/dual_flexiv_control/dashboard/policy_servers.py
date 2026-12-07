@@ -154,7 +154,7 @@ def _compatibility_error(policy_type: str, metadata: dict) -> str | None:
 def policy_is_local(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> bool:
     """Whether a selectable policy type runs without a server (``kind != remote``).
 
-    Local kinds (e.g. ``code``) ignore ``policy.host``/``policy.port``, so the
+    Local kinds (e.g. ``stream``) ignore ``policy.host``/``policy.port``, so the
     eval launcher neither offers those overrides nor probes a server for them.
     Unknown types are treated as remote (the launcher's previous behaviour).
     """

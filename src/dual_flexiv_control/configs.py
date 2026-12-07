@@ -1096,31 +1096,6 @@ class RTCCfg:
 
 
 @dataclass
-class CodePolicyCfg:
-    """Code-as-policy settings (``policy.kind=code``).
-
-    A code policy is a Python program run locally in the eval process: its
-    ``run(robot)`` generator yields one canonical action row per eval tick, built
-    from the primitives in :mod:`dual_flexiv_control.policy.code`. No server is
-    involved, so ``host``/``port``/``adapter``/``transport`` are ignored.
-    """
-
-    program: str = "hold_home"
-    """A built-in program name (``policy/programs/<name>.py``) or a path to a
-    ``.py`` file defining ``run(robot)``."""
-
-    chunk_steps: int = 15
-    """Action rows returned per ``infer`` call (one row per eval tick); the
-    program sees a fresh observation at each chunk boundary."""
-
-    def __post_init__(self) -> None:
-        if not str(self.program).strip():
-            raise ValueError("policy.code.program must name a program")
-        if self.chunk_steps <= 0:
-            raise ValueError("policy.code.chunk_steps must be positive")
-
-
-@dataclass
 class StreamPolicyCfg:
     """Streaming-policy settings (``policy.kind=stream``).
 
@@ -1192,7 +1167,6 @@ class PolicyCfg:
     kind: str = "remote"
     """``remote`` — a live policy server; ``hold`` — no server: repeat the measured
     joint positions (stand still), an end-to-end smoke test of the eval path;
-    ``code`` — no server: run the local code-as-policy program in :attr:`code`;
     ``stream`` — no server: an external policy program on this machine pushes
     joint targets (see :attr:`stream`)."""
 
@@ -1251,9 +1225,6 @@ class PolicyCfg:
 
     cosmos: CosmosEndpointCfg = field(default_factory=CosmosEndpointCfg)
     """Cosmos request camera mapping and expected state/action dimensions."""
-
-    code: CodePolicyCfg = field(default_factory=CodePolicyCfg)
-    """Code-as-policy program selection (used only when ``kind == "code"``)."""
 
     stream: StreamPolicyCfg = field(default_factory=StreamPolicyCfg)
     """Streaming-policy limits and timeouts (used only when ``kind == "stream"``)."""

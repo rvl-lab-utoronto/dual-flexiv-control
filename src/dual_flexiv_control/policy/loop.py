@@ -1385,14 +1385,13 @@ class EvalNode(ProcessNode):
             policy = build_policy(
                 self.policy_cfg, layout, observer, stop_event=stop_event,
                 on_comm=publish_comm,
-                # Code policies only: every configured home (dry runs cover
-                # all arms, not just the controlled ones in initial_q).
+                # Stream policies only: every configured home (a dry run covers
+                # all arms, not just the controlled ones in initial_q), and which
+                # run the external program serves.
                 home_q={
                     side: np.asarray(q, dtype=np.float64)
                     for side, q in self.task.collection.start_qpos.items()
                 },
-                frequency_hz=self.task.eval.frequency_hz,
-                # Stream policies only: which run the external program serves.
                 stream_session=StreamSession(
                     runtime_dir=str(self.runtime.runtime_dir),
                     run_id=self.run_id,

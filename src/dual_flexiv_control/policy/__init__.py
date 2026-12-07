@@ -10,8 +10,8 @@ channel.
   mappings per policy-server family (:class:`OpenPIEndpointAdapter` ships first).
 * :class:`WebsocketTransport` / :class:`RemotePolicy` — the openpi msgpack-numpy
   websocket protocol; :class:`HoldPolicy` — serverless stand-still smoke test.
-* :class:`CodePolicy` — code as policy: a local program's ``run(robot)``
-  generator yields the action rows (``policy.kind=code``).
+* :mod:`.stream` / :mod:`.stream_gateway` — ``policy.kind=stream``: an external
+  policy program pushes joint targets over a local socket.
 * :class:`DFCStateActionLayout` — the canonical state/action contract and slices.
 * :class:`EvalLoop` — the reusable rollout core (testable in-process).
 * :class:`EvalNode` — the spawned-process node wired into the live system.
@@ -33,8 +33,6 @@ from .client import WebsocketTransport
 from .client import build_policy
 from .client import probe_policy_metadata
 from .client import validate_rtc_server_metadata
-from .code import CodePolicy
-from .code import CodePolicyError
 from .contract import policy_contract_from_metadata
 from .contract import validate_runtime_policy_contract
 from .loop import EvalLoop
@@ -53,8 +51,6 @@ from .rl import RLStepBuilder
 __all__ = [
     "AcmeHttpTransport",
     "AcmeEndpointAdapter",
-    "CodePolicy",
-    "CodePolicyError",
     "DFCStateActionLayout",
     "DEFAULT_RL_PROPRIO_SIGNALS",
     "EvalLoop",
