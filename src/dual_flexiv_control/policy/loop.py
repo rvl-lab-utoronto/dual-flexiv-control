@@ -228,9 +228,23 @@ class EvalLoop:
         on_step_snapshot=None,
         on_rl_step=None,
         rl_proprio_signals=DEFAULT_RL_PROPRIO_SIGNALS,
+        eef_bounds: dict | None = None,
+        gripper_sides=None,
+        gripper_closed_lock_steps: int = 0,
     ) -> None:
         self.brain = brain
         self.observer = observer
+        #: ``{side: (min_xyz, max_xyz)}`` workspace box for the measured EEF
+        #: (``<side>/eef``); leaving it ends the rollout (see :meth:`_eef_within_bounds`).
+        self.eef_bounds = {
+            side: (
+                np.asarray(lo, dtype=np.float64).reshape(3),
+                np.asarray(hi, dtype=np.float64).reshape(3),
+            )
+            for side, (lo, hi) in (eef_bounds or {}).items()
+        }
+        #: Why the rollout ended before its horizon, when the loop itself ended it.
+        self.stop_reason: str | None = None
         self.policy = policy
         self.layout = layout
         self.control_arms = control_arms
@@ -334,7 +348,40 @@ class EvalLoop:
             layout,
             control_arms,
             gripper_closed_threshold=self.gripper_closed_threshold,
+            gripper_sides=gripper_sides,
+            gripper_closed_lock_steps=gripper_closed_lock_steps,
         )
+
+    def _eef_within_bounds(self) -> bool:
+        """False (and ``stop_reason`` set) once a bounded arm's measured EEF leaves its box.
+
+        Reads only the newest ``<side>/eef`` sample, so it is cheap enough for every
+        tick. A side with no sample yet is not judged.
+        """
+        if self.stop_reason is not None:
+            return False
+        for side, (lo, hi) in self.eef_bounds.items():
+            samples = self.brain.latest(f"{side}/eef")
+            if not samples.n:
+                continue
+            position = np.asarray(samples.newest, dtype=np.float64).reshape(-1)[:3]
+            if not np.all(np.isfinite(position)):
+                continue
+            below, above = position < lo, position > hi
+            if below.any() or above.any():
+                axes = ", ".join(
+                    f"{axis}={position[i]:.3f} m "
+                    + (f"< {lo[i]:.3f}" if below[i] else f"> {hi[i]:.3f}")
+                    for i, axis in enumerate("xyz")
+                    if below[i] or above[i]
+                )
+                self.stop_reason = f"eef_out_of_bounds: {side} EEF left the eval workspace ({axes})"
+                log.warning(
+                    "stopping eval at step %d/%d: %s",
+                    self.timesteps_done, self.num_timesteps, self.stop_reason,
+                )
+                return False
+        return True
 
     def run(self, stop_event) -> None:
         if not self._move_to_initial_pose(stop_event):
@@ -357,7 +404,11 @@ class EvalLoop:
             self.replan_steps or "full chunk",
             self.gripper_closed_threshold,
         )
-        while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
+        while (
+            not stop_event.is_set()
+            and self.timesteps_done < self.num_timesteps
+            and self._eef_within_bounds()
+        ):
             if self.tick():
                 self.timesteps_done += 1
             rate.sleep()
@@ -557,7 +608,11 @@ class EvalLoop:
             segment_start = time.perf_counter()
             source_deadline = segment_start + source_period
             next_command = segment_start + command_period
-            while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
+            while (
+                not stop_event.is_set()
+                and self.timesteps_done < self.num_timesteps
+                and self._eef_within_bounds()
+            ):
                 start = self._last_source_action
                 end = active[0].action if active else None
                 while not stop_event.is_set():
@@ -645,7 +700,11 @@ class EvalLoop:
         segment_start = time.perf_counter()
         source_deadline = segment_start + source_period
         next_command = segment_start + command_period
-        while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
+        while (
+            not stop_event.is_set()
+            and self.timesteps_done < self.num_timesteps
+            and self._eef_within_bounds()
+        ):
             start = self._last_source_action
             if start is None:
                 raise RuntimeError("interpolation origin is unavailable")
@@ -1126,9 +1185,15 @@ class EvalNode(ProcessNode):
             _action_stream_name(side, self.arms[side].control)
             for side in layout.sides
         ]
+        eef_bounds = {
+            side: (self.arms[side].eval_eef_min, self.arms[side].eval_eef_max)
+            for side in control_sides
+            if getattr(self.arms[side], "eval_eef_min", None) is not None
+        }
+        eef_bound_streams = [f"{side}/eef" for side in eef_bounds]
         subscribe = list(dict.fromkeys([
             *observer.stream_names, *hold_streams, *viz_streams, *action_streams,
-            *self.live_visualization_stream_names,
+            *eef_bound_streams, *self.live_visualization_stream_names,
         ]))
 
         registry = StreamRegistry(self.runtime.runtime_dir, self.run_id)
@@ -1368,7 +1433,20 @@ class EvalNode(ProcessNode):
                 on_trajectory=publish_trajectory if horizon_writers else None,
                 horizon_arms=horizon_arms,
                 on_step_snapshot=record_step,
+                eef_bounds=eef_bounds,
+                # Operator toggle: the policy's gripper commands never reach the hand.
+                gripper_sides=(
+                    set() if self.task.eval.ignore_policy_gripper else None
+                ),
+                gripper_closed_lock_steps=(
+                    0 if self.task.eval.ignore_policy_gripper
+                    else round(
+                        self.task.eval.gripper_closed_lock_s * self.task.eval.frequency_hz
+                    )
+                ),
             )
+            if self.task.eval.ignore_policy_gripper:
+                log.info("eval: ignoring policy gripper commands (operator toggle)")
             loop.run(stop_event)
         finally:
             error = sys.exc_info()[1]
@@ -1404,6 +1482,9 @@ class EvalNode(ProcessNode):
                                 getattr(self, "gripper_closed_threshold", 0.65)
                             ),
                             command_frequency_hz=self.brain_cfg.rate_hz,
+                            stop_reason=(
+                                loop.stop_reason if loop is not None else None
+                            ),
                         )
                         recorder.save_episode(episode_metadata)
                     else:

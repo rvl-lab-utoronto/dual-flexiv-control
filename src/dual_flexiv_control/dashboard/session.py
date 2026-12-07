@@ -488,9 +488,11 @@ class SessionManager:
         host: str | None = None, port: int | None = None,
         skill: str | None = None,
         control_enabled: dict[str, bool] | None = None,
+        ignore_policy_gripper: bool = False,
     ) -> bool:
         return self._send_run_cmd(
-            "start", phase, task, policy, host, port, skill, control_enabled
+            "start", phase, task, policy, host, port, skill, control_enabled,
+            ignore_policy_gripper,
         )
 
     def switch_run(
@@ -498,11 +500,13 @@ class SessionManager:
         host: str | None = None, port: int | None = None,
         skill: str | None = None,
         control_enabled: dict[str, bool] | None = None,
+        ignore_policy_gripper: bool = False,
     ) -> bool:
         """Atomic mode switch: the daemon stops any active run (episode saves),
         then starts this one the moment the session is idle — no polling."""
         return self._send_run_cmd(
-            "switch", phase, task, policy, host, port, skill, control_enabled
+            "switch", phase, task, policy, host, port, skill, control_enabled,
+            ignore_policy_gripper,
         )
 
     def reset_and_collect(
@@ -535,8 +539,11 @@ class SessionManager:
         self, kind: str, phase: str, task: str, policy: str | None,
         host: str | None, port: int | None, skill: str | None,
         control_enabled: dict[str, bool] | None,
+        ignore_policy_gripper: bool = False,
     ) -> bool:
         cmd = {"cmd": kind, "phase": phase, "task": task}
+        if ignore_policy_gripper and phase == "eval":
+            cmd["ignore_policy_gripper"] = True
         if policy is not None:
             cmd["policy"] = policy
         if host is not None:

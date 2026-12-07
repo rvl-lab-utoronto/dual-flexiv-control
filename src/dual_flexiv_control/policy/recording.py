@@ -150,6 +150,7 @@ def evaluation_metadata(
     moved_to_home: bool = False,
     gripper_closed_threshold: float = 0.65,
     command_frequency_hz: float = 100.0,
+    stop_reason: str | None = None,
 ) -> dict:
     """One episode annotation with an explicit extension point for SR metrics."""
     server_metadata = getattr(policy, "server_metadata", {}) if policy is not None else {}
@@ -208,6 +209,10 @@ def evaluation_metadata(
                 "settle_s": float(task.eval.home_settle_s),
             },
             "completed": bool(completed),
+            "stop_reason": stop_reason,
+            "ignore_policy_gripper": bool(
+                getattr(task.eval, "ignore_policy_gripper", False)
+            ),
             "error": None if error is None else f"{type(error).__name__}: {error}",
         },
         # Operator-labelled rollout results are DFC metrics, deliberately

@@ -82,8 +82,13 @@ class ActionExecutor:
         *,
         gripper_closed_threshold: float | None = 0.65,
         gripper_sides=None,
+        gripper_closed_lock_steps: int = 0,
     ) -> None:
         self.brain = brain
+        #: The first ``gripper_closed_lock_steps`` steps execute a closed gripper
+        #: whatever the action says (for policies that start holding an object).
+        self.gripper_closed_lock_steps = max(0, int(gripper_closed_lock_steps))
+        self._steps = 0
         self.layout = layout
         self.control_arms = dict(control_arms)
         self._delta_qpos_sides = {
@@ -167,6 +172,10 @@ class ActionExecutor:
                 executed[index] = float(
                     executed[index] > self.gripper_closed_threshold
                 )
+        if self._steps < self.gripper_closed_lock_steps:
+            for side in self.layout.sides:
+                executed[self.layout.gripper_index(side)] = 1.0
+        self._steps += 1
 
         targets = self.layout.split(executed)
         commands: dict[str, np.ndarray] = {}

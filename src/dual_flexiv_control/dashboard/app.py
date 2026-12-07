@@ -1764,7 +1764,16 @@ def _render_controls(
             registry, task, "eval", rig.name,
             policy=policy, host=host, port=port,
             control_enabled=control_enabled, switch=switching,
+            ignore_policy_gripper=_eval_ignores_policy_gripper(),
         )
+    st.checkbox(
+        "Ignore policy gripper",
+        key=EVAL_IGNORE_GRIPPER_KEY,
+        help=(
+            "Per run: the policy's gripper commands never reach the hand, so the "
+            "gripper stays wherever it is. Raw predictions are still recorded."
+        ),
+    )
     reset_configured = bool(reset_skill_name)
     if reset_configured:
         if reset_info is None:
@@ -2552,6 +2561,14 @@ def _camera_status_rows() -> None:
         _render_camera_row(s)
 
 
+#: Session-state key of the Eval row's "Ignore policy gripper" toggle.
+EVAL_IGNORE_GRIPPER_KEY = "eval_ignore_policy_gripper"
+
+
+def _eval_ignores_policy_gripper() -> bool:
+    return bool(st.session_state.get(EVAL_IGNORE_GRIPPER_KEY, False))
+
+
 def _parse_port(raw: str) -> tuple[int | None, str | None]:
     """Parse the eval port box into ``(port, error)``.
 
@@ -2571,12 +2588,14 @@ def _launch(
     policy: str | None = None, host: str | None = None, port: int | None = None,
     control_enabled: dict[str, bool] | None = None,
     switch: bool = False,
+    ignore_policy_gripper: bool = False,
 ) -> None:
     """Launch (or ⇄ switch to) a run, surfacing a refusal inline."""
     try:
         registry.launch(
             task, phase, rig, policy=policy, host=host, port=port,
             control_enabled=control_enabled, switch=switch,
+            ignore_policy_gripper=ignore_policy_gripper,
         )
     except RuntimeError as exc:
         st.error(str(exc), icon="⚠️")

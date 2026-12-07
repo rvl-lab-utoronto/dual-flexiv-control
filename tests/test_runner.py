@@ -83,7 +83,7 @@ class FakeManager:
 
     def start_run(
         self, phase, task, policy=None, host=None, port=None, skill=None,
-        control_enabled=None,
+        control_enabled=None, ignore_policy_gripper=False,
     ):
         self.commands.append(
             ("start", phase, task, policy, host, port, skill, control_enabled)
@@ -92,7 +92,7 @@ class FakeManager:
 
     def switch_run(
         self, phase, task, policy=None, host=None, port=None, skill=None,
-        control_enabled=None,
+        control_enabled=None, ignore_policy_gripper=False,
     ):
         self.commands.append(
             ("switch", phase, task, policy, host, port, skill, control_enabled)

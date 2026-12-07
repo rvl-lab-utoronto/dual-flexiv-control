@@ -440,6 +440,17 @@ class EvalCfg:
     home_settle_s: float = 0.5
     """Time the converged home pose is continuously re-posted before inference."""
 
+    ignore_policy_gripper: bool = False
+    """Never forward the policy's gripper commands to the hand: the gripper stays
+    wherever it is (the operator can still open/close it between episodes). Raw
+    predictions are still recorded and the measured gripper is still observed.
+    Set per run from the dashboard."""
+
+    gripper_closed_lock_s: float = 0.0
+    """Seconds after the rollout starts during which the executed gripper command
+    is forced closed whatever the policy predicts (raw predictions are still
+    recorded). 0 = off. For tasks whose policy starts holding an object."""
+
     def __post_init__(self) -> None:
         if self.home_tolerance <= 0.0:
             raise ValueError("home_tolerance must be positive")
@@ -447,6 +458,8 @@ class EvalCfg:
             raise ValueError("home_timeout_s must be positive")
         if self.home_settle_s < 0.0:
             raise ValueError("home_settle_s cannot be negative")
+        if not math.isfinite(self.gripper_closed_lock_s) or self.gripper_closed_lock_s < 0.0:
+            raise ValueError("gripper_closed_lock_s must be finite and non-negative")
 
     coeffs: ControlCoeffsCfg = field(default_factory=stiff_coeffs)
     """Controller coefficients during eval; baseline stiffness and faster limits.
@@ -780,6 +793,25 @@ class ArmCfg:
                                          # that dies before publishing them).
     rt_streaming: bool = True            # real joint control: hand off to the native NRT sidecar
     gripper: GripperCfg = field(default_factory=GripperCfg)   # follower gripper (opt-in)
+
+    eval_eef_min: Optional[List[float]] = None
+    eval_eef_max: Optional[List[float]] = None
+    """Eval workspace box [m]: the measured EEF position (``<side>/eef`` XYZ, robot
+    base frame) must stay within ``[eval_eef_min, eval_eef_max]`` while a policy
+    rollout runs. Leaving it ends the episode at once (the arm stops and holds; the
+    partial episode is still saved, marked with ``rollout.stop_reason``). Set both
+    or neither; None = off. Homing moves before the rollout are not checked."""
+
+    def __post_init__(self) -> None:
+        if (self.eval_eef_min is None) != (self.eval_eef_max is None):
+            raise ValueError("eval_eef_min and eval_eef_max must be set together")
+        if self.eval_eef_min is not None:
+            lo = [float(v) for v in self.eval_eef_min]
+            hi = [float(v) for v in self.eval_eef_max]
+            if len(lo) != 3 or len(hi) != 3:
+                raise ValueError("eval_eef_min/eval_eef_max must be [x, y, z]")
+            if not all(math.isfinite(v) for v in lo + hi) or any(a >= b for a, b in zip(lo, hi)):
+                raise ValueError("eval_eef_min must be finite and strictly below eval_eef_max")
 
 
 @dataclass

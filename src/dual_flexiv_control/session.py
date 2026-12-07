@@ -1133,6 +1133,11 @@ class SessionDaemon:
             )
         ):
             return f"bad start command (control_enabled={control_enabled!r})"
+        ignore_gripper = cmd.get("ignore_policy_gripper")
+        if ignore_gripper is not None and not (
+            phase == EVAL and isinstance(ignore_gripper, bool)
+        ):
+            return f"bad start command (ignore_policy_gripper={ignore_gripper!r})"
         on_success = cmd.get("on_success")
         if on_success is not None:
             if not isinstance(on_success, dict) or on_success.get("cmd") != "start":
@@ -1228,6 +1233,8 @@ class SessionDaemon:
             )
         if phase == SKILL:
             extra.append(f"skill.name={skill_name}")
+        if phase == EVAL and cmd.get("ignore_policy_gripper"):
+            extra.append("task.eval.ignore_policy_gripper=true")
         dry_run_note = None
         try:
             overrides = run_overrides(self.overrides, task, phase, extra)

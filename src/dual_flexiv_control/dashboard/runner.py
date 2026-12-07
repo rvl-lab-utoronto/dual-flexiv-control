@@ -266,6 +266,7 @@ class RunRegistry:
         policy: str | None = None, host: str | None = None, port: int | None = None,
         control_enabled: dict[str, bool] | None = None,
         switch: bool = False,
+        ignore_policy_gripper: bool = False,
     ) -> None:
         """Ask the daemon to start ``phase`` for ``task``; raises on a refusal.
 
@@ -287,9 +288,12 @@ class RunRegistry:
         if not send(
             phase, task.name, policy=policy, host=host, port=port,
             control_enabled=control_enabled,
+            ignore_policy_gripper=bool(ignore_policy_gripper and phase == "eval"),
         ):
             raise RuntimeError("could not reach the session daemon — see the Logs tab")
         detail = ""
+        if ignore_policy_gripper and phase == "eval":
+            detail += " · policy gripper ignored"
         if policy is not None or host is not None or port is not None:
             detail = (
                 f" · policy {policy or 'config-type'}"
