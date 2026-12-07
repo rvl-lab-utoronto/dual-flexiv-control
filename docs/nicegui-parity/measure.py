@@ -143,6 +143,12 @@ async def capture(url, width, height, wait, tab, mode, selects, clicks, steps, e
                 await browser.click(f".st-key-{key} [data-baseweb='select']")
                 await browser.sleep(1.5)
                 await browser.click_text(value, "[role='option']")
+            elif kind == "css":
+                await browser.click(arg)
+            elif kind == "seg":
+                key, _, value = arg.partition("=")
+                if not await browser.eval(CLICK_JS % (json.dumps(key), json.dumps(value))):
+                    raise RuntimeError(f"{url}: no {value!r} button in {key}")
             elif kind == "wait":
                 await browser.sleep(float(arg))
             else:
@@ -269,7 +275,8 @@ async def main() -> int:
                         help="click the button with widget key KEY (repeatable; changes run state)")
     parser.add_argument("--do", action="append", default=[], metavar="STEP",
                         help="ordered steps after --tab/--mode: click:KEY, pick:LABEL (radio or "
-                        "checkbox), select:KEY=OPTION, wait:SECONDS")
+                        "checkbox), select:KEY=OPTION, seg:KEY=LABEL (segmented control), "
+                        "css:SELECTOR (click the first match), wait:SECONDS")
     parser.add_argument("--expand", action="append", default=[], metavar="LABEL",
                         help="open the expander whose label contains LABEL")
     parser.add_argument("--wait", type=float, default=8.0)
