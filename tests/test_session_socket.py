@@ -505,3 +505,78 @@ def test_detached_daemon_survives_ui_loss_and_stops_the_orphaned_run(tmp_path):
                 proc.wait(timeout=30.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# The dashboard's SessionManager in detached mode
+# ---------------------------------------------------------------------------
+
+
+def test_manager_stays_on_stdin_unless_detached_is_opted_into(monkeypatch):
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard import session as dsession
+
+    monkeypatch.delenv("DFC_SESSION_DETACHED", raising=False)
+    assert dsession.detached_enabled() is False
+    assert dsession.SessionManager()._detached is False
+    assert "--detached" not in dsession._daemon_cmd("bimanual", True)
+    assert dsession.SessionManager().request({"cmd": "stop"}) is None  # no replies on stdin
+    monkeypatch.setenv("DFC_SESSION_DETACHED", "1")
+    assert dsession.SessionManager()._detached is True
+    cmd = dsession._daemon_cmd("bimanual", True, detached=True)
+    assert cmd.index("--detached") < cmd.index("rig=bimanual")
+
+
+@pytest.mark.slow
+def test_restarted_dashboard_adopts_the_running_detached_daemon(tmp_path, monkeypatch):
+    """A dashboard restart must not tear the rig session down: the old manager
+    exits leaving the daemon up, the new one adopts it (same pid, same run id)
+    instead of spawning a second, and can still shut it down."""
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DFC_SESSION_DETACHED", "1")
+    first = SessionManager()
+    second = None
+    pid = None
+    try:
+        assert first.ensure("bimanual", sim=True) is True
+        assert _wait(lambda: first.view().state == "viewing", 60.0), first.log_tail()
+        pid = first._proc.pid
+        run_id = first.view().run_id
+        assert first.ensure("bimanual", sim=True) is False  # already matching
+
+        # Commands are acknowledged with their own feedback.
+        reply = first.request({"cmd": "stop"})
+        assert reply["message"] == "no active run to stop"
+        assert first.send({"cmd": "stop"}) is True
+
+        # -- the dashboard process "exits" -------------------------------------
+        first._atexit()
+        threading.Thread(target=first._proc.wait, daemon=True).start()  # reap, as init would
+        time.sleep(1.0)
+        assert first._proc.poll() is None, "a detached daemon must outlive its dashboard"
+
+        # -- a fresh dashboard starts ------------------------------------------
+        second = SessionManager()
+        assert second.view().state == "down"            # not attached yet
+        assert second.ensure("bimanual", sim=True) is False  # adopted, not respawned
+        assert second._adopted_pid == pid and second._proc is None
+        view = second.view()
+        assert view.state == "viewing" and view.run_id == run_id
+        assert view.log_path and os.path.samefile(view.log_path, first._log_path)
+        assert second.request({"cmd": "stop"})["message"] == "no active run to stop"
+
+        second.shutdown()
+        assert _wait(lambda: first._proc.poll() is not None, 30.0)
+        assert first._proc.returncode == 0
+        assert second.view().state == "down"
+        assert sess.read_state(tmp_path / "runtime") is None, "session.json must be swept"
+    finally:
+        for manager in (second, first):
+            if manager is not None and manager._client is not None:
+                manager._client.close()
+        if pid is not None and first._proc.poll() is None:
+            first._proc.terminate()
+            first._proc.wait(timeout=30.0)

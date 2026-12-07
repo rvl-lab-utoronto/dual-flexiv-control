@@ -6,6 +6,14 @@ manager is its client — spawn it with the selected rig/sim, restart it when th
 change, send JSON-line commands down its stdin, and read its atomically-written
 ``session.json`` for state. The daemon treats stdin EOF as shutdown, so a dead
 dashboard can never orphan a process holding robot connections.
+
+**Detached mode** (opt-in: ``DFC_SESSION_DETACHED=1``): the daemon is spawned
+with ``--detached`` and reached over its control socket
+(:mod:`dual_flexiv_control.session_socket`) instead of stdin. It then outlives
+this process: a restarted dashboard *adopts* the running daemon rather than
+spawning a second one, and exiting leaves it up. The dead-dashboard guarantee
+is kept by the socket's owner lease — when no dashboard holds the session the
+daemon stops any run and de-energizes the leaders on its own.
 """
 
 from __future__ import annotations
@@ -15,6 +23,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -22,6 +31,7 @@ import time
 from dataclasses import dataclass
 
 from dual_flexiv_control.session import read_state
+from dual_flexiv_control.session_socket import SessionClient
 
 log = logging.getLogger(__name__)
 
@@ -107,7 +117,22 @@ def _new_session_log_path() -> str:
     return os.path.join(run_dir, "session.log")
 
 
-def _daemon_cmd(rig: str | None, sim: bool) -> list[str]:
+def detached_enabled() -> bool:
+    """Whether the dashboard runs its daemon detached (see the module doc)."""
+    return os.environ.get("DFC_SESSION_DETACHED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _daemon_cmd(rig: str | None, sim: bool, detached: bool = False) -> list[str]:
     exe = shutil.which("dfc-session")
     if exe:
         cmd = [exe]
@@ -115,6 +140,8 @@ def _daemon_cmd(rig: str | None, sim: bool) -> list[str]:
         import sys
 
         cmd = [sys.executable, "-m", "dual_flexiv_control.session"]
+    if detached:
+        cmd.append("--detached")
     if rig:
         cmd.append(f"rig={rig}")
     cmd.append(f"runtime.sim={'true' if sim else 'false'}")
@@ -137,7 +164,71 @@ class SessionManager:
         self._last_exit_code: int | None = None
         self._gave_up = False
         self._stopped_by_user = False
+        #: Detached mode only: our owner connection to the daemon's control
+        #: socket, and the pid of a daemon we adopted rather than spawned.
+        self._detached = detached_enabled()
+        self._client: SessionClient | None = None
+        self._client_lock = threading.Lock()
+        self._adopted_pid: int | None = None
         atexit.register(self._atexit)
+
+    # -- daemon identity (ours by spawn, or adopted) --------------------------------
+
+    def _daemon_pid(self) -> int | None:
+        if self._proc is not None:
+            return self._proc.pid
+        return getattr(self, "_adopted_pid", None)
+
+    def _alive_locked(self) -> bool:
+        if self._proc is not None:
+            return self._proc.poll() is None
+        return _pid_alive(getattr(self, "_adopted_pid", None))
+
+    def _connected_client(self) -> SessionClient | None:
+        """Our owner connection, (re)established on demand; None if unreachable.
+
+        Cheap when the daemon is not listening yet (connect fails at once), so
+        it is safe on the UI's polling paths.
+        """
+        if not getattr(self, "_detached", False):
+            return None
+        with self._client_lock:  # UI threads poll concurrently: one connection only
+            client = self._client
+            if client is not None and client.connected:
+                return client
+            if client is not None:
+                client.close()
+            client = SessionClient(_runtime_dir(), owner=True, subscribe=True)
+            if not client.connect(timeout_s=1.0):
+                self._client = None
+                return None
+            self._client = client
+            return client
+
+    def _try_adopt_locked(self) -> bool:
+        """Take over a detached daemon that is already running for our runtime dir.
+
+        This is what makes a dashboard restart harmless: the previous
+        dashboard's daemon is still holding the rig, so we attach to it instead
+        of spawning a second one (which the daemon would refuse anyway).
+        """
+        raw = read_state(_runtime_dir())
+        if not raw or not raw.get("detached") or not _pid_alive(raw.get("pid")):
+            return False
+        self._adopted_pid = int(raw["pid"])
+        if self._connected_client() is None:
+            self._adopted_pid = None
+            return False
+        self._rig = None if raw.get("rig") in (None, "default") else raw.get("rig")
+        self._sim = bool(raw.get("sim"))
+        self._spawned_at = time.monotonic()
+        try:  # the daemon's stdout is its log file; recover the path for the Logs tab
+            self._log_path = os.readlink(f"/proc/{self._adopted_pid}/fd/1")
+        except OSError:
+            self._log_path = None
+        log.info("adopted running session daemon pid %d (rig=%s sim=%s)",
+                 self._adopted_pid, self._rig, self._sim)
+        return True
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -160,7 +251,9 @@ class SessionManager:
         with self._lock:
             if getattr(self, "_stopped_by_user", False):
                 return False
-            alive = self._proc is not None and self._proc.poll() is None
+            alive = self._alive_locked()
+            if not alive and getattr(self, "_detached", False) and self._proc is None:
+                alive = self._try_adopt_locked()
             if alive and (rig, sim) == (self._rig, self._sim):
                 return False
             if alive:
@@ -186,6 +279,9 @@ class SessionManager:
         """Record how a self-died daemon ended; count boot crashes toward give-up."""
         proc = self._proc
         if proc is None:
+            if getattr(self, "_adopted_pid", None) is not None:
+                self._adopted_pid = None  # adopted daemon gone; exit code unknowable
+                self._last_exit_code = None
             return
         self._proc = None
         self._last_exit_code = proc.poll()
@@ -208,16 +304,19 @@ class SessionManager:
         self._gave_up = False
 
     def _spawn_locked(self, rig: str | None, sim: bool) -> None:
-        cmd = _daemon_cmd(rig, sim)
+        detached = getattr(self, "_detached", False)
+        cmd = _daemon_cmd(rig, sim, detached=True) if detached else _daemon_cmd(rig, sim)
+        self._adopted_pid = None
         self._log_path = _new_session_log_path()
         logf = open(self._log_path, "w")
         log.info("spawning session daemon: %s (log %s)", " ".join(cmd), self._log_path)
         try:
             # start_new_session: the daemon must survive Streamlit's own signal
-            # handling; its lifetime is governed by our stdin pipe (EOF = shutdown).
+            # handling; its lifetime is governed by our stdin pipe (EOF = shutdown)
+            # — or, detached, by the control socket's owner lease.
             self._proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL if detached else subprocess.PIPE,
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -228,7 +327,49 @@ class SessionManager:
         self._rig, self._sim = rig, sim
         self._spawned_at = time.monotonic()
 
+    def _shutdown_detached_locked(self, grace_s: float) -> None:
+        """Stop a detached daemon (spawned or adopted): ask over the socket,
+        then SIGTERM (the daemon treats it as shutdown), then SIGKILL."""
+        proc, pid = self._proc, self._daemon_pid()
+        self._proc, self._adopted_pid = None, None
+        client, self._client = self._client, None
+
+        def gone() -> bool:
+            return proc.poll() is not None if proc is not None else not _pid_alive(pid)
+
+        def wait_gone(timeout_s: float) -> bool:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if gone():
+                    return True
+                time.sleep(0.05)
+            return gone()
+
+        try:
+            if pid is None or gone():
+                return
+            if client is not None and client.connected:
+                client.send({"cmd": "shutdown"})
+                if wait_gone(grace_s):
+                    return
+                log.warning("session daemon did not exit in %.0fs; terminating", grace_s)
+            for sig, wait_s in ((signal.SIGTERM, grace_s if client is None else 5.0),
+                                (signal.SIGKILL, 2.0)):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    return
+                if wait_gone(wait_s):
+                    return
+                log.error("session daemon ignored signal %s", sig)
+        finally:
+            if client is not None:
+                client.close()
+
     def _shutdown_locked(self, grace_s: float = _SHUTDOWN_GRACE_S) -> None:
+        if getattr(self, "_detached", False):
+            self._shutdown_detached_locked(grace_s)
+            return
         proc = self._proc
         if proc is None:
             return
@@ -293,6 +434,13 @@ class SessionManager:
 
     def _atexit(self) -> None:
         try:
+            if getattr(self, "_detached", False):
+                # Leave the daemon holding the rig: the next dashboard adopts it.
+                # Dropping our owner connection hands safety to the daemon's
+                # lease rule (run stopped, leaders de-energized).
+                if self._client is not None:
+                    self._client.close()
+                return
             self.shutdown()
         except Exception:  # noqa: BLE001 - interpreter teardown
             pass
@@ -302,6 +450,9 @@ class SessionManager:
     def send(self, cmd: dict) -> bool:
         """Write one JSON command line to the daemon; False if it is not reachable."""
         with self._lock:
+            if getattr(self, "_detached", False):
+                client = self._connected_client() if self._alive_locked() else None
+                return client is not None and client.send(cmd)
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 return False
@@ -312,6 +463,25 @@ class SessionManager:
             except (OSError, ValueError):
                 log.exception("session daemon stdin write failed")
                 return False
+
+    def request(self, cmd: dict, timeout_s: float = 10.0) -> dict | None:
+        """Send ``cmd`` and return the daemon's reply, or None if there is none.
+
+        Detached mode only (the stdin transport has no replies — None, and the
+        command is NOT sent; use :meth:`send`). The reply carries ``message``
+        (the feedback this command produced, e.g. why a start was refused) and
+        ``state`` (the session state right after it), so a caller can show the
+        result of a click without waiting for the next poll.
+        """
+        with self._lock:
+            client = self._connected_client() if self._alive_locked() else None
+        if client is None:
+            return None
+        try:
+            return client.request(cmd, timeout_s=timeout_s)
+        except (TimeoutError, ConnectionError):
+            log.warning("no reply from the session daemon to %r", cmd.get("cmd"))
+            return None
 
     def start_run(
         self, phase: str, task: str, policy: str | None = None,
@@ -455,10 +625,11 @@ class SessionManager:
 
     def view(self) -> SessionView:
         """Parse ``session.json`` into a :class:`SessionView` (never raises)."""
-        proc = self._proc
-        alive = proc is not None and proc.poll() is None
+        alive = self._alive_locked()
+        if alive and getattr(self, "_detached", False):
+            self._connected_client()  # hold the owner lease as soon as it is up
         raw = read_state(_runtime_dir())
-        if raw is not None and alive and raw.get("pid") == proc.pid:
+        if raw is not None and alive and raw.get("pid") == self._daemon_pid():
             fresh = time.time() - float(raw.get("heartbeat_ts") or 0) < _HEARTBEAT_STALE_S
             return SessionView(
                 state=str(raw.get("state")) if fresh else "starting",
