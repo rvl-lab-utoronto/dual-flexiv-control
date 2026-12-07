@@ -67,6 +67,8 @@ _MIRROR_HZ = 3.0
 _ERROR_TAIL_LINES = 200
 
 #: Outcomes that read as success (toast) vs failure (modal popup with a log tail).
+#: A run ended by an arm leaving control is neither: the daemon names the cause
+#: (``last_outcome.arm_fault``), which reads as a warning toast with no log.
 _OK_OUTCOMES = frozenset({"saved", "finished", "stopped"})
 
 
@@ -215,13 +217,21 @@ class RunRegistry:
                 )
             )
             _log_event(f"run ended: {outcome.get('outcome')} · {detail}")
+            fault = outcome.get("arm_fault")
+            kind = (
+                "warning" if isinstance(fault, dict) and fault.get("reason")
+                else "info" if ok
+                else "error"
+            )
             return {
-                "kind": "info" if ok else "error",
+                "kind": kind,
                 "phase": outcome.get("phase"),
                 "outcome": outcome.get("outcome"),
                 "run_id": f"{seq}",
                 "detail": detail,
-                "tail": None if ok else self.manager.log_tail(_ERROR_TAIL_LINES),
+                "tail": (
+                    self.manager.log_tail(_ERROR_TAIL_LINES) if kind == "error" else None
+                ),
             }
 
     # -- launch / stop ---------------------------------------------------------------

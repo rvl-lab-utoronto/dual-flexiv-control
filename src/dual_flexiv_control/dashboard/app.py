@@ -2647,6 +2647,10 @@ def _show_run_alert() -> None:
     if alert.get("kind") == "info":
         st.toast(alert["detail"], icon="✅")
         return
+    if alert.get("kind") == "warning":
+        # An arm left control (limit, reflex, E-stop): name the cause, no log.
+        st.toast(alert["detail"], icon="⚠️", duration="long")
+        return
 
     phase = str(alert.get("phase") or "run").replace("_", " ").title()
 

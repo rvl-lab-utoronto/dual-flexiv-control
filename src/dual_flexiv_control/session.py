@@ -105,6 +105,8 @@ from .interfaces.factr.launch import FactrServerSupervisor
 from .orphans import sweep as orphan_sweep
 from .orphans import tag_supervisor
 from .process import run_node
+from .run_reports import arm_fault_report
+from .run_reports import read_report
 from .session_socket import DEFAULT_LEASE_TIMEOUT_S
 from .session_socket import ControlSocket
 from .session_socket import socket_path
@@ -563,6 +565,8 @@ class _ActiveRun:
     #: Dropout watchdog arms once every commanded side has reported control_active=1.
     watchdog_armed: bool = False
     active_sides: set = field(default_factory=set)
+    #: The side the dropout watchdog stopped the run for, if it did.
+    fault_side: str | None = None
 
 
 @dataclass
@@ -2103,6 +2107,44 @@ class SessionDaemon:
         self.state.factr_servers = status
         return True
 
+    def _arm_fault(self, run: _ActiveRun, run_started_ts: float | None) -> dict | None:
+        """Why an arm ended ``run`` by leaving control, as that arm reported it.
+
+        The dropout watchdog names the side when it stops the run. A rollout
+        that exits on its own (e.g. it read the arm's faulted status) before the
+        watchdog trips is still attributed to a commanded arm that reported a
+        robot fault or safety halt of its own. A deadman report never counts
+        there: setpoints stop whenever the rollout dies.
+        """
+        if run_started_ts is None:
+            return None
+        side = run.fault_side
+        report = None
+        for candidate in [side] if side is not None else list(run.command_sides):
+            found = read_report(
+                self.config.runtime.runtime_dir,
+                self.run_id,
+                arm_fault_report(candidate),
+                since_ts=run_started_ts,
+            )
+            if side is not None:
+                report = found
+            elif (
+                found is not None
+                and found.get("reason")
+                and found.get("cause") in ("robot", "halt")
+            ):
+                side, report = candidate, found
+                break
+        if side is None:
+            return None
+        reason = None if report is None else report.get("reason")
+        return {
+            "side": side,
+            "label": f"Flexiv {side} arm",
+            "reason": str(reason) if reason else None,
+        }
+
     def _reap_consumer(self) -> bool:
         """Harvest a finished consumer: outcome -> state, sweep channels, VIEWING."""
         run = self.run
@@ -2110,11 +2152,19 @@ class SessionDaemon:
             return False
         run.proc.join()
         outcome, detail = classify_outcome(run.phase, run.proc.exitcode, run.stopping)
+        fault = self._arm_fault(run, self.state.run_started_ts)
+        if fault is not None and fault["reason"]:
+            detail = f"{fault['label']} stopped: {fault['reason']}."
+            self.state.message = detail
         self.state.last_outcome = {
             "run_seq": self.state.run_seq,  # lets the dashboard alert exactly once
             "phase": run.phase, "task": run.task,
             "outcome": outcome, "exitcode": run.proc.exitcode, "detail": detail,
         }
+        if fault is not None:
+            # An arm that left control is an expected rollout ending (a limit,
+            # reflex or E-stop), surfaced as a notice rather than a crash log.
+            self.state.last_outcome["arm_fault"] = fault
         continuation = self.pending
         if (
             continuation is not None
@@ -2201,6 +2251,7 @@ class SessionDaemon:
                     "stopping the run", side,
                 )
                 self.state.message = f"arm {side} dropped out of control; run stopped"
+                run.fault_side = side
                 self._handle_stop()
                 return
         if not run.watchdog_armed and run.active_sides >= set(run.command_sides):

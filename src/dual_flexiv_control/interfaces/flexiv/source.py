@@ -282,6 +282,26 @@ class FlexivSource:
     def fault(self) -> bool:
         return bool(self._robot.fault())
 
+    def fault_reason(self) -> str | None:
+        """Name why the robot cannot be controlled, or None when nothing is wrong.
+
+        RDK 1.8 exposes no per-fault detail, so this names the E-stop or the
+        robot's operational status (e.g. ``minor fault``) while faulted.
+        Never raises: it is read on the stop path.
+        """
+        robot = getattr(self, "_robot", None)
+        if robot is None:
+            return None
+        try:
+            if not robot.estop_released():
+                return "E-stop pressed"
+            if not robot.fault():
+                return None
+            status = robot.operational_status().name.replace("_", " ").lower()
+        except Exception:  # noqa: BLE001 - diagnostics must not affect the stop
+            return "robot fault"
+        return f"robot fault ({status})"
+
     def stop(self) -> None:
         """Blocking stop → IDLE. Safe to call from teardown."""
         if self._robot is not None:

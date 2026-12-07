@@ -55,6 +55,8 @@ from ...proprio import GRIPPER_STATE_DIM
 from ...proprio import GRIPPER_STATE_RATE_HZ
 from ...proprio import GRIPPER_STATE_SIGNAL
 from ...proprio import streams_to_specs
+from ...run_reports import arm_fault_report
+from ...run_reports import write_report
 from ...streams.registry import AttachAborted
 from ...streams.registry import StreamRegistry
 from ...streams.stream import StreamReader
@@ -282,6 +284,36 @@ class FlexivInterface(StreamProducerNode):
             )
         self._source.open()
 
+    def _report_fault(self, reason: str | None, *, cause: str) -> None:
+        """Tell the session daemon why this arm left control.
+
+        ``cause`` is ``"robot"`` (the robot reported a fault), ``"halt"`` (a
+        safety gate here refused to continue) or ``"deadman"`` (setpoints
+        stopped arriving, which is a symptom of the rollout dying, not a cause).
+        Only called on a path that is already stopping, and never allowed to
+        raise: the report is operator feedback, not part of the stop itself.
+        """
+        try:
+            write_report(
+                self.runtime_dir,
+                self.run_id,
+                arm_fault_report(self.side),
+                {"side": self.side, "reason": reason, "cause": cause},
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must not affect the stop
+            log.debug("[%s] could not publish the fault report", self.name, exc_info=True)
+
+    def _source_fault_reason(self) -> str | None:
+        """The backend's own name for its fault, where it can give one."""
+        describe = getattr(self._source, "fault_reason", None)
+        if describe is None:
+            return None
+        try:
+            return describe()
+        except Exception:  # noqa: BLE001 - diagnostics must not affect the stop
+            log.debug("[%s] fault reason unavailable", self.name, exc_info=True)
+            return None
+
     def poll(self) -> dict[str, np.ndarray] | None:
         rs = self._source.read()
         # map_states emits float64; each writer casts to its stream's dtype.
@@ -357,6 +389,9 @@ class FlexivInterface(StreamProducerNode):
                     )
                 except TimeoutError as exc:
                     log.error("[%s] control session never started: %s", self.name, exc)
+                except SafetyHalt as exc:
+                    log.error("[%s] control session halted: %s", self.name, exc)
+                    self._report_fault(str(exc), cause="halt")
                 log.info("[%s] control session ended; IDLE", self.name)
                 rate = RateLimiter(self.arm.rate_hz)  # re-pace after the control loop
                 rate.reset()
@@ -649,6 +684,7 @@ class FlexivInterface(StreamProducerNode):
                 # (b) fault watchdog
                 if self._source.fault():
                     log.error("[%s] robot fault during control; stopping", self.name)
+                    self._report_fault(self._source_fault_reason(), cause="robot")
                     break
 
                 # (c) discrete commands (reliable, in order)
@@ -669,6 +705,10 @@ class FlexivInterface(StreamProducerNode):
                         "[%s] setpoint stale > %.0f ms (deadman); hard stop",
                         self.name, ch.deadman_hard_ms,
                     )
+                    self._report_fault(
+                        f"no setpoint for over {ch.deadman_hard_ms:.0f} ms (deadman)",
+                        cause="deadman",
+                    )
                     break
                 if age_ns > deadman_ns:
                     rate.sleep()   # soft hold: NRT motion generator parks at last target
@@ -687,6 +727,7 @@ class FlexivInterface(StreamProducerNode):
                         command_q_writer.write(effective_q, t_ns)
                 except SafetyHalt as exc:
                     log.error("[%s] %s; halting", self.name, exc)
+                    self._report_fault(str(exc), cause="halt")
                     break
 
                 # (f) gripper: track the leader's latest normalized target (its own
@@ -706,6 +747,12 @@ class FlexivInterface(StreamProducerNode):
                             grip_reader = None
                 rate.sleep()
         finally:
+            # Whichever way the session ends, keep the robot's own fault reason:
+            # a stop can reach the arm while it still waits for its first
+            # setpoint, before the watchdog in the loop could trip.
+            reason = self._source_fault_reason()
+            if reason:
+                self._report_fault(reason, cause="robot")
             self._control_active = False
             try:
                 if self._source is not None:
