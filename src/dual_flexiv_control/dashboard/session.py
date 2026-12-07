@@ -14,11 +14,19 @@ this process: a restarted dashboard *adopts* the running daemon rather than
 spawning a second one, and exiting leaves it up. The dead-dashboard guarantee
 is kept by the socket's owner lease — when no dashboard holds the session the
 daemon stops any run and de-energizes the leaders on its own.
+
+A detached daemon is started inside its own **systemd scope** when the user's
+systemd manager is reachable (``DFC_SESSION_SCOPE=0`` opts out). Without that it
+would live in the cgroup of whatever unit launched the dashboard, and stopping
+or restarting that unit (``KillMode=control-group``) would kill the daemon and
+every arm and camera process with it — exactly what detaching is meant to avoid.
 """
 
 from __future__ import annotations
 
 import atexit
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -124,6 +132,56 @@ def _new_session_log_path() -> str:
 def detached_enabled() -> bool:
     """Whether the dashboard runs its daemon detached (see the module doc)."""
     return os.environ.get("DFC_SESSION_DETACHED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _systemd_run() -> str | None:
+    return shutil.which("systemd-run")
+
+
+@functools.lru_cache(maxsize=1)
+def _scope_available() -> bool:
+    """Whether this process can create transient systemd user scopes.
+
+    Probed once by actually creating one (it needs the user's systemd manager
+    and its bus, which a bare ssh command or a container may lack).
+    """
+    exe = _systemd_run()
+    if exe is None:
+        return False
+    try:
+        probe = subprocess.run(
+            [exe, "--user", "--scope", "--quiet", "--collect", "--", "true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def scope_enabled() -> bool:
+    """Whether a detached daemon gets its own systemd scope (default: if possible)."""
+    if os.environ.get("DFC_SESSION_SCOPE", "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return _scope_available()
+
+
+def _scope_cmd(cmd: list[str], runtime_dir: str) -> list[str]:
+    """Wrap ``cmd`` so it runs in a fresh systemd user scope.
+
+    ``systemd-run --scope`` moves itself into the new scope and then *execs* the
+    command, so the process we spawn is the daemon itself: same pid, same
+    environment, working directory and stdout as a plain spawn. Only its cgroup
+    differs — it is no longer part of the dashboard's unit.
+    """
+    digest = hashlib.sha1(os.path.abspath(runtime_dir).encode()).hexdigest()[:8]
+    unit = f"dfc-session-{digest}-{int(time.time())}-{os.getpid()}"
+    return [
+        _systemd_run() or "systemd-run", "--user", "--scope", "--quiet", "--collect",
+        f"--unit={unit}",
+        f"--description=dual-flexiv-control session daemon ({runtime_dir})",
+        "--", *cmd,
+    ]
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -310,6 +368,9 @@ class SessionManager:
     def _spawn_locked(self, rig: str | None, sim: bool) -> None:
         detached = getattr(self, "_detached", False)
         cmd = _daemon_cmd(rig, sim, detached=True) if detached else _daemon_cmd(rig, sim)
+        if detached and scope_enabled():
+            # Its own cgroup: restarting the dashboard's unit must not kill it.
+            cmd = _scope_cmd(cmd, _runtime_dir())
         self._adopted_pid = None
         self._log_path = _new_session_log_path()
         logf = open(self._log_path, "w")

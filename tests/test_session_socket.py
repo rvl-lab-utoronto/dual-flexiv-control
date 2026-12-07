@@ -580,3 +580,140 @@ def test_restarted_dashboard_adopts_the_running_detached_daemon(tmp_path, monkey
         if pid is not None and first._proc.poll() is None:
             first._proc.terminate()
             first._proc.wait(timeout=30.0)
+
+
+# ---------------------------------------------------------------------------
+# A detached daemon in its own systemd scope
+# ---------------------------------------------------------------------------
+
+
+def _cgroup(pid: int) -> str:
+    with open(f"/proc/{pid}/cgroup") as f:
+        return f.read().strip().rsplit(":", 1)[-1]
+
+
+def test_scope_command_wraps_the_daemon_without_changing_it(monkeypatch, tmp_path):
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard import session as dsession
+
+    monkeypatch.setattr(dsession, "_systemd_run", lambda: "/usr/bin/systemd-run")
+    daemon = ["dfc-session", "--detached", "rig=bimanual", "runtime.sim=true"]
+    cmd = dsession._scope_cmd(daemon, str(tmp_path / "runtime"))
+    split = cmd.index("--")
+    assert cmd[:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+    assert cmd[split + 1:] == daemon  # the daemon's own argv is untouched
+    unit = next(arg for arg in cmd[:split] if arg.startswith("--unit="))
+    assert unit.startswith("--unit=dfc-session-") and str(os.getpid()) in unit
+    # Same runtime dir -> same digest; another runtime dir -> another unit family.
+    def digest(argv) -> str:
+        name = next(arg for arg in argv if arg.startswith("--unit="))
+        return name.removeprefix("--unit=dfc-session-").split("-")[0]
+
+    assert len(digest(cmd)) == 8
+    assert digest(cmd) == digest(dsession._scope_cmd(daemon, str(tmp_path / "runtime")))
+    assert digest(cmd) != digest(dsession._scope_cmd(daemon, str(tmp_path / "elsewhere")))
+
+
+def test_scope_is_skipped_when_disabled_or_unavailable(monkeypatch):
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard import session as dsession
+
+    monkeypatch.setattr(dsession, "_scope_available", lambda: True)
+    monkeypatch.delenv("DFC_SESSION_SCOPE", raising=False)
+    assert dsession.scope_enabled() is True
+    monkeypatch.setenv("DFC_SESSION_SCOPE", "0")
+    assert dsession.scope_enabled() is False
+    monkeypatch.delenv("DFC_SESSION_SCOPE")
+    monkeypatch.setattr(dsession, "_scope_available", lambda: False)
+    assert dsession.scope_enabled() is False  # e.g. no user systemd manager
+
+    monkeypatch.undo()
+    monkeypatch.setattr(dsession, "_systemd_run", lambda: None)
+    dsession._scope_available.cache_clear()
+    try:
+        assert dsession._scope_available() is False  # systemd-run not installed
+    finally:
+        dsession._scope_available.cache_clear()
+
+
+_STAND_IN_DASHBOARD = r"""
+import sys, time
+from dual_flexiv_control.dashboard.session import SessionManager
+
+manager = SessionManager()
+manager.ensure("bimanual", True)
+deadline = time.monotonic() + 90.0
+while manager.view().state != "viewing" and time.monotonic() < deadline:
+    time.sleep(0.2)
+print("STATE", manager.view().state, "PID", manager._proc.pid, flush=True)
+time.sleep(3600)
+"""
+
+
+@pytest.mark.slow
+def test_stopping_the_dashboards_unit_leaves_the_scoped_daemon_running(tmp_path, monkeypatch):
+    """The real failure this guards against: the dashboard runs as a systemd unit
+    with KillMode=control-group, so stopping it kills everything in its cgroup.
+    A scoped daemon is not in that cgroup, survives, and is adopted by the next
+    dashboard."""
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard import session as dsession
+
+    if not dsession._scope_available():
+        pytest.skip("no systemd user manager to create scopes with")
+    src = os.path.dirname(os.path.dirname(os.path.abspath(sess.__file__)))
+    script = tmp_path / "stand_in_dashboard.py"
+    script.write_text(_STAND_IN_DASHBOARD)
+    out = tmp_path / "dashboard.out"
+    unit = f"dfc-test-dashboard-{os.getpid()}-{int(time.time())}"
+    env = {"PYTHONPATH": src, "DFC_SESSION_DETACHED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+           "PATH": os.environ.get("PATH", "")}
+    launch = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+              "--property=KillMode=control-group", f"--working-directory={tmp_path}",
+              f"--property=StandardOutput=append:{out}", f"--property=StandardError=append:{out}"]
+    for key, value in env.items():
+        launch.append(f"--setenv={key}={value}")
+    subprocess.run([*launch, "--", sys.executable, str(script)], check=True, timeout=30)
+    runtime_dir = tmp_path / "runtime"
+    pid = None
+    adopter = None
+    try:
+        assert _wait(lambda: out.exists() and "STATE" in out.read_text(), 120.0), (
+            out.read_text() if out.exists() else "no output")
+        assert "STATE viewing" in out.read_text(), out.read_text()
+        state = sess.read_state(runtime_dir)
+        pid = int(state["pid"])
+        assert f"PID {pid}" in out.read_text()  # systemd-run exec'd: the pid we spawned IS the daemon
+        dashboard_cgroup = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "ControlGroup", "--value", unit],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        daemon_cgroup = _cgroup(pid)
+        assert dashboard_cgroup.endswith(f"{unit}.service")
+        assert daemon_cgroup.endswith(".scope") and "dfc-session-" in daemon_cgroup
+        assert not daemon_cgroup.startswith(dashboard_cgroup), (daemon_cgroup, dashboard_cgroup)
+
+        # Stop the dashboard's unit the way a restart does.
+        subprocess.run(["systemctl", "--user", "stop", unit], check=True, timeout=120)
+        time.sleep(2.0)
+        assert dsession._pid_alive(pid), "the daemon must survive its dashboard's unit"
+        survived = sess.read_state(runtime_dir)
+        assert survived["pid"] == pid and survived["run_id"] == state["run_id"]
+        assert time.time() - survived["heartbeat_ts"] < 5.0  # and it is still ticking
+
+        # The next dashboard adopts it and can stop it.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("DFC_SESSION_DETACHED", "1")
+        adopter = dsession.SessionManager()
+        assert adopter.ensure("bimanual", sim=True) is False
+        assert adopter._adopted_pid == pid
+        assert _wait(lambda: adopter.view().state == "viewing", 30.0)
+        adopter.shutdown()
+        assert _wait(lambda: not dsession._pid_alive(pid), 60.0)
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", unit], timeout=120,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if adopter is not None and adopter._client is not None:
+            adopter._client.close()
+        if pid is not None and dsession._pid_alive(pid):
+            os.kill(pid, 15)
+            _wait(lambda: not dsession._pid_alive(pid), 60.0)

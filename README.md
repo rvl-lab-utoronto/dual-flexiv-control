@@ -485,6 +485,20 @@ Supervision: an **arm** node dying is session-fatal; a **camera** node dying is
 not — it reads as down (launches are gated until every rig camera streams) and
 is respawned periodically, so a replugged/recovered camera rejoins on its own.
 
+**Detached session daemon** (opt-in: `DFC_SESSION_DETACHED=1`). The daemon is
+then started with `--detached` and reached over a private control socket
+(`session_socket.py`: every command gets its own acknowledged reply, and state is
+pushed to subscribers) instead of stdin. It outlives the dashboard: a restarted
+dashboard adopts the running daemon instead of tearing the rig down and bringing
+it up again. Safety moves from "stdin EOF" to an *owner lease*: when no dashboard
+has held the session for `--orphan-grace-s` (10 s), the daemon stops any active
+run and de-energizes the leaders, keeping the hardware up read-only
+(`--on-orphan=shutdown` restores the old behaviour). The daemon is placed in its
+own systemd scope when a user systemd manager is available
+(`DFC_SESSION_SCOPE=0` opts out), so stopping or restarting the unit the
+dashboard runs in does not kill it. `dfc-sessionctl state|watch|<cmd>` talks to
+a running daemon from a shell.
+
 The dashboard's top **User** card selects a training host and account and tracks a reusable SSH
 connection to either Killarney or Borabora. Killarney includes
 `jross02@killarney.alliancecan.ca`, `kutyash@killarney.alliancecan.ca`, and
