@@ -11,6 +11,7 @@ thresholding through the same executor.
 from __future__ import annotations
 
 import logging
+import time
 
 import numpy as np
 
@@ -83,11 +84,21 @@ class ActionExecutor:
         gripper_closed_threshold: float | None = 0.65,
         gripper_sides=None,
         gripper_closed_lock_steps: int = 0,
+        gripper_closed_lock_s: float = 0.0,
+        clock=time.monotonic,
     ) -> None:
         self.brain = brain
         #: The first ``gripper_closed_lock_steps`` steps execute a closed gripper
         #: whatever the action says (for policies that start holding an object).
         self.gripper_closed_lock_steps = max(0, int(gripper_closed_lock_steps))
+        #: The same lock measured in wall-clock seconds from the first step (or
+        #: from :meth:`restart_gripper_lock`). Rollouts use this one: how often
+        #: ``step`` runs depends on the loop (once per policy step when direct,
+        #: at the command rate when interpolating), so a step count cannot stand
+        #: for a duration.
+        self.gripper_closed_lock_s = max(0.0, float(gripper_closed_lock_s))
+        self._clock = clock
+        self._lock_started: float | None = None
         self._steps = 0
         self.layout = layout
         self.control_arms = dict(control_arms)
@@ -172,7 +183,7 @@ class ActionExecutor:
                 executed[index] = float(
                     executed[index] > self.gripper_closed_threshold
                 )
-        if self._steps < self.gripper_closed_lock_steps:
+        if self._gripper_locked():
             for side in self.layout.sides:
                 executed[self.layout.gripper_index(side)] = 1.0
         self._steps += 1
@@ -221,6 +232,20 @@ class ActionExecutor:
         if post:
             self.repost()
         return executed.copy(), {side: value.copy() for side, value in commands.items()}
+
+    def restart_gripper_lock(self) -> None:
+        """Start the timed closed-gripper lock from now (and the step count from zero)."""
+        self._lock_started = self._clock()
+        self._steps = 0
+
+    def _gripper_locked(self) -> bool:
+        if self._steps < self.gripper_closed_lock_steps:
+            return True
+        if self.gripper_closed_lock_s <= 0.0:
+            return False
+        if self._lock_started is None:
+            self._lock_started = self._clock()
+        return self._clock() - self._lock_started < self.gripper_closed_lock_s
 
     def repost(self) -> None:
         """Re-post the last processed target without changing it."""

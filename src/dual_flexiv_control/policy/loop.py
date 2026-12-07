@@ -234,6 +234,7 @@ class EvalLoop:
         eef_bounds: dict | None = None,
         gripper_sides=None,
         gripper_closed_lock_steps: int = 0,
+        gripper_closed_lock_s: float = 0.0,
     ) -> None:
         self.brain = brain
         self.observer = observer
@@ -353,6 +354,7 @@ class EvalLoop:
             gripper_closed_threshold=self.gripper_closed_threshold,
             gripper_sides=gripper_sides,
             gripper_closed_lock_steps=gripper_closed_lock_steps,
+            gripper_closed_lock_s=gripper_closed_lock_s,
         )
 
     def _eef_within_bounds(self) -> bool:
@@ -1475,11 +1477,11 @@ class EvalNode(ProcessNode):
                 gripper_sides=(
                     set() if self.task.eval.ignore_policy_gripper else None
                 ),
-                gripper_closed_lock_steps=(
-                    0 if self.task.eval.ignore_policy_gripper
-                    else round(
-                        self.task.eval.gripper_closed_lock_s * self.task.eval.frequency_hz
-                    )
+                # In seconds, not steps: the interpolating loops step the
+                # executor at the command rate, the direct one at the policy rate.
+                gripper_closed_lock_s=(
+                    0.0 if self.task.eval.ignore_policy_gripper
+                    else float(self.task.eval.gripper_closed_lock_s)
                 ),
             )
             if self.task.eval.ignore_policy_gripper:

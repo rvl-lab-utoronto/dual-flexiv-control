@@ -218,12 +218,6 @@ def run_stream_rollout(loop, stop_event) -> None:
     gripper_allowed = set(executor.gripper_sides)
     executor.gripper_sides = set()
     commanded_grippers: set = set()
-    # The closed-gripper lock is configured in policy steps; here the executor
-    # steps at the command rate (plus once per recorded frame).
-    executor.gripper_closed_lock_steps = round(
-        executor.gripper_closed_lock_steps
-        * (loop.command_frequency_hz + loop.frequency_hz) / loop.frequency_hz
-    )
     executor.step(row)  # hold the origin while we wait
 
     gateway = policy.open(
@@ -253,6 +247,9 @@ def run_stream_rollout(loop, stop_event) -> None:
                 )
             executor.repost()
 
+        # The closed-gripper lock runs from the moment the program takes over,
+        # not from however long the run waited for it.
+        executor.restart_gripper_lock()
         log.info(
             "stream rollout: %r commands %s for up to %d frames at %.1f Hz; targets "
             "followed at %.0f Hz (max age %.0f ms, jump guard %s)",
