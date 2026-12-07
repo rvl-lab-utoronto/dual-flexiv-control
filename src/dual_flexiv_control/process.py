@@ -16,6 +16,7 @@ from __future__ import annotations
 import abc
 import logging
 import multiprocessing as mp
+import queue
 import signal
 import threading
 import time
@@ -221,12 +222,26 @@ def run_node(node: ProcessNode, stop_event) -> None:
             format="%(asctime)s %(levelname)s %(processName)s %(name)s: %(message)s",
         )
 
-    def _handle(signum, _frame):  # noqa: ANN001
-        log.info("[%s] signal %s -> stopping", getattr(node, "name", "?"), signum)
-        stop_event.set()
+    # Event.set() acquires a non-reentrant multiprocessing Condition. A signal
+    # can interrupt Event.wait()/is_set() while that lock is held, so taking it
+    # in the handler deadlocks the worker. SimpleQueue.put is reentrant on
+    # CPython; a separate thread performs all locking and logging.
+    signals = queue.SimpleQueue()
 
-    signal.signal(signal.SIGINT, _handle)
-    signal.signal(signal.SIGTERM, _handle)
+    def _relay_signals():
+        while (signum := signals.get()) is not None:
+            log.info("[%s] signal %s -> stopping", getattr(node, "name", "?"), signum)
+            stop_event.set()
+
+    relay = threading.Thread(target=_relay_signals, name="shutdown-signals", daemon=True)
+    relay.start()
+
+    def _handle(signum, _frame):  # noqa: ANN001
+        signals.put(signum)
+
+    previous_handlers = {
+        sig: signal.signal(sig, _handle) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
     crashed = False
     try:
         node.run(stop_event)
@@ -235,7 +250,13 @@ def run_node(node: ProcessNode, stop_event) -> None:
         crashed = True
         stop_event.set()  # bring the rest of the system down with us
     finally:
-        node.cleanup()
+        try:
+            node.cleanup()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+            signals.put(None)
+            relay.join(timeout=1.0)
     # Exit non-zero on a crash so the parent (and, through it, the dashboard) can
     # distinguish a node that FAILED from one that finished cleanly or was asked to
     # stop. Cleanup already ran in the finally above, so this leaks nothing.

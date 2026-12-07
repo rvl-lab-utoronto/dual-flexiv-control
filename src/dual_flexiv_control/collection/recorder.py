@@ -14,6 +14,7 @@ installed it raises an actionable :class:`RecorderUnavailable` at construction.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime
 from datetime import timezone
@@ -27,6 +28,7 @@ import threading
 import time
 from typing import Protocol
 
+from .dataset_lock import DatasetLock
 from .dataset_metadata import add_episode_metadata
 from .dataset_metadata import initialize_dataset_metadata
 from .dataset_metadata import read_dataset_metadata
@@ -104,7 +106,11 @@ def _load_projected_episodes(local_dir):
         for name in pq.ParquetFile(paths[0]).schema_arrow.names
         if not name.startswith("stats/")
     ]
-    tables = [pq.read_table(path, columns=columns) for path in paths]
+    # pyarrow releases the GIL, so read the per-episode files in parallel: same
+    # tables, same order. Sequential reads of ~170 files took 4-5 s and
+    # dominated recording start-up; 16 threads take ~0.3 s.
+    with ThreadPoolExecutor(max_workers=max(1, min(16, len(paths)))) as pool:
+        tables = list(pool.map(lambda path: pq.read_table(path, columns=columns), paths))
     table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
     episodes = Dataset(table)
     log.info(
@@ -247,6 +253,31 @@ class LeRobotRecorder:
         *,
         dataset_kind: str | None = None,
         dataset_metadata: dict | None = None,
+    ) -> None:
+        # Held for the recorder's lifetime so Storage cannot delete, re-index or
+        # move this dataset underneath a live recording (and vice versa).
+        try:
+            self._dataset_lock = DatasetLock(Path(recording.root) / cfg.repo_id)
+        except RuntimeError as exc:
+            raise RecorderUnavailable(str(exc)) from exc
+        try:
+            self._initialize(
+                cfg, recording, features, robot_type,
+                dataset_kind=dataset_kind, dataset_metadata=dataset_metadata,
+            )
+        except BaseException:
+            self._dataset_lock.close()
+            raise
+
+    def _initialize(
+        self,
+        cfg,
+        recording,
+        features: dict,
+        robot_type: str,
+        *,
+        dataset_kind: str | None,
+        dataset_metadata: dict | None,
     ) -> None:
         LeRobotDataset = _import_lerobot()
         self._cfg = cfg
@@ -416,6 +447,7 @@ class LeRobotRecorder:
                     fn()
                 except Exception:  # noqa: BLE001 - teardown must not raise
                     log.exception("LeRobot %s failed", method)
+        self._dataset_lock.close()
 
 
 def _import_lerobot():

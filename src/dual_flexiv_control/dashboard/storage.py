@@ -35,6 +35,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..collection.dataset_lock import DatasetLock
 from ..collection.dataset_metadata import read_dataset_metadata
 from ..collection.dataset_metadata import remap_episode_metadata
 from ..collection.dataset_metadata import set_episode_annotation
@@ -807,7 +808,8 @@ def _video_filename(repo_id: str, episode_index: int, label: str) -> str:
 
 def delete_dataset(ds: DatasetInfo) -> None:
     """Remove an entire dataset folder — works even when it's corrupt/unreadable."""
-    shutil.rmtree(ds.path, ignore_errors=True)
+    with _MUTATION_LOCK, DatasetLock(ds.path):
+        shutil.rmtree(ds.path, ignore_errors=True)
     log.info("removed dataset %s at %s", ds.repo_id, ds.path)
 
 
@@ -817,6 +819,15 @@ def delete_dataset(ds: DatasetInfo) -> None:
 
 
 def delete_episodes(ds: DatasetInfo, indices) -> str:
+    """Delete ``indices`` under the dataset's recording lease; see below.
+
+    Raises ``RuntimeError`` when the dataset is being recorded into.
+    """
+    with _MUTATION_LOCK, DatasetLock(ds.path):
+        return _delete_episodes_unlocked(ds, indices)
+
+
+def _delete_episodes_unlocked(ds: DatasetInfo, indices) -> str:
     """Delete ``indices`` from the dataset in place. Returns a short status string.
 
     Deleting every episode removes the dataset folder ("dataset-removed"); a
@@ -1219,7 +1230,11 @@ def move_episodes_to_task(
             "new task destination already exists: " + ", ".join(unexpected_existing)
         )
 
-    with _MUTATION_LOCK:
+    with _MUTATION_LOCK, contextlib.ExitStack() as leases:
+        # Refuse while any source or destination is being recorded into.
+        for path in sorted({Path(move["dataset"].path) for move in moves}
+                           | set(destination_paths.values())):
+            leases.enter_context(DatasetLock(path))
         stage = Path(tempfile.mkdtemp(prefix=".dfc-move-", dir=root_path))
         source_states: list[dict] = []
         destination_states: list[dict] = []

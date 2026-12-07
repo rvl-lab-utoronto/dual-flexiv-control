@@ -46,6 +46,12 @@ def main() -> None:
         "--theme.base=dark",
         # Hide the Deploy button and the three-dot toolbar menu.
         "--client.toolbarMode=minimal",
+        # Streamlit forces gc.collect(2) after every script run, fragment
+        # reruns included. With many timer fragments on a large heap, a py-spy
+        # profile (jeju, 2026-11-16) showed ~60% of the script thread spent in
+        # that GC, which queued clicks behind it. Python's own generational GC
+        # still runs.
+        "--runner.postScriptGC=false",
         *passthrough,
     ]
     raise SystemExit(stcli.main())
