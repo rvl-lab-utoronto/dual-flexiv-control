@@ -972,6 +972,160 @@ def test_follower_control_blocker_is_fail_safe():
     assert follower_control_blocker(None) == "status unavailable"
 
 
+def _finish_start(daemon, timeout_s: float = 10.0) -> None:
+    """Drive an eval start to its end, as the daemon's loop would.
+
+    The policy-server handshake runs on a worker thread; the start resumes on
+    the loop (``_tend_pending``) once it has answered.
+    """
+    deadline = time.monotonic() + timeout_s
+    while daemon.pending is not None and time.monotonic() < deadline:
+        daemon._tend_pending()
+        time.sleep(0.002)
+    assert daemon.pending is None, "the queued start never fired"
+
+
+def _left_only_daemon(tmp_path, monkeypatch, *extra):
+    """An idle one-arm sim daemon whose consumer build is captured, not spawned."""
+    import numpy as np
+
+    from dual_flexiv_control import session as sess
+
+    overrides = [
+        "rig=left_only", "runtime.sim=true", f"runtime.runtime_dir={tmp_path}/runtime",
+        "arms.left.control_enabled=true", *extra,
+    ]
+    daemon = sess.SessionDaemon(sess.compose_config(overrides), overrides)
+    built: list = []
+
+    class _Consumer:
+        name = "eval"
+        drive_sides = None
+
+    def _build(run_config, _run_id, *, task_name=None):
+        built.append(run_config)
+        return _Consumer()
+
+    monkeypatch.setattr(sess, "build_consumer", _build)
+    # Refuse at the last gate: these tests are about getting there, not spawning.
+    monkeypatch.setattr(sess, "preflight_run", lambda _cfg, _phase: "test stop")
+    monkeypatch.setattr(daemon, "_arm_status", lambda _side: np.array([1.0, 0.0, 0.0, 0.0, 0.0]))
+    return daemon, built
+
+
+def test_eval_start_does_not_block_the_daemon_on_a_slow_policy_server(tmp_path, monkeypatch):
+    """The handshake used to run inline: an unreachable server froze the loop
+    (heartbeat, replies, Stop) for its whole timeout."""
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch, "policy.host=slowhost",
+                                      "policy.port=8123")
+    answer = threading.Event()
+    probed = []
+
+    def slow_profile(run_config):
+        probed.append(threading.current_thread().name)
+        assert answer.wait(10.0)
+        return None, "openpi"
+
+    monkeypatch.setattr(sess, "advertised_policy_profile", slow_profile)
+
+    t0 = time.monotonic()
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    assert time.monotonic() - t0 < 2.0, "the start handler waited on the policy server"
+    assert daemon.state.message == "checking the policy server at slowhost:8123…"
+    assert daemon.state.pending == {"phase": "eval", "task": "default", "skill": None}
+    assert daemon.pending.probe is not None and not built
+    # The loop keeps ticking while the server is silent: nothing fires, nothing expires.
+    for _ in range(20):
+        assert daemon._tend_pending() is False
+    assert daemon.pending is not None and daemon.pending.deadline is None
+    assert probed == ["dfc-policy-probe"]  # on the worker, not this thread
+
+    answer.set()
+    _finish_start(daemon)
+    assert len(built) == 1 and built[0].policy.name == "openpi"
+    assert daemon.state.pending is None
+    assert daemon.state.message == "test stop"  # reached (and was refused by) the last gate
+    assert len(probed) == 1  # the answer was reused, not fetched again
+
+
+def test_eval_start_reports_a_failed_policy_handshake(tmp_path, monkeypatch):
+    from dual_flexiv_control import session as sess
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+
+    def refused(_run_config):
+        raise ConnectionRefusedError("policy server localhost:8000 refused the connection")
+
+    monkeypatch.setattr(sess, "advertised_policy_profile", refused)
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    _finish_start(daemon)
+    assert daemon.state.message == (
+        "start failed: policy server localhost:8000 refused the connection")
+    assert not built and daemon.run is None and daemon.state.pending is None
+
+
+def test_stop_cancels_an_eval_start_that_is_still_probing(tmp_path, monkeypatch):
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    answer = threading.Event()
+    monkeypatch.setattr(
+        sess, "advertised_policy_profile",
+        lambda _cfg: (answer.wait(10.0), (None, "openpi"))[1],
+    )
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    probe = daemon.pending.probe
+    daemon._handle_stop()
+    assert daemon.state.message == "queued start cancelled"
+    assert daemon.pending is None and daemon.state.pending is None
+    answer.set()  # the server answers after all...
+    assert probe.done.wait(5.0)
+    assert daemon._tend_pending() is False  # ...and nothing starts
+    assert not built and daemon.run is None
+
+
+def test_a_second_eval_start_replaces_the_one_still_probing(tmp_path, monkeypatch):
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    answers = {"first": threading.Event(), "second": threading.Event()}
+
+    def profile(run_config):
+        assert answers[run_config.policy.host].wait(10.0)
+        return None, f"policy_on_{run_config.policy.host}"
+
+    monkeypatch.setattr(sess, "advertised_policy_profile", profile)
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default", "host": "first"})
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default", "host": "second"})
+    assert daemon.state.message == "checking the policy server at second:8000…"
+    answers["first"].set()  # the abandoned handshake finishing changes nothing
+    time.sleep(0.05)
+    assert daemon._tend_pending() is False and not built
+    answers["second"].set()
+    _finish_start(daemon)
+    assert [cfg.policy.name for cfg in built] == ["policy_on_second"]
+
+
+def test_eval_start_with_a_serverless_policy_stays_synchronous(tmp_path, monkeypatch):
+    from dual_flexiv_control import session as sess
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    for policy in ("stream",):
+        daemon._handle_start(
+            {"cmd": "start", "phase": "eval", "task": "default", "policy": policy})
+        assert daemon.pending is None  # nothing to wait for: no server to ask
+        assert built[-1].policy.kind == policy
+    assert daemon.state.message == "test stop"
+
+
 def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
     """An unsafe follower keeps policy/viz alive but removes every write path."""
     import numpy as np
@@ -1010,6 +1164,7 @@ def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
     )
 
     daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    _finish_start(daemon)
 
     assert built and all(not arm.control_enabled for arm in built[0].arms.values())
     assert daemon.run is None
@@ -1054,6 +1209,7 @@ def test_eval_server_metadata_recomposes_matching_controller(tmp_path, monkeypat
     )
 
     daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    _finish_start(daemon)
 
     assert built
     assert built[0].policy.control.kind == "delta_qpos"
@@ -1126,6 +1282,7 @@ def test_delta_qpos_eval_entercontrol_uses_shared_joint_command_path(tmp_path, m
     )
 
     daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+    _finish_start(daemon)
 
     command = daemon.session_qs["left"].get(timeout=2.0)
     assert command.control.kind == "delta_qpos"

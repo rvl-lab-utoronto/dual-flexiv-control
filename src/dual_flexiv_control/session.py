@@ -571,11 +571,51 @@ class _ActiveRun:
     fault_side: str | None = None
 
 
+class _PolicyProbe:
+    """One eval start's policy-server handshake, run off the daemon's loop.
+
+    The handshake waits on the network (seconds, when the server is slow or
+    unreachable). Run inline it froze the whole daemon for that long: no
+    heartbeat, no replies, a Stop queued behind it. Here a worker thread does
+    the waiting and the start resumes on the loop once it has an answer.
+    """
+
+    def __init__(self, run_config: Config) -> None:
+        policy = run_config.policy
+        self.endpoint = f"{policy.host}:{policy.port}"
+        self.done = threading.Event()
+        self._result: tuple[str | None, str] | None = None
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._run, args=(run_config,), name="dfc-policy-probe", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, run_config: Config) -> None:
+        try:
+            # Looked up at call time so the daemon and this thread agree on it.
+            self._result = advertised_policy_profile(run_config)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the loop by take()
+            self._error = exc
+        finally:
+            self.done.set()
+
+    def take(self) -> tuple[str | None, str]:
+        """The server's advertised profile, or the handshake's failure re-raised."""
+        if self._error is not None:
+            raise self._error
+        assert self._result is not None
+        return self._result
+
+
 @dataclass
 class _PendingStart:
     """A validated start waiting for the session to go idle."""
 
     cmd: dict
+    #: Eval starts against a remote policy: the handshake in flight (or done).
+    #: The start does not fire, and nothing counts down, until it has answered.
+    probe: _PolicyProbe | None = None
     #: Monotonic deadline for the arm wind-down wait; None while a run is still
     #: stopping/saving (the countdown arms once the consumer is reaped).
     deadline: float | None = None
@@ -1155,7 +1195,9 @@ class SessionDaemon:
                 return f"bad start command (invalid on_success: {error})"
         return None
 
-    def _handle_start(self, cmd: dict) -> None:
+    def _handle_start(self, cmd: dict, probe: _PolicyProbe | None = None) -> None:
+        """Start a run. ``probe`` is the finished policy-server handshake when
+        this is the second pass of an eval start (see :class:`_PolicyProbe`)."""
         error = self._validate_start(cmd)
         if error is not None:
             self.state.message = error
@@ -1246,8 +1288,21 @@ class SessionDaemon:
             overrides = run_overrides(self.overrides, task, phase, extra)
             run_config = compose_config(overrides)
             if phase == EVAL:
-                advertised_kind, advertised_name = advertised_policy_profile(
-                    run_config
+                if probe is None and getattr(run_config.policy, "kind", None) == "remote":
+                    # First pass: hand the handshake to a worker and return to the
+                    # loop. _tend_pending calls back with the answer, re-passing
+                    # every gate above (things may have changed meanwhile).
+                    probe = _PolicyProbe(run_config)
+                    self._set_pending(cmd, deadline=None)
+                    self.pending.probe = probe
+                    self.state.message = (
+                        f"checking the policy server at {probe.endpoint}…"
+                    )
+                    log.info("eval start: probing policy server %s", probe.endpoint)
+                    return
+                advertised_kind, advertised_name = (
+                    probe.take() if probe is not None
+                    else advertised_policy_profile(run_config)
                 )
                 if (
                     advertised_kind is not None
@@ -1568,6 +1623,8 @@ class SessionDaemon:
         p = self.pending
         if p is None or self.run is not None:
             return False
+        if p.probe is not None and not p.probe.done.is_set():
+            return False  # the policy server has not answered yet
         now = time.monotonic()
         if p.deadline is None:
             p.deadline = now + _PENDING_WINDDOWN_S
@@ -1583,7 +1640,10 @@ class SessionDaemon:
             return True
         self._clear_pending()
         log.info("session idle — firing the queued %s start", p.cmd.get("phase"))
-        self._handle_start(p.cmd)
+        if p.probe is not None:
+            self._handle_start(p.cmd, probe=p.probe)  # second pass: the answer is in
+        else:
+            self._handle_start(p.cmd)
         return True
 
     def _handle_stop(self) -> None:

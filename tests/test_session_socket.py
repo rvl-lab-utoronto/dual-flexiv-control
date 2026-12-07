@@ -717,3 +717,74 @@ def test_stopping_the_dashboards_unit_leaves_the_scoped_daemon_running(tmp_path,
         if pid is not None and dsession._pid_alive(pid):
             os.kill(pid, 15)
             _wait(lambda: not dsession._pid_alive(pid), 60.0)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end (sim): an unresponsive policy server does not freeze the daemon
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+def test_daemon_stays_responsive_while_an_eval_start_waits_on_a_dead_policy_server(tmp_path):
+    """The policy server accepts the TCP connection and never speaks. The start
+    is answered at once, the daemon keeps serving other commands in a tick or
+    two, and the eventual failure arrives as pushed state."""
+    import socket
+
+    blackhole = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blackhole.bind(("127.0.0.1", 0))
+    blackhole.listen(8)  # connections complete in the kernel; nobody ever replies
+    port = blackhole.getsockname()[1]
+    proc, runtime_dir, log_path = _spawn_detached(tmp_path, "--on-orphan=shutdown")
+    owner = None
+    try:
+        owner = _attach(runtime_dir, proc, log_path, owner=True, ping_period_s=0.5)
+        assert owner.wait_state(lambda s: s.get("state") == "viewing", 60.0)
+        start = {"cmd": "start", "phase": "eval", "task": "default", "policy": "openpi",
+                 "host": "127.0.0.1", "port": port}
+        deadline = time.monotonic() + 90.0
+        while True:  # arms/cameras may still be starting
+            t0 = time.monotonic()
+            reply = owner.request(start, timeout_s=30.0)
+            took = time.monotonic() - t0
+            if "checking the policy server" in (reply["message"] or ""):
+                break
+            assert time.monotonic() < deadline, reply
+            time.sleep(1.0)
+        assert took < 1.5, f"the start reply waited {took:.1f}s on the policy server"
+        assert reply["message"] == f"checking the policy server at 127.0.0.1:{port}…"
+        assert reply["state"]["state"] == "viewing"
+        assert reply["state"]["pending"]["phase"] == "eval"
+
+        # While the handshake hangs, the loop answers other commands promptly.
+        slowest = 0.0
+        beats = set()
+        for _ in range(10):
+            t0 = time.monotonic()
+            other = owner.request({"cmd": "definitely-not-a-command"}, timeout_s=5.0)
+            slowest = max(slowest, time.monotonic() - t0)
+            beats.add(other["state"]["heartbeat_ts"])
+            if not other["state"].get("pending"):
+                break
+            time.sleep(0.2)
+        assert slowest < 0.5, f"a command took {slowest:.2f}s while the probe was in flight"
+        assert len(beats) > 1, "the heartbeat stopped while the probe was in flight"
+
+        failed = owner.wait_state(
+            lambda s: (s.get("message") or "").startswith("start failed"), 30.0)
+        assert failed is not None, open(log_path).read()[-3000:]
+        assert failed["state"] == "viewing" and not failed.get("pending")
+        assert proc.poll() is None
+    finally:
+        blackhole.close()
+        if owner is not None:
+            try:
+                owner.request({"cmd": "shutdown"}, timeout_s=10.0)
+            except Exception:  # noqa: BLE001 - fall through to terminate
+                pass
+            owner.close()
+        try:
+            proc.wait(timeout=60.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=30.0)
