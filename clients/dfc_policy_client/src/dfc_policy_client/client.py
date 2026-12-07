@@ -152,6 +152,22 @@ class Episode:
         """
         return self._fresh(f"{side}/q", max_age_s)
 
+    def wait_q(self, side: str, timeout_s: float = 5.0, max_age_s: float = 0.2) -> np.ndarray:
+        """Wait for a fresh joint reading and return it; use this for the first one.
+
+        Telemetry can pause for a moment as a run begins (the arm's controller
+        is handed the robot). Raises :class:`StaleDataError` if no reading newer
+        than ``max_age_s`` arrives within ``timeout_s`` or the run ends first.
+        """
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            try:
+                return self.q(side, max_age_s=max_age_s)
+            except StaleDataError:
+                if not self.active or time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.005)
+
     def latest(self, name: str) -> Samples:
         """The newest sample of any stream (``.n`` is 0 before the first one)."""
         return self.streams.latest(name)

@@ -51,9 +51,9 @@ def _config(*overrides: str):
     return OmegaConf.to_object(cfg)
 
 
-def _samples(vec, dtype=np.float64) -> Samples:
+def _samples(vec, dtype=np.float64, t_ns: int = 1) -> Samples:
     data = np.asarray(vec, dtype=dtype).reshape(1, -1)
-    return Samples(data=data, t_ns=np.array([1], np.int64), seq=np.array([0], np.int64))
+    return Samples(data=data, t_ns=np.array([t_ns], np.int64), seq=np.array([0], np.int64))
 
 
 def _empty_samples(dtype=np.float64) -> Samples:
@@ -982,7 +982,7 @@ def test_eval_moves_to_task_home_before_first_policy_inference():
 
         def latest(self, name):
             assert name == "left/q"
-            return _samples(self.q)
+            return _samples(self.q, t_ns=time.monotonic_ns())  # a live arm
 
         def observe(self):
             return {}
@@ -1034,6 +1034,44 @@ def test_eval_moves_to_task_home_before_first_policy_inference():
     assert loop.timesteps_done == 1
 
 
+def test_home_is_not_reached_on_a_reading_from_before_the_controller_handover():
+    """The arm sits at home, but its newest joint sample is a second old (the
+    native controller has not started publishing): that is not "home reached"."""
+    from dual_flexiv_control.policy.loop import joint_sample_is_live
+
+    cfg = _config()
+    layout = _layout(cfg, ["left", "right"])
+    target = np.asarray(cfg.task.collection.start_qpos["left"], dtype=float)
+    stamps = {"age_s": 1.0}
+
+    class Brain:
+        def latest(self, name):
+            return _samples(target, t_ns=time.monotonic_ns() - int(stamps["age_s"] * 1e9))
+
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            pass
+
+        def command_gripper(self, side, value):
+            pass
+
+    loop = EvalLoop(
+        Brain(), None, None, layout,
+        control_arms={"left": SimpleNamespace(control=SimpleNamespace(
+            kind="qpos", command={"q_d": 7, "dq_d": 7}, streamed=["q_d", "dq_d"]))},
+        horizon_arms={}, frequency_hz=200.0, num_timesteps=1,
+        initial_q={"left": target}, initial_pose_settle_s=0.0, initial_pose_timeout_s=0.3,
+    )
+    with pytest.raises(RuntimeError, match="published no live joint positions"):
+        loop._move_to_initial_pose(_StopAfter(10**6))
+    stamps["age_s"] = 0.0
+    assert loop._move_to_initial_pose(_StopAfter(10**6)) is True
+    assert joint_sample_is_live(_samples(target, t_ns=0))  # unstamped: cannot be judged
+    assert not joint_sample_is_live(_empty_samples())
+
+
 def test_delta_qpos_eval_bootstraps_home_through_absolute_joint_setpoint():
     cfg = _config("control@policy.control=delta_qpos")
     layout = _layout(cfg, ["left", "right"])
@@ -1043,7 +1081,7 @@ def test_delta_qpos_eval_bootstraps_home_through_absolute_joint_setpoint():
     class Brain:
         def latest(self, name):
             assert name == "left/q"
-            return _samples(target)
+            return _samples(target, t_ns=time.monotonic_ns())  # a live arm
 
         def observe(self):
             return {}

@@ -102,6 +102,24 @@ from .stream import StreamSession
 log = logging.getLogger(__name__)
 
 _MIN_INITIAL_POSE_POST_HZ = 20.0
+#: A joint reading older than this is not evidence of where the arm is. When a
+#: run takes control the arm process hands the robot to the native controller,
+#: which publishes nothing for the ~1-2 s it needs to connect; the last reading
+#: from before the handover must not count as "the arm has reached home".
+MAX_JOINT_SAMPLE_AGE_S = 0.25
+
+
+def joint_sample_is_live(samples, max_age_s: float = MAX_JOINT_SAMPLE_AGE_S) -> bool:
+    """Whether the newest sample of a joint stream is recent enough to act on.
+
+    A sample without a timestamp (0) cannot be judged and is taken as live.
+    """
+    if not samples.n:
+        return False
+    t_ns = samples.newest_t_ns
+    if t_ns is None or t_ns <= 0:
+        return True
+    return (time.monotonic_ns() - int(t_ns)) <= max_age_s * 1e9
 
 # Producer stream whose payload defines the width of each policy action field.
 # Control config chooses the semantic field/kind; the attached arm stream owns
@@ -800,11 +818,14 @@ class EvalLoop:
                 )
 
             far = []
+            stale = []
             for side, target in self.initial_q.items():
                 samples = self.brain.latest(f"{side}/q")
                 measured = samples.newest if samples.n else None
-                if measured is None:
+                if measured is None or not joint_sample_is_live(samples):
+                    # No reading, or one from before the controller handover.
                     far.append(side)
+                    stale.append(side)
                     continue
                 measured = np.asarray(measured, dtype=np.float64).ravel()
                 if measured.size < target.size or float(
@@ -824,6 +845,13 @@ class EvalLoop:
                     )
                     return True
             if now > deadline:
+                if stale:
+                    raise RuntimeError(
+                        f"arm(s) {stale} published no live joint positions within "
+                        f"{self.initial_pose_timeout_s:.0f}s of taking control — the "
+                        "arm controller did not come up (check for an E-stop, "
+                        "fault, or safety halt)"
+                    )
                 raise RuntimeError(
                     f"arm(s) {far or list(self.initial_q)} did not settle at the "
                     "configured task home within "

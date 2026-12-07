@@ -46,8 +46,9 @@ _STATUS_PERIOD_S = 0.5
 #: A setpoint posted more than this many command periods after the previous one
 #: counts as a slow tick (reported with the run, so a stall is visible afterwards).
 _SLOW_TICK_PERIODS = 3.0
-#: How long to wait for a first measured joint sample when there is no home move.
-_ORIGIN_TIMEOUT_S = 5.0
+#: How long to wait for live measured joint positions before a program may take
+#: over (covers the arm controller's start-up after it is handed the robot).
+_ORIGIN_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -172,8 +173,15 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     """The action row (and per-side q) the arm is holding as the program takes over.
 
     After a home move that is the commanded home; otherwise the measured joint
-    positions. None only if a stop arrived before a first joint sample did.
+    positions. None only if a stop arrived before a live joint sample did.
+
+    A controlled arm must be publishing *live* positions before this returns:
+    the program reads them the moment it connects, and right after a run takes
+    control the arm's controller is still starting and the newest reading is
+    from before the handover.
     """
+    from .loop import joint_sample_is_live  # noqa: PLC0415 - loop imports this module lazily
+
     layout = loop.layout
     row = np.zeros(layout.dim, dtype=np.float64)
     origin: dict = {}
@@ -181,17 +189,22 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     for side in layout.sides:
         dof = layout.action_dof(side)
         q = loop.initial_q.get(side)
-        while q is None:
+        controlled = side in loop.control_arms
+        while q is None or controlled:
             samples = loop.brain.latest(f"{side}/q")
-            if samples.n and np.all(np.isfinite(samples.newest[:dof])):
-                q = np.asarray(samples.newest, dtype=np.float64)
+            if (
+                samples.n and np.all(np.isfinite(samples.newest[:dof]))
+                and (joint_sample_is_live(samples) or not controlled)
+            ):
+                if q is None:
+                    q = np.asarray(samples.newest, dtype=np.float64)
                 break
             if stop_event.is_set():
                 return None
             if time.monotonic() > deadline:
                 raise RuntimeError(
-                    f"no measured joint positions on {side}/q within {_ORIGIN_TIMEOUT_S:.0f}s; "
-                    "cannot hold the arm for a streaming policy"
+                    f"no live joint positions on {side}/q within {_ORIGIN_TIMEOUT_S:.0f}s; "
+                    "cannot hand the arm to a streaming policy"
                 )
             time.sleep(0.01)
         origin[side] = np.asarray(q, dtype=np.float64).ravel()[:dof].copy()

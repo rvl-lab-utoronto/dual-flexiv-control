@@ -25,7 +25,7 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 client = PolicyClient(args.runtime_dir, name="sine_joint")
 for episode in client.episodes():
     side = episode.sides[0]
-    start = episode.q(side)  # measured position; raises if the stream is stale
+    start = episode.wait_q(side)  # measured; waits out the controller handover
     rate = episode.rate()
     t0 = time.monotonic()
     while episode.active:

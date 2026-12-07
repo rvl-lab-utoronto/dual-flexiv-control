@@ -285,6 +285,21 @@ def test_reads_measured_joints_and_refuses_stale_ones(rig):
         assert episode.q("right", max_age_s=None).tolist() == [0.0] * 7
 
 
+def test_wait_q_rides_out_a_telemetry_pause_at_the_start_of_a_run(rig):
+    rig.gateway()
+    with rig.client.wait_for_episode(2.0) as episode:
+        rig.q.append(np.zeros(7), t_ns=time.monotonic_ns() - 1_000_000_000)  # pre-handover
+        with pytest.raises(StaleDataError, match="old"):
+            episode.wait_q("right", timeout_s=0.1)
+        timer = threading.Timer(
+            0.15, lambda: rig.q.append(np.ones(7), t_ns=time.monotonic_ns()))
+        timer.start()
+        t0 = time.monotonic()
+        assert episode.wait_q("right", timeout_s=3.0).tolist() == [1.0] * 7
+        assert 0.1 < time.monotonic() - t0 < 1.0
+        timer.join()
+
+
 def test_the_service_ending_the_run_ends_the_episode(rig):
     gw = rig.gateway()
     episode = rig.client.wait_for_episode(2.0)

@@ -338,13 +338,17 @@ def test_gateway_rejects_nonsense_configuration():
 # ---------------------------------------------------------------------------
 
 
-def _samples(vec) -> Samples:
+def _samples(vec, age_s: float = 0.0) -> Samples:
+    """One joint reading, stamped like a live arm's (``age_s`` ago)."""
     data = np.asarray(vec, dtype=np.float64).reshape(1, -1)
-    return Samples(data=data, t_ns=np.array([1], np.int64), seq=np.array([0], np.int64))
+    t_ns = time.monotonic_ns() - int(age_s * 1e9)
+    return Samples(data=data, t_ns=np.array([t_ns], np.int64), seq=np.array([0], np.int64))
 
 
 class _Brain:
     def __init__(self) -> None:
+        #: Set to a monotonic time to freeze telemetry there (controller handover).
+        self.frozen_at: float | None = None
         self.q = {"left": HOME.copy(), "right": HOME.copy() + 0.1}
         self.commands: list = []
         self.gripper_commands: list = []
@@ -352,6 +356,8 @@ class _Brain:
     def latest(self, name):
         side, signal = name.split("/")
         assert signal == "q"
+        if self.frozen_at is not None:  # the arm controller is not publishing
+            return _samples(self.q[side], age_s=time.monotonic() - self.frozen_at)
         return _samples(self.q[side])
 
     def observe(self):
@@ -513,6 +519,57 @@ def test_rollout_starts_from_the_home_the_arm_was_moved_to(rollout):
     assert run.error is None
     np.testing.assert_allclose(run.brain.last_q("left"), HOME + 0.2)
     np.testing.assert_allclose(run.frames[0][1][0:7], HOME + 0.2)
+
+
+def test_no_program_is_accepted_while_joint_telemetry_is_frozen(rollout):
+    """Seen on the real rig: taking control hands the robot to the native
+    controller, which publishes nothing for ~1.7 s. The arm was already within
+    tolerance of home, so the stale reading passed the home check, the program
+    connected, and its first joint reading was a second old."""
+    home = {"left": HOME + 0.2, "right": HOME + 0.3}
+    for initial_q in (home, None):  # with a home move, and without one
+        run = rollout.make(initial_q=initial_q, num_timesteps=5)
+        run.brain.q = {side: q.copy() for side, q in home.items()}  # already at home
+        run.brain.frozen_at = time.monotonic() - 1.0  # ...as last reported a second ago
+        run.start()
+        assert rollout.client.wait_for_episode(0.6) is None, "accepted a program on stale telemetry"
+        assert run.thread.is_alive() and run.error is None
+        run.brain.frozen_at = None  # the controller is up and publishing
+        with rollout.client.wait_for_episode(3.0) as episode:
+            assert episode is not None
+            episode.wait(5.0)
+        run.join()
+        assert run.error is None
+
+
+def test_run_fails_when_the_arm_never_publishes_live_positions(rollout, monkeypatch):
+    from dual_flexiv_control.policy import stream as stream_mod
+
+    monkeypatch.setattr(stream_mod, "_ORIGIN_TIMEOUT_S", 0.3)
+    run = rollout.make(num_timesteps=5)
+    run.brain.frozen_at = time.monotonic() - 1.0
+    run.start()
+    run.join()
+    assert isinstance(run.error, RuntimeError)
+    assert "no live joint positions on left/q within 0s" in str(run.error)
+
+    late = rollout.make(initial_q={"left": HOME, "right": HOME + 0.1}, num_timesteps=5)
+    late.loop.initial_pose_timeout_s = 0.3
+    late.brain.frozen_at = time.monotonic() - 1.0
+    late.start()
+    late.join()
+    assert "published no live joint positions within 0s of taking control" in str(late.error)
+
+
+def test_an_uncontrolled_arm_does_not_need_live_telemetry_for_a_dry_run(rollout):
+    run = rollout.make(control=(), num_timesteps=5)
+    run.brain.frozen_at = time.monotonic() - 1.0  # e.g. E-stopped and not streaming
+    run.start()
+    with rollout.client.wait_for_episode(3.0) as episode:
+        assert episode is not None and episode.dry_run
+        episode.wait(5.0)
+    run.join()
+    assert run.error is None
 
 
 def test_run_fails_clearly_when_no_program_connects(rollout):
