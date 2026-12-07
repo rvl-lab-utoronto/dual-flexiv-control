@@ -130,6 +130,9 @@ async def capture(url, width, height, wait, tab, mode, selects, clicks, expand, 
             if not opened:
                 raise RuntimeError(f"{url}: no expander labelled {label!r}")
             await browser.sleep(1.5)
+        # A late web font re-wraps labels; measure only once they are all in.
+        await browser.eval("document.fonts.ready.then(() => true)", await_promise=True)
+        await browser.sleep(0.3)
         boxes = await browser.eval(GEOMETRY_JS)
         await browser.shot(str(shot))
         return boxes
