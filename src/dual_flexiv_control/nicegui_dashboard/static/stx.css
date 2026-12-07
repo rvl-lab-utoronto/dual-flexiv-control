@@ -243,7 +243,7 @@ html body {
 .stx-alert-icon > span > span { display: inline-flex; align-items: center; justify-content: center;
   font-size: 1.125rem; width: 1.125rem; height: 1.125rem; }
 .stx-alert a { color: inherit; }
-.stx-alert pre, .stx-alert code { color: inherit; background-color: transparent; }
+.stx-alert pre, .stx-alert code { color: inherit; background-color: transparent; padding: 0; }
 .stx-codeblock { position: relative; width: 100%; border-radius: 0.5rem; }
 .stx-codeblock pre { margin: 0; padding: 1rem; border-radius: 0.5rem; background: rgb(26, 28, 36);
   color: rgb(250, 250, 250); font-family: "Source Code Pro", monospace; font-size: 0.75rem;

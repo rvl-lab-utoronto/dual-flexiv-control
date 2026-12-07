@@ -37,6 +37,10 @@ TESTIDS = [
     "stCaptionContainer", "stSelectbox", "stTextInput", "stCheckbox", "stAlert",
     "stAlertContainer",
     "stIFrame", "stExpander", "stCode", "stImage", "stPopover",
+    "stRadio", "stText", "stNumberInput", "stTextArea", "stMultiSelect", "stSlider",
+    "stToggle", "stProgress", "stMetric", "stTabs", "stTable", "stDataFrame", "stVideo",
+    "stDownloadButton", "stFormSubmitButton", "stForm", "stHeading", "stJson", "stSpinner",
+    "stDateInput", "stLinkButton", "stPills", "stFileUploader", "stDialog",
 ]
 
 GEOMETRY_JS = """
@@ -89,7 +93,7 @@ CLICK_JS = """
 """
 
 
-async def capture(url, width, height, wait, tab, mode, selects, clicks, expand, shot: Path):
+async def capture(url, width, height, wait, tab, mode, selects, clicks, steps, expand, shot: Path):
     browser = await Browser(width, height).start()
     try:
         await browser.goto(url, wait)
@@ -121,6 +125,29 @@ async def capture(url, width, height, wait, tab, mode, selects, clicks, expand, 
                 if not await browser.eval(CLICK_JS % (json.dumps(scope), json.dumps(label))):
                     raise RuntimeError(f"{url}: no {label!r} button in {scope}")
                 await browser.sleep(max(2.0, wait / 2))
+        for step in steps:
+            kind, _, arg = step.partition(":")
+            if kind == "click":
+                await browser.click(f".st-key-{arg} button")
+            elif kind == "pick":
+                done = await browser.eval(
+                    "(() => { const o = [...document.querySelectorAll("
+                    "'label[data-baseweb=\"radio\"], label[data-baseweb=\"checkbox\"]')]"
+                    ".find((e) => e.innerText.includes(%s)); if (!o) return false;"
+                    " o.click(); return true; })()" % json.dumps(arg)
+                )
+                if not done:
+                    raise RuntimeError(f"{url}: no radio or checkbox labelled {arg!r}")
+            elif kind == "select":
+                key, _, value = arg.partition("=")
+                await browser.click(f".st-key-{key} [data-baseweb='select']")
+                await browser.sleep(1.5)
+                await browser.click_text(value, "[role='option']")
+            elif kind == "wait":
+                await browser.sleep(float(arg))
+            else:
+                raise ValueError(f"unknown step {step!r}")
+            await browser.sleep(max(2.0, wait / 4))
         for label in expand:
             opened = await browser.eval(
                 "(() => { const s = [...document.querySelectorAll('summary')]"
@@ -130,6 +157,13 @@ async def capture(url, width, height, wait, tab, mode, selects, clicks, expand, 
             if not opened:
                 raise RuntimeError(f"{url}: no expander labelled {label!r}")
             await browser.sleep(1.5)
+        if steps or expand:
+            await browser.send("Input.dispatchMouseEvent", type="mouseMoved", x=3, y=3)
+            await browser.eval(
+                "document.querySelectorAll('[data-testid=\"stMain\"]')"
+                ".forEach((e) => { e.scrollTop = 0; })"
+            )
+            await browser.sleep(0.5)
         # A late web font re-wraps labels; measure only once they are all in.
         await browser.eval("document.fonts.ready.then(() => true)", await_promise=True)
         await browser.sleep(0.3)
@@ -233,6 +267,9 @@ async def main() -> int:
                         help="pick OPTION in the select box with widget key KEY (repeatable)")
     parser.add_argument("--click", action="append", default=[], metavar="KEY",
                         help="click the button with widget key KEY (repeatable; changes run state)")
+    parser.add_argument("--do", action="append", default=[], metavar="STEP",
+                        help="ordered steps after --tab/--mode: click:KEY, pick:LABEL (radio or "
+                        "checkbox), select:KEY=OPTION, wait:SECONDS")
     parser.add_argument("--expand", action="append", default=[], metavar="LABEL",
                         help="open the expander whose label contains LABEL")
     parser.add_argument("--wait", type=float, default=8.0)
@@ -251,7 +288,7 @@ async def main() -> int:
         boxes = [
             await capture(
                 url, width, height, args.wait, args.tab, args.mode, args.select, args.click,
-                args.expand, shot,
+                args.do, args.expand, shot,
             )
             for url, shot in zip((args.streamlit, args.nicegui), shots, strict=True)
         ]
