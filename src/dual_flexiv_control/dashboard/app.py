@@ -56,6 +56,13 @@ from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard import training as _training
 from dual_flexiv_control.dashboard import training_dataset as _training_dataset
 from dual_flexiv_control.dashboard import training_hosts as _training_hosts
+from dual_flexiv_control.dashboard.evaluation import _PolicyEvalDatasetSummary
+from dual_flexiv_control.dashboard.evaluation import _eval_dataset_task_label  # noqa: F401
+from dual_flexiv_control.dashboard.evaluation import _eval_episode_outcome_bucket  # noqa: F401
+from dual_flexiv_control.dashboard.evaluation import _eval_episode_policy_id
+from dual_flexiv_control.dashboard.evaluation import _mapping
+from dual_flexiv_control.dashboard.evaluation import _policy_eval_figure
+from dual_flexiv_control.dashboard.evaluation import _policy_eval_summary_index
 from dual_flexiv_control.dashboard.arms import ArmStatus
 from dual_flexiv_control.dashboard.arms import LeaderStatus
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
@@ -6063,218 +6070,24 @@ def _pulled_policy_checkpoint_step(
     return None
 
 
-@dataclass(frozen=True)
-class _PolicyEvalDatasetSummary:
-    """Outcome counts for one exact policy artifact in one eval dataset."""
-
-    policy_id: str
-    dataset_repo_id: str
-    task_label: str
-    success: int
-    failure: int
-    unannotated: int
-
-    @property
-    def annotated(self) -> int:
-        return self.success + self.failure
-
-    @property
-    def total(self) -> int:
-        return self.annotated + self.unannotated
-
-    @property
-    def success_rate(self) -> float | None:
-        return self.success / self.annotated if self.annotated else None
-
-
-def _mapping(value) -> Mapping:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _eval_episode_policy_id(metadata: Mapping | None) -> str:
-    """Resolve the immutable pulled-policy identity recorded by the server."""
-    policy = _mapping(_mapping(metadata).get("policy"))
-    server = _mapping(policy.get("server"))
-    artifact = _mapping(server.get("policy_artifact"))
-    artifact_id = artifact.get("artifact_id")
-    return str(artifact_id).strip() if artifact_id is not None else ""
-
-
-def _eval_dataset_task_label(
-    dataset: _storage.DatasetInfo,
-    episodes: list[_storage.EpisodeInfo],
+def _policy_eval_totals_label(
+    summaries: tuple[_PolicyEvalDatasetSummary, ...],
 ) -> str:
-    """Return a compact task identity without conflating eval datasets."""
-    dataset_meta = _mapping(_mapping(dataset.metadata).get("dataset"))
-    task_meta = _mapping(dataset_meta.get("task"))
-    if not task_meta and episodes:
-        task_meta = _mapping(_mapping(episodes[0].metadata).get("task"))
-    name = str(task_meta.get("name") or "").strip()
-    if name:
-        return name
-    collection_repo_id = str(task_meta.get("collection_repo_id") or "").rstrip("/")
-    if collection_repo_id:
-        return collection_repo_id.rsplit("/", 1)[-1]
-    return dataset.repo_id.rstrip("/").rsplit("/", 1)[-1]
-
-
-def _eval_episode_outcome_bucket(metadata: Mapping, annotator: str) -> str:
-    """Resolve a human Oopsie outcome, falling back to the quick eval metric."""
-    if annotator:
-        try:
-            annotation = _storage.oopsie_annotation_from_metadata(
-                metadata,
-                annotator,
-            )
-        except Exception as exc:  # noqa: BLE001 - one bad label must not hide a card
-            log.warning("could not decode OopsieData eval annotation: %s", exc)
-        else:
-            if isinstance(annotation, Mapping):
-                outcome = str(annotation.get("outcome") or "").strip().lower()
-                if outcome == "failure":
-                    return "failure"
-                if outcome in {
-                    "success",
-                    "success_suboptimal",
-                    "success_side_effect",
-                }:
-                    return "success"
-
-    value = _mapping(metadata.get("metrics")).get("success")
-    return (
-        "success"
-        if value is True
-        else "failure"
-        if value is False
-        else "unannotated"
-    )
-
-
-def _policy_eval_summary_index(
-    datasets,
-    annotator: str = "",
-) -> dict[str, tuple[_PolicyEvalDatasetSummary, ...]]:
-    """Aggregate committed eval episodes by exact policy and eval dataset."""
-    counts: dict[tuple[str, str], dict[str, object]] = {}
-    for dataset in datasets:
-        if dataset.kind != "eval" or dataset.num_episodes <= 0:
-            continue
-        try:
-            episodes = _storage.list_episodes(dataset)
-        except Exception as exc:  # noqa: BLE001 - one bad eval must not hide others
-            log.warning("skipping unreadable eval dataset %s: %s", dataset.repo_id, exc)
-            continue
-        task_label = _eval_dataset_task_label(dataset, episodes)
-        for episode in episodes:
-            metadata = _mapping(episode.metadata)
-            policy_id = _eval_episode_policy_id(metadata)
-            if not policy_id:
-                # Legacy endpoint-only records cannot be assigned safely to an
-                # exact pulled checkpoint, so do not guess from a display name.
-                continue
-            key = (policy_id, dataset.repo_id)
-            row = counts.setdefault(
-                key,
-                {
-                    "task_label": task_label,
-                    "success": 0,
-                    "failure": 0,
-                    "unannotated": 0,
-                },
-            )
-            bucket = _eval_episode_outcome_bucket(metadata, annotator)
-            row[bucket] = int(row[bucket]) + 1
-
-    by_policy: dict[str, list[_PolicyEvalDatasetSummary]] = {}
-    for (policy_id, repo_id), row in counts.items():
-        by_policy.setdefault(policy_id, []).append(
-            _PolicyEvalDatasetSummary(
-                policy_id=policy_id,
-                dataset_repo_id=repo_id,
-                task_label=str(row["task_label"]),
-                success=int(row["success"]),
-                failure=int(row["failure"]),
-                unannotated=int(row["unannotated"]),
-            )
-        )
-    return {
-        policy_id: tuple(
-            sorted(rows, key=lambda row: (row.task_label, row.dataset_repo_id))
-        )
-        for policy_id, rows in by_policy.items()
-    }
-
-
-def _policy_eval_figure(summaries: tuple[_PolicyEvalDatasetSummary, ...]):
-    """Build one stacked column per eval dataset for a policy card."""
-    import plotly.graph_objects as go
-
-    repos = [summary.dataset_repo_id for summary in summaries]
-    hover = [
-        [summary.task_label, summary.dataset_repo_id, summary.annotated, summary.total]
-        for summary in summaries
+    """One-line outcome totals shown beside a policy's chart toggle."""
+    success = sum(summary.success for summary in summaries)
+    failure = sum(summary.failure for summary in summaries)
+    unannotated = sum(summary.unannotated for summary in summaries)
+    total = success + failure + unannotated
+    annotated = success + failure
+    parts = [
+        f"Show chart · {total} eval{'s' if total != 1 else ''}",
+        f"{success} success · {failure} failure",
     ]
-    figure = go.Figure()
-    for label, field, color in (
-        ("Success", "success", "#22c55e"),
-        ("Failure", "failure", "#ef4444"),
-        ("Unannotated", "unannotated", "#64748b"),
-    ):
-        values = [int(getattr(summary, field)) for summary in summaries]
-        figure.add_bar(
-            name=label,
-            x=repos,
-            y=values,
-            marker_color=color,
-            customdata=hover,
-            text=[str(value) if value else "" for value in values],
-            textposition="inside",
-            hovertemplate=(
-                "<b>%{customdata[0]}</b><br>%{customdata[1]}<br>"
-                + label
-                + ": %{y}<br>Annotated: %{customdata[2]}<br>"
-                "Total: %{customdata[3]}<extra></extra>"
-            ),
-        )
-    for summary in summaries:
-        rate = summary.success_rate
-        figure.add_annotation(
-            x=summary.dataset_repo_id,
-            y=summary.total,
-            text="SR —" if rate is None else f"SR {rate:.0%}",
-            showarrow=False,
-            yshift=12,
-            font={"size": 12, "color": "#e5e7eb"},
-        )
-    figure.update_layout(
-        barmode="stack",
-        height=330,
-        margin={"l": 42, "r": 12, "t": 54, "b": 95},
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font={"color": "#d1d5db"},
-        legend={
-            "orientation": "h",
-            "yanchor": "bottom",
-            "y": 1.08,
-            "xanchor": "left",
-            "x": 0,
-        },
-        xaxis={
-            "title": None,
-            "tickangle": -24,
-            "automargin": True,
-            "gridcolor": "rgba(148,163,184,0.08)",
-        },
-        yaxis={
-            "title": "Evaluations",
-            "rangemode": "tozero",
-            "dtick": 1,
-            "gridcolor": "rgba(148,163,184,0.18)",
-        },
-        hovermode="x unified",
-    )
-    return figure
+    if unannotated:
+        parts.append(f"{unannotated} unannotated")
+    if annotated:
+        parts.append(f"SR {success / annotated:.0%}")
+    return " · ".join(parts)
 
 
 def _render_policy_eval_chart(
@@ -6325,13 +6138,28 @@ def _render_policy_eval_chart(
             st.session_state[_OOPSIE_ANNOTATOR_SERVICE_KEY] = service
             _render_oopsie_annotation_dialog(service, f"policy {policy_id}")
 
+    # Charts are drawn on request: a shelf can hold dozens of policies, and
+    # building and mounting every Plotly chart made the section slow.
+    if not st.toggle(
+        _policy_eval_totals_label(summaries),
+        key=f"policy_eval_chart_open::{policy_id}",
+        help="Show the per-dataset, per-condition outcome chart for this policy.",
+    ):
+        return
     rate_parts = []
     for summary in summaries:
         rate = summary.success_rate
         rate_text = "—" if rate is None else f"{rate:.0%}"
+        qualifiers = " · ".join(
+            part for part in (
+                summary.condition_label if summary.condition_names != ("nominal",) else "",
+                summary.engine_label,
+            ) if part
+        )
         rate_parts.append(
-            f"**{summary.task_label}** · `{summary.dataset_repo_id}` · "
-            f"SR {rate_text} ({summary.success}/{summary.annotated} annotated) · "
+            f"**{summary.task_label}** · `{summary.dataset_repo_id}`"
+            + (f" · {qualifiers}" if qualifiers else "")
+            + f" · SR {rate_text} ({summary.success}/{summary.annotated} annotated) · "
             f"{summary.unannotated} unannotated"
         )
     st.caption("  \n".join(rate_parts))

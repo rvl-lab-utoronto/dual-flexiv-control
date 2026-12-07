@@ -3187,7 +3187,9 @@ def test_policy_eval_summaries_group_exact_artifact_by_dataset(monkeypatch):
 
 
 def test_policy_eval_summaries_prefer_human_oopsie_outcome(monkeypatch):
+    """Any annotator's label outranks the quick metric, whoever is viewing."""
     from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.datasets import oopsie_annotation_attrs
 
     dataset = SimpleNamespace(
         kind="eval",
@@ -3201,23 +3203,22 @@ def test_policy_eval_summaries_prefer_human_oopsie_outcome(monkeypatch):
                 "server": {"policy_artifact": {"artifact_id": "policy-a"}}
             },
             "metrics": {"success": False},
-            "test_oopsie": {"outcome": "success_suboptimal"},
+            "episode_annotations": {
+                "kutyash": oopsie_annotation_attrs({"outcome": "success_suboptimal"}),
+            },
         }
     )
+    unlabelled = SimpleNamespace(metadata={
+        **episode.metadata, "episode_annotations": {},
+    })
     monkeypatch.setattr(app._storage, "list_episodes", lambda _dataset: [episode])
-    monkeypatch.setattr(
-        app._storage,
-        "oopsie_annotation_from_metadata",
-        lambda metadata, annotator: (
-            metadata.get("test_oopsie") if annotator == "kutyash" else None
-        ),
-    )
+    for viewer in ("kutyash", ""):
+        [summary] = app._policy_eval_summary_index([dataset], annotator=viewer)["policy-a"]
+        assert (summary.success, summary.failure) == (1, 0)
 
-    human = app._policy_eval_summary_index([dataset], annotator="kutyash")
-    metric = app._policy_eval_summary_index([dataset])
-
-    assert (human["policy-a"][0].success, human["policy-a"][0].failure) == (1, 0)
-    assert (metric["policy-a"][0].success, metric["policy-a"][0].failure) == (0, 1)
+    monkeypatch.setattr(app._storage, "list_episodes", lambda _dataset: [unlabelled])
+    [summary] = app._policy_eval_summary_index([dataset])["policy-a"]
+    assert (summary.success, summary.failure) == (0, 1)
 
 
 def test_policy_eval_annotation_sources_include_only_exact_policy(monkeypatch):
