@@ -148,6 +148,11 @@ def _daemon_cmd(rig: str | None, sim: bool, detached: bool = False) -> list[str]
         cmd.append("--detached")
     if rig:
         cmd.append(f"rig={rig}")
+    # Launch-time overrides (DFC_DASHBOARD_OVERRIDES) reach the daemon too, so it
+    # and the dashboard's own composes agree; the explicit sim flag wins.
+    from dual_flexiv_control.dashboard.arms import extra_overrides
+
+    cmd.extend(o for o in extra_overrides() if not o.startswith("runtime.sim="))
     cmd.append(f"runtime.sim={'true' if sim else 'false'}")
     return cmd
 

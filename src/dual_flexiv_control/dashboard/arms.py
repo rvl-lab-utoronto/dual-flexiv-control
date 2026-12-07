@@ -161,10 +161,27 @@ def active_rig() -> str | None:
     return _ACTIVE_RIG
 
 
+#: Extra Hydra overrides for every dashboard compose AND the daemon it spawns,
+#: whitespace-separated (e.g. ``runtime.sim=true recording.root=/tmp/ds``). The
+#: rig stays a launch option (``DFC_DASHBOARD_RIG``); a ``rig=`` here is ignored.
+EXTRA_OVERRIDES_ENV_VAR = "DFC_DASHBOARD_OVERRIDES"
+
+
+def extra_overrides() -> list[str]:
+    """Launch-time Hydra overrides from :data:`EXTRA_OVERRIDES_ENV_VAR`."""
+    import os
+
+    return [
+        item
+        for item in os.environ.get(EXTRA_OVERRIDES_ENV_VAR, "").split()
+        if "=" in item and not item.startswith("rig=")
+    ]
+
+
 def compose_overrides() -> list[str]:
     """The Hydra overrides every dashboard compose should apply (the rig pin)."""
     rig = active_rig()
-    return [f"rig={rig}"] if rig else []
+    return ([f"rig={rig}"] if rig else []) + extra_overrides()
 
 
 def discover_arms() -> list[ArmInfo]:

@@ -24,7 +24,15 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-DEVICE_PATH = Path("/dev/input/by-id/usb-PCsensor_FootSwitch-event-kbd")
+#: ``DFC_FOOT_PEDAL_DEVICE`` moves (or, pointed at a missing path, disables) the
+#: pedal: the reader grabs the device exclusively, so a second dashboard on the
+#: same host must not open the same one.
+DEVICE_PATH = Path(
+    os.environ.get(
+        "DFC_FOOT_PEDAL_DEVICE",
+        "/dev/input/by-id/usb-PCsensor_FootSwitch-event-kbd",
+    )
+)
 
 # Linux ``struct input_event`` on this 64-bit host: timeval, type, code, value.
 _INPUT_EVENT = struct.Struct("@llHHi")
