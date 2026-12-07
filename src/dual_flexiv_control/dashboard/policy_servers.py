@@ -151,6 +151,19 @@ def _compatibility_error(policy_type: str, metadata: dict) -> str | None:
     return None
 
 
+def policy_is_local(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> bool:
+    """Whether a selectable policy type runs without a server (``kind != remote``).
+
+    Local kinds (e.g. ``code``) ignore ``policy.host``/``policy.port``, so the
+    eval launcher neither offers those overrides nor probes a server for them.
+    Unknown types are treated as remote (the launcher's previous behaviour).
+    """
+    path = policy_dir / f"{policy_type}.yaml"
+    if not path.is_file():
+        return False
+    return str(OmegaConf.load(path).get("kind", "remote")) != "remote"
+
+
 def _policy_protocol(policy_type: str, policy_dir: Path) -> tuple[str, str]:
     """Read adapter/transport overrides from one selectable policy group."""
     path = policy_dir / f"{policy_type}.yaml"

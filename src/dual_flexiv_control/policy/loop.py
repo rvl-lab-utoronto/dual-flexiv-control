@@ -1290,6 +1290,13 @@ class EvalNode(ProcessNode):
             policy = build_policy(
                 self.policy_cfg, layout, observer, stop_event=stop_event,
                 on_comm=publish_comm,
+                # Code policies only: every configured home (dry runs cover
+                # all arms, not just the controlled ones in initial_q).
+                home_q={
+                    side: np.asarray(q, dtype=np.float64)
+                    for side, q in self.task.collection.start_qpos.items()
+                },
+                frequency_hz=self.task.eval.frequency_hz,
             )
             eval_cfg = replace(self.task.eval, repo_id=eval_repo_id(self.task))
             recorder = EpisodeRecorder.create(

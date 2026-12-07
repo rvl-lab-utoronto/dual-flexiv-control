@@ -73,6 +73,7 @@ from dual_flexiv_control.dashboard.editor import open_in_vscode
 from dual_flexiv_control.dashboard.policy_servers import PolicyServerInfo
 from dual_flexiv_control.dashboard.policy_servers import inspect_policy_server
 from dual_flexiv_control.dashboard.policy_servers import policy_server_help
+from dual_flexiv_control.dashboard.policy_servers import policy_is_local
 from dual_flexiv_control.dashboard.ssh_hosts import policy_server_hosts
 from dual_flexiv_control.dashboard.tasks import RigInfo
 from dual_flexiv_control.dashboard.tasks import TaskInfo
@@ -1717,27 +1718,31 @@ def _render_controls(
         ),
     )
     policy = None if policy_choice == "default" else policy_choice
+    # Local policy types (e.g. code-as-policy) run in the eval process: no
+    # server, so no host/port override and no server probe.
+    local_policy = policy is not None and policy_is_local(policy)
+    local_help = f"Unused: the '{policy}' policy runs locally, without a server."
     by_alias = {h.alias: h.address for h in policy_server_hosts()}
     host_choice = eval_cols[2].selectbox(
         "Policy host", ["default", *by_alias], key="eval_policy_host",
-        label_visibility="collapsed",
-        help=(
+        label_visibility="collapsed", disabled=local_policy,
+        help=local_help if local_policy else (
             "Policy server for this eval run (overrides policy.host with the "
             "Host's real address). Localhost is always available; remote "
             "options come from ~/.ssh/config. "
             "'default' uses the task's policy config."
         ),
     )
-    host = by_alias.get(host_choice)
+    host = None if local_policy else by_alias.get(host_choice)
     port_raw = eval_cols[3].text_input(
         "Policy port", key="eval_policy_port", placeholder="port",
-        label_visibility="collapsed",
-        help=(
+        label_visibility="collapsed", disabled=local_policy,
+        help=local_help if local_policy else (
             "Policy server port for this eval run (overrides policy.port). "
             "Blank uses the task's policy config."
         ),
     )
-    port, port_error = _parse_port(port_raw)
+    port, port_error = (None, None) if local_policy else _parse_port(port_raw)
     if eval_cols[4].button(
         "⇄ Eval" if switching else "▶ Eval",
         key="eval_launch",
@@ -1748,8 +1753,8 @@ def _render_controls(
             or port_error is not None
         ),
         help=(
-            "Online policy rollout (needs the policy server reachable; FACTR "
-            "leaders may be offline). If a follower has its E-stop pressed or "
+            "Online policy rollout (needs the policy server reachable, unless "
+            "the policy type runs locally; FACTR leaders may be offline). If a follower has its E-stop pressed or "
             "reports another unsafe operational state, Eval automatically runs "
             "dry: policy predictions are visualized but no arm is commanded. "
             "While a run is active this switches to it after the current run stops."
@@ -1804,6 +1809,8 @@ def _render_controls(
                 st.rerun()
     if port_error:
         st.caption(f":red[{port_error}]")
+    elif local_policy:
+        st.caption(f":gray[policy → {policy} (local, no server)]")
     elif policy is not None and host is not None and port is not None:
         _render_policy_server_info(_inspect_policy_server(policy, host, port))
     elif policy is not None or host is not None or port is not None:

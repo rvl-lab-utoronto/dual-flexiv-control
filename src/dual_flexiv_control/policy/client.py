@@ -598,7 +598,16 @@ class HoldPolicy:
         pass
 
 
-def build_policy(cfg, layout, observer, stop_event=None, on_comm=None) -> Policy:
+def build_policy(
+    cfg,
+    layout,
+    observer,
+    stop_event=None,
+    on_comm=None,
+    *,
+    home_q: dict | None = None,
+    frequency_hz: float = 15.0,
+) -> Policy:
     """The configured :class:`Policy` for an eval run.
 
     ``cfg`` is a :class:`~dual_flexiv_control.configs.PolicyCfg`; ``layout`` an
@@ -607,9 +616,17 @@ def build_policy(cfg, layout, observer, stop_event=None, on_comm=None) -> Policy
     layout). Remote construction blocks until the server is reachable.
     ``on_comm`` (remote only) observes server round trips — see
     :class:`RemotePolicy`; the serverless hold policy has no comms to report.
+    ``home_q`` (per-side home joints) and ``frequency_hz`` (the eval tick rate)
+    are used only by code policies (:mod:`.code`).
     """
     from .adapter import build_adapter  # noqa: PLC0415 - avoid import cycle at module load
 
+    if cfg.kind == "code":
+        from .code import build_code_policy  # noqa: PLC0415
+
+        return build_code_policy(
+            cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz
+        )
     if cfg.kind == "hold":
         try:
             q_slices = {side: observer.state_slice(side, "q") for side in layout.sides}
@@ -642,7 +659,7 @@ def build_policy(cfg, layout, observer, stop_event=None, on_comm=None) -> Policy
             transport.close()
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
         return RemotePolicy(build_adapter(cfg), transport, on_comm=on_comm)
-    raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote' or 'hold')")
+    raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'code')")
 
 
 def validate_rtc_server_metadata(cfg, metadata: dict) -> None:
