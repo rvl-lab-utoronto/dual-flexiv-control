@@ -105,6 +105,9 @@ from .interfaces.factr.launch import FactrServerSupervisor
 from .orphans import sweep as orphan_sweep
 from .orphans import tag_supervisor
 from .process import run_node
+from .session_socket import DEFAULT_LEASE_TIMEOUT_S
+from .session_socket import ControlSocket
+from .session_socket import socket_path
 from .streams.registry import StreamRegistry
 from .streams.registry import cleanup_run
 from .streams.registry import cleanup_sub
@@ -271,6 +274,17 @@ class SessionState:
     #: the supervisor's status dict (state/countdown/units/down), or None when
     #: launch is not managed here (``factr.launch.enabled`` false, or sim).
     factr_servers: dict | None = None
+    #: True for a ``--detached`` daemon (lifetime governed by the control
+    #: socket's owner lease instead of stdin EOF).
+    detached: bool = False
+
+    def __setattr__(self, name: str, value) -> None:
+        # Count every assignment of ``message`` (not a dataclass field, so it
+        # never reaches session.json): lets a control-socket reply carry the
+        # feedback produced by exactly its own command.
+        if name == "message":
+            object.__setattr__(self, "_message_seq", getattr(self, "_message_seq", 0) + 1)
+        object.__setattr__(self, name, value)
 
 
 class StateFile:
@@ -618,12 +632,54 @@ class _FactrUnit:
     announced_down: bool = False
 
 
+@dataclass
+class _SocketCommand:
+    """A command that arrived on the control socket (stdin ones are bare dicts)."""
+
+    cmd: dict
+    conn: object
+    request_id: object
+
+
+#: What a detached daemon does once no owner holds the session any more.
+ORPHAN_IDLE = "idle"          # stop the run, de-energize the leaders, keep viewing
+ORPHAN_SHUTDOWN = "shutdown"  # full shutdown, exactly like stdin EOF
+#: How long a detached daemon tolerates having no owner before reacting (a UI
+#: restart or reconnect must fit inside it).
+DEFAULT_ORPHAN_GRACE_S = 10.0
+
+
 class SessionDaemon:
     """Owns the hardware processes and the mode state machine; see the module doc."""
 
-    def __init__(self, config: Config, overrides: list[str]) -> None:
+    def __init__(
+        self,
+        config: Config,
+        overrides: list[str],
+        *,
+        detached: bool = False,
+        on_orphan: str = ORPHAN_IDLE,
+        orphan_grace_s: float = DEFAULT_ORPHAN_GRACE_S,
+        lease_timeout_s: float = DEFAULT_LEASE_TIMEOUT_S,
+    ) -> None:
+        if on_orphan not in (ORPHAN_IDLE, ORPHAN_SHUTDOWN):
+            raise ValueError(f"on_orphan must be 'idle' or 'shutdown', got {on_orphan!r}")
         self.config = config
         self.overrides = overrides
+        self.detached = bool(detached)
+        self.on_orphan = on_orphan
+        self.orphan_grace_s = float(orphan_grace_s)
+        self.lease_timeout_s = float(lease_timeout_s)
+        #: The control socket; created in serve() (unit tests build daemons
+        #: without serving).
+        self.socket: ControlSocket | None = None
+        #: Owner-lease bookkeeping (detached only): has any owner ever attached,
+        #: since when there has been none, and whether we already reacted.
+        self._had_owner = False
+        self._orphan_since: float | None = None
+        self._orphan_handled = False
+        #: Leaders still to de-energize once an orphaned run has wound down.
+        self._orphan_leaders_pending = False
         self.run_id = make_run_id()
         self.ctx = mp.get_context("spawn")  # never fork: flexivrdk has live threads
         #: Session-wide stop for _shutdown's escalation; every hardware unit ALSO
@@ -648,6 +704,7 @@ class SessionDaemon:
             run_id=self.run_id,
             rig=_override_value(overrides, "rig") or "default",
             sim=bool(config.runtime.sim),
+            detached=self.detached,
         )
         if self.factr_servers is not None:
             self.state.factr_servers = self.factr_servers.status()
@@ -750,7 +807,10 @@ class SessionDaemon:
 
     def serve(self) -> int:
         """The supervise loop; returns the process exit code."""
-        self._start_stdin_listener()
+        if not self.detached:
+            # Attached: our lifetime is the spawner's stdin pipe (EOF = shutdown).
+            self._start_stdin_listener()
+        self._start_control_socket()
         self.start_hardware()
         if self.factr_servers is not None:
             # Auto-start the FACTR-Server processes with the daemon: the leaders
@@ -765,7 +825,7 @@ class SessionDaemon:
             except Exception:
                 log.exception("FACTR auto-start failed; continuing without the FACTR leaders")
             self.state.factr_servers = self.factr_servers.status()
-        self.state_file.write(self.state)
+        self._publish_state()
         last_beat = time.monotonic()
         last_status_poll = 0.0
         last_hw_tend = 0.0
@@ -777,6 +837,7 @@ class SessionDaemon:
                     break
                 changed |= self._reap_consumer()
                 changed |= self._tend_pending()
+                changed |= self._tend_owner_lease()
                 now = time.monotonic()
                 if self.run is not None and now - last_status_poll >= _STATUS_POLL_S:
                     last_status_poll = now
@@ -799,7 +860,7 @@ class SessionDaemon:
                     )
                 if changed or now - last_beat >= _HEARTBEAT_S:
                     last_beat = now
-                    self.state_file.write(self.state)
+                    self._publish_state()
                 time.sleep(_TICK_S)
         finally:
             self._teardown()
@@ -830,6 +891,8 @@ class SessionDaemon:
             self.factr_servers.shutdown()  # wait out the de-energize; escalate if wedged
         n = cleanup_run(self.config.runtime.runtime_dir, self.run_id)
         self.state_file.remove()
+        if self.socket is not None:
+            self.socket.close()
         log.info("session shutdown complete; unlinked %d shm segment(s)", n)
 
     # -- command intake ----------------------------------------------------------
@@ -854,55 +917,164 @@ class SessionDaemon:
         signal.signal(signal.SIGINT, _handle)
         signal.signal(signal.SIGTERM, _handle)
 
+    def _start_control_socket(self) -> None:
+        """Serve the control socket (acknowledged commands + pushed state).
+
+        A socket that cannot be bound is fatal only for a detached daemon (it
+        would be unreachable); an attached one still has stdin.
+        """
+        path = socket_path(self.config.runtime.runtime_dir)
+        sock = ControlSocket(
+            path,
+            lambda cmd, conn, request_id: self.cmd_q.put(
+                _SocketCommand(cmd, conn, request_id)
+            ),
+            lease_timeout_s=self.lease_timeout_s,
+        )
+        try:
+            sock.start()
+        except OSError:
+            if self.detached:
+                raise
+            log.exception("control socket unavailable at %s; stdin commands only", path)
+            return
+        self.socket = sock
+
+    def _publish_state(self) -> None:
+        """Write ``session.json`` and push the same snapshot to socket subscribers."""
+        self.state_file.write(self.state)
+        if self.socket is not None:
+            self.socket.publish(asdict(self.state))
+
     def _drain_commands(self) -> bool:
         changed = False
         while True:
             try:
-                cmd = self.cmd_q.get_nowait()
+                item = self.cmd_q.get_nowait()
             except queue_mod.Empty:
                 return changed
             changed = True
+            if isinstance(item, _SocketCommand):
+                cmd, conn, request_id = item.cmd, item.conn, item.request_id
+            else:
+                cmd, conn, request_id = item, None, None
             kind = cmd.get("cmd")
+            seq_before = getattr(self.state, "_message_seq", 0)
             if kind == "shutdown":
                 self._fatal = "shutdown"
-                return changed
-            if kind == "start":
-                self._handle_start(cmd)
-            elif kind == "switch":
-                self._handle_switch(cmd)
-            elif kind == "stop":
-                self._handle_stop()
-            elif kind == "restart":
-                self._handle_restart()
-            elif kind == "set_eval_success":
-                self._handle_eval_success(cmd)
-            elif kind == "reconnect_arm":
-                self._handle_reconnect_arm(cmd)
-            elif kind == "respawn_camera":
-                self._handle_respawn_camera(cmd)
-            elif kind == "start_factr":
-                self._handle_start_factr()
-            elif kind == "stop_factr":
-                self._handle_stop_factr()
-            elif kind == "restart_factr":
-                self._handle_restart_factr()
-            elif kind == "enable_grav_comp":
-                self._handle_grav_comp(enable=True, side=cmd.get("side"))
-            elif kind == "disable_grav_comp":
-                self._handle_grav_comp(enable=False, side=cmd.get("side"))
-            elif kind == "enable_force_feedback":
-                self._handle_force_feedback(enable=True, side=cmd.get("side"))
-            elif kind == "disable_force_feedback":
-                self._handle_force_feedback(enable=False, side=cmd.get("side"))
-            elif kind == "enable_leaders":
-                self._handle_leaders(enable=True, task=cmd.get("task"))
-            elif kind == "disable_leaders":
-                self._handle_leaders(enable=False)
-            elif kind == "gripper":
-                self._handle_gripper(cmd)
+                self.state.message = "session shutting down"
             else:
-                self.state.message = f"unknown command {kind!r}"
-                log.warning("unknown command: %r", cmd)
+                self._dispatch_command(kind, cmd)
+            if conn is not None and request_id is not None and self.socket is not None:
+                produced = getattr(self.state, "_message_seq", 0) != seq_before
+                self.state.heartbeat_ts = time.time()
+                self.socket.reply(conn, request_id, {
+                    "cmd": kind,
+                    "message": self.state.message if produced else None,
+                    "state": asdict(self.state),
+                })
+            if self._fatal == "shutdown":
+                return changed
+
+    def _dispatch_command(self, kind: str | None, cmd: dict) -> None:
+        if kind == "start":
+            self._handle_start(cmd)
+        elif kind == "switch":
+            self._handle_switch(cmd)
+        elif kind == "stop":
+            self._handle_stop()
+        elif kind == "restart":
+            self._handle_restart()
+        elif kind == "set_eval_success":
+            self._handle_eval_success(cmd)
+        elif kind == "reconnect_arm":
+            self._handle_reconnect_arm(cmd)
+        elif kind == "respawn_camera":
+            self._handle_respawn_camera(cmd)
+        elif kind == "start_factr":
+            self._handle_start_factr()
+        elif kind == "stop_factr":
+            self._handle_stop_factr()
+        elif kind == "restart_factr":
+            self._handle_restart_factr()
+        elif kind == "enable_grav_comp":
+            self._handle_grav_comp(enable=True, side=cmd.get("side"))
+        elif kind == "disable_grav_comp":
+            self._handle_grav_comp(enable=False, side=cmd.get("side"))
+        elif kind == "enable_force_feedback":
+            self._handle_force_feedback(enable=True, side=cmd.get("side"))
+        elif kind == "disable_force_feedback":
+            self._handle_force_feedback(enable=False, side=cmd.get("side"))
+        elif kind == "enable_leaders":
+            self._handle_leaders(enable=True, task=cmd.get("task"))
+        elif kind == "disable_leaders":
+            self._handle_leaders(enable=False)
+        elif kind == "gripper":
+            self._handle_gripper(cmd)
+        else:
+            self.state.message = f"unknown command {kind!r}"
+            log.warning("unknown command: %r", cmd)
+
+    # -- owner lease (detached daemons) ---------------------------------------------
+
+    def _tend_owner_lease(self) -> bool:
+        """React once nobody holds a detached session any more.
+
+        The attached daemon's guarantee is "stdin EOF = shutdown": a dead
+        dashboard can never leave robots held. A detached daemon keeps that
+        guarantee through the control socket's owner lease instead. Once an
+        owner has attached and then every owner lease has lapsed for
+        ``orphan_grace_s`` (long enough for a UI restart to reattach):
+
+        * ``on_orphan="idle"`` (default) — stop the active run (the episode
+          still gets its save grace) and cancel any queued start; once the run
+          has wound down, de-energize the leaders. The hardware nodes stay up
+          **read-only** (VIEWING), ready for the next owner.
+        * ``on_orphan="shutdown"`` — full shutdown, exactly like stdin EOF.
+
+        Nothing happens before the first owner attaches: a freshly booted
+        session is VIEWING with nothing commanding the arms.
+        """
+        if not self.detached or self.socket is None:
+            return False
+        changed = False
+        if self._orphan_leaders_pending and self.run is None:
+            # The orphaned run is down; only now is it safe to let the leaders
+            # go limp (teleop no longer follows them).
+            self._orphan_leaders_pending = False
+            self._handle_leaders(enable=False)
+            changed = True
+        if self.socket.owner_count() > 0:
+            self._had_owner = True
+            self._orphan_since = None
+            self._orphan_handled = False
+            self._orphan_leaders_pending = False
+            return changed
+        if not self._had_owner or self._orphan_handled:
+            return changed
+        now = time.monotonic()
+        if self._orphan_since is None:
+            self._orphan_since = now
+            return changed
+        if now - self._orphan_since < self.orphan_grace_s:
+            return changed
+        self._orphan_handled = True
+        if self.on_orphan == ORPHAN_SHUTDOWN:
+            log.warning("no session owner for %.0fs — shutting down", self.orphan_grace_s)
+            self.cmd_q.put({"cmd": "shutdown"})
+            return True
+        log.warning(
+            "no session owner for %.0fs — stopping any run and de-energizing the "
+            "leaders (hardware stays up, read-only)", self.orphan_grace_s,
+        )
+        if self.run is not None or self.pending is not None:
+            self._handle_stop()
+        self._orphan_leaders_pending = True
+        self.state.message = (
+            "the controlling UI disconnected — run stopped and leaders "
+            "de-energized; hardware is idle"
+        )
+        return True
 
     # -- run lifecycle -----------------------------------------------------------
 
@@ -2373,13 +2545,52 @@ class SessionDaemon:
         return disabled
 
 
+def split_daemon_args(argv: list[str]) -> tuple[dict, list[str]]:
+    """Separate the daemon's own ``--flags`` from the Hydra overrides.
+
+    Returns ``(SessionDaemon keyword options, overrides)``. Unknown ``--flags``
+    are an error rather than being handed to Hydra, so a typo in a safety option
+    can never be silently ignored.
+    """
+    options: dict = {}
+    overrides: list[str] = []
+    for arg in argv:
+        if not arg.startswith("--"):
+            overrides.append(arg)
+            continue
+        name, _, value = arg[2:].partition("=")
+        try:
+            if name == "detached" and not value:
+                options["detached"] = True
+            elif name == "on-orphan" and value in (ORPHAN_IDLE, ORPHAN_SHUTDOWN):
+                options["on_orphan"] = value
+            elif name == "orphan-grace-s":
+                options["orphan_grace_s"] = float(value)
+            elif name == "lease-timeout-s":
+                options["lease_timeout_s"] = float(value)
+            else:
+                raise ValueError
+        except ValueError:
+            raise SystemExit(f"dfc-session: unrecognized or malformed option {arg!r}") from None
+    return options, overrides
+
+
 def main() -> None:
-    """Console entry point: ``dfc-session [hydra overrides…]``."""
+    """Console entry point: ``dfc-session [--detached …] [hydra overrides…]``.
+
+    ``--detached`` runs the daemon independently of whoever launched it: stdin
+    is ignored (EOF no longer shuts it down) and clients attach over the control
+    socket (:mod:`dual_flexiv_control.session_socket`). ``--on-orphan=idle``
+    (default) or ``shutdown`` and ``--orphan-grace-s=<seconds>`` choose what
+    happens once no owning client is left; ``--lease-timeout-s=<seconds>`` is
+    how long an owner may stay silent. Without ``--detached`` nothing changes:
+    stdin EOF is shutdown, and the socket is served as an additional transport.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(processName)s %(name)s: %(message)s",
     )
-    overrides = sys.argv[1:]
+    options, overrides = split_daemon_args(sys.argv[1:])
     config = compose_config(overrides)
 
     # One session per runtime dir: a live daemon already owning it is an error
@@ -2399,7 +2610,7 @@ def main() -> None:
     tag_supervisor()
     orphan_sweep(config.runtime.runtime_dir, include_legacy=True)
 
-    daemon = SessionDaemon(config, overrides)
+    daemon = SessionDaemon(config, overrides, **options)
     daemon.install_signal_handlers()
     raise SystemExit(daemon.serve())
 
