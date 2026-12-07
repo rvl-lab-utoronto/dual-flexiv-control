@@ -700,6 +700,7 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
     saves the episode."""
     import subprocess
 
+    from dual_flexiv_control.policy.loop import horizon_stream_name
     from dual_flexiv_control.session_socket import SessionClient
 
     from dfc_policy_client import Streams
@@ -790,16 +791,24 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
         streams = Streams.open(runtime_dir)
         run_seq = start_eval()
         seen: list[float] = []
+        ghost: list[float] = []
         while owner.state.get("state") == "eval" and owner.state.get("run_seq") == run_seq:
             q = streams.value("left/q", max_age_s=0.5)
             if q is not None:
                 seen.append(float(q[5]))
+            if streams.has(horizon_stream_name("left")):
+                target = streams.value(horizon_stream_name("left"), max_age_s=0.5)
+                if target is not None:
+                    ghost.append(float(target[5]))
             time.sleep(0.01)
         outcome = wait_ended(run_seq)
         assert outcome["outcome"] == "finished", (outcome, tail())
         # The sim arm really followed the program: joint 5 swung both ways about home.
         swing = np.array(seen)
         assert swing.max() - swing.min() > 0.1, (swing.min(), swing.max(), tail())
+        # The dashboard's 3D viewer draws its target "ghost" from this stream: the
+        # program's targets reach it too, with no viewer change.
+        assert len(ghost) > 20 and max(ghost) - min(ghost) > 0.1, (len(ghost), tail())
         episodes = _episode_metadata(datasets)
         assert len(episodes) == 1, tail()
         first = episodes[0]
