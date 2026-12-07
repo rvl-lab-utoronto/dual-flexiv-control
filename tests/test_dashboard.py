@@ -423,10 +423,12 @@ def test_arm_controls_include_shorter_per_arm_gripper_buttons(monkeypatch):
         "Close gripper",
         "Open gripper",
         "Home gripper",
+        "Go home",
         "Control Rogers (right)",
         "Close gripper",
         "Open gripper",
         "Home gripper",
+        "Go home",
     ]
     assert selected == {"left": True, "right": False}
     assert [kwargs["key"] for _, kwargs in buttons] == [
@@ -434,12 +436,18 @@ def test_arm_controls_include_shorter_per_arm_gripper_buttons(monkeypatch):
         "gripper_control_button_left_close",
         "gripper_control_button_left_open",
         "gripper_control_button_left_home",
+        "arm_go_home_button_left",
         "next_run_control_button_right_disabled",
         "gripper_control_button_right_close",
         "gripper_control_button_right_open",
         "gripper_control_button_right_home",
+        "arm_go_home_button_right",
     ]
     assert all(kwargs["use_container_width"] for _, kwargs in buttons)
+    # No task selected yet: Go home stays disabled on both arms.
+    assert all(
+        kwargs["disabled"] for label, kwargs in buttons if label == "Go home"
+    )
 
 
 def test_next_run_arm_button_callback_persists_the_opposite_visual_state(monkeypatch):

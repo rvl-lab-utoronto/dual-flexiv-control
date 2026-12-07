@@ -1383,9 +1383,9 @@ def _render_next_run_arm_controls(
             ),
         )
         gripper_available = bool(getattr(arm, "gripper_enabled", False))
-        gripper_columns = card.columns(3, gap="small")
+        gripper_columns = card.columns(4, gap="small")
         for gripper_column, (action, label) in zip(
-            gripper_columns,
+            gripper_columns[:3],
             (
                 ("close", "Close gripper"),
                 ("open", "Open gripper"),
@@ -1409,6 +1409,23 @@ def _render_next_run_arm_controls(
                     st.toast(f"{label} requested for {arm.name}", icon="🤖")
                 else:
                     st.error("Could not reach the session daemon — see the Logs tab.")
+        home_task = st.session_state.get("task_sel_optional")
+        if gripper_columns[3].button(
+            "Go home",
+            key=f"arm_go_home_button_{arm.side}",
+            use_container_width=True,
+            disabled=gripper_disabled or not home_task or not enabled,
+            help=(
+                f"Move {arm.name} ({arm.side}) to the selected task's home pose "
+                "(collection.start_qpos) with Flexiv's MoveJ, then release it. "
+                "Needs a selected task and this arm's control enabled; only while "
+                "no episode is running."
+            ),
+        ):
+            if registry.move_home(arm.side, home_task):
+                st.toast(f"Moving {arm.name} to the {home_task} home", icon="🏠")
+            else:
+                st.error("Could not reach the session daemon — see the Logs tab.")
         selected[arm.side] = enabled
     return selected
 

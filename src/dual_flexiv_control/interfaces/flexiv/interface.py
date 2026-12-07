@@ -130,6 +130,19 @@ class EnterControl:
 
 
 @dataclass(frozen=True)
+class HomeCommand:
+    """Move an idle arm to a task's home pose with the MoveJ primitive, then release it.
+
+    The session reads ``task.collection.start_qpos`` for this side; the arm resolves
+    the nearest joint branch, clips to its limits, runs Flexiv's MoveJ there and
+    returns to IDLE.
+    """
+
+    q: tuple[float, ...]
+    task: str = ""
+
+
+@dataclass(frozen=True)
 class GripperCommand:
     """One operator-requested gripper action, delivered while the arm is idle."""
 
@@ -400,10 +413,15 @@ class FlexivInterface(StreamProducerNode):
                 self._run_gripper_command(msg)
                 rate.reset()
                 continue
+            if isinstance(msg, HomeCommand):
+                self._run_home_command(stop_event, msg)
+                rate = RateLimiter(self.arm.rate_hz)
+                rate.reset()
+                continue
             self._write_telemetry(time.monotonic_ns())
             rate.sleep()
 
-    def _poll_session_q(self) -> EnterControl | GripperCommand | None:
+    def _poll_session_q(self) -> EnterControl | GripperCommand | HomeCommand | None:
         """Next session message, or None. Non-blocking; never raises."""
         try:
             msg = self._session_q.get_nowait()
@@ -412,10 +430,45 @@ class FlexivInterface(StreamProducerNode):
         except Exception:  # noqa: BLE001 - a broken queue must not kill telemetry
             log.exception("[%s] session queue read failed", self.name)
             return None
-        if not isinstance(msg, (EnterControl, GripperCommand)):
+        if not isinstance(msg, (EnterControl, GripperCommand, HomeCommand)):
             log.error("[%s] unknown session message %r; ignoring", self.name, msg)
             return None
         return msg
+
+    def _run_home_command(self, stop_event, command: HomeCommand) -> None:
+        """Drive to ``command.q`` with the MoveJ primitive, then stop control (IDLE).
+
+        Telemetry keeps flowing through the abort callback, a process shutdown
+        aborts the move, and every exit stops the robot.
+        """
+        target = np.asarray(command.q, dtype=np.float64)
+        self._control_active = True
+        try:
+            self._source.enter_control()
+            self._source.ensure_tool(self.arm.tool_name)
+            rs = self._source.read()
+            log.info(
+                "[%s] operator home to %s: target_q_rad=%s measured_q_rad=%s",
+                self.name, command.task or "task home", target.tolist(),
+                np.asarray(rs.q, dtype=np.float64).tolist(),
+            )
+
+            def abort() -> bool:
+                self._write_telemetry(time.monotonic_ns())
+                return stop_event.is_set()
+
+            reached = self._source.move_home(target, rs, abort=abort)
+            log.info(
+                "[%s] operator home %s", self.name, "reached" if reached else "aborted"
+            )
+        except Exception:  # noqa: BLE001 - a failed home must not kill telemetry
+            log.exception("[%s] operator home failed", self.name)
+        finally:
+            self._control_active = False
+            try:
+                self._source.stop()
+            except Exception:  # noqa: BLE001 - teardown must not raise
+                log.exception("[%s] error stopping robot after home", self.name)
 
     def _run_gripper_command(self, command: GripperCommand) -> None:
         """Run one explicit dashboard gripper command outside an episode."""

@@ -580,6 +580,10 @@ class SessionManager:
             raise ValueError(f"unknown gripper action {action!r}")
         return self.send({"cmd": "gripper", "side": side, "action": action})
 
+    def move_home(self, side: str, task: str) -> bool:
+        """Request one idle arm to move to ``task``'s home pose."""
+        return self.send({"cmd": "move_home", "side": side, "task": task})
+
     def respawn_camera(self, name: str) -> bool:
         """Replace one camera node now (skips the watchdog's respawn pacing)."""
         return self.send({"cmd": "respawn_camera", "name": name})

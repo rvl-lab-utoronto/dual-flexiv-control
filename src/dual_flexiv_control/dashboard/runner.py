@@ -455,6 +455,13 @@ class RunRegistry:
             _log_event(f"gripper {action} requested for arm {side}")
         return ok
 
+    def move_home(self, side: str, task: str) -> bool:
+        """Ask the daemon to move one idle arm to ``task``'s home pose."""
+        ok = self.manager.move_home(side, task)
+        if ok:
+            _log_event(f"{task} home requested for arm {side}")
+        return ok
+
     def respawn_camera(self, name: str) -> bool:
         """Ask the daemon to replace one camera node now (skip the retry pacing)."""
         ok = self.manager.respawn_camera(name)

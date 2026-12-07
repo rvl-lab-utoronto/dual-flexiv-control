@@ -122,6 +122,7 @@ from .system import build_hardware_nodes
 from .system import make_run_id
 from .interfaces.flexiv.interface import EnterControl
 from .interfaces.flexiv.interface import GripperCommand
+from .interfaces.flexiv.interface import HomeCommand
 
 log = logging.getLogger(__name__)
 
@@ -1020,6 +1021,8 @@ class SessionDaemon:
             self._handle_leaders(enable=False)
         elif kind == "gripper":
             self._handle_gripper(cmd)
+        elif kind == "move_home":
+            self._handle_move_home(cmd)
         else:
             self.state.message = f"unknown command {kind!r}"
             log.warning("unknown command: %r", cmd)
@@ -1633,6 +1636,58 @@ class SessionDaemon:
         name = str(getattr(arm, "name", "") or side)
         self.state.message = f"{action} gripper requested for {name} ({side})"
         log.info("operator requested gripper %s for %s (%s)", action, name, side)
+
+    def _handle_move_home(self, cmd: dict) -> None:
+        """Queue one idle-arm move to ``task``'s home (``task.collection.start_qpos``)."""
+        side, task = cmd.get("side"), cmd.get("task")
+        if not isinstance(side, str):
+            self.state.message = f"unknown arm side {side!r}"
+            return
+        if not isinstance(task, str) or not task:
+            self.state.message = "select a task before moving to its home"
+            return
+        arm = self.config.arms.get(side)
+        if arm is None:
+            self.state.message = f"unknown arm side {side!r}"
+            return
+        if self.run is not None or self.pending is not None:
+            self.state.message = (
+                "cannot move to a task home during a run or queued switch — stop it first"
+            )
+            return
+        if side in self._arms_still_in_control():
+            self.state.message = (
+                f"arm {side} is still winding down a control session — retry shortly"
+            )
+            return
+        if side in self._down_sides():
+            self.state.message = f"arm {side} is down — wait for it to reconnect"
+            return
+        command_q = self.session_qs.get(side)
+        if command_q is None:
+            self.state.message = f"arm {side} cannot accept home commands"
+            return
+        try:
+            run_config = compose_config(run_overrides(self.overrides, task, EVAL, []))
+        except Exception as exc:  # noqa: BLE001 - surface config errors to the operator
+            self.state.message = f"could not compose task {task!r}: {exc}"
+            return
+        homes = run_config.task.collection.start_qpos or {}
+        if side not in homes:
+            self.state.message = (
+                f"task {task!r} has no collection.start_qpos.{side}; use Record home pose"
+            )
+            return
+        q = tuple(float(v) for v in homes[side])
+        if len(q) != int(arm.dof) or not all(math.isfinite(v) for v in q):
+            self.state.message = (
+                f"task {task!r} collection.start_qpos.{side} must be {arm.dof} finite joints"
+            )
+            return
+        command_q.put(HomeCommand(q=q, task=task))
+        name = str(getattr(arm, "name", "") or side)
+        self.state.message = f"moving {name} ({side}) to the {task} home"
+        log.info("operator requested %s home for %s (%s)", task, name, side)
 
     def _handle_respawn_camera(self, cmd: dict) -> None:
         """Replace a camera node NOW (the "I replugged it" button).

@@ -424,6 +424,13 @@ class FlexivSource:
         self._apply_coeffs(ctrl_cfg, coeffs)
         return True
 
+    def move_home(self, q_d, rs, abort=None) -> bool:
+        """MoveJ to ``q_d`` (nearest branch, clipped to limits) for an operator home.
+
+        Returns ``False`` if ``abort()`` fired mid-move. The caller stops the robot.
+        """
+        return self._bootstrap_movej(self._bounded_joint_target(q_d, rs.q), abort)
+
     def _bootstrap_movej(self, q_d_rad: np.ndarray, abort=None) -> bool:
         """Drive smoothly to ``q_d`` (rad) via the MoveJ primitive (RDK 1.x flat form).
 
@@ -828,6 +835,11 @@ class FakeFlexivSource:
     def joint_limits(self) -> np.ndarray:
         """Return the simulated follower limits in the real source's wire format."""
         return np.concatenate((self._joint_q_min, self._joint_q_max))
+
+    def move_home(self, q_d, rs, abort=None) -> bool:
+        """Simulated operator home: the follower lands on the bounded target."""
+        self._tracked_q = self._bounded_joint_target(q_d, rs.q)
+        return not (abort is not None and abort())
 
     def start_control(
         self,
