@@ -82,6 +82,8 @@ from ..process import ProcessNode
 from ..process import RateLimiter
 from ..recording import EpisodeRecorder
 from ..recording import configured_visualization_stream_names
+from ..run_reports import SAVED_EPISODE
+from ..run_reports import write_report
 from ..streams.registry import AttachAborted
 from ..streams.registry import StreamRegistry
 from ..streams.spec import StreamSpec
@@ -1128,6 +1130,20 @@ class EvalNode(ProcessNode):
         """Bind the session-owned tri-state result shared with the dashboard."""
         self._eval_result = result
 
+    def _report_saved_episode(self, recorder) -> None:
+        """Tell the session which episode this rollout became.
+
+        The session relabels that episode when the operator picks the outcome
+        after the rollout has already been saved (e.g. by foot pedal).
+        """
+        saved = getattr(recorder, "last_saved_episode", None)
+        if not saved:
+            return
+        try:
+            write_report(self.runtime.runtime_dir, self.run_id, SAVED_EPISODE, saved)
+        except Exception:  # noqa: BLE001 - the episode itself is already safe
+            log.exception("could not report the saved eval episode to the session")
+
     def _selected_success(self) -> bool | None:
         # Streamlit keeps imported classes alive across source reruns.  A node
         # created by the pre-result-selection class can therefore be pickled
@@ -1487,6 +1503,7 @@ class EvalNode(ProcessNode):
                             ),
                         )
                         recorder.save_episode(episode_metadata)
+                        self._report_saved_episode(recorder)
                     else:
                         recorder.discard_episode()
                 except Exception as exc:  # noqa: BLE001 - clean up all IPC before raising

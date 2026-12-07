@@ -66,6 +66,18 @@ _MIRROR_HZ = 3.0
 #: for multi-line tracebacks and schema diagnostics instead of only their tail.
 _ERROR_TAIL_LINES = 200
 
+#: A pedal press this soon after an eval episode started is taken as a repeat of
+#: the press that started it, not as that episode's outcome.
+PEDAL_EVAL_START_GRACE_S = 3.0
+
+
+def _pedal_eval_context(view: SessionView) -> bool:
+    """Whether a pedal press is about an eval: one running, or one just finished."""
+    if view.state == "eval":
+        return True
+    return not view.run_active and bool(getattr(view, "eval_next", False))
+
+
 #: Outcomes that read as success (toast) vs failure (modal popup with a log tail).
 #: A run ended by an arm leaving control is neither: the daemon names the cause
 #: (``last_outcome.arm_fault``), which reads as a warning toast with no log.
@@ -433,13 +445,67 @@ class RunRegistry:
             return "ignored"
         return "collection"
 
-    def handle_pedal_double_tap(self) -> str:
-        """Reset the active run after the first tap's immediate stop request."""
+    def handle_pedal_restart(self) -> str:
+        """Stop/save the active run and start it again with the same settings."""
+        if not self.manager.view().run_active:
+            return "ignored"
         restart = getattr(self.manager, "restart_run", None)
         if restart is None or not restart():
             return "ignored"
         _log_event("pedal reset requested — run will restart after cleanup…")
         return "restart"
+
+    # Backwards-compatible name for callers bound before short/long presses.
+    handle_pedal_double_tap = handle_pedal_restart
+
+    def handle_pedal_short_press(self) -> str:
+        """Eval: Success, then the next episode. Otherwise start/stop (tap)."""
+        view = self.manager.view()
+        if _pedal_eval_context(view):
+            return self._pedal_eval_outcome(view, success=True)
+        return self.handle_pedal_tap()
+
+    def handle_pedal_long_press(self) -> str:
+        """Eval: Failure, then the next episode. Otherwise restart the active run."""
+        view = self.manager.view()
+        if _pedal_eval_context(view):
+            return self._pedal_eval_outcome(view, success=False)
+        return self.handle_pedal_restart()
+
+    def _pedal_eval_outcome(self, view: SessionView, *, success: bool) -> str:
+        """Label the eval the operator is watching, then start the next episode.
+
+        Ported from jeju's pedal: a running rollout is labelled, stopped and
+        saved, and the same eval starts again; between episodes the press
+        relabels the episode the last rollout saved (if any) and starts the
+        next one. Every command names the daemon's ``run_seq`` so a press can
+        never act on a later episode than the one it was made for.
+        """
+        label = "success" if success else "failure"
+        if view.pending is not None:
+            _log_event("pedal ignored — the next episode is already queued")
+            return "ignored"
+        active = view.state == "eval"
+        started = view.run_started_ts
+        if active and started is not None and time.time() - started < PEDAL_EVAL_START_GRACE_S:
+            _log_event("pedal ignored — this eval episode is still starting")
+            return "ignored"
+        commands = []
+        saved = view.eval_saved_episode or {}
+        if active or saved.get("run_seq") == view.run_seq:
+            commands.append({
+                "cmd": "set_eval_success", "success": success, "run_seq": view.run_seq,
+            })
+        commands.append({"cmd": "next_episode", "run_seq": view.run_seq})
+        for command in commands:
+            if not self.manager.send(command):
+                _log_event("pedal ignored — could not reach the session daemon")
+                return "ignored"
+        labelled = len(commands) == 2
+        _log_event(
+            f"pedal {'eval marked ' + label + ', ' if labelled else ''}next episode starting"
+        )
+        return label if labelled else "next"
 
     def reconnect_arm(self, side: str) -> bool:
         """Ask the daemon to replace one arm node now (fresh RDK connection)."""

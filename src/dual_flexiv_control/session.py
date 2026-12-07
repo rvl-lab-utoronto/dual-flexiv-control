@@ -106,6 +106,7 @@ from .orphans import sweep as orphan_sweep
 from .orphans import tag_supervisor
 from .process import run_node
 from .run_reports import arm_fault_report
+from .run_reports import SAVED_EPISODE
 from .run_reports import read_report
 from .session_socket import DEFAULT_LEASE_TIMEOUT_S
 from .session_socket import ControlSocket
@@ -257,6 +258,11 @@ class SessionState:
     run_started_ts: float | None = None
     #: Operator-selected outcome for the active eval: None, success, or failure.
     eval_success: bool | None = None
+    #: The episode the last finished eval saved (``dataset_dir``, ``episode_index``,
+    #: ``recorded_at``, ``run_seq``), so its outcome can still be set afterwards.
+    eval_saved_episode: dict | None = None
+    #: The last finished run was an eval that ``next_episode`` can start again.
+    eval_next: bool = False
     heartbeat_ts: float = 0.0
     #: Transient operator feedback (e.g. a refused start); cleared on the next start.
     message: str | None = None
@@ -997,6 +1003,8 @@ class SessionDaemon:
             self._handle_restart()
         elif kind == "set_eval_success":
             self._handle_eval_success(cmd)
+        elif kind == "next_episode":
+            self._handle_next_episode(cmd)
         elif kind == "reconnect_arm":
             self._handle_reconnect_arm(cmd)
         elif kind == "respawn_camera":
@@ -1406,6 +1414,8 @@ class SessionDaemon:
         self.state.run_seq += 1
         self.state.run_started_ts = time.time()
         self.state.eval_success = None
+        self.state.eval_saved_episode = None
+        self.state.eval_next = False
         self.state.message = dry_run_note
         self._clear_pending()  # discard the pending command that just fired
         on_success = cmd.get("on_success")
@@ -1421,20 +1431,80 @@ class SessionDaemon:
                  proc.pid, command_sides)
 
     def _handle_eval_success(self, cmd: dict) -> None:
-        """Set the outcome that the active eval commits with its DFC sidecar."""
+        """Set the outcome that the active eval commits with its DFC sidecar.
+
+        Between episodes, the outcome relabels the episode the last eval saved,
+        provided ``run_seq`` (when given) still names that eval.
+        """
         run = self.run
         success = cmd.get("success")
-        if run is None or run.phase != EVAL or run.eval_result is None:
-            self.state.message = "no eval is active — no outcome was recorded"
-            return
         if not isinstance(success, bool):
             self.state.message = f"bad eval outcome {success!r}"
+            return
+        run_seq = cmd.get("run_seq")
+        if run_seq is not None and run_seq != self.state.run_seq:
+            self.state.message = "that eval has ended — no outcome was recorded"
+            return
+        if run is None and self.state.eval_saved_episode is not None:
+            self._relabel_saved_eval_episode(success)
+            return
+        if run is None or run.phase != EVAL or run.eval_result is None:
+            self.state.message = "no eval is active — no outcome was recorded"
             return
         run.eval_result.value = 1 if success else 0
         self.state.eval_success = success
         self.state.message = (
             "eval marked success" if success else "eval marked failure"
         )
+
+    def _relabel_saved_eval_episode(self, success: bool) -> None:
+        """Write ``metrics.success`` onto the episode the last eval saved."""
+        from .collection.dataset_metadata import set_episode_metric
+
+        saved = self.state.eval_saved_episode or {}
+        try:
+            set_episode_metric(
+                saved["dataset_dir"],
+                int(saved["episode_index"]),
+                "success",
+                success,
+                expected_recorded_at=saved.get("recorded_at"),
+            )
+        except Exception as exc:  # noqa: BLE001 - a stale/removed episode is operator feedback
+            log.warning("could not relabel the saved eval episode: %s", exc)
+            self.state.message = f"could not relabel the saved eval episode: {exc}"
+            return
+        self.state.eval_success = success
+        self.state.message = (
+            f"saved eval episode {saved['episode_index']} marked "
+            f"{'success' if success else 'failure'}"
+        )
+        log.info("%s", self.state.message)
+
+    def _handle_next_episode(self, cmd: dict) -> None:
+        """Start the next eval episode with the same settings.
+
+        While an eval runs, it is stopped and saved first (``restart``); between
+        episodes, the last finished eval's start command is replayed.
+        """
+        run_seq = cmd.get("run_seq")
+        if run_seq is not None and run_seq != self.state.run_seq:
+            self.state.message = "that eval has ended — next episode not started"
+            return
+        if self.pending is not None:
+            self.state.message = "the next episode is already queued"
+            return
+        if self.run is not None:
+            if self.run.phase != EVAL:
+                self.state.message = "next episode is only for eval runs"
+                return
+            self._handle_restart()
+            return
+        start = getattr(self, "_last_eval_start", None)
+        if not self.state.eval_next or not start:
+            self.state.message = "no finished eval to continue"
+            return
+        self._handle_start(dict(start))
 
     def _handle_switch(self, cmd: dict) -> None:
         """Atomic mode switch: stop the active run (if any), then start ``cmd``.
@@ -2214,6 +2284,20 @@ class SessionDaemon:
             return False
         run.proc.join()
         outcome, detail = classify_outcome(run.phase, run.proc.exitcode, run.stopping)
+        if run.phase == EVAL:
+            saved = (
+                None if self.state.run_started_ts is None else read_report(
+                    self.config.runtime.runtime_dir, self.run_id, SAVED_EPISODE,
+                    since_ts=self.state.run_started_ts,
+                )
+            )
+            self.state.eval_saved_episode = (
+                None if saved is None else {**saved, "run_seq": self.state.run_seq}
+            )
+            self._last_eval_start = dict(run.start_cmd) or {
+                "cmd": "start", "phase": EVAL, "task": run.task,
+            }
+            self.state.eval_next = True
         fault = self._arm_fault(run, self.state.run_started_ts)
         if fault is not None and fault["reason"]:
             detail = f"{fault['label']} stopped: {fault['reason']}."

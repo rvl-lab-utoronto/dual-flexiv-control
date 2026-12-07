@@ -943,10 +943,19 @@ def _handle_pedal_tap() -> str:
     return "collection"
 
 
-def _handle_pedal_double_tap() -> str:
-    """Upgrade the first tap's stop into an exact active-run restart."""
+def _handle_pedal_short_press() -> str:
+    """Eval: Success + next episode. Otherwise start/stop the selected collection."""
     registry = _registry()
-    handle = getattr(registry, "handle_pedal_double_tap", None)
+    handle = getattr(registry, "handle_pedal_short_press", None)
+    if handle is not None:
+        return handle()
+    return _handle_pedal_tap()
+
+
+def _handle_pedal_long_press() -> str:
+    """Eval: Failure + next episode. Otherwise restart the active run."""
+    registry = _registry()
+    handle = getattr(registry, "handle_pedal_long_press", None)
     if handle is not None:
         return handle()
     restart = getattr(registry.manager, "restart_run", None)
@@ -957,10 +966,14 @@ def _handle_pedal_double_tap() -> str:
 
 @st.cache_resource
 def _pedal_monitor() -> _foot_pedal.FootPedalMonitor:
-    """Keep one hardware reader across Streamlit's top-to-bottom reruns."""
+    """Keep one hardware reader across Streamlit's top-to-bottom reruns.
+
+    The handlers look the registry up on every press, so the pedal stays bound
+    to the live dispatcher across source reloads.
+    """
     return _foot_pedal.FootPedalMonitor(
-        _handle_pedal_tap,
-        on_double_tap=_handle_pedal_double_tap,
+        _handle_pedal_short_press,
+        on_long_press=_handle_pedal_long_press,
     )
 
 

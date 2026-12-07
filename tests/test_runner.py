@@ -107,6 +107,10 @@ class FakeManager:
         self.commands.append(("restart",))
         return True
 
+    def send(self, cmd):
+        self.commands.append(dict(cmd))
+        return True
+
     def set_eval_success(self, success):
         self.commands.append(("set_eval_success", success))
         return True
@@ -206,6 +210,86 @@ def test_pedal_double_tap_restarts_every_active_run_phase(phase):
 
     assert registry.handle_pedal_double_tap() == "restart"
     assert mgr.commands == [("restart",)]
+
+
+@pytest.mark.parametrize("phase", ("collection", "skill", "home_pose"))
+def test_pedal_long_press_restarts_non_eval_runs(phase):
+    registry, mgr = _registry()
+    mgr.set_view(state=phase, phase=phase)
+
+    assert registry.handle_pedal_long_press() == "restart"
+    assert mgr.commands == [("restart",)]
+
+
+def test_pedal_long_press_while_idle_does_nothing():
+    registry, mgr = _registry()
+    registry.configure_pedal_collection(_task(), "bimanual")
+
+    assert registry.handle_pedal_long_press() == "ignored"
+    assert mgr.commands == []
+
+
+def test_pedal_short_press_starts_and_stops_collection():
+    registry, mgr = _registry()
+    registry.configure_pedal_collection(_task(), "bimanual")
+    assert registry.handle_pedal_short_press() == "collection"
+    mgr.set_view(state="collection", phase="collection")
+    assert registry.handle_pedal_short_press() == "stop"
+    assert [c[0] for c in mgr.commands] == ["start", "stop"]
+
+
+@pytest.mark.parametrize(
+    ("press", "success"), (("handle_pedal_short_press", True), ("handle_pedal_long_press", False))
+)
+def test_pedal_during_eval_labels_then_starts_next_episode(press, success):
+    import time as _time
+
+    registry, mgr = _registry()
+    mgr.set_view(state="eval", phase="eval", run_seq=4, run_started_ts=_time.time() - 10)
+
+    assert getattr(registry, press)() == ("success" if success else "failure")
+    assert mgr.commands == [
+        {"cmd": "set_eval_success", "success": success, "run_seq": 4},
+        {"cmd": "next_episode", "run_seq": 4},
+    ]
+
+
+def test_pedal_right_after_eval_start_is_ignored():
+    import time as _time
+
+    registry, mgr = _registry()
+    mgr.set_view(state="eval", phase="eval", run_seq=4, run_started_ts=_time.time())
+
+    assert registry.handle_pedal_short_press() == "ignored"
+    assert mgr.commands == []
+
+
+def test_pedal_between_eval_episodes_relabels_saved_episode_and_continues():
+    registry, mgr = _registry()
+    mgr.set_view(run_seq=4, eval_next=True,
+                 eval_saved_episode={"episode_index": 2, "run_seq": 4})
+
+    assert registry.handle_pedal_long_press() == "failure"
+    assert mgr.commands == [
+        {"cmd": "set_eval_success", "success": False, "run_seq": 4},
+        {"cmd": "next_episode", "run_seq": 4},
+    ]
+
+
+def test_pedal_between_eval_episodes_without_saved_episode_only_continues():
+    registry, mgr = _registry()
+    mgr.set_view(run_seq=4, eval_next=True)
+
+    assert registry.handle_pedal_short_press() == "next"
+    assert mgr.commands == [{"cmd": "next_episode", "run_seq": 4}]
+
+
+def test_pedal_ignored_while_next_eval_episode_is_queued():
+    registry, mgr = _registry(pending={"phase": "eval", "task": "fake"})
+    mgr.set_view(state="eval", phase="eval", run_seq=4, run_started_ts=0.0)
+
+    assert registry.handle_pedal_short_press() == "ignored"
+    assert mgr.commands == []
 
 
 def test_home_pose_launch_is_a_control_only_session_phase():

@@ -425,11 +425,21 @@ class LeRobotRecorder:
         if episode_metadata is not None:
             add_episode_metadata(self._dataset_dir, episode_index, episode_metadata)
         self._episodes += 1
+        self._last_saved_episode = {
+            "dataset_dir": self._dataset_dir,
+            "episode_index": episode_index,
+            "recorded_at": (episode_metadata or {}).get("recorded_at"),
+        }
         if getattr(self._recording, "push_to_hub", False):
             try:
                 self._ds.push_to_hub()
             except Exception:  # noqa: BLE001 - a push failure must not lose the local data
                 log.exception("push_to_hub failed (episode kept locally)")
+
+    @property
+    def last_saved_episode(self) -> dict | None:
+        """Where the newest committed episode lives, or None before any save."""
+        return getattr(self, "_last_saved_episode", None)
 
     def discard_episode(self) -> None:
         """Drop the in-progress episode buffer without writing it (re-record)."""

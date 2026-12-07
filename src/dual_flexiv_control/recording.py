@@ -800,6 +800,10 @@ class EpisodeRecorder:
         self._frames_in_episode = 0
         self._failed = None
 
+    @property
+    def last_saved_episode(self) -> dict | None:
+        return getattr(self.sink, "last_saved_episode", None)
+
     def discard_episode(self) -> None:
         try:
             self.sink.discard_episode()

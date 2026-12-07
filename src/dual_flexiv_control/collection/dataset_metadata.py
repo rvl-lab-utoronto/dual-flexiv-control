@@ -8,6 +8,8 @@ repeated string columns to every recorded frame.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,35 @@ import threading
 DFC_METADATA_FILE = "dfc.json"
 DFC_METADATA_VERSION = 1
 _METADATA_LOCK = threading.RLock()
+# Sidecars whose file lock this process already holds, for re-entrant updates.
+_HELD_FILE_LOCKS: dict[Path, int] = {}
+
+
+@contextmanager
+def _metadata_update(dataset_dir: str | os.PathLike[str]):
+    """Serialize one sidecar read-modify-write across threads and processes.
+
+    The session daemon writes eval episodes and relabels outcomes while the
+    dashboard saves annotations into the same sidecar. Like ``DatasetLock``, the
+    lock file sits beside the dataset so copies of the dataset tree never carry it.
+    """
+    dataset = Path(dataset_dir).absolute()
+    with _METADATA_LOCK:
+        if dataset in _HELD_FILE_LOCKS:
+            _HELD_FILE_LOCKS[dataset] += 1
+            try:
+                yield
+            finally:
+                _HELD_FILE_LOCKS[dataset] -= 1
+            return
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        with (dataset.parent / f".{dataset.name}.metadata.lock").open("a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            _HELD_FILE_LOCKS[dataset] = 1
+            try:
+                yield
+            finally:
+                del _HELD_FILE_LOCKS[dataset]
 
 
 def metadata_path(dataset_dir: str | os.PathLike[str]) -> Path:
@@ -65,7 +96,7 @@ def initialize_dataset_metadata(
     demonstrations, evaluations, and skill replays must never silently share one
     LeRobot folder.
     """
-    with _METADATA_LOCK:
+    with _metadata_update(dataset_dir):
         current = read_dataset_metadata(dataset_dir)
         if current:
             existing_kind = str(current.get("kind", "collection"))
@@ -88,13 +119,57 @@ def add_episode_metadata(
     dataset_dir: str | os.PathLike[str], episode_index: int, metadata: dict
 ) -> None:
     """Attach metadata to one already-committed LeRobot episode."""
-    with _METADATA_LOCK:
+    with _metadata_update(dataset_dir):
         current = read_dataset_metadata(dataset_dir)
         if not current:
             raise ValueError("DFC dataset metadata was not initialized")
         episodes = current.setdefault("episodes", {})
         episodes[str(int(episode_index))] = dict(metadata)
         write_dataset_metadata(dataset_dir, current)
+
+
+def set_episode_metric(
+    dataset_dir: str | os.PathLike[str],
+    episode_index: int,
+    name: str,
+    value,
+    *,
+    expected_recorded_at: str | None = None,
+) -> dict:
+    """Set one quick metric on a committed episode and return its metadata.
+
+    The rollout writes ``metrics`` once, when it saves. This is the only later
+    writer, used when the operator picks or changes the outcome afterwards.
+    Annotations and every other part of the episode entry are retained.
+
+    Deleting an episode re-indexes the ones after it. A caller acting on an
+    episode it saw earlier passes that episode's ``recorded_at`` so a different
+    episode now at the same index is refused rather than relabeled.
+    """
+    with _metadata_update(dataset_dir):
+        current = read_dataset_metadata(dataset_dir)
+        episodes = current.get("episodes") or {}
+        episode_key = str(int(episode_index))
+        episode = episodes.get(episode_key)
+        if not isinstance(episode, dict):
+            raise KeyError(
+                f"episode {episode_key} has no DFC metadata in {dataset_dir}"
+            )
+        if (
+            expected_recorded_at is not None
+            and episode.get("recorded_at") != expected_recorded_at
+        ):
+            raise ValueError(
+                f"episode {episode_key} in {dataset_dir} is no longer the one "
+                "that was saved; reload and try again"
+            )
+        metrics = dict(episode.get("metrics") or {})
+        if name not in metrics or metrics[name] is not value:
+            metrics[name] = value
+            episode = {**episode, "metrics": metrics}
+            episodes[episode_key] = episode
+            write_dataset_metadata(dataset_dir, current)
+        return dict(episode)
 
 
 def set_episode_annotation(
@@ -117,7 +192,7 @@ def set_episode_annotation(
     if not isinstance(annotation_attrs, dict):
         raise TypeError("annotation_attrs must be a dict")
 
-    with _METADATA_LOCK:
+    with _metadata_update(dataset_dir):
         current = read_dataset_metadata(dataset_dir)
         if not current:
             current = {

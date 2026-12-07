@@ -641,13 +641,14 @@ def test_pedal_supports_cached_registry_from_before_pedal_methods(monkeypatch):
     assert commands == [("replug", "collection", "bimanual", controls)]
 
 
-def test_pedal_monitor_wires_double_tap_to_run_reset():
+def test_pedal_monitor_wires_short_and_long_press():
     import inspect
 
     from dual_flexiv_control.dashboard import app
 
     source = inspect.getsource(app._pedal_monitor)
-    assert "on_double_tap=_handle_pedal_double_tap" in source
+    assert "_handle_pedal_short_press" in source
+    assert "on_long_press=_handle_pedal_long_press" in source
 
 
 def test_factr_control_colors_are_semitransparent():

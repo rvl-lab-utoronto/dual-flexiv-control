@@ -71,6 +71,10 @@ class SessionView:
     run_seq: int = 0
     run_started_ts: float | None = None
     eval_success: bool | None = None
+    #: The episode the last finished eval saved, while its outcome can still be set.
+    eval_saved_episode: dict | None = None
+    #: The last finished run was an eval that ``next_episode`` can start again.
+    eval_next: bool = False
     message: str | None = None
     last_outcome: dict | None = None
     #: Camera nodes the daemon reports down/booting (runs are gated on empty).
@@ -652,6 +656,8 @@ class SessionManager:
                 run_seq=int(raw.get("run_seq") or 0),
                 run_started_ts=raw.get("run_started_ts"),
                 eval_success=raw.get("eval_success"),
+                eval_saved_episode=raw.get("eval_saved_episode"),
+                eval_next=bool(raw.get("eval_next")),
                 message=raw.get("message"),
                 last_outcome=raw.get("last_outcome"),
                 cameras_down=tuple(raw.get("cameras_down") or ()),

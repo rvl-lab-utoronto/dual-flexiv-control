@@ -4,6 +4,10 @@ The pedal presents itself as a normal USB keyboard, so a browser ``keydown``
 cannot distinguish it from the operator's keyboard.  Read its dedicated Linux
 event node instead.  The by-id path remains stable across unplug/replug and the
 reader reconnects automatically.
+
+Two gestures are recognized by how long the pedal is held (as on jeju): a short
+press, reported on release, and a long press, reported as soon as the pedal has
+been held for ``HOLD_S`` so the operator need not time the release.
 """
 
 from __future__ import annotations
@@ -33,33 +37,37 @@ _EVIOCGRAB = 0x40044590
 _RETRY_S = 2.0
 _SELECT_S = 1.0
 _TAP_DEBOUNCE_S = 0.08
-_DOUBLE_TAP_S = 0.60
+#: A press held this long is a long press; one released sooner is a short press.
+HOLD_S = 0.5
 
 
 class FootPedalMonitor:
-    """Dispatch single presses immediately and upgrade the second to double-tap.
+    """Turn pedal presses into short-press and long-press callbacks.
 
-    The first callback is intentionally not delayed: when it means stop, the
-    safety action remains immediate. A second press inside ``_DOUBLE_TAP_S``
-    invokes only ``on_double_tap`` and starts a fresh gesture window.
+    A release counts only once the press has lasted ``_TAP_DEBOUNCE_S``, so
+    contact bounce neither splits one press nor turns a long press into a short
+    one. Callbacks run on the reader thread and must not block for long.
     """
 
     def __init__(
         self,
-        on_tap: Callable[[], object],
+        on_short_press: Callable[[], object],
         *,
-        on_double_tap: Callable[[], object] | None = None,
+        on_long_press: Callable[[], object] | None = None,
         device_path: str | os.PathLike[str] = DEVICE_PATH,
+        hold_s: float = HOLD_S,
         autostart: bool = True,
     ) -> None:
-        self._on_tap = on_tap
-        self._on_double_tap = on_double_tap
+        self._on_short_press = on_short_press
+        self._on_long_press = on_long_press
         self.device_path = Path(device_path)
+        self.hold_s = float(hold_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._pressed: set[int] = set()
-        self._last_tap = float("-inf")
-        self._last_single_tap = float("-inf")
+        self._last_press = float("-inf")
+        #: When the gesture in progress began, or None between gestures.
+        self._down_at: float | None = None
         self.connected = False
         self.exclusive = False
         if autostart:
@@ -103,6 +111,7 @@ class FootPedalMonitor:
                 self.exclusive = False
                 log.warning("could not exclusively grab foot pedal: %s", exc)
             self._pressed.clear()
+            self._down_at = None
             log.info("foot pedal connected: %s", self.device_path)
             try:
                 self._read_device(fd)
@@ -122,44 +131,67 @@ class FootPedalMonitor:
     def _read_device(self, fd: int) -> None:
         buffered = bytearray()
         while not self._stop.is_set():
-            readable, _, _ = select.select([fd], [], [], _SELECT_S)
-            if not readable:
-                continue
-            chunk = os.read(fd, _INPUT_EVENT.size * 16)
-            if not chunk:
-                return
-            buffered.extend(chunk)
-            while len(buffered) >= _INPUT_EVENT.size:
-                raw = bytes(buffered[: _INPUT_EVENT.size])
-                del buffered[: _INPUT_EVENT.size]
-                _, _, event_type, code, value = _INPUT_EVENT.unpack(raw)
-                self._handle_event(event_type, code, value)
+            timeout = _SELECT_S
+            deadline = self._gesture_deadline()
+            if deadline is not None:
+                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+            readable, _, _ = select.select([fd], [], [], timeout)
+            if readable:
+                chunk = os.read(fd, _INPUT_EVENT.size * 16)
+                if not chunk:
+                    return
+                buffered.extend(chunk)
+                while len(buffered) >= _INPUT_EVENT.size:
+                    raw = bytes(buffered[: _INPUT_EVENT.size])
+                    del buffered[: _INPUT_EVENT.size]
+                    _, _, event_type, code, value = _INPUT_EVENT.unpack(raw)
+                    self._handle_event(event_type, code, value)
+            self._fire_due(time.monotonic())
+
+    def _gesture_deadline(self) -> float | None:
+        """When the gesture in progress resolves without further events."""
+        if self._down_at is None:
+            return None
+        if self._pressed:
+            return self._down_at + self.hold_s
+        return self._down_at + _TAP_DEBOUNCE_S
+
+    def _fire_due(self, now: float) -> None:
+        """Report a long press still held past ``hold_s`` or a debounced release."""
+        if self._down_at is None:
+            return
+        if self._pressed:
+            if now - self._down_at >= self.hold_s:
+                self._down_at = None  # its release is not another press
+                self._dispatch(self._on_long_press)
+        elif now - self._down_at >= _TAP_DEBOUNCE_S:
+            self._down_at = None
+            self._dispatch(self._on_short_press)
 
     def _handle_event(self, event_type: int, code: int, value: int) -> None:
-        """Debounce one or more keyboard events emitted by one physical tap."""
+        """Track one physical press across the keyboard events it emits."""
         if event_type != _EV_KEY:
             return
+        now = time.monotonic()
         if value == _KEY_RELEASED:
             self._pressed.discard(code)
+            if not self._pressed:
+                self._fire_due(now)
             return
         if value != _KEY_PRESSED:  # ignore kernel key-repeat events
             return
 
         first_key_of_press = not self._pressed
         self._pressed.add(code)
-        now = time.monotonic()
-        if not first_key_of_press or now - self._last_tap < _TAP_DEBOUNCE_S:
+        if not first_key_of_press or now - self._last_press < _TAP_DEBOUNCE_S:
+            return  # another key of this press, or contact bounce
+        self._last_press = now
+        self._down_at = now
+
+    @staticmethod
+    def _dispatch(callback: Callable[[], object] | None) -> None:
+        if callback is None:
             return
-        self._last_tap = now
-        callback = self._on_tap
-        if (
-            self._on_double_tap is not None
-            and now - self._last_single_tap <= _DOUBLE_TAP_S
-        ):
-            callback = self._on_double_tap
-            self._last_single_tap = float("-inf")
-        else:
-            self._last_single_tap = now
         try:
             callback()
         except Exception:  # noqa: BLE001 - keep the safety input thread alive
