@@ -40,6 +40,8 @@ from . import streamlit_port as sp
 from .bus import SessionBus
 from .bus import Snapshot
 from .bus import view_from_state
+from .calibrate import CalibratePanel
+from .calibrate import clear_targets
 from .content import ContentPane
 
 log = logging.getLogger(__name__)
@@ -114,6 +116,7 @@ class DashboardPage:
         self.registry = bus.registry
         self.rig = rig
         self.compose_error = compose_error
+        self.calibrate = CalibratePanel(self)
         self.snap: Snapshot = bus.snapshot
         self.mode = "Run"
         self.task_name: str | None = None
@@ -299,7 +302,12 @@ class DashboardPage:
 
     def _build_left(self) -> None:
         stx.segmented(sp.CONTROL_MODES, self.mode, key="control_workspace", on_change=self._set_mode)
-        self.slots.append(Slot(lambda: self.mode, self._build_mode_body))
+        self.slots.append(
+            Slot(
+                lambda: (self.mode, self.calibrate.rev if self.mode == "Calibrate" else 0),
+                self._build_mode_body,
+            )
+        )
         stx.divider()
         self._build_platform_controls()
         self.slots.append(Slot(self._sig_services, self._build_session_services))
@@ -311,23 +319,12 @@ class DashboardPage:
             return
         self.mode = mode
         if mode == "Run":
-            try:
-                from dual_flexiv_control.viser.service import service_if_started
-
-                service = service_if_started()
-                if service is not None:
-                    service.clear_calibration_targets()
-            except Exception:  # noqa: BLE001 - display-only overlay
-                log.debug("could not clear calibration targets", exc_info=True)
+            clear_targets()
         self.update()
 
     def _build_mode_body(self) -> None:
         if self.mode == "Calibrate":
-            stx.placeholder(
-                "Leader calibration",
-                "It captures leader reference poses and writes the FACTR convention; "
-                "that flow has not been verified here against real leaders.",
-            )
+            self.calibrate.build()
             return
         if not self._tasks:
             stx.alert(

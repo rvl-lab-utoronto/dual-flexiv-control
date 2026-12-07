@@ -676,6 +676,49 @@ def checkbox(
     lab.on("click", toggle)
 
 
+def radio(
+    options: Iterable[Any],
+    value: Any = None,
+    *,
+    key: str | None = None,
+    label: str | None = None,
+    on_change: Callable[[Any], Any] | None = None,
+    format_func: Callable[[Any], str] = str,
+    horizontal: bool = False,
+    label_visible: bool = False,
+) -> None:
+    """``st.radio`` (``label_visibility="collapsed"`` unless ``label_visible``)."""
+    options = list(options)
+    with element_container(key, width="content"):
+        with el("div", "stx-radio", testid="stRadio"):
+            if label and label_visible:
+                with el("label", "stx-widget-label", testid="stWidgetLabel"):
+                    raw(
+                        f"<p>{inline_md(esc(label))}</p>", "stx-md-small",
+                        testid="stMarkdownContainer",
+                    )
+            group = el(
+                "div", "stx-radio-group" + (" stx-radio-row" if horizontal else ""),
+                role="radiogroup", aria_label=label or "",
+            )
+            with group:
+                for option in options:
+                    on = option == value
+                    with el(
+                        "label", "stx-radio-option" + (" stx-radio-on" if on else ""),
+                        data_baseweb="radio",
+                    ) as lab:
+                        with el("div", "stx-radio-mark"):
+                            el("div", "stx-radio-dot")
+                        with el("div", "stx-radio-label"):
+                            raw(
+                                f"<p>{inline_md(esc(format_func(option)))}</p>", "stx-md-small",
+                                testid="stMarkdownContainer",
+                            )
+                    if on_change is not None and not on:
+                        lab.on("click", lambda _e, option=option: on_change(option))
+
+
 _ALERT_TESTID = {
     "info": "stAlertContentInfo",
     "warning": "stAlertContentWarning",
@@ -724,7 +767,13 @@ class Code:
             )
 
 
-def code(text: str, *, height: int | None = None, wrap: bool = False) -> Code:
+def code(
+    text: str,
+    *,
+    height: int | None = None,
+    wrap: bool = False,
+    language: str | None = None,
+) -> Code:
     """``st.code(language="text")``; with ``height`` the block scrolls inside it."""
     with element_container() as ec:
         if height:
@@ -764,11 +813,28 @@ def dialog(title: str, icon: str, on_close: Callable[..., Any], *, large: bool =
                     return el("div", "stx-vb", testid="stVerticalBlock")
 
 
-def expander(label: str) -> Element:
-    """``st.expander`` (collapsed): returns the body block (enter it)."""
+def expander(
+    label: str,
+    *,
+    expanded: bool = False,
+    on_toggle: Callable[[bool], Any] | None = None,
+) -> Element:
+    """``st.expander``: returns the body block (enter it).
+
+    A rebuilt region would close an open expander; pass ``expanded`` back from
+    ``on_toggle`` to keep it as the browser left it, as Streamlit does.
+    """
     with el("div", "stx-lw", testid="stLayoutWrapper"):
         with el("div", "stExpander", testid="stExpander"):
-            with el("details", "stx-expander"):
+            details = el("details", "stx-expander")
+            if expanded:
+                details._props["open"] = True
+            if on_toggle is not None:
+                details.on(
+                    "toggle", lambda e: on_toggle(bool(e.args)),
+                    js_handler="(e) => emit(e.target.open)",
+                )
+            with details:
                 raw(
                     '<span class="stx-expander-head"><span class="stx-expander-icon">'
                     f"{_EXPANDER_ARROW_SVG}</span><div class=\"stx-expander-label\">"
