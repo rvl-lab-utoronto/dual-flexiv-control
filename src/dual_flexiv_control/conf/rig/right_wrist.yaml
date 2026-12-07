@@ -1,0 +1,46 @@
+# @package _global_
+# Right arm + right wrist RealSense + the static ZED (2026-11-30: every rig must include the static
+# camera; the 11-26 dfc/replug_right demos were recorded on this rig without it).
+# Arm and leader settings match right_only; the wrist serial matches bimanual.
+defaults:
+  - /arm@arms.right: flexiv
+  - /camera@cameras.wrist_right: realsense_rgbd
+  - /camera@cameras.static: zed2_static
+  - /factr: right
+  - _self_
+
+# A saved bimanual skill can drive its right side here, but its recordings
+# cannot append to the original two-arm/multi-camera replay dataset.
+skill:
+  recording_repo_id: ${task.collection.repo_id}_skill_${skill.name}_right_wrist
+
+arms:
+  right:
+    control: ${policy.control}
+    name: "Rogers"
+    serial: Rizon4s-062837
+    # Elements tool profile (payload + TCP), not the gripper device identifier.
+    tool_name: "Flexiv-GN01"
+    control_enabled: true
+    # Allow the deliberate MoveJ home transition, but keep the runtime tracking
+    # guard enabled once streaming begins.
+    control_bootstrap_safety_check: false
+    control_safety_check: true
+    gripper:
+      enabled: true
+      name: "Flexiv-GN01"
+      velocity: 1.0          # Move velocity [m/s] (clamped to the gripper's params)
+      force: 25.0            # Move force [N]      (clamped to the gripper's params)
+      deadband: 0.005
+      # open_width: 0.10     # override physical width [m] at 0.0 (default: params max_width)
+      # closed_width: 0.0    # override physical width [m] at 1.0 (default: params min_width)
+      # move_rate_hz: 15.0   # max Move rate; deadband: 0.02; init_on_start: false
+
+cameras:
+  wrist_right:
+    placement: wrist_right
+    serial: "260322275173"
+  static:
+    placement: static
+    serial: ""
+    auto_serial: true

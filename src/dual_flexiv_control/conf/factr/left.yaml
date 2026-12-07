@@ -1,50 +1,92 @@
+# Left leader only: keep this profile synchronized with the corresponding
+# side in bimanual.yaml; the composed-config equivalence test covers this.
 defaults:
-  - base_factr
-  - _self_
-
-# Left leader only — the FACTR relay's WebSocket on :5000 (see
-# factr/bimanual.yaml for the full layout). Use when only the left leader is
-# plugged in, so no client is created for the absent right stream. Matches the
-# left entry of factr/bimanual.yaml. The FactrInterface node consumes this stream and
-# publishes the factr/left stream that control AND the dashboard read.
+- base_factr
+- _self_
 servers:
-  left: { host: localhost, port: 5000, endpoint: ws/left, request_timeout_s: 0.5, dof: 8 }
-
+  left:
+    host: localhost
+    port: 5000
+    endpoint: ws/left
+    request_timeout_s: 0.5
+    dof: 8
 leaders:
   left:
     dynamixel_id_start: 9
-    # Final FACTR torque gain per arm joint (J1/base through J7).
-    joint_torque_gain: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    joint_torque_gain:
+    - 1.0
+    - 0.5
+    - 0.5
+    - 0.5
+    - 0.8
+    - 0.55
+    - 0.55
     raw_to_dfc:
-      offsets_deg: [-78.05, 96.68, 97.47, 152.23, 1.32, 89.56, 75.94]
-      sign_flip_joints: [5]
+      offsets_deg:
+      - 40
+      - 140
+      - 90
+      - -180
+      - 0
+      - 0
+      - -90
+      sign_flip_joints:
+      - 5
       drop_trailing: 1
-      gripper_open: 1.0799
-      gripper_closed: 1.6153
+      gripper_open: 3.3978
+      gripper_closed: 3.9377
     dfc_to_factr:
-      signs: [1, 1, 1, 1, 1, -1, 1]
+      signs:
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
     control_gains:
       grav_comp_gain_ramp_time: 3.0
       force_feedback_gain_ramp_time: 1.0
       null_space_gain_ramp_time: 1.0
-      gravity_comp: { gain: 0.65 }
-      torque_feedback: { gain: 3.0, damping: 0.0, motor_scalar: 94.5652173913 }
+      gravity_comp:
+        gain: 0.55
+      torque_feedback:
+        gain: 1.5
+        damping: 0.05
+        motor_scalar: 94.5652173913
+        max_torque: 20.0
       static_friction_comp:
-        # Per-joint multipliers in J1..J7 order.
-        gain: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-      joint_limit_barrier: { kp: 0.0, kd: 0.0 }
-      null_space_regulation:
+        gain:
+        - 0.3
+        - 0.3
+        - 0.3
+        - 0.3
+        - 0.3
+        - 0.3
+        - 0.3
+      joint_limit_barrier:
         kp: 0.0
         kd: 0.0
-        torque_gain: [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-      joint_position_control: { kp: 1.03561658022, kd: 0.04315069084 }
-      # Flexiv signed finger force [N] -> leader trigger torque [Nm]. Start at
-      # zero and tune upward on hardware; transport/filtering can be tested first.
-      gripper_spring: { stiffness_nm_per_rad: 0.0, damping_nm_s_per_rad: 0.0, max_torque_nm: 0.05 }
-
-# Daemon-managed FACTR-Server launch (left leader only; see factr/bimanual.yaml).
+      null_space_regulation:
+        kp: 0.1
+        kd: 0.01
+        torque_gain:
+        - 1.0
+        - 1.0
+        - 1.0
+        - 1.0
+        - 1.0
+        - 1.0
+        - 1.0
+      joint_position_control:
+        kp: 1.03561658022
+        kd: 0.04315069084
+      gripper_spring:
+        stiffness_nm_per_rad: 0.1
+        damping_nm_s_per_rad: 0.0
+        max_torque_nm: 0.25
 launch:
   enabled: true
   workdir: ~/FACTR-Server/FACTR_Teleop
   teleop_modules:
-    left: src.factr_teleop.factr_teleop.factr_rizon_teleop        # single-board
+    left: src.factr_teleop.factr_teleop.factr_rizon_teleop

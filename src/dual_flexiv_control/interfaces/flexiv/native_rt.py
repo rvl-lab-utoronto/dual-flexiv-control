@@ -1,11 +1,11 @@
-"""Launch the RDK 1.8 C++ hardware joint-position controller.
+"""Launch the RDK 1.8 C++ hardware joint-impedance controller.
 
 The Python arm process owns the shared-memory segments for its whole lifetime.
-During a hardware qpos control session it releases its Python ``Robot`` handle
+During a hardware joint control session it releases its Python ``Robot`` handle
 and this process temporarily becomes the sole RDK owner, consuming the existing
 brain channels and publishing into the existing telemetry rings.
-It preserves the selected qpos mode: RT position uses 1 kHz streaming, while
-NRT joint impedance uses RDK's bounded discrete motion generator.
+Both qpos and policy-side-accumulated delta_qpos use RDK's bounded NRT joint-impedance
+motion generator.
 """
 
 from __future__ import annotations
@@ -75,12 +75,23 @@ def controller_args(
     _add(args, "--setpoint-shm", setpoint_shm)
     _add(args, "--command-shm", command_shm)
     for signal, flag in (
+        ("robot_timestamp", "--robot-timestamp-shm"),
         ("q", "--q-shm"),
+        ("theta", "--theta-shm"),
         ("dq", "--dq-shm"),
+        ("dtheta", "--dtheta-shm"),
         ("tau", "--tau-shm"),
+        ("tau_des", "--tau-des-shm"),
+        ("tau_dot", "--tau-dot-shm"),
         ("tau_ext", "--tau-ext-shm"),
         ("tau_interact", "--tau-interact-shm"),
+        ("temperature", "--temperature-shm"),
+        ("flange_pose", "--flange-pose-shm"),
         ("ft_sensor_raw", "--ft-sensor-raw-shm"),
+        ("wrench_tcp", "--wrench-tcp-shm"),
+        ("wrench_world", "--wrench-world-shm"),
+        ("wrench_tcp_raw", "--wrench-tcp-raw-shm"),
+        ("wrench_world_raw", "--wrench-world-raw-shm"),
         ("wrench", "--wrench-shm"),
         ("eef", "--eef-shm"),
         ("eef_vel", "--eef-vel-shm"),
@@ -98,21 +109,23 @@ def controller_args(
     _add(args, "--safety-check", int(arm.control_safety_check))
     _add(args, "--tolerance", arm.control_tolerance)
     _add(args, "--verbose", int(arm.verbose_rdk))
-    _add(args, "--rt-priority", arm.rt_priority)
     _add(args, "--max-joint-vel", coeffs.max_joint_vel)
     _add(args, "--max-joint-acc", coeffs.max_joint_acc)
     _add(args, "--control-mode", control.mode)
-    _add(args, "--control-rate", arm.control_rate_hz)
-    if control.mode == "NRT_JOINT_IMPEDANCE":
-        impedance = control.joint_impedance
-        if impedance is None:
-            raise ValueError("NRT_JOINT_IMPEDANCE requires joint_impedance")
-        _add(args, "--joint-stiffness-scale", coeffs.joint_stiffness_scale)
-        if impedance.K_q_fraction is not None:
-            _add(args, "--joint-k-fraction", impedance.K_q_fraction)
-        else:
-            _add(args, "--joint-k", _vector(impedance.K_q))
-        _add(args, "--joint-z", _vector(impedance.Z_q))
+    _add(args, "--control-rate", arm.rate_hz)
+    if control.mode != "NRT_JOINT_IMPEDANCE":
+        raise ValueError(
+            f"native joint control requires NRT_JOINT_IMPEDANCE, got {control.mode!r}"
+        )
+    impedance = control.joint_impedance
+    if impedance is None:
+        raise ValueError("NRT_JOINT_IMPEDANCE requires joint_impedance")
+    _add(args, "--joint-stiffness-scale", coeffs.joint_stiffness_scale)
+    if impedance.K_q_fraction is not None:
+        _add(args, "--joint-k-fraction", impedance.K_q_fraction)
+    else:
+        _add(args, "--joint-k", _vector(impedance.K_q))
+    _add(args, "--joint-z", _vector(impedance.Z_q))
     if (factr_shm is None) != (command_eef_shm is None):
         raise ValueError("factr_shm and command_eef_shm must be provided together")
     if factr_shm is not None:

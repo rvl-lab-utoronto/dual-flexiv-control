@@ -7,19 +7,30 @@ dof: 7
 wrench_frame: local        # local (TCP frame, == RDK ext_wrench_in_tcp) | world (ext_wrench_in_world)
 require_operational: false # read-only: do NOT enable / release brakes by default
 verbose_rdk: false
-rate_hz: 1000.0
+rate_hz: 200.0
 # `control` is selected by the task and interpolated onto each arm by the rig.
 
-# One stream per proprio signal -> published as "<side>/<signal>".
-# Dims align with Flexiv RDK 1.8 RobotStates: q/dq/tau/tau_ext/tau_interact=DoF;
-# ft_sensor_raw/wrench=6; eef(pose)=7; eef_vel(vel)=6.
+# One stream per Flexiv RDK 1.8 RobotStates field -> "<side>/<signal>".
+# eef/eef_vel and wrench are stable compatibility aliases; explicit flange and
+# TCP/world filtered/raw wrench streams preserve the complete native state.
 streams:
-  q:             { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  dq:            { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  tau:           { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  tau_ext:       { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  tau_interact:  { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  ft_sensor_raw: { dim: 6, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  wrench:        { dim: 6, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  eef:           { dim: 7, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
-  eef_vel:       { dim: 6, dtype: float64, capacity: 4096, rate_hz: 1000.0 }
+  robot_timestamp: { dim: 2, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  q:             { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  theta:         { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  dq:            { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  dtheta:        { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  tau:           { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  tau_des:       { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  tau_dot:       { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  tau_ext:       { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  tau_interact:  { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  temperature:   { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  flange_pose:   { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  ft_sensor_raw: { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  wrench_tcp:    { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  wrench_world:  { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  wrench_tcp_raw: { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  wrench_world_raw: { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  wrench:        { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  eef:           { dim: 7, dtype: float64, capacity: 4096, rate_hz: 200.0 }
+  eef_vel:       { dim: 6, dtype: float64, capacity: 4096, rate_hz: 200.0 }

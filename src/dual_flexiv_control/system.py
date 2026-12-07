@@ -139,7 +139,15 @@ def build_consumer(
     if config.runtime.phase == "skill":
         skill = load_skill(config.skill.root, config.skill.name)
         source_task = str(skill.source.get("task_name") or "")
-        if source_task and task_name and source_task != task_name:
+        reset_for_requested_task = bool(
+            task_name and getattr(config.task, "reset_skill", None) == skill.name
+        )
+        if (
+            source_task
+            and task_name
+            and source_task != task_name
+            and not reset_for_requested_task
+        ):
             raise ValueError(
                 f"skill {skill.name!r} belongs to task {source_task!r}, not "
                 f"the requested task {task_name!r}"
@@ -155,9 +163,9 @@ def build_consumer(
             config.recording,
             task_name or source_task or None,
             skill,
-            action_ema_beta=config.policy.action_ema_beta,
-            gripper_closed_threshold=getattr(
-                config.skill, "gripper_closed_threshold", 0.65
+            gripper_closed_threshold=(
+                config.skill.gripper_closed_threshold
+                if config.skill.binarize_gripper else None
             ),
             factr=config.factr,
         )

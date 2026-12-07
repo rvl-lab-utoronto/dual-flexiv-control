@@ -15,6 +15,8 @@ from dual_flexiv_control.policy_artifact import PolicyDatasetSpec
 from dual_flexiv_control.policy_artifact import PolicyInputSpec
 from dual_flexiv_control.policy_artifact import PolicyModelSpec
 from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
+from dual_flexiv_control.policy_artifact import policy_action_source
+from dual_flexiv_control.policy_artifact import policy_output_space
 
 
 def _metadata() -> PolicyArtifactMetadata:
@@ -86,6 +88,86 @@ def test_policy_artifact_metadata_rejects_unknown_schema_version():
 
     with pytest.raises(ValueError, match="unsupported policy artifact schema version"):
         PolicyArtifactMetadata.from_dict(payload)
+
+
+def test_available_cosmos_artifact_does_not_require_openpi_norm_stats():
+    metadata = replace(
+        _metadata(),
+        model=replace(
+            _metadata().model,
+            family="cosmos",
+            model_type="cosmos",
+            label="Cosmos Policy/Predict2",
+        ),
+        checkpoint=PolicyArtifactFile(
+            path="/checkpoints/iter_000050000",
+            format="torch_distributed_checkpoint",
+            step=50_000,
+        ),
+        normalization=PolicyArtifactFile(format="cosmos_native"),
+    )
+
+    assert PolicyArtifactMetadata.from_dict(metadata.to_dict()) == metadata
+
+
+def test_available_openpi_artifact_still_requires_norm_stats():
+    with pytest.raises(ValueError, match="OpenPI.*normalization"):
+        replace(_metadata(), normalization=PolicyArtifactFile())
+
+
+@pytest.mark.parametrize(
+    ("output_space", "action_dim", "action_field", "representation"),
+    [
+        ("qpos", 16, "q_d", "delta_from_current_state"),
+        ("delta_qpos", 16, "delta_q_d", "direct"),
+        ("end_effector", 16, "pose_d", "direct"),
+        ("eef_vel", 14, "twist_d", "direct"),
+        ("force", 14, "wrench_d", "direct"),
+    ],
+)
+def test_policy_contract_supports_each_runtime_output_space(
+    output_space, action_dim, action_field, representation
+):
+    contract = canonical_dfc_policy_contract(output_space=output_space)
+
+    assert contract.control_kind == output_space
+    assert contract.action.shape == (action_dim,)
+    assert contract.action.names[0] == f"left.{action_field}.0"
+    last_index = policy_output_space(output_space).arm_dim - 1
+    assert contract.action.names[-2] == f"right.{action_field}.{last_index}"
+    assert contract.model_action_representation == representation
+
+
+def test_joint_velocity_is_not_a_supported_policy_output_space():
+    with pytest.raises(ValueError, match="unknown policy output space"):
+        policy_output_space("qvel")
+
+
+def test_recorded_commanded_qpos_dataset_is_source_for_delta_qpos():
+    qpos = policy_output_space("qpos")
+    features = {
+        "action": {"shape": [16], "names": list(qpos.action_names)},
+        # Raw measured velocity may exist but must not be selected.
+        "viz.left.dq": {"shape": [7]},
+        "viz.right.dq": {"shape": [7]},
+    }
+
+    assert policy_action_source(features, "qpos").direct is True
+    delta = policy_action_source(features, "delta_qpos")
+    assert delta.direct is True
+    assert delta.primary_keys == ()
+
+
+def test_delta_qpos_rejects_non_commanded_qpos_action_layout():
+    delta = policy_output_space("delta_qpos")
+    features = {
+        "action": {"shape": [delta.action_dim], "names": list(delta.action_names)},
+        "viz.left.dq": {"shape": [7]},
+        "viz.right.dq": {"shape": [7]},
+    }
+
+    with pytest.raises(ValueError, match="commanded-qpos"):
+        policy_action_source(features, "delta_qpos")
 
 
 def test_policy_vector_names_must_match_shape():

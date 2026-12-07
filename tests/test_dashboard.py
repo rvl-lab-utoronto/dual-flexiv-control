@@ -507,6 +507,10 @@ def test_launch_buttons_are_green_stop_is_red_and_leader_cards_use_arm_colors():
     css = app._PAGE_CSS
     collection = css.split(".st-key-collection_launch button {", 1)[1].split("}", 1)[0]
     assert "background-color: #16a34a" in collection
+    reset_collect = css.split(
+        ".st-key-reset_collect button:not(:disabled) {", 1
+    )[1].split("}", 1)[0]
+    assert "background-color: #d97706" in reset_collect
     stop = css.split(
         ".st-key-collection_stop button:not(:disabled),", 1
     )[1].split("}", 1)[0]
@@ -521,8 +525,8 @@ def test_launch_buttons_are_green_stop_is_red_and_leader_cards_use_arm_colors():
 @pytest.mark.parametrize(
     ("phase", "label", "key"),
     [
-        ("collection", "■ Stop [Space]", "collection_stop"),
-        ("eval", "■ Stop [Space]", "run_stop"),
+        ("collection", "■ Stop [Space / Pedal]", "collection_stop"),
+        ("eval", "■ Stop [Space / Pedal]", "run_stop"),
     ],
 )
 def test_active_collection_and_eval_stop_live_in_launch_controls(
@@ -575,6 +579,67 @@ def test_active_run_stop_keybind_is_space_for_collection_eval_and_skills():
     assert "event.code === 'Space' || key === ' '" in source
     assert "'.st-key-collection_stop button, .st-key-run_stop button'" in source
     assert "key === 's'" not in source
+
+
+def test_pedal_uses_dedicated_device_monitor_not_a_keyboard_character():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    keybinds = inspect.getsource(app._collection_keybinds)
+    main = inspect.getsource(app.main)
+    controls = inspect.getsource(app._render_controls)
+
+    assert "_pedal_monitor()" in main
+    assert (
+        "_configure_pedal_collection(registry, task, rig.name, control_enabled)"
+        in controls
+    )
+    assert "KeyB" not in keybinds
+    assert "key === 'b'" not in keybinds
+
+
+def test_pedal_supports_cached_registry_from_before_pedal_methods(monkeypatch):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    commands = []
+
+    class Manager:
+        @staticmethod
+        def view():
+            return SimpleNamespace(state="viewing", run_active=False, pending=None)
+
+    class LegacyRegistry:
+        manager = Manager()
+
+        @staticmethod
+        def launch(task, phase, rig, *, control_enabled=None):
+            commands.append((task.name, phase, rig, control_enabled))
+
+        @staticmethod
+        def stop_active():
+            commands.append("stop")
+
+    registry = LegacyRegistry()
+    task = SimpleNamespace(name="replug")
+    controls = {"left": True, "right": False}
+    monkeypatch.setattr(app, "_registry", lambda: registry)
+
+    app._configure_pedal_collection(registry, task, "bimanual", controls)
+
+    assert app._handle_pedal_tap() == "collection"
+    assert commands == [("replug", "collection", "bimanual", controls)]
+
+
+def test_pedal_monitor_wires_double_tap_to_run_reset():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    source = inspect.getsource(app._pedal_monitor)
+    assert "on_double_tap=_handle_pedal_double_tap" in source
 
 
 def test_factr_control_colors_are_semitransparent():
@@ -636,13 +701,14 @@ def test_status_viewer_precedes_bottom_left_platform_cards():
     assert "_robot_data_status()" not in source
     assert 'key="sidebar_platform_controls"' in sidebar
     assert "st.columns" not in sidebar
+    assert 'key="sidebar_platform_primary_row"' in sidebar
     assert "horizontal=True" in sidebar
     assert 'horizontal_alignment="distribute"' in sidebar
     assert 'vertical_alignment="center"' in sidebar
     assert 'gap="small"' in sidebar
     assert sidebar.index("_render_rig_status_card(rig)") < sidebar.index(
-        "_render_cluster_status_bar()"
-    ) < sidebar.index("_render_platform_restart_card()")
+        "_render_platform_restart_card()"
+    ) < sidebar.index("_render_cluster_status_bar()")
 
     for renderer in (
         app._render_rig_status_card,
@@ -658,8 +724,9 @@ def test_status_viewer_precedes_bottom_left_platform_cards():
     assert 'horizontal_alignment="distribute"' in cluster_source
     assert "st.columns" not in cluster_source
     assert 'f"{dot} **User**"' in cluster_source
-    assert '"Cluster user"' in cluster_source
-    assert "configured_cluster_usernames()" in cluster_source
+    assert '"Training host"' in cluster_source
+    assert '"Training host user"' in cluster_source
+    assert "configured_training_hosts()" in cluster_source
     assert 'label_visibility="collapsed",\n            width=300,' in cluster_source
     assert "**Cluster**" not in cluster_source
 
@@ -699,13 +766,15 @@ def test_platform_restart_hands_desktop_script_to_user_service_manager(
 
     monkeypatch.setattr(app, "_PLATFORM_RESTART_SCRIPT", script)
     monkeypatch.setattr(app.subprocess, "run", run)
+    monkeypatch.setattr(app._arms, "active_rig", lambda: "right_wrist")
 
     app._restart_platform_from_desktop()
 
     command, kwargs = calls[0]
     assert command[:3] == ["/usr/bin/systemd-run", "--user", "--collect"]
     assert command[-1] == str(script)
-    assert command[-2].startswith("--unit=dfc-platform-restart-")
+    assert command[-3].startswith("--unit=dfc-platform-restart-")
+    assert command[-2] == "--setenv=DFC_DASHBOARD_RIG=right_wrist"
     assert kwargs == {
         "check": False,
         "capture_output": True,
@@ -824,6 +893,7 @@ def test_storage_uses_compact_task_header_and_asset_tabs():
     assert 'f"📝 Annotate task ({rollout_count})"' in task_annotation_source
     assert "_storage_datasets_for_kind(group, None)" in task_annotation_source
     assert "_oopsie_annotator.start_task_service(" in task_annotation_source
+    assert "_refresh_oopsie_conversion_runtime()" in task_annotation_source
     assert "Episode checkbox selection and the rollout filter do not" in (
         task_annotation_source
     )
@@ -866,6 +936,39 @@ def test_storage_uses_compact_task_header_and_asset_tabs():
     assert ':blue[Demo]' in rollout_source
     assert ':violet[Eval ·' in rollout_source
     assert ':green[Skill rollout ·' in rollout_source
+
+
+def test_oopsie_runtime_refresh_rebinds_hot_loaded_sink(monkeypatch):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    class FreshIdentity:
+        pass
+
+    class FreshSink:
+        pass
+
+    refreshed = SimpleNamespace(
+        OopsieIdentity=FreshIdentity,
+        OopsieSink=FreshSink,
+    )
+    monkeypatch.setattr(
+        app._oopsie_annotator,
+        "OopsieIdentity",
+        app._oopsie_annotator.OopsieIdentity,
+    )
+    monkeypatch.setattr(
+        app._oopsie_annotator,
+        "OopsieSink",
+        app._oopsie_annotator.OopsieSink,
+    )
+    monkeypatch.setattr(app.importlib, "reload", lambda _module: refreshed)
+
+    app._refresh_oopsie_conversion_runtime()
+
+    assert app._oopsie_annotator.OopsieIdentity is FreshIdentity
+    assert app._oopsie_annotator.OopsieSink is FreshSink
 
 
 def test_storage_asset_selection_subsets_rendered_recordings(monkeypatch):
@@ -1211,15 +1314,66 @@ def test_task_and_skill_labels_share_inline_control_styling():
     skills = inspect.getsource(app._render_skill_bar)
     assert '<h4 class="dfc-inline-control-label">Task</h4>' in controls
     assert '<h4 class="dfc-inline-control-label">Skill</h4>' in skills
+    assert controls.index("_render_task_leader_controls(") < controls.index(
+        "_render_skill_bar(registry)"
+    )
     assert 'label_visibility="collapsed"' in controls
     assert 'label_visibility="collapsed"' in skills
     assert "TASK_ROW_COLUMNS" in controls
     assert "CONTROL_ROW_COLUMNS" in skills
-    assert app.CONTROL_ROW_COLUMNS == (0.55, 2.45, 1.1, 0.55, 0.55)
-    assert app.TASK_ROW_COLUMNS == (0.55, 1.75, 1.05, 1.45, 0.45)
+    assert app.CONTROL_ROW_COLUMNS == (0.55, 2.9, 1.3, 0.55, 0.55, 0.45)
+    assert app.TASK_ROW_COLUMNS == (0.55, 1.55, 1.0, 1.35, 1.4, 0.45)
+    assert len(app.CONTROL_ROW_COLUMNS) == len(app.TASK_ROW_COLUMNS) == len(
+        app.EVAL_ROW_COLUMNS
+    ) == 6
+    assert sum(app.CONTROL_ROW_COLUMNS) == pytest.approx(
+        sum(app.TASK_ROW_COLUMNS)
+    ) == pytest.approx(sum(app.EVAL_ROW_COLUMNS))
+    assert (
+        app.CONTROL_ROW_COLUMNS[0]
+        == app.TASK_ROW_COLUMNS[0]
+        == app.EVAL_ROW_COLUMNS[0]
+    )
     assert ".dfc-inline-control-label" in app._PAGE_CSS
     assert "margin: 0 !important" in app._PAGE_CSS
     assert 'height: 2.5rem' in app._PAGE_CSS
+    label_rule = app._PAGE_CSS.split(".dfc-inline-control-label {", 1)[1].split(
+        "}", 1
+    )[0]
+    assert "justify-content: flex-start" in label_rule
+    assert "white-space: nowrap !important" in label_rule
+    assert (
+        ".st-key-task_control_row,\n"
+        ".st-key-task_leader_control_row,\n"
+        ".st-key-skill_control_row,\n"
+        ".st-key-eval_control_row {\n"
+        "    padding-block: 0.35rem;\n"
+        "}"
+    ) in app._PAGE_CSS
+
+
+def test_task_leader_toggle_is_state_driven_and_uses_aggregate_commands():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    source = inspect.getsource(app._render_task_leader_controls)
+    assert '<h4 class="dfc-inline-control-label">Leaders</h4>' in source
+    assert '"▶ Enable leaders"' in source
+    assert '"■ Disable leaders"' in source
+    assert "_factr_toggle_action(" in source
+    assert "_arms.grav_comp_state(status)" in source
+    assert "_TASK_LEADER_ACTION_KEY" in source
+    assert '"action": "disable"' in source
+    assert '"action": "enable"' in source
+    assert source.count(".button(") == 1
+    assert "registry.enable_leaders(task.name)" in source
+    assert "registry.disable_leaders()" in source
+    assert "task is None" in source
+    assert len(app.LEADER_ROW_COLUMNS) == len(app.TASK_ROW_COLUMNS)
+    assert app.LEADER_ROW_COLUMNS[0] > app.TASK_ROW_COLUMNS[0]
+    assert app.LEADER_ROW_COLUMNS[1] == app.TASK_ROW_COLUMNS[1]
+    assert sum(app.LEADER_ROW_COLUMNS) == pytest.approx(sum(app.TASK_ROW_COLUMNS))
 
 
 def test_arm_controls_precede_task_and_collect_shares_the_task_row():
@@ -1236,9 +1390,43 @@ def test_arm_controls_precede_task_and_collect_shares_the_task_row():
     assert 'collect_clicked = task_cols[2].button(' in controls
     assert '"⇄ Collect" if switching else "▶ Collect"' in controls
     assert 'key="collection_launch"' in controls
-    assert 'home_pose_clicked = task_cols[3].button(' in controls
+    assert 'reset_collect_clicked = task_cols[3].button(' in controls
+    assert '"↺ Reset + Collect"' in controls
+    assert 'key="reset_collect"' in controls
+    assert "registry.reset_and_collect(" in controls
+    assert 'home_pose_clicked = task_cols[4].button(' in controls
     assert '"Save home pose" if home_pose_for_task else "Record home pose"' in controls
-    assert 'task_cols[4].button(' in controls
+    assert 'task_cols[5].button(' in controls
+    assert controls.index("_render_active_run_stop(registry)") < controls.index(
+        "_collection_keybinds()"
+    )
+
+
+def test_reset_and_collect_command_carries_one_success_gated_followup():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    payloads = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda payload: payloads.append(payload) or True
+
+    assert manager.reset_and_collect(
+        "replug",
+        "replug-reset",
+        control_enabled={"left": True, "right": False},
+    ) is True
+    assert payloads == [{
+        "cmd": "start",
+        "phase": "skill",
+        "task": "replug",
+        "skill": "replug-reset",
+        "control_enabled": {"left": True, "right": False},
+        "on_success": {
+            "cmd": "start",
+            "phase": "collection",
+            "task": "replug",
+            "control_enabled": {"left": True, "right": False},
+        },
+    }]
 
 
 def test_save_start_qpos_updates_only_its_yaml_block(tmp_path):
@@ -1318,7 +1506,7 @@ def test_eval_has_an_aligned_text_header():
     from dual_flexiv_control.dashboard import app
 
     controls = inspect.getsource(app._render_controls)
-    assert app.EVAL_ROW_COLUMNS == (0.55, 1.4, 1.4, 0.75, 1.1)
+    assert app.EVAL_ROW_COLUMNS == (0.55, 1.4, 1.4, 0.75, 1.1, 1.1)
     assert "eval_cols = st.columns(" in controls
     assert 'with st.container(key="eval_control_row"):' in controls
     assert "EVAL_ROW_COLUMNS" in controls
@@ -1327,8 +1515,145 @@ def test_eval_has_an_aligned_text_header():
     assert "host_choice = eval_cols[2].selectbox(" in controls
     assert "port_raw = eval_cols[3].text_input(" in controls
     assert "if eval_cols[4].button(" in controls
+    assert "if eval_cols[5].button(" in controls
+    assert 'key="task_reset"' in controls
+    assert 'task=task.name' in controls
+    assert 'switch=switching' in controls
     assert ".st-key-eval_control_row" in app._PAGE_CSS
+    assert ".st-key-task_reset button:not(:disabled)" in app._PAGE_CSS
     assert "padding-block: 0.35rem" in app._PAGE_CSS
+
+
+def test_eval_outcome_buttons_appear_only_during_eval(monkeypatch):
+    from contextlib import nullcontext
+
+    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard.session import SessionView
+
+    calls = []
+
+    class Column:
+        def button(self, label, **kwargs):
+            calls.append((label, kwargs))
+            return label.startswith("✓")
+
+    class Registry:
+        @staticmethod
+        def set_eval_success(success):
+            calls.append(("result", success))
+            return True
+
+        @staticmethod
+        def stop_active():
+            calls.append(("stop",))
+            return True
+
+    monkeypatch.setattr(app.st, "container", lambda **_kwargs: nullcontext())
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app.st, "columns", lambda *_args, **_kwargs: (Column(), Column()))
+    monkeypatch.setattr(app.st, "toast", lambda message: calls.append(("toast", message)))
+    monkeypatch.setattr(
+        app.st, "rerun", lambda **kwargs: calls.append(("rerun", kwargs))
+    )
+
+    app._render_eval_outcome_controls(
+        Registry(), SessionView(state="eval", eval_success=False)
+    )
+    assert calls[0][0] == "✓ Success"
+    assert calls[0][1]["type"] == "secondary"
+    assert calls[1][0] == "✕ Failure · selected"
+    assert calls[1][1]["type"] == "primary"
+    assert ("result", True) in calls
+    assert ("stop",) in calls
+
+    calls.clear()
+    app._render_eval_outcome_controls(Registry(), SessionView(state="viewing"))
+    assert calls == []
+
+
+def test_eval_outcome_accepts_a_cached_legacy_session_view(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    button_calls = []
+
+    class Column:
+        def button(self, label, **kwargs):
+            button_calls.append((label, kwargs))
+            return False
+
+    monkeypatch.setattr(app.st, "container", lambda **_kwargs: nullcontext())
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app.st, "columns", lambda *_args, **_kwargs: (Column(), Column()))
+
+    app._render_eval_outcome_controls(
+        SimpleNamespace(),
+        SimpleNamespace(state="eval", run_id="old", run_seq=1),
+    )
+
+    assert [call[0] for call in button_calls] == ["✓ Success", "✕ Failure"]
+
+
+def test_eval_failure_click_records_stops_and_saves(monkeypatch):
+    from contextlib import nullcontext
+
+    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard.session import SessionView
+
+    calls = []
+
+    class Column:
+        def button(self, label, **_kwargs):
+            return label.startswith("✕")
+
+    class Registry:
+        @staticmethod
+        def set_eval_success(success):
+            calls.append(("result", success))
+            return True
+
+        @staticmethod
+        def stop_active():
+            calls.append(("stop",))
+            return True
+
+    monkeypatch.setattr(app.st, "container", lambda **_kwargs: nullcontext())
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app.st, "columns", lambda *_args, **_kwargs: (Column(), Column()))
+    monkeypatch.setattr(app.st, "toast", lambda message: calls.append(("toast", message)))
+    monkeypatch.setattr(app.st, "rerun", lambda **kwargs: calls.append(("rerun", kwargs)))
+
+    app._render_eval_outcome_controls(
+        Registry(), SessionView(state="eval", eval_success=None)
+    )
+
+    assert calls[0] == ("result", False)
+    assert calls[1] == ("stop",)
+    assert "failure" in calls[2][1]
+    assert calls[3] == ("rerun", {"scope": "app"})
+
+
+def test_task_reset_skill_only_resolves_an_available_named_skill(tmp_path):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.dashboard import app
+
+    task = TaskInfo(
+        "replug", "replug", 1, 10, tmp_path / "replug.yaml",
+        reset_skill="replug-reset",
+    )
+    available = SimpleNamespace(name="replug-reset")
+
+    assert app._reset_skill_for_task(task, [available]) is available
+    assert app._reset_skill_for_task(task, [SimpleNamespace(name="other")]) is None
+    assert app._reset_skill_for_task(
+        TaskInfo("pick", "pick", 1, 10, tmp_path / "pick.yaml"), [available]
+    ) is None
 
 
 def test_task_and_skill_start_unselected_and_skill_details_wait_for_selection():
@@ -1411,6 +1736,21 @@ def test_discover_tasks_reads_phase_fields():
     assert handover.eval_repo_id == "dfc/handover_bimanual_v2_eval"
 
 
+def test_discover_tasks_reads_task_level_reset_skill(tmp_path):
+    (tmp_path / "replug.yaml").write_text(
+        "language_instruction: Resettable task\n"
+        "reset_skill: replug-reset\n"
+        "collection:\n"
+        "  repo_id: dfc/replug\n"
+        "  num_episodes: 1\n"
+        "eval:\n"
+        "  num_timesteps: 10\n"
+    )
+
+    [task] = discover_tasks(tmp_path)
+    assert task.reset_skill == "replug-reset"
+
+
 def test_discover_tasks_every_entry_has_an_instruction():
     # The dropdown filters to real tasks: each must carry a language_instruction.
     assert all(t.language_instruction for t in discover_tasks())
@@ -1419,7 +1759,9 @@ def test_discover_tasks_every_entry_has_an_instruction():
 def test_discover_policies_finds_shipped_types():
     # The eval launcher's policy-type dropdown: real entries only, no schema base.
     policies = discover_policies()
-    assert {"acme", "openpi", "pi05_aloha"} <= set(policies)
+    assert {"acme", "cosmos", "openpi", "openpi_rtc", "pi05_aloha"} <= set(
+        policies
+    )
     assert "base_policy" not in policies
 
 
@@ -1482,6 +1824,58 @@ def test_policy_server_info_keeps_failed_probe_informational(tmp_path, monkeypat
     assert not info.reachable
     assert info.transport == "websocket"
     assert "timed out" in policy_servers.policy_server_help(info)
+
+
+def test_policy_server_info_flags_standard_openpi_as_rtc_incompatible(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import policy_servers
+
+    (tmp_path / "openpi_rtc.yaml").write_text(
+        "adapter: openpi\ntransport: websocket\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        policy_servers,
+        "_probe_websocket",
+        lambda *_args: {"policy_contract": {"control_kind": "qpos"}},
+    )
+
+    info = policy_servers.inspect_policy_server(
+        "openpi_rtc", "localhost", 8000, policy_dir=tmp_path,
+    )
+
+    assert info.reachable
+    assert not info.compatible
+    help_text = policy_servers.policy_server_help(info)
+    assert "incompatible" in help_text
+    assert "Server version 'OpenPI RTC'" in help_text
+
+
+def test_policy_server_info_probes_cosmos_over_http(tmp_path, monkeypatch):
+    from dual_flexiv_control.dashboard import policy_servers
+
+    (tmp_path / "cosmos.yaml").write_text(
+        "adapter: cosmos\ntransport: cosmos_http\n",
+        encoding="utf-8",
+    )
+    probes = []
+    monkeypatch.setattr(
+        policy_servers,
+        "_probe_http",
+        lambda endpoint, timeout: probes.append((endpoint, timeout))
+        or {"server": {"checkpoint_path": "/models/cosmos/iter_000015000"}},
+    )
+
+    info = policy_servers.inspect_policy_server(
+        "cosmos", "borabora", 8777, policy_dir=tmp_path,
+    )
+
+    assert info.reachable
+    assert info.endpoint == "http://borabora:8777"
+    assert info.adapter == "cosmos"
+    assert info.transport == "cosmos_http"
+    assert probes == [("http://borabora:8777", 1.5)]
 
 
 def test_eval_launchability_does_not_depend_on_factr_leaders():
@@ -2120,8 +2514,8 @@ def test_read_arm_status_live_iff_stream_fresh(tmp_path):
         "runX",
         registry,
     )
-    # READY, E-stop clear, controlling, servo on, mode 6 = NRT_JOINT_POSITION.
-    vec = np.array([1.0, 0.0, 1.0, 1.0, 6.0])
+    # READY, E-stop clear, controlling, servo on, mode 4 = joint impedance.
+    vec = np.array([1.0, 0.0, 1.0, 1.0, 4.0])
     try:
         # Stale sample (dead producer) -> disconnected, mode unknown.
         writer.write(vec, _time.monotonic_ns() - int(60e9))
@@ -2139,9 +2533,9 @@ def test_read_arm_status_live_iff_stream_fresh(tmp_path):
         try:
             import flexivrdk  # noqa: F401
 
-            assert fresh.mode.lower().replace(" ", "_") == "nrt_joint_position"
+            assert fresh.mode.lower().replace(" ", "_") == "nrt_joint_impedance"
         except ImportError:
-            assert fresh.mode == "mode 6"
+            assert fresh.mode == "mode 4"
     finally:
         writer.close()
 

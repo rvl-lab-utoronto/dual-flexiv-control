@@ -59,7 +59,10 @@ class TaskInfo:
     """Demonstration recording repo configured for this task, if declared."""
 
     eval_repo_id: str | None = None
-    """Evaluation recording repo (explicit, or the standard ``_eval`` companion)."""
+    """Legacy/default eval repo; session launches use a policy-specific suffix."""
+
+    reset_skill: str | None = None
+    """Taught skill that restores this task's physical scene, if configured."""
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,7 @@ def discover_tasks(task_dir: Path = TASK_GROUP_DIR) -> list[TaskInfo]:
                 path=path,
                 collection_repo_id=collection_repo_id,
                 eval_repo_id=eval_repo_id,
+                reset_skill=_maybe_str(cfg, "reset_skill"),
             )
         )
     return tasks

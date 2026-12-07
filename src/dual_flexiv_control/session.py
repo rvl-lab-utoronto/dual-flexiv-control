@@ -22,7 +22,11 @@ session drops back to VIEWING with the hardware untouched.
   server; a ``"skill"`` phase takes ``"skill": <saved skill name>`` instead of a
   task), ``{"cmd": "switch", …same fields…}`` (atomic mode switch: stops any
   active run, then starts this one the moment the session is idle — see
-  ``state.pending``), ``{"cmd": "stop"}`` (also cancels a pending switch),
+  ``state.pending``). A start may carry one validated ``"on_success"`` start;
+  the daemon queues it only while the first run is healthy, which powers the
+  reset-skill → collection workflow. ``{"cmd": "stop"}`` also cancels a pending
+  switch or success continuation. ``{"cmd": "restart"}`` stops and queues an
+  exact replay of the active run command,
   ``{"cmd": "reconnect_arm", "side": "<side>"}`` / ``{"cmd": "respawn_camera",
   "name": "zed:<name>"}`` (replace that hardware node now, when no run needs
   it), ``{"cmd": "start_factr"}`` / ``{"cmd": "stop_factr"}`` /
@@ -35,7 +39,13 @@ session drops back to VIEWING with the hardware untouched.
   torque mode over ~3s),
   ``{"cmd": "enable_force_feedback"}`` /
   ``{"cmd": "disable_force_feedback"}`` (ramp follower-force feedback on every
-  leader independently of gravity compensation), ``{"cmd": "gripper",
+  leader independently of gravity compensation),
+  ``{"cmd": "enable_leaders", "task": "<name>"}`` (set the selected task's
+  saved home pose as every leader's null-space target, enable force feedback,
+  then ramp gravity/static-friction and the master torque gate on) /
+  ``{"cmd": "disable_leaders"}`` (reuse the master three-second ramp-down path,
+  then clear the force-feedback and null-space targets),
+  ``{"cmd": "gripper",
   "side": "<side>", "action": "close|open|home"}`` (an explicit idle-time
   follower-gripper action),
   ``{"cmd": "shutdown"}``. stdin EOF == shutdown, so a dead dashboard can
@@ -71,11 +81,14 @@ and daemon shutdown SIGINTs the group so the leader servos always de-energize.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import logging
+import math
 import multiprocessing as mp
 import os
 import queue as queue_mod
+import re
 import signal
 import sys
 import threading
@@ -236,6 +249,8 @@ class SessionState:
     phase: str | None = None
     run_seq: int = 0
     run_started_ts: float | None = None
+    #: Operator-selected outcome for the active eval: None, success, or failure.
+    eval_success: bool | None = None
     heartbeat_ts: float = 0.0
     #: Transient operator feedback (e.g. a refused start); cleared on the next start.
     message: str | None = None
@@ -248,9 +263,9 @@ class SessionState:
     #: is respawned to IDLE telemetry automatically; runs it would feed are
     #: refused until it is back. Never auto-enters control.
     arms_down: list = field(default_factory=list)
-    #: A queued start waiting for the session to go idle (the ``switch``
-    #: command's tail): ``{phase, task, skill}``, or None. The UI keys its
-    #: "switching…" affordance on this — there is no separate state value.
+    #: A queued start waiting for the session to go idle (an atomic switch's tail
+    #: or a successful-run continuation): ``{phase, task, skill, ...}``, or None.
+    #: The UI keys its transition affordance on this; there is no separate state.
     pending: dict | None = None
     #: Daemon-managed FACTR-Server processes (grav-comp leaders + API relay):
     #: the supervisor's status dict (state/countdown/units/down), or None when
@@ -340,13 +355,88 @@ def _override_value(overrides: list[str], key: str) -> str | None:
     return None
 
 
+#: Policy metadata probe budget for a remote eval server.
+_PREFLIGHT_TCP_TIMEOUT_S = 3.0
+
+
+def _policy_recording_name(metadata: object, fallback: str) -> str:
+    """Resolve the operator-facing policy name advertised by a server."""
+    candidates: list[object] = []
+    if isinstance(metadata, Mapping):
+        artifact = metadata.get("policy_artifact")
+        if isinstance(artifact, Mapping):
+            training = artifact.get("training_config")
+            if isinstance(training, Mapping):
+                candidates.append(training.get("job_name"))
+            candidates.extend(
+                (artifact.get("policy_name"), artifact.get("artifact_id"))
+            )
+        candidates.extend(
+            (metadata.get("policy_name"), metadata.get("model_name"))
+        )
+    candidates.append(fallback)
+    for candidate in candidates:
+        name = str(candidate or "").strip()
+        if name:
+            return name
+    return "policy"
+
+
+def _repo_component(value: object, fallback: str) -> str:
+    """Make one readable, filesystem-safe dataset path component."""
+    component = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value).strip()).strip(".-")
+    return component or fallback
+
+
+def policy_eval_repo_id(
+    *, task_name: str, collection_repo_id: str, policy_name: str
+) -> str:
+    """Return ``<namespace>/<task>_eval_<policy>`` for one dashboard eval."""
+    namespace, separator, _leaf = str(collection_repo_id).rpartition("/")
+    leaf = (
+        f"{_repo_component(task_name, 'task')}_eval_"
+        f"{_repo_component(policy_name, 'policy')}"
+    )
+    return f"{namespace}/{leaf}" if separator else leaf
+
+
+def advertised_policy_profile(run_config: Config) -> tuple[str | None, str]:
+    """Inspect an eval server and return ``(control kind, policy name)``.
+
+    Servers without DFC's canonical metadata keep the explicitly composed
+    controller for compatibility.  Once a server advertises ``policy_contract``,
+    however, that contract is authoritative and malformed metadata is fatal. The
+    artifact's training job name identifies its evaluation dataset; legacy and
+    serverless policies fall back to the selected policy config's stable name.
+    """
+    policy = run_config.policy
+    fallback_name = str(getattr(policy, "name", None) or policy.kind or "policy")
+    if getattr(policy, "kind", None) != "remote":
+        return None, fallback_name
+
+    from .policy import policy_contract_from_metadata
+    from .policy import probe_policy_metadata
+    from .policy import validate_rtc_server_metadata
+
+    metadata = probe_policy_metadata(
+        policy,
+        connect_timeout_s=_PREFLIGHT_TCP_TIMEOUT_S,
+        infer_timeout_s=_PREFLIGHT_TCP_TIMEOUT_S,
+    )
+    validate_rtc_server_metadata(policy, metadata)
+    contract = policy_contract_from_metadata(metadata)
+    control_kind = None if contract is None else contract.control_kind
+    return control_kind, _policy_recording_name(metadata, fallback_name)
+
+
+def advertised_policy_control_kind(run_config: Config) -> str | None:
+    """Compatibility shorthand for the server-advertised control kind."""
+    return advertised_policy_profile(run_config)[0]
+
+
 # ---------------------------------------------------------------------------
 # Run preflight (fail fast BEFORE the arms are told to enter control)
 # ---------------------------------------------------------------------------
-
-#: TCP probe budget for a remote eval policy server.
-_PREFLIGHT_TCP_TIMEOUT_S = 3.0
-
 
 def preflight_run(run_config: Config, phase: str) -> str | None:
     """Why this run would die on its external dependencies, or None to proceed.
@@ -362,11 +452,11 @@ def preflight_run(run_config: Config, phase: str) -> str | None:
       ``factr/<side>`` streams the run will actually read (the daemon's
       :meth:`SessionDaemon._factr_stale_sides` gate in ``_handle_start``), not
       on a separate HTTP probe that could disagree with them.
-    * eval — for a ``remote`` policy, a bare TCP connect to ``host:port``:
-      protocol-agnostic (openpi websocket + ACME HTTP alike) and catches the
-      dominant failure, connection refused. The consumer's own connect stays
-      the backstop for servers that accept then fail. Non-remote kinds (e.g.
-      ``hold``) need no server.
+    * eval — metadata-driven launches already completed a protocol handshake.
+      Legacy servers without a canonical contract get a bare TCP connect to
+      ``host:port``: protocol-agnostic (OpenPI websocket + ACME HTTP alike) and
+      enough to catch connection refusal. The consumer's own connection remains
+      the backstop. Non-remote kinds (e.g. ``hold``) need no server.
     * skill — nothing external (arm proprio only).
     * home_pose — the same live FACTR stream/grav-comp checks as collection,
       applied by the daemon immediately before control starts.
@@ -374,6 +464,11 @@ def preflight_run(run_config: Config, phase: str) -> str | None:
     if phase == EVAL:
         policy = run_config.policy
         if getattr(policy, "kind", None) != "remote":
+            return None
+        # Metadata-driven launch already completed a stronger protocol-level
+        # handshake. Avoid following it with a bare TCP connection that an
+        # OpenPI websocket server would quite reasonably log as a bad handshake.
+        if getattr(policy, "require_server_contract", False):
             return None
         import socket
 
@@ -439,6 +534,11 @@ class _ActiveRun:
     proc: mp.process.BaseProcess
     stop_event: object                      # the consumer's own mp Event
     command_sides: list[str]
+    #: Validated start payload retained so an operator reset can replay the exact
+    #: policy/skill/control selection after the ordinary stop/save path finishes.
+    start_cmd: dict = field(default_factory=dict)
+    #: Signed-byte shared value for eval outcome (-1 unset, 0 failure, 1 success).
+    eval_result: object | None = None
     control_released_event: object | None = None
     stopping: bool = False
     #: Dropout watchdog arms once every commanded side has reported control_active=1.
@@ -448,12 +548,15 @@ class _ActiveRun:
 
 @dataclass
 class _PendingStart:
-    """A validated start waiting for the session to go idle (``switch``'s tail)."""
+    """A validated start waiting for the session to go idle."""
 
     cmd: dict
     #: Monotonic deadline for the arm wind-down wait; None while a run is still
     #: stopping/saving (the countdown arms once the consumer is reaped).
     deadline: float | None = None
+    #: Nonzero when this continuation may fire only if that exact run exits
+    #: naturally and successfully. Ordinary atomic switches use None.
+    after_success_run_seq: int | None = None
 
 
 @dataclass
@@ -769,6 +872,10 @@ class SessionDaemon:
                 self._handle_switch(cmd)
             elif kind == "stop":
                 self._handle_stop()
+            elif kind == "restart":
+                self._handle_restart()
+            elif kind == "set_eval_success":
+                self._handle_eval_success(cmd)
             elif kind == "reconnect_arm":
                 self._handle_reconnect_arm(cmd)
             elif kind == "respawn_camera":
@@ -787,6 +894,10 @@ class SessionDaemon:
                 self._handle_force_feedback(enable=True, side=cmd.get("side"))
             elif kind == "disable_force_feedback":
                 self._handle_force_feedback(enable=False, side=cmd.get("side"))
+            elif kind == "enable_leaders":
+                self._handle_leaders(enable=True, task=cmd.get("task"))
+            elif kind == "disable_leaders":
+                self._handle_leaders(enable=False)
             elif kind == "gripper":
                 self._handle_gripper(cmd)
             else:
@@ -841,6 +952,15 @@ class SessionDaemon:
             )
         ):
             return f"bad start command (control_enabled={control_enabled!r})"
+        on_success = cmd.get("on_success")
+        if on_success is not None:
+            if not isinstance(on_success, dict) or on_success.get("cmd") != "start":
+                return "bad start command (on_success must be one start command)"
+            if on_success.get("on_success") is not None:
+                return "bad start command (on_success cannot be nested)"
+            error = SessionDaemon._validate_start(on_success)
+            if error is not None:
+                return f"bad start command (invalid on_success: {error})"
         return None
 
     def _handle_start(self, cmd: dict) -> None:
@@ -929,7 +1049,47 @@ class SessionDaemon:
             extra.append(f"skill.name={skill_name}")
         dry_run_note = None
         try:
-            run_config = compose_config(run_overrides(self.overrides, task, phase, extra))
+            overrides = run_overrides(self.overrides, task, phase, extra)
+            run_config = compose_config(overrides)
+            if phase == EVAL:
+                advertised_kind, advertised_name = advertised_policy_profile(
+                    run_config
+                )
+                if (
+                    advertised_kind is not None
+                    and advertised_kind != run_config.policy.control.kind
+                ):
+                    previous_kind = run_config.policy.control.kind
+                    control_override = (
+                        f"control@policy.control={advertised_kind}"
+                    )
+                    overrides = run_overrides(
+                        self.overrides, task, phase, [*extra, control_override]
+                    )
+                    run_config = compose_config(overrides)
+                    log.info(
+                        "eval policy metadata selected %s control "
+                        "(replacing configured %s)",
+                        advertised_kind,
+                        previous_kind,
+                    )
+                if advertised_kind is not None:
+                    run_config.policy.require_server_contract = True
+                # Evaluation recordings are policy artifacts, not just task
+                # artifacts. Keeping each selected policy in its own dataset
+                # prevents incompatible action spaces (for example qpos and
+                # delta_qpos) from ever competing for the same LeRobot schema.
+                run_config.policy.name = advertised_name
+                run_config.task.eval.repo_id = policy_eval_repo_id(
+                    task_name=task,
+                    collection_repo_id=run_config.task.collection.repo_id,
+                    policy_name=advertised_name,
+                )
+                log.info(
+                    "eval recording selected %s for policy %s",
+                    run_config.task.eval.repo_id,
+                    advertised_name,
+                )
             if phase == EVAL:
                 blockers = {}
                 for side, arm in run_config.arms.items():
@@ -1036,11 +1196,17 @@ class SessionDaemon:
         stop_event = self.ctx.Event()
         control_released_event = self.ctx.Event()
         consumer.bind_control_released_event(control_released_event)
+        eval_result = None
+        if phase == EVAL:
+            eval_result = self.ctx.Value("b", -1)
+            consumer.bind_eval_result(eval_result)
         proc = self.ctx.Process(target=run_node, args=(consumer, stop_event), name=consumer.name)
         proc.start()
         self.run = _ActiveRun(
             phase=phase, task=task, proc=proc,
             stop_event=stop_event, command_sides=command_sides,
+            start_cmd={**cmd, "cmd": "start"},
+            eval_result=eval_result,
             control_released_event=control_released_event,
         )
         self.state.state = phase
@@ -1048,12 +1214,36 @@ class SessionDaemon:
         self.state.phase = phase
         self.state.run_seq += 1
         self.state.run_started_ts = time.time()
+        self.state.eval_success = None
         self.state.message = dry_run_note
-        self._clear_pending()  # a queued start firing later would just be refused
+        self._clear_pending()  # discard the pending command that just fired
+        on_success = cmd.get("on_success")
+        if on_success is not None:
+            self._set_pending(
+                on_success,
+                deadline=None,
+                after_success_run_seq=self.state.run_seq,
+            )
         log.info("run %d: %s task=%s%s (consumer pid %s; commanding %s)",
                  self.state.run_seq, phase, task,
                  f" skill={skill_name}" if skill_name else "",
                  proc.pid, command_sides)
+
+    def _handle_eval_success(self, cmd: dict) -> None:
+        """Set the outcome that the active eval commits with its DFC sidecar."""
+        run = self.run
+        success = cmd.get("success")
+        if run is None or run.phase != EVAL or run.eval_result is None:
+            self.state.message = "no eval is active — no outcome was recorded"
+            return
+        if not isinstance(success, bool):
+            self.state.message = f"bad eval outcome {success!r}"
+            return
+        run.eval_result.value = 1 if success else 0
+        self.state.eval_success = success
+        self.state.message = (
+            "eval marked success" if success else "eval marked failure"
+        )
 
     def _handle_switch(self, cmd: dict) -> None:
         """Atomic mode switch: stop the active run (if any), then start ``cmd``.
@@ -1088,13 +1278,24 @@ class SessionDaemon:
                 f"switching to {phase} — waiting for the arm(s) to go idle…"
             )
 
-    def _set_pending(self, cmd: dict, deadline: float | None) -> None:
-        self.pending = _PendingStart(cmd=dict(cmd), deadline=deadline)
+    def _set_pending(
+        self,
+        cmd: dict,
+        deadline: float | None,
+        after_success_run_seq: int | None = None,
+    ) -> None:
+        self.pending = _PendingStart(
+            cmd=dict(cmd),
+            deadline=deadline,
+            after_success_run_seq=after_success_run_seq,
+        )
         self.state.pending = {
             "phase": cmd.get("phase"),
             "task": cmd.get("task"),
             "skill": cmd.get("skill"),
         }
+        if after_success_run_seq is not None:
+            self.state.pending["after_success_run_seq"] = after_success_run_seq
 
     def _clear_pending(self) -> None:
         self.pending = None
@@ -1144,6 +1345,29 @@ class SessionDaemon:
             self.run.stop_event.set()
             self.state.state = SAVING
             log.info("stop requested: %s run winding down (episode saving)…", self.run.phase)
+
+    def _handle_restart(self) -> None:
+        """Stop/save the active run, then replay its exact validated start."""
+        if self.run is None:
+            self.state.message = "no active run to reset"
+            return
+        phase = self.run.phase
+        restart = dict(self.run.start_cmd)
+        if not restart:
+            # Compatibility for an in-memory run created before ``start_cmd``
+            # existed; production starts always retain the complete payload.
+            restart = {
+                "cmd": "start",
+                "phase": self.run.phase,
+                "task": self.run.task,
+            }
+        self._handle_switch(restart)
+        if self.pending is not None:
+            self.state.message = (
+                f"resetting {phase} — stopping/saving the current run, then "
+                "starting it again…"
+            )
+            log.info("reset requested: %s run will restart after cleanup", phase)
 
     def _handle_reconnect_arm(self, cmd: dict) -> None:
         """Replace an arm node NOW (fresh process → fresh RDK connection, IDLE).
@@ -1312,6 +1536,217 @@ class SessionDaemon:
         _ok, detail = self.factr_servers.request_restart()
         self.state.message = detail
         self.state.factr_servers = self.factr_servers.status()
+
+    @staticmethod
+    def _post_factr_control(srv, route: str, payload: dict | None = None) -> None:
+        """POST one FACTR control route and fully drain/close the response."""
+        import http.client
+
+        conn = http.client.HTTPConnection(
+            srv.host, srv.port, timeout=srv.request_timeout_s
+        )
+        try:
+            if payload is None:
+                conn.request("POST", route)
+            else:
+                body = json.dumps(payload, separators=(",", ":"))
+                conn.request(
+                    "POST",
+                    route,
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status != 200:
+                raise http.client.HTTPException(f"HTTP {resp.status}")
+        finally:
+            conn.close()
+
+    def _handle_leaders(
+        self, enable: bool, task: str | None = None
+    ) -> None:
+        """Enable every task torque term, or safely disable every torque target.
+
+        Enabling is deliberately task-aware: null-space regulation receives the
+        selected task's canonical follower home pose before any leader's master
+        torque gate is raised. Every side must be prepared successfully before
+        master enable begins; a partial failure sends all sides back through the
+        ordinary master ramp-down route.
+        """
+        import http.client
+
+        if not enable:
+            self._handle_grav_comp(enable=False)
+            master_message = self.state.message
+            if self.config.runtime.sim:
+                return
+            servers = self._factr_control_servers(None, "leaders disable")
+            if not servers:
+                return
+            cleared, failures = self._disable_factr_term_targets(servers)
+            if failures:
+                self.state.message = (
+                    f"{master_message}; force-feedback/null-space disable: "
+                    f"{', '.join(cleared) or 'none'} ok; "
+                    f"{'; '.join(failures)}"
+                )
+            else:
+                self.state.message = (
+                    f"{master_message}; force feedback and null space disabled "
+                    f"— leader(s) {', '.join(cleared)}"
+                )
+            return
+        if not isinstance(task, str) or re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]*", task
+        ) is None:
+            self.state.message = f"leaders enable: invalid task {task!r}"
+            return
+        if self.run is not None or self.pending is not None:
+            self.state.message = (
+                "cannot change task leader null-space torque during a run or "
+                "queued transition — stop it first"
+            )
+            return
+        if self.config.runtime.sim:
+            self.state.message = (
+                f"leaders enable for task {task}: sim runtime — no FACTR servers "
+                "to signal"
+            )
+            log.info("leaders enable requested for task %s in sim — no-op", task)
+            return
+        servers = self._factr_control_servers(None, "leaders enable")
+        if not servers:
+            return
+
+        try:
+            overrides = run_overrides(self.overrides, task, COLLECTION)
+            task_config = compose_config(overrides)
+            configured_targets = task_config.task.collection.start_qpos
+        except Exception as exc:  # noqa: BLE001 - reject bad task without daemon exit
+            log.exception("leaders enable task=%s failed to compose", task)
+            self.state.message = f"leaders enable failed for task {task}: {exc}"
+            return
+
+        targets: dict[str, list[float]] = {}
+        invalid: list[str] = []
+        for side, srv in servers.items():
+            raw = configured_targets.get(side)
+            try:
+                target = [float(value) for value in raw]
+            except (TypeError, ValueError):
+                invalid.append(f"{side} (missing or non-numeric)")
+                continue
+            try:
+                expected = int(srv.dof) - 1
+            except (AttributeError, TypeError, ValueError):
+                invalid.append(f"{side} (invalid configured leader DoF)")
+                continue
+            if len(target) != expected or not all(
+                math.isfinite(value) for value in target
+            ):
+                invalid.append(f"{side} (expected {expected} finite joints)")
+                continue
+            targets[side] = target
+        if invalid:
+            self.state.message = (
+                f"leaders enable refused for task {task}: invalid "
+                f"collection.start_qpos for {', '.join(invalid)}"
+            )
+            return
+
+        failures: list[str] = []
+        # Prepare task-specific and feedback targets before requesting any
+        # master-gate raise. Every side must reach this point first.
+        for side, srv in servers.items():
+            steps = (
+                (
+                    f"/null_space_{side}",
+                    {
+                        "enabled": True,
+                        "target_dfc_rad": targets[side],
+                    },
+                    "null space",
+                ),
+                (f"/enable_force_feedback_{side}", None, "force feedback"),
+            )
+            for route, payload, label in steps:
+                try:
+                    self._post_factr_control(srv, route, payload)
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    failures.append(f"{side} {label}: {exc}")
+                    log.error(
+                        "leaders enable %s: POST http://%s:%s%s failed: %s",
+                        label, srv.host, srv.port, route, exc,
+                    )
+                    break
+
+        if not failures:
+            for side, srv in servers.items():
+                route = f"/enable_grav_comp_{side}"
+                try:
+                    self._post_factr_control(srv, route)
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    failures.append(f"{side} master torque: {exc}")
+                    log.error(
+                        "leaders enable master: POST http://%s:%s%s failed: %s",
+                        srv.host, srv.port, route, exc,
+                    )
+
+        if failures:
+            # Avoid asymmetric physical output. Even sides that enabled cleanly
+            # return through FACTR's existing three-second master ramp.
+            for side, srv in servers.items():
+                try:
+                    self._post_factr_control(srv, f"/disable_grav_comp_{side}")
+                except (OSError, http.client.HTTPException, ValueError):
+                    log.exception(
+                        "leaders enable rollback could not disable %s master torque",
+                        side,
+                    )
+            _cleared, cleanup_failures = self._disable_factr_term_targets(servers)
+            failures.extend(
+                f"rollback {failure}" for failure in cleanup_failures
+            )
+            self.state.message = (
+                f"leaders enable failed for task {task}; all leaders sent to "
+                f"ramp-down — {'; '.join(failures)}"
+            )
+            return
+
+        sides = ", ".join(servers)
+        self.state.message = (
+            f"leaders enabling for task {task} ({sides}) — null space and force "
+            "feedback enabled; gravity/static friction and master torque ramping"
+        )
+        log.info("leaders enabling for task %s: %s", task, sides)
+
+    def _disable_factr_term_targets(
+        self, servers: dict
+    ) -> tuple[list[str], list[str]]:
+        """Clear feedback/null-space targets after starting the master ramp."""
+        import http.client
+
+        cleared: list[str] = []
+        failures: list[str] = []
+        for side, srv in servers.items():
+            side_failed = False
+            for route, payload, label in (
+                (f"/disable_force_feedback_{side}", None, "force feedback"),
+                (f"/null_space_{side}", {"enabled": False}, "null space"),
+            ):
+                try:
+                    self._post_factr_control(srv, route, payload)
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    side_failed = True
+                    failures.append(f"{side} {label}: {exc}")
+                    log.error(
+                        "leaders disable %s: POST http://%s:%s%s failed: %s",
+                        label, srv.host, srv.port, route, exc,
+                    )
+            if not side_failed:
+                cleared.append(side)
+        return cleared, failures
 
     def _handle_grav_comp(self, enable: bool, side: str | None = None) -> None:
         """Trigger one or every leader's master torque transition over HTTP.
@@ -1503,6 +1938,25 @@ class SessionDaemon:
             "phase": run.phase, "task": run.task,
             "outcome": outcome, "exitcode": run.proc.exitcode, "detail": detail,
         }
+        continuation = self.pending
+        if (
+            continuation is not None
+            and continuation.after_success_run_seq == self.state.run_seq
+        ):
+            if outcome == "finished":
+                log.info(
+                    "run %d finished successfully — queued %s continuation retained",
+                    self.state.run_seq,
+                    continuation.cmd.get("phase"),
+                )
+            else:
+                next_phase = continuation.cmd.get("phase")
+                self._clear_pending()
+                self.state.message = (
+                    f"{run.phase} did not finish successfully — queued "
+                    f"{next_phase} start cancelled"
+                )
+                log.warning("%s", self.state.message)
         # If the consumer died without brain.close() (crash/SIGKILL), its control
         # channel segments + manifests leak — sweep them so the next run's arms
         # can never attach a dead channel.
@@ -1513,6 +1967,7 @@ class SessionDaemon:
         self.state.task = None
         self.state.phase = None
         self.state.run_started_ts = None
+        self.state.eval_success = None
         self.run = None
         log.info("run ended: %s (%s)", outcome, detail)
         return True

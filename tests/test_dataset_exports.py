@@ -124,6 +124,83 @@ def test_oopsie_sink_refuses_to_invent_missing_measured_gripper_state(tmp_path):
     assert not output.exists()
 
 
+def test_oopsie_sink_uses_valid_dfc_visualization_gripper_measurements(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("oopsie_data_tools")
+    episode = _oopsie_episode(tmp_path, measured_gripper=False)
+    measured = np.linspace(0.09, 0.045, len(episode.frames))
+    episode = replace(
+        episode,
+        features={
+            **episode.features,
+            "viz.left.gripper": {"dtype": "float64", "shape": [3]},
+            "viz_meta.left.gripper.valid": {
+                "dtype": "float32",
+                "shape": [1],
+                "names": ["valid"],
+            },
+        },
+        frames=tuple(
+            {
+                **frame,
+                "viz.left.gripper": np.asarray([width, 2.0, 0.0]),
+                "viz_meta.left.gripper.valid": np.asarray([1.0]),
+            }
+            for frame, width in zip(episode.frames, measured, strict=True)
+        ),
+    )
+    output = tmp_path / "oopsie-viz-gripper"
+    sink = OopsieSink(
+        output,
+        identity=OopsieIdentity(lab_id="test_lab", operator_name="tester"),
+    )
+
+    sink.write_episode(episode)
+    sink.finalize()
+
+    with h5py.File(output / "dfc-demo-episode-0000.h5", "r") as handle:
+        np.testing.assert_allclose(
+            handle["observations/robot_states/gripper_position"][:, 0],
+            measured,
+        )
+
+
+def test_oopsie_sink_rejects_invalid_visualization_gripper_measurement(tmp_path):
+    pytest.importorskip("oopsie_data_tools")
+    episode = _oopsie_episode(tmp_path, measured_gripper=False)
+    episode = replace(
+        episode,
+        features={
+            **episode.features,
+            "viz.left.gripper": {"dtype": "float64", "shape": [3]},
+            "viz_meta.left.gripper.valid": {
+                "dtype": "float32",
+                "shape": [1],
+                "names": ["valid"],
+            },
+        },
+        frames=tuple(
+            {
+                **frame,
+                "viz.left.gripper": np.asarray([0.08, 2.0, 0.0]),
+                "viz_meta.left.gripper.valid": np.asarray(
+                    [0.0 if index == 3 else 1.0]
+                ),
+            }
+            for index, frame in enumerate(episode.frames)
+        ),
+    )
+    output = tmp_path / "oopsie-invalid-viz-gripper"
+    sink = OopsieSink(
+        output,
+        identity=OopsieIdentity(lab_id="test_lab", operator_name="tester"),
+    )
+
+    with pytest.raises(ValueError, match="first at frame 3"):
+        sink.write_episode(episode)
+    sink.abort()
+
+
 def test_oopsie_sink_carries_full_human_annotations_for_each_user(tmp_path):
     h5py = pytest.importorskip("h5py")
     pytest.importorskip("oopsie_data_tools")

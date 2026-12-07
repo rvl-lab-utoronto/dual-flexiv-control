@@ -24,6 +24,11 @@ from ..streams.stream import StreamReader
 
 log = logging.getLogger(__name__)
 
+#: Shared live joint-command cadence for policy eval and skill replay. Source
+#: waypoints retain their policy/skill FPS; qpos commands are linearly sampled at
+#: this rate between adjacent waypoints.
+DEFAULT_COMMAND_FREQUENCY_HZ = 200.0
+
 #: Logical leaf names for an arm's control channels. ``setpoint`` (high-rate,
 #: latest-wins joint/cartesian targets) and ``command`` (reliable discrete events)
 #: are always present for a control-enabled arm; ``gripper`` is an optional
@@ -64,9 +69,9 @@ def gripper_spec(side: str, ch_cfg) -> StreamSpec:
 def setpoint_dim(ctrl_cfg) -> int:
     """Width of the setpoint vector: the sum of the *streamed* command fields.
 
-    ``ControlCfg.command`` maps every command-struct field to its dim; only the
-    fields listed in ``ControlCfg.streamed`` are sent per tick (the rest, e.g.
-    ``dq_max``/``ddq_max``, are static limits taken from the coefficients).
+    ``ControlCfg.command`` maps controller and policy-space fields to dimensions;
+    only fields in ``ControlCfg.streamed`` are sent per tick. Other entries are
+    relative policy fields resolved upstream or static coefficient-backed limits.
     """
     return int(sum(ctrl_cfg.command[f] for f in ctrl_cfg.streamed))
 
@@ -94,14 +99,14 @@ def slice_streamed(ctrl_cfg, vec: np.ndarray) -> dict[str, np.ndarray]:
     return {f: v[s:e].copy() for f, s, e in streamed_layout(ctrl_cfg)}
 
 
-#: The one streamed command field a learned policy's action fills, per control
-#: kind — its *action space*. The policy emits this field (per side); the arm's
+#: The command-space field a learned policy's action fills, per control kind —
+#: its *action space*. Relative fields may be resolved before streaming; the arm's
 #: RDK mode (set from ``ControlCfg.mode``) defines how it's realised. Everything
 #: else the kind streams is filled by :func:`pack_action` (feedforward → zeros;
 #: absolute non-primary targets → held at the measured value).
 _ACTION_PRIMARY = {
     "qpos": "q_d",          # joint positions
-    "qvel": "dq_d",         # joint velocities (arm integrates to q_d)
+    "delta_qpos": "delta_q_d",  # per-step joint deltas (policy executor integrates)
     "end_effector": "pose_d",   # TCP pose
     "eef_vel": "twist_d",   # TCP twist (arm integrates to pose_d)
     "force": "wrench_d",    # TCP wrench on force-controlled axes
@@ -114,7 +119,7 @@ _ABSOLUTE_FIELDS = frozenset({"q_d", "pose_d"})
 
 
 def action_field(ctrl_cfg) -> str:
-    """The streamed field a policy action fills for this control kind (its action space)."""
+    """The field a policy action fills for this control kind (its action space)."""
     try:
         return _ACTION_PRIMARY[ctrl_cfg.kind]
     except KeyError:
@@ -132,8 +137,9 @@ def action_dim(ctrl_cfg) -> int:
 def action_hold_fields(ctrl_cfg) -> list[str]:
     """Streamed fields that must be *held at measured* (absolute, non-primary).
 
-    These need a measured value supplied to :func:`pack_action` (via ``held``);
-    for the wired kinds only ``force`` has one (``pose_d`` on the motion axes).
+    These need a measured value supplied to :func:`pack_action` (via ``held``).
+    delta_qpos uses measured q as its integration baseline and streams the
+    resulting q_d; force holds pose_d on its motion axes.
     """
     primary = action_field(ctrl_cfg)
     return [f for f in ctrl_cfg.streamed if f != primary and f in _ABSOLUTE_FIELDS]
@@ -172,15 +178,15 @@ def pack_action(ctrl_cfg, primary_value, held: dict | None = None) -> np.ndarray
 #: without IK). ``force`` is absent: a wrench implies no kinematic displacement.
 _HORIZON_KIND = {
     "qpos": "q",
-    "qvel": "q",
+    "delta_qpos": "q",
     "end_effector": "eef",
     "eef_vel": "eef",
 }
 
 #: Measured proprio signal each kind's estimate integrates from (chunk sums are
-#: relative): ``qvel`` needs the current ``q``, ``eef_vel`` the current ``eef``
+#: relative): ``delta_qpos`` needs current ``q``, ``eef_vel`` current ``eef``
 #: pose. Absolute kinds (``qpos``/``end_effector``) need no baseline.
-_HORIZON_BASE = {"qvel": "q", "eef_vel": "eef"}
+_HORIZON_BASE = {"delta_qpos": "q", "eef_vel": "eef"}
 
 
 def horizon_kind(ctrl_cfg) -> str | None:
@@ -201,10 +207,10 @@ def estimate_chunk_trajectory(
     """Estimate every state reached by an action chunk, for visualization.
 
     Returns ``(horizon_kind, path)`` where ``path`` retains one row per policy
-    step. Absolute kinds already contain their path. Velocity kinds are Euler
-    integrated from the latest measured baseline, independently for every joint
-    or Cartesian axis. ``force`` and velocity chunks without a baseline return
-    None.
+    step. Absolute kinds already contain their path. Delta joint positions are
+    cumulatively summed from measured q; Cartesian velocity remains Euler
+    integrated from measured pose. ``force`` and relative chunks without a
+    baseline return None.
     """
     kind = _HORIZON_KIND.get(ctrl_cfg.kind)
     if kind is None:
@@ -218,12 +224,12 @@ def estimate_chunk_trajectory(
     measured = measured or {}
     if ctrl_cfg.kind == "qpos":
         return ("q", chunk.copy())
-    if ctrl_cfg.kind == "qvel":
+    if ctrl_cfg.kind == "delta_qpos":
         q = measured.get("q")
         if q is None:
             return None
         q0 = np.asarray(q, dtype=np.float64)
-        return ("q", q0[None, :] + np.cumsum(chunk, axis=0) * dt)
+        return ("q", q0[None, :] + np.cumsum(chunk, axis=0))
     if ctrl_cfg.kind == "end_effector":
         return ("eef", chunk[:, :3].copy())  # pose_d = [x y z qw qx qy qz]
 

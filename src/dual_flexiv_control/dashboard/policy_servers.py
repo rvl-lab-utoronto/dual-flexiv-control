@@ -32,12 +32,16 @@ class PolicyServerInfo:
     endpoint: str
     reachable: bool
     metadata: dict
+    compatible: bool = True
     error: str | None = None
 
     @property
     def display_type(self) -> str:
         """Human-facing server family name."""
-        return "OpenPI" if self.policy_type.lower() == "openpi" else self.policy_type.upper()
+        return {
+            "openpi": "OpenPI",
+            "openpi_rtc": "OpenPI RTC",
+        }.get(self.policy_type.lower(), self.policy_type.upper())
 
     @property
     def checkpoint(self) -> str | None:
@@ -55,10 +59,10 @@ def inspect_policy_server(
 ) -> PolicyServerInfo:
     """Probe a fully specified policy server and collect its handshake metadata."""
     adapter, transport = _policy_protocol(policy_type, policy_dir)
-    scheme = "http" if transport == "http" else "ws"
+    scheme = "http" if transport in ("http", "cosmos_http") else "ws"
     endpoint = f"{scheme}://{host}:{port}"
     try:
-        if transport == "http":
+        if transport in ("http", "cosmos_http"):
             metadata = _probe_http(endpoint, timeout_s)
         elif transport == "websocket":
             metadata = _probe_websocket(host, port, timeout_s)
@@ -74,6 +78,7 @@ def inspect_policy_server(
             metadata={},
             error=_short_error(exc),
         )
+    compatibility_error = _compatibility_error(policy_type, metadata)
     return PolicyServerInfo(
         policy_type=policy_type,
         adapter=adapter,
@@ -81,12 +86,20 @@ def inspect_policy_server(
         endpoint=endpoint,
         reachable=True,
         metadata=metadata,
+        compatible=compatibility_error is None,
+        error=compatibility_error,
     )
 
 
 def policy_server_help(info: PolicyServerInfo) -> str:
     """Markdown shown by Streamlit's hover-help affordance."""
-    state = "reachable" if info.reachable else "unreachable"
+    state = (
+        "unreachable"
+        if not info.reachable
+        else "compatible"
+        if info.compatible
+        else "incompatible"
+    )
     lines = [
         "**Policy server details**",
         "",
@@ -99,7 +112,12 @@ def policy_server_help(info: PolicyServerInfo) -> str:
     if info.checkpoint:
         lines.append(f"- Checkpoint/model: `{info.checkpoint}`")
     if info.error:
-        lines.extend(["", f"Inspection failed: {info.error}"])
+        label = (
+            "Compatibility check failed"
+            if info.reachable and not info.compatible
+            else "Inspection failed"
+        )
+        lines.extend(["", f"{label}: {info.error}"])
     elif info.metadata:
         rendered = json.dumps(info.metadata, indent=2, default=_json_default, sort_keys=True)
         if len(rendered) > 3500:
@@ -108,6 +126,29 @@ def policy_server_help(info: PolicyServerInfo) -> str:
     else:
         lines.extend(["", "The server did not advertise checkpoint metadata."])
     return "\n".join(lines)
+
+
+def _compatibility_error(policy_type: str, metadata: dict) -> str | None:
+    """Explain endpoint/profile mismatches visible from startup metadata."""
+    if str(policy_type).lower() != "openpi_rtc":
+        return None
+    rtc = metadata.get("rtc") if isinstance(metadata, dict) else None
+    if not isinstance(rtc, dict) or not rtc.get("enabled"):
+        return (
+            "Endpoint is standard OpenPI, not OpenPI RTC. Stop the local server "
+            "and relaunch it from the Policies shelf with Server version "
+            "'OpenPI RTC'."
+        )
+    try:
+        protocol_version = int(rtc.get("protocol_version", 0))
+    except (TypeError, ValueError):
+        protocol_version = 0
+    if protocol_version != 1:
+        return (
+            "Endpoint advertises unsupported OpenPI RTC protocol version "
+            f"{rtc.get('protocol_version')!r}."
+        )
+    return None
 
 
 def _policy_protocol(policy_type: str, policy_dir: Path) -> tuple[str, str]:

@@ -1,4 +1,4 @@
-"""Persistent SSH control socket for DFC cluster integrations.
+"""Persistent SSH control socket for DFC remote-host integrations.
 
 The cluster requires interactive authentication, including 2FA.  A dashboard
 button therefore opens one local terminal for the login ceremony; successful
@@ -90,6 +90,7 @@ class ClusterSocketManager:
         ssh_executable: str | None = None,
         terminal_executable: str | None = None,
         identity_file: str | Path | None = None,
+        socket_scope: str | None = None,
     ) -> None:
         self.host = host or os.environ.get("DFC_CLUSTER_HOST", DEFAULT_CLUSTER_HOST)
         selected_user = (
@@ -99,12 +100,18 @@ class ClusterSocketManager:
         )
         self.user = validate_cluster_username(selected_user)
         self.target = f"{self.user}@{self.host}"
+        scope = str(socket_scope or "").strip()
+        if scope and not _CLUSTER_USER_RE.fullmatch(scope):
+            raise ValueError(f"invalid SSH socket scope: {socket_scope!r}")
+        socket_stem = (
+            f"cluster-{scope}-{self.user}" if scope else f"cluster-{self.user}"
+        )
         default_socket = (
             Path.home()
             / ".cache"
             / "dual-flexiv-control"
             / "ssh"
-            / f"cluster-{self.user}.sock"
+            / f"{socket_stem}.sock"
         )
         environment_socket = os.environ.get("DFC_CLUSTER_SOCKET")
         configured_socket = socket_path or environment_socket or default_socket
@@ -116,8 +123,9 @@ class ClusterSocketManager:
             # resulting control socket account-specific. Explicit constructor
             # paths remain exact for callers that manage scoping themselves.
             base = Path(configured_socket)
+            scoped_user = f"{scope}-{self.user}" if scope else self.user
             configured_socket = str(
-                base.with_name(f"{base.stem}-{self.user}{base.suffix}")
+                base.with_name(f"{base.stem}-{scoped_user}{base.suffix}")
             )
         self.socket_path = Path(configured_socket).expanduser()
         self.control_persist = str(control_persist)
@@ -128,11 +136,24 @@ class ClusterSocketManager:
             "DFC_CLUSTER_IDENTITY_"
             + re.sub(r"[^A-Za-z0-9]", "_", self.user).upper()
         )
-        configured_identity = (
-            identity_file
-            or os.environ.get(per_user_identity_name)
-            or os.environ.get("DFC_CLUSTER_IDENTITY")
-        )
+        scope_identity = ""
+        if scope:
+            environment_scope = re.sub(r"[^A-Za-z0-9]", "_", scope).upper()
+            environment_user = re.sub(r"[^A-Za-z0-9]", "_", self.user).upper()
+            scope_identity = (
+                os.environ.get(
+                    f"DFC_TRAIN_IDENTITY_{environment_scope}_{environment_user}"
+                )
+                or os.environ.get(f"DFC_TRAIN_IDENTITY_{environment_scope}")
+                or os.environ.get("DFC_TRAIN_IDENTITY")
+                or ""
+            )
+        configured_identity = identity_file or scope_identity
+        if not configured_identity and not scope:
+            configured_identity = (
+                os.environ.get(per_user_identity_name)
+                or os.environ.get("DFC_CLUSTER_IDENTITY")
+            )
         workstation_identity = Path.home() / ".ssh" / "id_ed25519_claude"
         if configured_identity:
             self.identity_file: Path | None = Path(configured_identity).expanduser()

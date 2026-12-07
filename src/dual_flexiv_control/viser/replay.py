@@ -251,7 +251,8 @@ class ReplayView:
             self._status.content = (
                 f"# Episode replay\n\nFrame **{index + 1}/{len(self.frames)}** "
                 f"· t = **{frame['t'] - self.frames[0]['t']:.3f} s**\n\n"
-                "Solid = recorded state · translucent = joint-position action target."
+                "Solid = measured follower state · translucent = commanded follower "
+                "joint target (stored as LeRobot action)."
             )
 
     def _play(self, generation: int) -> None:

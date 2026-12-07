@@ -295,8 +295,11 @@ class LeRobotRecorder:
                     + "\nThis usually means the rig / cameras / state signals "
                     "changed since it was recorded (e.g. single-arm vs bimanual). "
                     "Record to a fresh dataset with e.g. "
-                    f"task.{dataset_kind or 'collection'}.repo_id="
-                    "<namespace>/<name>, or move the "
+                    + (
+                        "skill.recording_repo_id=" if dataset_kind == "skill"
+                        else f"task.{dataset_kind or 'collection'}.repo_id="
+                    )
+                    + "<namespace>/<name>, or move the "
                     "existing folder away."
                 )
             log.info("resuming LeRobot dataset at %s", dataset_dir)

@@ -10,8 +10,7 @@ find_package(Python3 3.12 EXACT REQUIRED COMPONENTS Interpreter Development)
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
 # RDK 1.8's Python extension contains and dynamically exports the complete C++
-# Robot implementation, including the RT methods omitted from pybind. Linking
-# that already-installed, ABI-matched image avoids loading a second RDK runtime
+# Robot implementation. Linking that already-installed, ABI-matched image avoids loading a second RDK runtime
 # and avoids the fmt/spdlog ABI mismatch in the standalone static release.
 execute_process(
   COMMAND "${Python3_EXECUTABLE}" -c

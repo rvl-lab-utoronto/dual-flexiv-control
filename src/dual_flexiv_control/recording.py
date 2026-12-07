@@ -568,15 +568,18 @@ class EpisodeRecorder:
         live_schema: LiveVisualizationSchema,
         *,
         depth_stream_metadata: dict | None = None,
+        full_rate_sources=None,
         run_id: str = "",
         fps: float = 15.0,
     ) -> None:
         self.sink = sink
         self.live_schema = live_schema
         self.depth_stream_metadata = dict(depth_stream_metadata or {})
+        self.full_rate_sources = full_rate_sources
         self.run_id = str(run_id)
         self.fps = float(fps)
         self._sidecar: LiveVisualizationSidecar | None = None
+        self._full_rate_sidecar = None
         self._frames_in_episode = 0
         self._failed: BaseException | None = None
 
@@ -593,6 +596,7 @@ class EpisodeRecorder:
         live_stream_metadata: dict | None = None,
         live_stream_aliases: dict[str, str] | None = None,
         derived_stream_shapes: dict[str, tuple[int, ...]] | None = None,
+        full_rate_sources=None,
     ) -> "EpisodeRecorder":
         # Local import keeps the shared top-level module independently importable:
         # ``collection.__init__`` re-exports its loop, and that loop consumes this
@@ -623,6 +627,12 @@ class EpisodeRecorder:
             )
         metadata = dict(dataset_metadata or {})
         metadata["live_visualization"] = live_manifest
+        if full_rate_sources is not None:
+            from .collection.full_rate import FullRateProprioSidecar
+
+            metadata["full_rate_proprio"] = FullRateProprioSidecar.dataset_manifest(
+                float(cfg.frequency_hz)
+            )
         sink = LeRobotRecorder(
             cfg,
             recording,
@@ -634,6 +644,7 @@ class EpisodeRecorder:
             sink,
             schema,
             depth_stream_metadata=depth_metadata,
+            full_rate_sources=full_rate_sources,
             run_id=run_id,
             fps=float(cfg.frequency_hz),
         )
@@ -667,6 +678,25 @@ class EpisodeRecorder:
                 fps=self.fps,
             )
         return self._sidecar
+
+    def _ensure_full_rate_sidecar(
+        self, tick_timestamp_ns: int
+    ) -> object | None:
+        if self.full_rate_sources is None:
+            return None
+        if self._full_rate_sidecar is None:
+            from .collection.full_rate import FullRateProprioSidecar
+
+            episode_index = int(getattr(self.dataset.meta, "total_episodes", 0))
+            self._full_rate_sidecar = FullRateProprioSidecar(
+                self.dataset_dir,
+                episode_index,
+                self.full_rate_sources,
+                self.run_id,
+                episode_start_ns=tick_timestamp_ns,
+                lerobot_fps=self.fps,
+            )
+        return self._full_rate_sidecar
 
     def add_frame(
         self,
@@ -703,6 +733,16 @@ class EpisodeRecorder:
             if sidecar is not None:
                 sidecar.rollback_last_frame()
             raise
+        full_rate_sidecar = self._ensure_full_rate_sidecar(tick_ns)
+        if full_rate_sidecar is not None:
+            try:
+                full_rate_sidecar.capture()
+            except Exception as exc:
+                # Missing high-rate telemetry must not silently produce a partial
+                # sidecar advertised as complete. Poison this episode just like a
+                # failed depth encoder and discard it transactionally on save.
+                self._failed = exc
+                raise
         self._frames_in_episode += 1
 
     def add_synchronized_frame(self, frame: dict, **kwargs) -> None:
@@ -714,10 +754,11 @@ class EpisodeRecorder:
             failure = self._failed
             self.discard_episode()
             raise RuntimeError(
-                "recording episode discarded after depth encoding failed"
+                "recording episode discarded after an auxiliary sidecar failed"
             ) from failure
         episode_metadata = dict(metadata or {})
         sidecar = self._sidecar
+        full_rate_sidecar = self._full_rate_sidecar
         if sidecar is not None:
             try:
                 sidecar.close()
@@ -732,10 +773,30 @@ class EpisodeRecorder:
                 "path": sidecar.relative_path,
                 "frames": self._frames_in_episode,
             }
+        if full_rate_sidecar is not None:
+            try:
+                full_rate_sidecar.close()
+            except Exception as exc:
+                self._failed = exc
+                self.discard_episode()
+                raise RuntimeError(
+                    "recording episode discarded because full-rate proprio "
+                    "finalization failed"
+                ) from exc
+            episode_metadata["full_rate_proprio"] = {
+                "format": full_rate_sidecar.FORMAT,
+                "path": full_rate_sidecar.relative_path,
+                "samples": full_rate_sidecar.sample_count,
+                "streams": full_rate_sidecar.stream_counts,
+                "lerobot_fps": self.fps,
+            }
         self.sink.save_episode(episode_metadata)
         if sidecar is not None:
             sidecar.commit()
+        if full_rate_sidecar is not None:
+            full_rate_sidecar.commit()
         self._sidecar = None
+        self._full_rate_sidecar = None
         self._frames_in_episode = 0
         self._failed = None
 
@@ -745,7 +806,10 @@ class EpisodeRecorder:
         finally:
             if self._sidecar is not None:
                 self._sidecar.discard()
+            if self._full_rate_sidecar is not None:
+                self._full_rate_sidecar.discard()
             self._sidecar = None
+            self._full_rate_sidecar = None
             self._frames_in_episode = 0
             self._failed = None
 
@@ -753,6 +817,9 @@ class EpisodeRecorder:
         if self._sidecar is not None:
             self._sidecar.discard()
             self._sidecar = None
-            self._frames_in_episode = 0
-            self._failed = None
+        if self._full_rate_sidecar is not None:
+            self._full_rate_sidecar.discard()
+            self._full_rate_sidecar = None
+        self._frames_in_episode = 0
+        self._failed = None
         self.sink.finalize()

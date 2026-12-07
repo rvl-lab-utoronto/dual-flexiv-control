@@ -51,6 +51,7 @@ realsense = [
 # FACTR uses it too.
 policy = [
     "msgpack>=1.0",
+    "requests>=2.28",
     "lerobot>=0.1",
 ]
 # ACME policy eval: HTTP multipart client (torch.save'd image tensors + npz

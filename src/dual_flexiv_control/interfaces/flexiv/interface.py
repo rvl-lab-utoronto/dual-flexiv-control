@@ -3,10 +3,9 @@
 Read-only by default (``control_enabled=false``): it declares its proprio streams
 and runs the base producer loop, publishing states and never touching the robot's
 control. With ``control_enabled=true`` it also consumes the brain's control
-channels. Simulation and non-qpos control run in this process. Hardware qpos hands
-the robot connection and the already-published stream segments to the native RDK
-1.8 controller for the duration of the session; that process preserves either
-the RT position or NRT joint-impedance mode selected by the control config.
+channels. Simulation and non-joint control run in this process. Hardware joint
+control hands the robot connection and the already-published stream segments to
+the native RDK 1.8 NRT joint-impedance controller for the duration of the session.
 
 A session-hosted arm is an **idle ↔ control state machine**:
 
@@ -82,7 +81,7 @@ STATUS_SIGNAL = "status"
 #: out of control mid-run (fault/deadman/safety halt), and the dashboard shows it.
 STATUS_DIM = 5
 #: Refresh the (slow-changing) operation-mode/E-stop read at ~10 Hz regardless of the
-#: telemetry/control loop rate: the RDK status calls are pointless to run at 1 kHz and
+#: telemetry/control loop rate: the RDK status calls are unnecessary at 200 Hz and
 #: this keeps them off the hot control path's per-tick budget.
 STATUS_RATE_HZ = 10.0
 #: Static live-RDK limit vector ``[q_min..., q_max...]``. Collection consumes it
@@ -165,7 +164,7 @@ class FlexivInterface(StreamProducerNode):
             name=f"flexiv:{side}",
             runtime_dir=runtime.runtime_dir,
             run_id=run_id,
-            rate_hz=arm.control_rate_hz if arm.control_enabled else arm.rate_hz,
+            rate_hz=arm.rate_hz,
         )
         self.side = side
         self.arm = arm
@@ -321,7 +320,11 @@ class FlexivInterface(StreamProducerNode):
                 # One-shot hosting (the CLI): a single control session with the
                 # spawn-time coeffs, then exit — the legacy runtime.phase behavior.
                 # An attach timeout propagates (run_node exits non-zero: a crash).
-                self._control_session(stop_event, self.coeffs, phase=self.phase)
+                self._control_session(
+                    stop_event,
+                    self.coeffs,
+                    phase=self.phase,
+                )
             else:
                 self._run_session_loop(stop_event)
         finally:
@@ -332,7 +335,7 @@ class FlexivInterface(StreamProducerNode):
 
         IDLE publishes read-only telemetry at ``arm.rate_hz`` and polls the session
         queue. An :class:`EnterControl` message runs one control session (at
-        ``arm.control_rate_hz``, with that run's coeffs); a :class:`GripperCommand`
+        ``arm.rate_hz``, with that run's coeffs); a :class:`GripperCommand`
         runs one operator-requested gripper action without entering an arm motion
         mode. Only ``stop_event`` ends the process. A control session that never
         starts (the consumer died before opening its channels) is logged and
@@ -347,12 +350,15 @@ class FlexivInterface(StreamProducerNode):
                 log.info("[%s] entering control session (phase=%s)", self.name, msg.phase)
                 try:
                     self._control_session(
-                        stop_event, msg.coeffs, msg.control, phase=msg.phase
+                        stop_event,
+                        msg.coeffs,
+                        msg.control,
+                        phase=msg.phase,
                     )
                 except TimeoutError as exc:
                     log.error("[%s] control session never started: %s", self.name, exc)
                 log.info("[%s] control session ended; IDLE", self.name)
-                rate = RateLimiter(self.arm.rate_hz)  # re-pace after the control-rate loop
+                rate = RateLimiter(self.arm.rate_hz)  # re-pace after the control loop
                 rate.reset()
                 continue
             if isinstance(msg, GripperCommand):
@@ -458,26 +464,37 @@ class FlexivInterface(StreamProducerNode):
                 return  # shutdown while waiting
             sp_name = control_channel_name(self.side, SETPOINT)
             cmd_name = control_channel_name(self.side, COMMAND)
-            sp_reader = StreamReader.attach(entries[sp_name])
-            cmd_cursor = CommandCursor(StreamReader.attach(entries[cmd_name]))
-            # Optional gripper mailbox: attach it if this arm has a gripper AND the
-            # brain published the channel for this session (teleop and policy eval
-            # both do). The brain creates it *before* setpoint/command, so by now it
-            # is registered if it exists at all — a single lookup suffices.
-            if self.arm.gripper.enabled:
-                grip_entry = control_reg.get(gripper_channel_name(self.side))
-                if grip_entry is not None:
-                    if not native_rt:
-                        grip_reader = StreamReader.attach(grip_entry)
-                else:
-                    log.info(
-                        "[%s] gripper enabled but no gripper channel this session; "
-                        "gripper not actuated", self.name,
-                    )
+            try:
+                sp_reader = StreamReader.attach(entries[sp_name])
+                cmd_cursor = CommandCursor(StreamReader.attach(entries[cmd_name]))
+                # Optional gripper mailbox: attach it if this arm has a gripper AND the
+                # brain published the channel for this session (teleop and policy eval
+                # both do). The brain creates it *before* setpoint/command, so by now it
+                # is registered if it exists at all — a single lookup suffices.
+                if self.arm.gripper.enabled:
+                    grip_entry = control_reg.get(gripper_channel_name(self.side))
+                    if grip_entry is not None:
+                        if not native_rt:
+                            grip_reader = StreamReader.attach(grip_entry)
+                    else:
+                        log.info(
+                            "[%s] gripper enabled but no gripper channel this session; "
+                            "gripper not actuated", self.name,
+                        )
+            except FileNotFoundError as exc:
+                # The consumer can fail after atomically publishing its manifests
+                # but before this arm maps the segments. Its normal teardown then
+                # unlinks the mailboxes, leaving a tiny discover -> attach race.
+                # This is a run-start failure, not an arm/hardware failure: surface
+                # it through the same non-fatal path as an attach timeout so the
+                # long-lived arm process returns to IDLE.
+                raise TimeoutError(
+                    "control-channel producer exited during attachment"
+                ) from exc
 
             # Record the effective follower-side q target, after nearest-branch
             # resolution and limit clipping. The leader streams remain untouched.
-            if phase == "collection" and ctrl.kind == "qpos":
+            if phase == "collection" and ctrl.kind in {"qpos", "delta_qpos"}:
                 command_output_registry = StreamRegistry(
                     self.runtime_dir, self.run_id
                 )
@@ -485,9 +502,12 @@ class FlexivInterface(StreamProducerNode):
                     StreamSpec(
                         name=commanded_joint_stream_name(self.side),
                         dim=self.arm.dof,
-                        capacity=64,
+                        # Match the proprio rings so the 15 Hz recorder can drain
+                        # every accepted control-rate target through transient
+                        # image/writer stalls without losing q_d history.
+                        capacity=4096,
                         dtype="float64",
-                        rate_hz=self.arm.control_rate_hz,
+                        rate_hz=self.arm.rate_hz,
                     ),
                     self.run_id,
                     command_output_registry,
@@ -518,7 +538,7 @@ class FlexivInterface(StreamProducerNode):
                         dim=7,
                         capacity=64,
                         dtype="float64",
-                        rate_hz=self.arm.control_rate_hz,
+                        rate_hz=self.arm.rate_hz,
                     ),
                     self.run_id,
                     command_output_registry,
@@ -566,9 +586,12 @@ class FlexivInterface(StreamProducerNode):
                 return
             first_fields = slice_streamed(ctrl, first)
             rs = self._source.read()
-            if ctrl.kind == "qpos":
+            bootstrap_target = None
+            if ctrl.kind in {"qpos", "delta_qpos"}:
+                bootstrap_target = first_fields["q_d"]
+            if bootstrap_target is not None:
                 q_target = self._source._bounded_joint_target(
-                    first_fields["q_d"], rs.q
+                    bootstrap_target, rs.q
                 )
                 q_measured = np.asarray(rs.q, dtype=np.float64)
                 delta = q_target - q_measured
@@ -589,7 +612,11 @@ class FlexivInterface(StreamProducerNode):
                         f"(tolerance {self.arm.control_tolerance:.3f})"
                     )
             if not self._source.start_control(
-                ctrl, coeffs, first_fields, rs, abort=abort
+                ctrl,
+                coeffs,
+                first_fields,
+                rs,
+                abort=abort,
             ):
                 log.info("[%s] control bootstrap aborted before start", self.name)
                 return
@@ -602,15 +629,15 @@ class FlexivInterface(StreamProducerNode):
                 grip_reader = None
             log.info(
                 "[%s] control loop started (kind=%s @ %.0f Hz, gripper=%s)",
-                self.name, ctrl.kind, self.arm.control_rate_hz,
+                self.name, ctrl.kind, self.arm.rate_hz,
                 "on" if grip_reader is not None else "off",
             )
 
             # 3. The merged loop: publish telemetry, watch faults/commands, track the
             #    latest setpoint with a deadman, and actuate.
-            rate = RateLimiter(self.arm.control_rate_hz)
+            rate = RateLimiter(self.arm.rate_hz)
             rate.reset()
-            period = 1.0 / self.arm.control_rate_hz
+            period = 1.0 / self.arm.rate_hz
             deadman_ns = int(ch.deadman_ms * 1e6)
             deadman_hard_ns = int(ch.deadman_hard_ms * 1e6)
             while not stop_event.is_set():
@@ -648,7 +675,7 @@ class FlexivInterface(StreamProducerNode):
                     continue
 
                 # (e) actuate; the joint L-inf safety gate is enforced inside
-                #     send_control against the effective commanded target (covers qvel).
+                #     send_control against the effective commanded joint target.
                 fields = slice_streamed(ctrl, s.newest)
                 try:
                     effective_q = self._source.send_control(
@@ -715,13 +742,13 @@ class FlexivInterface(StreamProducerNode):
             log.info("[%s] control stopped", self.name)
 
     def _uses_native_rt(self, ctrl: ControlCfg) -> bool:
-        """True for hardware qpos modes supported by the RDK 1.8 sidecar."""
+        """True for hardware joint kinds handled by the native NRT sidecar."""
         return bool(
             self.arm.rt_streaming
             and not self.sim
             and isinstance(self._source, FlexivSource)
-            and ctrl.kind == "qpos"
-            and ctrl.mode in {"NRT_JOINT_POSITION", "NRT_JOINT_IMPEDANCE"}
+            and ctrl.kind in {"qpos", "delta_qpos"}
+            and ctrl.mode == "NRT_JOINT_IMPEDANCE"
         )
 
     def _run_native_rt(
@@ -736,7 +763,7 @@ class FlexivInterface(StreamProducerNode):
         command_eef_shm: str | None,
         command_q_shm: str | None,
     ) -> None:
-        """Hand the robot connection to the C++ 1 kHz controller for one session."""
+        """Hand the robot connection to the configured-rate C++ controller."""
         executable = find_controller()
         telemetry_shm = {
             signal: self._writers[f"{self.side}/{signal}"].shm_name

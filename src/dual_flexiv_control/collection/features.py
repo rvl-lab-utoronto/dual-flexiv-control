@@ -5,14 +5,16 @@ config-selected stream membership with attached producer metadata to build:
 
 * a LeRobot ``features`` dict (``LeRobotDataset.create(features=...)``), and
 * a :class:`FrameBuilder` that maps a stream observation snapshot + the tick's
-  commanded joint targets into the ``frame`` dict handed to ``add_frame``.
+  commanded follower joint targets into the ``frame`` dict handed to ``add_frame``.
 
 Conventions (LeRobot standard):
 
 * ``observation.state`` — measured follower proprio, concatenated per arm in
   side order over :attr:`CollectionCfg.state_signals` (default just ``q``).
-* ``action`` — the teleop command: per arm, the converted Rizon joint targets
-  (``q_d``, ``dof`` values) plus the leader's trailing gripper scalar.
+* ``action`` — LeRobot's required storage key. Its physical meaning here is the
+  **commanded follower joint target**: per arm, the limit-resolved Rizon ``q_d``
+  (``dof`` values) plus the leader's trailing normalized gripper command. It is
+  not measured follower state and not a Cartesian pose.
 * ``observation.images.<cam>[_<view>]`` — one RGB view per camera stream,
   reshaped ``(H, W, 3)`` uint8. Depth views are not exported (non-standard as
   video); a warning is logged once if any are configured.

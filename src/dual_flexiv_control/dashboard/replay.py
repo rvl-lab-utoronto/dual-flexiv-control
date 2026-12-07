@@ -629,7 +629,10 @@ def replay_blueprint(cam_names, recorded_stream_names=()) -> rrb.Blueprint:
     overview = rrb.Horizontal(
         rrb.Spatial3DView(
             origin="/robot",
-            name="Replay — recorded state (solid) · action target (ghost)",
+            name=(
+                "Replay — measured follower state (solid) · commanded follower "
+                "joint target / action (ghost)"
+            ),
         ),
         right,
         column_shares=[2, 3],

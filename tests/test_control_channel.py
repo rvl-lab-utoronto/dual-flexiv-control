@@ -37,7 +37,7 @@ def _ctrl(kind: str):
 
 @pytest.mark.parametrize(
     "kind,expected",
-    [("qpos", 14), ("qvel", 7), ("end_effector", 13), ("eef_vel", 6), ("force", 13)],
+    [("qpos", 14), ("delta_qpos", 14), ("end_effector", 13), ("eef_vel", 6), ("force", 13)],
 )
 def test_setpoint_dim_per_kind(kind, expected):
     assert setpoint_dim(_ctrl(kind)) == expected
@@ -56,7 +56,7 @@ def test_pack_slice_round_trip():
 
 @pytest.mark.parametrize(
     "kind,field,dim",
-    [("qpos", "q_d", 7), ("qvel", "dq_d", 7), ("end_effector", "pose_d", 7),
+    [("qpos", "q_d", 7), ("delta_qpos", "delta_q_d", 7), ("end_effector", "pose_d", 7),
      ("eef_vel", "twist_d", 6), ("force", "wrench_d", 6)],
 )
 def test_action_field_and_dim_per_kind(kind, field, dim):
@@ -68,7 +68,7 @@ def test_action_field_and_dim_per_kind(kind, field, dim):
     assert action_dim(ctrl) == dim
 
 
-@pytest.mark.parametrize("kind", ["qpos", "qvel", "end_effector", "eef_vel"])
+@pytest.mark.parametrize("kind", ["qpos", "end_effector", "eef_vel"])
 def test_pack_action_fills_primary_and_zeros_feedforward(kind):
     """A policy's primary field lands in the setpoint; feedforward fields are zeroed."""
     from dual_flexiv_control.control import action_dim
@@ -84,6 +84,21 @@ def test_pack_action_fills_primary_and_zeros_feedforward(kind):
     for f, vec in fields.items():
         if f != action_field(ctrl):
             np.testing.assert_allclose(vec, 0.0)  # non-primary streamed fields zeroed
+
+
+def test_pack_delta_qpos_carries_absolute_target_with_zero_velocity_feedforward():
+    from dual_flexiv_control.control import action_hold_fields
+    from dual_flexiv_control.control import pack_action
+
+    ctrl = _ctrl("delta_qpos")
+    q = np.arange(7.0)
+    delta_q = np.arange(1.0, 8.0)
+    assert action_hold_fields(ctrl) == ["q_d"]
+    fields = slice_streamed(ctrl, pack_action(ctrl, delta_q, held={"q_d": q}))
+    np.testing.assert_allclose(fields["q_d"], q)
+    np.testing.assert_allclose(fields["dq_d"], 0.0)
+    with pytest.raises(ValueError, match="measured value to hold"):
+        pack_action(ctrl, delta_q)
 
 
 def test_pack_action_force_holds_measured_pose():
@@ -106,7 +121,7 @@ def test_pack_action_force_holds_measured_pose():
 
 @pytest.mark.parametrize(
     "kind,hk,signals",
-    [("qpos", "q", []), ("qvel", "q", ["q"]), ("end_effector", "eef", []),
+    [("qpos", "q", []), ("delta_qpos", "q", ["q"]), ("end_effector", "eef", []),
      ("eef_vel", "eef", ["eef"]), ("force", None, [])],
 )
 def test_horizon_kind_and_signals_per_kind(kind, hk, signals):
@@ -119,8 +134,7 @@ def test_horizon_kind_and_signals_per_kind(kind, hk, signals):
 
 
 def test_estimate_chunk_end_per_kind():
-    """The chunk-end viz estimate: absolute kinds take the last action; velocity
-    kinds Euler-integrate from the measured baseline; force predicts nothing."""
+    """Absolute targets use the last action; relative paths use their measured base."""
     from dual_flexiv_control.control import estimate_chunk_end
 
     dt = 0.1
@@ -131,10 +145,10 @@ def test_estimate_chunk_end_per_kind():
     assert hk == "q"
     np.testing.assert_allclose(v, np.arange(7.0))
 
-    dq_chunk = np.ones((5, 7))
-    hk, v = estimate_chunk_end(_ctrl("qvel"), dq_chunk, dt, {"q": q0})
+    delta_chunk = np.ones((5, 7))
+    hk, v = estimate_chunk_end(_ctrl("delta_qpos"), delta_chunk, dt, {"q": q0})
     assert hk == "q"
-    np.testing.assert_allclose(v, q0 + 5 * dt)  # q0 + Σ dq·dt
+    np.testing.assert_allclose(v, q0 + 5)  # q0 + Σ delta_q (no dt scaling)
 
     pose_chunk = np.tile(np.array([0.4, 0.5, 0.6, 1.0, 0.0, 0.0, 0.0]), (3, 1))
     hk, v = estimate_chunk_end(_ctrl("end_effector"), pose_chunk, dt)
@@ -149,20 +163,22 @@ def test_estimate_chunk_end_per_kind():
     assert estimate_chunk_end(_ctrl("force"), np.ones((3, 6)), dt) is None
 
 
-def test_estimate_chunk_trajectory_integrates_every_qvel_step():
+def test_estimate_chunk_trajectory_accumulates_every_delta_qpos_step():
     from dual_flexiv_control.control import estimate_chunk_trajectory
 
     q0 = np.arange(7.0)
-    dq = np.vstack([
+    delta_q = np.vstack([
         np.ones(7),
         np.arange(7.0),
         -np.ones(7),
     ])
-    kind, path = estimate_chunk_trajectory(_ctrl("qvel"), dq, 0.1, {"q": q0})
+    kind, path = estimate_chunk_trajectory(
+        _ctrl("delta_qpos"), delta_q, 0.1, {"q": q0}
+    )
 
     assert kind == "q"
     assert path.shape == (3, 7)
-    np.testing.assert_allclose(path, q0 + np.cumsum(dq, axis=0) * 0.1)
+    np.testing.assert_allclose(path, q0 + np.cumsum(delta_q, axis=0))
 
     q_targets = np.vstack([q0 + 1, q0 + 2])
     kind, absolute_path = estimate_chunk_trajectory(_ctrl("qpos"), q_targets, 0.1)
@@ -170,12 +186,11 @@ def test_estimate_chunk_trajectory_integrates_every_qvel_step():
     np.testing.assert_allclose(absolute_path, q_targets)
 
 
-def test_estimate_chunk_end_needs_measured_baseline_for_velocity_kinds():
-    """A velocity chunk is relative: with no measured baseline there is nothing to
-    integrate from, so the estimate is None (side skipped, not fabricated)."""
+def test_estimate_chunk_end_needs_measured_baseline_for_relative_kinds():
+    """Without a measured baseline, relative horizons cannot be reconstructed."""
     from dual_flexiv_control.control import estimate_chunk_end
 
-    assert estimate_chunk_end(_ctrl("qvel"), np.ones((3, 7)), 0.1) is None
+    assert estimate_chunk_end(_ctrl("delta_qpos"), np.ones((3, 7)), 0.1) is None
     assert estimate_chunk_end(_ctrl("eef_vel"), np.ones((3, 6)), 0.1, {}) is None
 
 
@@ -261,11 +276,11 @@ def test_fake_source_reports_actual_mode_through_control_lifecycle():
     src.open()
     assert src.read_status()[3] == 1.0  # IDLE
 
-    # Joint kind: the configured RDK mode (NRT_JOINT_POSITION for default qpos).
+    # Every joint kind reports the one configured impedance mode.
     ctrl = _ctrl("qpos")
     rs = SimpleNamespace(q=np.zeros(7), tcp_pose=np.zeros(7))
     assert src.start_control(ctrl, None, {"q_d": np.zeros(7)}, rs) is True
-    assert src.read_status()[3] == _rdk_mode_code(ctrl.mode) == 6.0
+    assert src.read_status()[3] == _rdk_mode_code(ctrl.mode) == 4.0
     src.stop()
     assert src.read_status()[3] == 1.0  # back to IDLE
 
@@ -275,6 +290,27 @@ def test_fake_source_reports_actual_mode_through_control_lifecycle():
     assert src.read_status()[3] == 10.0
     src.stop()
     assert src.read_status()[3] == 1.0
+
+
+def test_delta_qpos_bootstrap_uses_absolute_target_from_shared_mailbox():
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.interfaces.flexiv import FakeFlexivSource
+
+    src = FakeFlexivSource("sim", dof=7)
+    src.open()
+    ctrl = _ctrl("delta_qpos")
+    measured = np.linspace(-0.1, 0.1, 7)
+    home = np.linspace(0.2, 0.8, 7)
+    rs = SimpleNamespace(q=measured, tcp_pose=np.zeros(7))
+
+    assert src.start_control(
+        ctrl,
+        None,
+        {"q_d": home, "dq_d": np.zeros(7)},
+        rs,
+    )
+    np.testing.assert_allclose(src.read().q, home, atol=2e-4)
 
 
 def test_fake_source_gripper_setup_declines_when_disabled_or_unnamed():
@@ -347,7 +383,7 @@ def test_flexiv_source_switches_configured_tool_in_idle_and_verifies_it():
     handle.params.return_value = _tool_params()
     src = FlexivSource("sim", dof=7)
     src._robot = MagicMock()
-    src._robot.mode.return_value = flexivrdk.Mode.NRT_JOINT_POSITION
+    src._robot.mode.return_value = flexivrdk.Mode.NRT_JOINT_IMPEDANCE
 
     with patch.object(flexivrdk, "Tool", return_value=handle) as ToolCls:
         src.ensure_tool("Flexiv-GN01")
@@ -560,8 +596,8 @@ def test_brain_setpoint_drives_fake_arm(tmp_path):
         writer.unlink()
 
 
-def test_send_control_safety_halt_covers_qpos_and_qvel():
-    """The L-inf gate trips for both joint kinds and does NOT advance qvel's integrator."""
+def test_send_control_safety_halt_covers_qpos_and_delta_qpos():
+    """The same absolute-target L-inf gate covers both joint action spaces."""
     pytest.importorskip("flexivrdk")
     from types import SimpleNamespace
 
@@ -580,13 +616,12 @@ def test_send_control_safety_halt_covers_qpos_and_qvel():
             safety_check=True, tolerance=0.5,
         )
 
-    src._control_target = np.zeros(7)
-    with pytest.raises(SafetyHalt):  # qvel: integrated target would jump far from q
+    with pytest.raises(SafetyHalt):  # delta_qpos already arrives as an absolute q_d
         src.send_control(
-            _ctrl("qvel"), coeffs, {"dq_d": np.full(7, 1000.0)}, rs, 0.005,
+            _ctrl("delta_qpos"), coeffs,
+            {"q_d": np.full(7, 5.0), "dq_d": np.zeros(7)}, rs, 0.005,
             safety_check=True, tolerance=0.5,
         )
-    np.testing.assert_array_equal(src._control_target, np.zeros(7))  # integrator NOT committed
 
 
 def test_start_control_switches_to_the_configured_mode_not_a_hardcoded_one():
@@ -610,6 +645,36 @@ def test_start_control_switches_to_the_configured_mode_not_a_hardcoded_one():
             _ctrl("qpos_overdamped"), ControlCoeffsCfg(), {"q_d": np.zeros(7)}, rs,
         )
     assert ok is True
+    src._robot.SwitchMode.assert_called_once_with(flexivrdk.Mode.NRT_JOINT_IMPEDANCE)
+
+
+def test_hardware_delta_qpos_bootstrap_uses_shared_absolute_impedance_path():
+    pytest.importorskip("flexivrdk")
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import flexivrdk
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    src = FlexivSource("sim", dof=7)
+    home = np.linspace(0.2, 0.8, 7)
+    src._robot = MagicMock()
+    src._robot.states.return_value = SimpleNamespace(q=home.copy())
+    src._joint_q_min = np.full(7, -3.1)
+    src._joint_q_max = np.full(7, 3.1)
+    before = SimpleNamespace(q=np.zeros(7), tcp_pose=np.zeros(7))
+
+    with patch.object(FlexivSource, "_bootstrap_movej", return_value=True) as movej:
+        ok = src.start_control(
+            _ctrl("delta_qpos"),
+            ControlCoeffsCfg(),
+            {"q_d": home, "dq_d": np.zeros(7)},
+            before,
+        )
+
+    assert ok is True
+    np.testing.assert_allclose(movej.call_args.args[0], home)
     src._robot.SwitchMode.assert_called_once_with(flexivrdk.Mode.NRT_JOINT_IMPEDANCE)
 
 
@@ -731,7 +796,7 @@ def test_joint_target_clips_logged_replug_j7_limit_crossing_without_wrap_jump():
     np.testing.assert_allclose(actual, upper)
 
 
-def test_qvel_saturation_holds_limit_and_blocks_outward_velocity():
+def test_delta_qpos_absolute_target_saturation_blocks_outward_feedforward():
     pytest.importorskip("flexivrdk")
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -742,20 +807,22 @@ def test_qvel_saturation_holds_limit_and_blocks_outward_velocity():
     src._robot = MagicMock()
     src._joint_q_min = np.full(7, -1.0)
     src._joint_q_max = np.full(7, 1.0)
-    src._control_target = np.array([0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    rs = SimpleNamespace(q=src._control_target.copy())
+    measured = np.array([0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    rs = SimpleNamespace(q=measured.copy())
 
     src.send_control(
-        _ctrl("qvel"),
+        _ctrl("delta_qpos"),
         ControlCoeffsCfg(),
-        {"dq_d": np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])},
+        {
+            "q_d": np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "dq_d": np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        },
         rs,
         0.01,
     )
 
-    np.testing.assert_allclose(src._control_target, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     args = src._robot.SendJointPosition.call_args.args
-    np.testing.assert_allclose(args[0], src._control_target)
+    np.testing.assert_allclose(args[0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     np.testing.assert_allclose(args[1], np.zeros(7))
 
 

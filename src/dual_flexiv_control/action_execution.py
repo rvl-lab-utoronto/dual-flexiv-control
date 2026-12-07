@@ -2,10 +2,10 @@
 
 Both sources produce the same DFC action vector: one primary controller field
 plus a gripper scalar per arm.  :class:`ActionExecutor` is the single downstream
-path from that vector to the arm mailboxes.  It owns the rollout-scoped EMA,
-repeat-ground-truth gripper binarization, controller packing, held fields, and
-dispatch.  Keeping those operations here prevents eval and repeat from silently
-developing different robot behavior again.
+path from that vector to the arm mailboxes. It owns q-space interpolation,
+explicit gripper processing, controller packing, held fields, and dispatch.
+Skill replay preserves recorded gripper values; binary policies can opt into
+thresholding through the same executor.
 """
 
 from __future__ import annotations
@@ -28,13 +28,50 @@ def hold_stream_names(side: str, ctrl_cfg) -> list[str]:
     return [f"{side}/{_HOLD_SIGNAL[field]}" for field in action_hold_fields(ctrl_cfg)]
 
 
-class ActionExecutor:
-    """Filter, pack, and dispatch canonical DFC actions through one control path.
+def interpolate_qpos_action(
+    start,
+    end,
+    alpha: float,
+    layout,
+    control_arms: dict,
+) -> np.ndarray:
+    """Sample the straight joint-space segment between two source actions.
 
-    The EMA state stores the continuous action.  Grippers are binarized only
-    after filtering, matching repeat's ground-truth semantics: values strictly
-    above ``gripper_closed_threshold`` close, while the boundary and everything
-    below it open.
+    Only controlled ``qpos`` primary fields are interpolated. Grippers and any
+    non-joint fields are zero-order-held from ``start`` until the endpoint. This
+    keeps the helper safe for mixed/dry-run layouts while making the live joint
+    behavior shared by eval and skill replay.
+    """
+    a = float(alpha)
+    if not 0.0 <= a <= 1.0:
+        raise ValueError(f"interpolation alpha must be within [0, 1], got {a}")
+    first = np.asarray(start, dtype=np.float64)
+    last = np.asarray(end, dtype=np.float64)
+    expected = (layout.dim,)
+    if first.shape != expected or last.shape != expected:
+        raise ValueError(
+            f"interpolation endpoints must both have shape {expected}; "
+            f"got {first.shape} and {last.shape}"
+        )
+    if a >= 1.0:
+        return last.copy()
+    out = first.copy()
+    for side, arm in control_arms.items():
+        if arm.control.kind != "qpos":
+            continue
+        primary = layout.primary_slice(side)
+        out[primary] = (1.0 - a) * first[primary] + a * last[primary]
+    return out
+
+
+class ActionExecutor:
+    """Resolve, pack, and dispatch canonical DFC actions through one path.
+
+    Continuous joint interpolation happens before :meth:`step`, using
+    :func:`interpolate_qpos_action`. Grippers are deliberately not interpolated:
+    a ``None`` threshold preserves source values. With a numeric threshold,
+    values strictly above it close, while the boundary and everything below it
+    open.
     """
 
     def __init__(
@@ -43,21 +80,21 @@ class ActionExecutor:
         layout,
         control_arms: dict,
         *,
-        action_ema_beta: float = 0.97,
-        gripper_closed_threshold: float = 0.65,
+        gripper_closed_threshold: float | None = 0.65,
         gripper_sides=None,
     ) -> None:
         self.brain = brain
         self.layout = layout
         self.control_arms = dict(control_arms)
-        self.action_ema_beta = float(action_ema_beta)
-        if not 0.0 <= self.action_ema_beta < 1.0:
-            raise ValueError(
-                "action_ema_beta must satisfy 0 <= beta < 1, got "
-                f"{self.action_ema_beta}"
-            )
-        self.gripper_closed_threshold = float(gripper_closed_threshold)
-        if not 0.0 <= self.gripper_closed_threshold <= 1.0:
+        self._delta_qpos_sides = {
+            side
+            for side, arm in self.control_arms.items()
+            if arm.control.kind == "delta_qpos"
+        }
+        self.gripper_closed_threshold = (
+            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
+        )
+        if self.gripper_closed_threshold is not None and not 0.0 <= self.gripper_closed_threshold <= 1.0:
             raise ValueError(
                 "gripper_closed_threshold must be within [0, 1], got "
                 f"{self.gripper_closed_threshold}"
@@ -72,12 +109,15 @@ class ActionExecutor:
                 f"controlled sides: {sorted(self.control_arms)}"
             )
 
-        self._smoothed_action: np.ndarray | None = None
         self._hold = {
             side: action_hold_fields(arm.control)
             for side, arm in self.control_arms.items()
         }
         self._held: dict[str, dict[str, np.ndarray]] = {}
+        # Delta qpos is accumulated once per policy step. The baseline is refreshed
+        # from measured q whenever a new policy chunk arrives, preventing open-loop
+        # wind-up across replans.
+        self._delta_qpos_targets: dict[str, np.ndarray] = {}
         self._warned_sides: set[str] = set()
         self._last_commands: dict[str, np.ndarray] = {}
         self._last_grippers: dict[str, float] = {}
@@ -89,45 +129,44 @@ class ActionExecutor:
                 samples = snapshot.get(f"{side}/{_HOLD_SIGNAL[field]}")
                 newest = samples.newest if samples is not None else None
                 if newest is not None:
-                    self._held.setdefault(side, {})[field] = np.asarray(
-                        newest, dtype=np.float64
-                    )
+                    measured = np.asarray(newest, dtype=np.float64).copy()
+                    self._held.setdefault(side, {})[field] = measured
+                    if side in self._delta_qpos_sides and field == "q_d":
+                        self._delta_qpos_targets[side] = measured.copy()
 
     def step(
         self, action, *, post: bool = True
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-        """Advance one canonical action timestep and optionally post it.
+        """Resolve one canonical action timestep and optionally post it.
 
-        ``post=False`` still advances EMA state.  Repeat uses this when wall-clock
-        scheduling skips recorded indices, ensuring its filtered target is based
-        on every ground-truth frame rather than only the frames the host happened
-        to wake up for.
-
-        Returns the canonical action actually applied (EMA plus binary grippers)
-        and the packed per-arm controller setpoints.
+        Returns the source action with the selected gripper processing and packed
+        per-arm setpoints. For ``delta_qpos``, the returned primary field remains
+        a per-step delta while the physical controller receives accumulated q_d.
         """
         current = np.asarray(action, dtype=np.float64)
         if current.shape != (self.layout.dim,):
             raise ValueError(
                 f"action has shape {current.shape}; expected ({self.layout.dim},)"
             )
-        if self._smoothed_action is None:
-            smoothed = current.copy()
-        else:
-            smoothed = (
-                self.action_ema_beta * self._smoothed_action
-                + (1.0 - self.action_ema_beta) * current
-            )
-        # Keep the continuous EMA state. Feeding binary output back into the EMA
-        # would change repeat's established threshold timing.
-        self._smoothed_action = smoothed
+        delta_qpos_ready: set[str] = set()
+        for side in self._delta_qpos_sides:
+            baseline = self._delta_qpos_targets.get(side)
+            if baseline is None:
+                # No fabricated origin: without measured q there is no meaningful
+                # delta accumulation. Packing below will hold this side.
+                continue
+            primary = self.layout.primary_slice(side)
+            integrated = baseline + current[primary]
+            self._delta_qpos_targets[side] = integrated
+            delta_qpos_ready.add(side)
 
-        executed = smoothed.copy()
-        for side in self.layout.sides:
-            index = self.layout.gripper_index(side)
-            executed[index] = float(
-                executed[index] > self.gripper_closed_threshold
-            )
+        executed = current.copy()
+        if self.gripper_closed_threshold is not None:
+            for side in self.layout.sides:
+                index = self.layout.gripper_index(side)
+                executed[index] = float(
+                    executed[index] > self.gripper_closed_threshold
+                )
 
         targets = self.layout.split(executed)
         commands: dict[str, np.ndarray] = {}
@@ -135,8 +174,25 @@ class ActionExecutor:
         for side, arm in self.control_arms.items():
             ctrl = arm.control
             primary = targets[side][self.layout.field(side)]
+            held = self._held.get(side)
+            if ctrl.kind == "delta_qpos":
+                if side not in delta_qpos_ready:
+                    if side not in self._warned_sides:
+                        self._warned_sides.add(side)
+                        log.warning(
+                            "[%s] cannot accumulate delta_qpos without measured q; holding",
+                            side,
+                        )
+                    continue
+                q_slice = self.layout.primary_slice(side)
+                q_d = self._delta_qpos_targets[side].copy()
+                # Preserve delta semantics in recorded canonical actions while the
+                # physical controller receives the shared qpos-style command:
+                # absolute q_d with zero velocity feedforward.
+                primary = np.zeros_like(current[q_slice])
+                held = dict(held or {}, q_d=q_d)
             try:
-                setpoint = pack_action(ctrl, primary, self._held.get(side))
+                setpoint = pack_action(ctrl, primary, held)
             except ValueError as exc:
                 if side not in self._warned_sides:
                     self._warned_sides.add(side)
@@ -158,7 +214,7 @@ class ActionExecutor:
         return executed.copy(), {side: value.copy() for side, value in commands.items()}
 
     def repost(self) -> None:
-        """Re-post the last processed target without advancing the EMA."""
+        """Re-post the last processed target without changing it."""
         for side, setpoint in self._last_commands.items():
             self.brain.command(side, setpoint)
             if side in self._last_grippers:

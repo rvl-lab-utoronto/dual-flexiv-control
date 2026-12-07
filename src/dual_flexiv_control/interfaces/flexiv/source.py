@@ -66,7 +66,6 @@ _SIM_STATUS = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float64)
 _SIM_MODE_CODES = {
     "IDLE": 1.0,
     "NRT_JOINT_IMPEDANCE": 4.0,
-    "NRT_JOINT_POSITION": 6.0,
     "NRT_CARTESIAN_MOTION_FORCE": 10.0,
 }
 
@@ -155,7 +154,8 @@ class FlexivSource:
         self._robot = None
         self._joint_q_min: np.ndarray | None = None
         self._joint_q_max: np.ndarray | None = None
-        #: Integrated target for velocity kinds (q_d for qvel, pose_d for eef_vel).
+        #: Integrated Cartesian target for eef_vel. Joint-delta accumulation happens
+        #: once per policy step before the command reaches this source.
         self._control_target = None
         #: Gripper handle + cached mapping, set up lazily by :meth:`setup_gripper`
         #: when a control session actually carries a gripper channel.
@@ -276,8 +276,8 @@ class FlexivSource:
     # per arm): Enable() enables; states()/primitive_states() are flat; the joint
     # send is SendJointPosition(q_d, dq_d, dq_max, ddq_max) and the cartesian send is
     # SendCartesianMotionForce(pose, wrench, velocity, max_lin_vel, max_ang_vel,
-    # max_lin_acc, max_ang_acc); setters take no joint-group arg. 1.8 is NRT-only
-    # (no RT modes / no StreamJointPosition).
+    # max_lin_acc, max_ang_acc); setters take no joint-group arg. Joint commands
+    # use the bounded NRT impedance motion generator exclusively.
 
     def fault(self) -> bool:
         return bool(self._robot.fault())
@@ -363,12 +363,19 @@ class FlexivSource:
             list(params.tcp_location),
         )
 
-    def start_control(self, ctrl_cfg, coeffs, first_fields: dict, rs, abort=None) -> bool:
+    def start_control(
+        self,
+        ctrl_cfg,
+        coeffs,
+        first_fields: dict,
+        rs,
+        abort=None,
+    ) -> bool:
         """Switch into the control mode, bootstrap to the first target, apply coeffs.
 
         ``first_fields`` is the first setpoint already split into named fields (see
         :func:`~dual_flexiv_control.control.slice_streamed`); ``rs`` is the current
-        ``RobotStates`` (for integrator/pose initialisation). ``abort`` is an optional
+        ``RobotStates`` (for bootstrap/pose initialisation). ``abort`` is an optional
         predicate polled during the (possibly multi-second) MoveJ bootstrap so a STOP
         or shutdown can interrupt it; returns ``False`` if the bootstrap was aborted.
         """
@@ -377,20 +384,16 @@ class FlexivSource:
         robot, mode = self._robot, flexivrdk.Mode
         kind = ctrl_cfg.kind
 
-        if kind in ("qpos", "qvel"):
-            # `ctrl_cfg.mode` is NRT_JOINT_POSITION for the default qpos/qvel
-            # configs, or NRT_JOINT_IMPEDANCE for `qpos_overdamped` (explicit
-            # joint damping via SetJointImpedance in _apply_coeffs below) — both
-            # drive through the same SendJointPosition call in send_control().
-            if kind == "qpos":
-                # Smooth MoveJ to the first commanded pose to avoid a startup jump.
-                q_d = self._bounded_joint_target(first_fields["q_d"], rs.q)
-                if not self._bootstrap_movej(q_d, abort):
-                    return False
-                robot.SwitchMode(getattr(mode, ctrl_cfg.mode))
-            else:  # qvel: start integrating from the measured joint positions
-                robot.SwitchMode(getattr(mode, ctrl_cfg.mode))
-                self._control_target = np.asarray(rs.q, dtype=np.float64).copy()
+        if kind in ("qpos", "delta_qpos"):
+            if ctrl_cfg.mode != "NRT_JOINT_IMPEDANCE":
+                raise ValueError(
+                    f"joint control requires NRT_JOINT_IMPEDANCE, got {ctrl_cfg.mode!r}"
+                )
+            # Every joint action space reaches this boundary as an absolute q_d.
+            q_d = self._bounded_joint_target(first_fields["q_d"], rs.q)
+            if not self._bootstrap_movej(q_d, abort):
+                return False
+            robot.SwitchMode(mode.NRT_JOINT_IMPEDANCE)
         elif kind in ("end_effector", "eef_vel", "force"):
             robot.SwitchMode(mode.NRT_CARTESIAN_MOTION_FORCE)
             # eef_vel integrates pose from the measured TCP pose; pose kinds track it.
@@ -450,24 +453,25 @@ class FlexivSource:
                 robot.SetForceControlFrame(coord, ctrl_cfg.force_control_frame.T_in_root)
         elif ctrl_cfg.mode == "NRT_JOINT_IMPEDANCE":
             imp = ctrl_cfg.joint_impedance
-            if imp is not None:
-                scale = float(coeffs.joint_stiffness_scale)
-                if not 0.0 < scale <= 1.0:
-                    raise ValueError(
-                        f"joint_stiffness_scale must be in (0, 1], got {scale}"
-                    )
-                if imp.K_q_fraction is not None:
-                    # Fraction of THIS robot's own nominal stiffness, read live —
-                    # avoids hard-coding an absolute Nm/rad guess per arm model.
-                    nom = robot.info().K_q_nom
-                    K_q = [
-                        scale * float(imp.K_q_fraction) * float(k) for k in nom
-                    ]
-                else:
-                    K_q = [scale * float(k) for k in imp.K_q]
-                robot.SetJointImpedance(K_q, imp.Z_q)
-        # NRT_JOINT_POSITION (qpos/qvel): no impedance setter applies; dq_max/ddq_max
-        # ride on every SendJointPosition call instead.
+            if imp is None:
+                raise ValueError("NRT_JOINT_IMPEDANCE requires joint_impedance")
+            scale = float(coeffs.joint_stiffness_scale)
+            if not 0.0 < scale <= 1.0:
+                raise ValueError(
+                    f"joint_stiffness_scale must be in (0, 1], got {scale}"
+                )
+            if imp.K_q_fraction is not None:
+                # Fraction of THIS robot's own nominal stiffness, read live —
+                # avoids hard-coding an absolute Nm/rad guess per arm model.
+                nom = robot.info().K_q_nom
+                K_q = [
+                    scale * float(imp.K_q_fraction) * float(k) for k in nom
+                ]
+            else:
+                K_q = [scale * float(k) for k in imp.K_q]
+            robot.SetJointImpedance(K_q, imp.Z_q)
+        elif ctrl_cfg.mode != "NRT_CARTESIAN_MOTION_FORCE":
+            raise ValueError(f"unsupported control mode {ctrl_cfg.mode!r}")
 
     def send_control(
         self, ctrl_cfg, coeffs, fields: dict, rs, dt: float,
@@ -475,23 +479,17 @@ class FlexivSource:
     ) -> np.ndarray | None:
         """Build and send one command for the active kind (verified 1.8.0 flat forms).
 
-        For joint kinds the L-inf safety gate is evaluated here, against the *effective*
-        commanded ``q_d`` — including qvel's integrated target — and raises
-        :class:`SafetyHalt` BEFORE committing the integrator or sending, so a tripped
-        gate never advances qvel's open-loop integrator.
+        For joint kinds the L-inf safety gate is evaluated against the effective
+        absolute ``q_d``. delta_qpos has already been accumulated and filtered at the
+        policy timestep before reaching this controller boundary.
         """
         robot = self._robot
         kind = ctrl_cfg.kind
 
-        if kind in ("qpos", "qvel"):
+        if kind in ("qpos", "delta_qpos"):
             dof = self.dof
-            if kind == "qpos":
-                q_d = self._bounded_joint_target(fields["q_d"], rs.q)
-                dq_d = np.asarray(fields.get("dq_d", np.zeros(dof)), dtype=np.float64)
-            else:  # qvel: candidate integrated target (commit only if it passes the gate)
-                dq_d = np.asarray(fields["dq_d"], dtype=np.float64)
-                candidate_q = self._control_target + dq_d * dt
-                q_d = self._bounded_joint_target(candidate_q, self._control_target)
+            q_d = self._bounded_joint_target(fields["q_d"], rs.q)
+            dq_d = np.asarray(fields.get("dq_d", np.zeros(dof)), dtype=np.float64)
             dq_d = self._block_outward_joint_velocity(q_d, dq_d)
             if safety_check:
                 err = float(np.max(np.abs(q_d - np.asarray(rs.q, dtype=np.float64))))
@@ -499,8 +497,6 @@ class FlexivSource:
                     raise SafetyHalt(
                         f"L-inf joint error {err:.3f} rad > tol {tolerance:.3f} ({kind})"
                     )
-            if kind == "qvel":
-                self._control_target = q_d  # commit now that it passed
             dq_max = [float(coeffs.max_joint_vel)] * dof
             ddq_max = [float(coeffs.max_joint_acc)] * dof
             # 1.8 flat form: SendJointPosition(positions, velocities, max_vel, max_acc).
@@ -723,11 +719,17 @@ class FakeFlexivSource:
             tcp_vel = np.zeros(6)
             wrench = np.zeros(6)
             return SimpleNamespace(
-                q=q, dq=dq, tau=tau, tau_ext=tau_ext,
+                timestamp=(int(t), int((t % 1.0) * 1e9)),
+                q=q, theta=q.copy(), dq=dq, dtheta=dq.copy(),
+                tau=tau, tau_des=np.zeros(dof), tau_dot=np.zeros(dof),
+                tau_ext=tau_ext,
                 tau_interact=tau_interact,
-                tcp_pose=tcp_pose, tcp_vel=tcp_vel,
+                temperature=np.full(dof, 25.0),
+                tcp_pose=tcp_pose, tcp_vel=tcp_vel, flange_pose=tcp_pose.copy(),
                 ft_sensor_raw=wrench,
                 ext_wrench_in_tcp=wrench, ext_wrench_in_world=wrench,
+                ext_wrench_in_tcp_raw=wrench,
+                ext_wrench_in_world_raw=wrench,
             )
         q = 0.5 * np.sin(t + self._phase)
         dq = 0.5 * np.cos(t + self._phase)
@@ -745,16 +747,25 @@ class FakeFlexivSource:
             [np.array([math.sin(t), math.cos(t), 0.5 * math.sin(2 * t)]), np.zeros(3)]
         )
         return SimpleNamespace(
+            timestamp=(int(t), int((t % 1.0) * 1e9)),
             q=q,
+            theta=np.asarray(q).copy(),
             dq=dq,
+            dtheta=np.asarray(dq).copy(),
             tau=tau,
+            tau_des=np.zeros(dof),
+            tau_dot=np.zeros(dof),
             tau_ext=tau_ext,
             tau_interact=tau_interact,
+            temperature=np.full(dof, 25.0),
             tcp_pose=tcp_pose,
             tcp_vel=tcp_vel,
+            flange_pose=tcp_pose.copy(),
             ft_sensor_raw=wrench,
             ext_wrench_in_tcp=wrench,
             ext_wrench_in_world=wrench,
+            ext_wrench_in_tcp_raw=wrench,
+            ext_wrench_in_world_raw=wrench,
         )
 
     def read_status(self) -> np.ndarray:
@@ -798,23 +809,30 @@ class FakeFlexivSource:
         """Return the simulated follower limits in the real source's wire format."""
         return np.concatenate((self._joint_q_min, self._joint_q_max))
 
-    def start_control(self, ctrl_cfg, coeffs, first_fields: dict, rs, abort=None) -> bool:
+    def start_control(
+        self,
+        ctrl_cfg,
+        coeffs,
+        first_fields: dict,
+        rs,
+        abort=None,
+    ) -> bool:
         self._ctrl = True
         kind = ctrl_cfg.kind
-        if kind == "qpos":
+        if kind in ("qpos", "delta_qpos"):
+            if ctrl_cfg.mode != "NRT_JOINT_IMPEDANCE":
+                raise ValueError(
+                    f"joint control requires NRT_JOINT_IMPEDANCE, got {ctrl_cfg.mode!r}"
+                )
             self._tracked_q = self._bounded_joint_target(first_fields["q_d"], rs.q)
-        elif kind == "qvel":
-            self._control_target = np.asarray(rs.q, dtype=np.float64).copy()
-            self._tracked_q = self._control_target.copy()
         else:  # cartesian kinds
             self._control_target = np.asarray(rs.tcp_pose, dtype=np.float64).copy()
             self._tracked_pose = self._control_target.copy()
             self._tracked_q = np.asarray(rs.q, dtype=np.float64).copy()
-        # Mirror the real source's SwitchMode: joint kinds use the configured mode
-        # (NRT_JOINT_POSITION / NRT_JOINT_IMPEDANCE), cartesian kinds all drive
-        # through NRT_CARTESIAN_MOTION_FORCE.
+        # Mirror the real source: joint kinds use the one impedance path;
+        # Cartesian kinds use NRT_CARTESIAN_MOTION_FORCE.
         self._mode_code = _rdk_mode_code(
-            ctrl_cfg.mode if kind in ("qpos", "qvel") else "NRT_CARTESIAN_MOTION_FORCE"
+            ctrl_cfg.mode if kind in ("qpos", "delta_qpos") else "NRT_CARTESIAN_MOTION_FORCE"
         )
         return True
 
@@ -823,19 +841,9 @@ class FakeFlexivSource:
         *, safety_check: bool = False, tolerance: float = 0.5,
     ) -> np.ndarray | None:
         kind = ctrl_cfg.kind
-        if kind == "qpos":
+        if kind in ("qpos", "delta_qpos"):
             self._tracked_q = self._bounded_joint_target(fields["q_d"], rs.q)
             effective_fields = dict(fields, q_d=self._tracked_q.copy())
-        elif kind == "qvel":
-            candidate_q = (
-                self._control_target
-                + np.asarray(fields["dq_d"], dtype=np.float64) * dt
-            )
-            self._control_target = self._bounded_joint_target(
-                candidate_q, self._control_target
-            )
-            self._tracked_q = self._control_target.copy()
-            effective_fields = dict(fields)
         elif kind == "eef_vel":
             self._control_target = _integrate_pose(self._control_target, np.asarray(fields["twist_d"]), dt)
             self._tracked_pose = self._control_target.copy()
@@ -853,7 +861,7 @@ class FakeFlexivSource:
             ctrl_cfg.kind,
             {k: np.asarray(v) for k, v in effective_fields.items()},
         )
-        if kind in ("qpos", "qvel"):
+        if kind in ("qpos", "delta_qpos"):
             return self._tracked_q.copy()
         return None
 

@@ -61,14 +61,24 @@ own process at its own rate:
 
 | Stream            | dim | RDK 1.8 `RobotStates` field            |
 |-------------------|-----|----------------------------------------|
+| `<side>/robot_timestamp` | 2 | `timestamp` (`seconds`, `nanoseconds`) |
 | `<side>/q`        | 7   | `q` (link-side joint positions)        |
+| `<side>/theta`    | 7   | `theta` (motor-side joint positions)   |
 | `<side>/dq`       | 7   | `dq` (link-side joint velocities)      |
+| `<side>/dtheta`   | 7   | `dtheta` (motor-side joint velocities) |
 | `<side>/tau`      | 7   | `tau` (measured joint torques)         |
+| `<side>/tau_des`  | 7   | `tau_des` (desired joint torques)      |
+| `<side>/tau_dot`  | 7   | `tau_dot` (measured torque derivative) |
 | `<side>/tau_ext`  | 7   | `tau_ext` (estimated external joint torques) |
 | `<side>/tau_interact` | 7 | `tau_interact` (interaction joint torques) |
+| `<side>/temperature` | 7 | `temperature` (measured joint temperatures) |
+| `<side>/ft_sensor_raw` | 6 | `ft_sensor_raw` (raw flange force/torque) |
 | `<side>/wrench`   | 6   | `ext_wrench_in_tcp` (TCP frame) — or `ext_wrench_in_world` (world) via `--wrench-frame` |
+| `<side>/wrench_tcp` / `wrench_world` | 6 | Both filtered external wrench frames |
+| `<side>/wrench_tcp_raw` / `wrench_world_raw` | 6 | Both unfiltered external wrench frames |
 | `<side>/eef`      | 7   | `tcp_pose` `[x,y,z,qw,qx,qy,qz]`       |
 | `<side>/eef_vel`  | 6   | `tcp_vel` `[v(3), ω(3)]`               |
+| `<side>/flange_pose` | 7 | `flange_pose` `[x,y,z,qw,qx,qy,qz]`    |
 
 ### Cameras → ZED SDK mapping
 
@@ -98,11 +108,10 @@ manylinux x86_64 wheel and the most mature ecosystem). A dedicated conda env:
 conda env create -f environment.yml          # creates env "dual-flexiv-control"
 conda activate dual-flexiv-control
 pip install -e ".[dev]"                       # editable install + pytest
-native/flexiv_rt_controller/build.sh          # build the RDK 1.8 qpos sidecar
+native/flexiv_rt_controller/build.sh          # build the RDK 1.8 joint-control sidecar
 ```
 
-The native build links against the installed `flexivrdk==1.8.0` extension, whose
-C++ image exports the RT methods omitted by its Python bindings. It needs the
+The native build links against the installed `flexivrdk==1.8.0` extension. It needs the
 matching public headers; the build fetches the exact v1.8 commit, or uses an
 existing checkout supplied through `FLEXIV_RDK_SOURCE_DIR=/path/to/flexiv_rdk`.
 Set `DFC_FLEXIV_RT_CONTROLLER=/path/to/dfc-flexiv-rt-controller` only when the
@@ -133,7 +142,7 @@ conf/
   arm/                     # arm templates: flexiv (real), flexiv_dummy (fabricated)
   camera/                  # camera templates: zedx_wrist, zed2_static
   control/                 # control-type library (command schemas, SDK-aligned):
-    qpos.yaml  qvel.yaml  end_effector.yaml  eef_vel.yaml  force.yaml
+    qpos.yaml  delta_qpos.yaml  end_effector.yaml  eef_vel.yaml  force.yaml
 ```
 
 A **rig** file carries the hardware composition — which `arm@arms.<side>` /
@@ -185,6 +194,19 @@ under `live_visualization/episode-*`; validity and native timestamps remain in
 the episode manifest. The complete stream-to-storage mapping
 lives in `meta/dfc.json` under `dataset.live_visualization`; small mode adapters
 add collection, policy-eval, or skill-specific fields and episode provenance.
+Collection additionally drains every numeric source ring into
+`full_rate_proprio/episode_XXXXXX/samples.parquet`. This source-rate sidecar
+contains both arms' `q`, `dq`, `tau`, `tau_ext`, `tau_interact`, raw flange
+force/torque, TCP wrench/pose/velocity, measured gripper state, converted/raw
+FACTR commands, exact `cmd/<side>/{setpoint,gripper}` inputs, and each controlled
+follower's effective `command/<side>/q_d`.
+Every row retains its native monotonic timestamp and producer sequence index;
+the per-stream shape, dtype, nominal rate, sample count, and any detected drops
+are recorded in the adjacent `manifest.json`. On hardware collection the arm
+signals and accepted `q_d` run at `arm.rate_hz` (200 Hz), and source commands run
+at the matching `brain.rate_hz` default. This does not change the
+LeRobot dataset: camera, state, and action rows remain downsampled/aligned at
+`task.collection.frequency_hz` (15 Hz by default) for policy learning.
 Each shipped task also declares `collection.start_qpos` as raw per-side follower
 joint positions in radians. At every episode boundary collection holds the
 followers at that pose, shows it as a purple ghost in the 3D viewer, and waits for
@@ -212,30 +234,74 @@ Each stream's schema (`dim`, `dtype`, `capacity`, `rate_hz`) lives under its pat
 e.g. `arms.left.streams.tau` → stream `left/tau`. The **control configs** lay out
 each control kind's command schema; `streamed` lists which fields the brain posts
 per tick (the rest are static limits from the coeffs). The brain posts latest-wins
-setpoints over IPC at its own rate. Real hardware `qpos` uses the native sidecar;
-simulation, `arm.rt_streaming=false`, and other control kinds use the Python path:
+setpoints over IPC at its own rate. Real hardware joint control uses the native
+sidecar; simulation and `arm.rt_streaming=false` use the equivalent Python path:
 
 | Controller | RDK mode | send fn | streamed (per-tick) |
 |---|---|---|---|
-| `qpos` | `RT_JOINT_POSITION` | `StreamJointPosition` at 1 kHz | `q_d`, `dq_d` |
+| `qpos` | `NRT_JOINT_IMPEDANCE` | `SendJointPosition` | `q_d`, `dq_d` (overdamped default) |
 | `qpos_impedance` | `NRT_JOINT_IMPEDANCE` | `SendJointPosition` | `q_d`, `dq_d` |
 | `qpos_overdamped` | `NRT_JOINT_IMPEDANCE` | `SendJointPosition` | `q_d`, `dq_d` (overdamped) |
-| `qvel` | `NRT_JOINT_POSITION` | `SendJointPosition` | `dq_d` (arm integrates `q_d`) |
+| `delta_qpos` | `NRT_JOINT_IMPEDANCE` | `SendJointPosition` | `q_d`, `dq_d` (policy loop accumulates Δq into `q_d`) |
 | `end_effector` | `NRT_CARTESIAN_MOTION_FORCE` | `SendCartesianMotionForce` | `pose_d`, `twist_d` |
 | `eef_vel` | `NRT_CARTESIAN_MOTION_FORCE` | `SendCartesianMotionForce` | `twist_d` (arm integrates `pose_d`) |
 | `force` | `NRT_CARTESIAN_MOTION_FORCE` | `SendCartesianMotionForce` | `wrench_d`, `pose_d` |
 
-Each policy imports its action/controller semantics under `policy.control`, and
+Each policy imports its command/controller semantics under `policy.control`, and
 each arm in the selected rig uses that controller for the run. Tasks contain the
-instruction, observation schema, dataset identity, and phase counts only. Collection
-still records its complete configured frame and teleop action regardless of the
-selected policy controller. ``qpos_impedance`` is the neutral absolute-joint preset;
-plain ``qpos`` leaves stiffness to Flexiv's SDK, while ``qpos_overdamped`` and
-Cartesian controllers carry their own impedance blocks.
+instruction, observation schema, dataset identity, and phase counts only. Every
+joint command reaches one absolute joint-impedance execution path. ``qpos`` and
+``qpos_overdamped`` share the overdamped default; ``qpos_impedance`` retains the
+stiffer nominal-gain preset.
 
-**Policy boundary.** DFC owns the canonical observation and action vectors.
-`layout.py` derives state/action names, dimensions, and per-arm slices from the
-selected rig and controller; collection and evaluation both reuse it. An
+**Joint-command shaping.** Collection obtains real commanded follower targets at
+200 Hz but stores policy targets at 15 Hz. Eval and skill replay reconstruct the
+intermediate command trajectory with timestamp-based linear interpolation in
+joint space; there is no action EMA. The default live command cadence is 200 Hz.
+All three phases take that cadence from the shared `brain.rate_hz` setting.
+
+| Path | Joint-target shaping | Live follower command | Recorded semantics |
+|---|---|---|---|
+| Collection teleop | Calibrated FACTR joints are blended only during the one-time start ramp, then sent directly. | Nearest-branch- and limit-resolved absolute `q_d` + zero `dq_d`, normally refreshed at 200 Hz | Latest effective follower `q_d` + continuous gripper, normally sampled at 15 Hz |
+| Collection/eval home bootstrap | The fixed start target is repeatedly posted or executed by guarded MoveJ. | Absolute `q_d`; no policy command is active yet | Not recorded during the pre-episode gate |
+| Eval `qpos` | Linear interpolation between adjacent policy `q_d` waypoints, normally from 15 Hz to 200 Hz | Interpolated absolute `q_d` + zero `dq_d` | Exact source policy `q_d` + thresholded binary gripper at 15 Hz |
+| Eval `delta_qpos` | Policy deltas are accumulated into absolute `q_d`; no EMA | Absolute `q_d` + zero `dq_d` at the policy rate | Exact policy delta + thresholded binary gripper |
+| Skill or reset replay | Linear interpolation between adjacent taught `q_d` waypoints at 200 Hz | Interpolated absolute `q_d` through the shared `qpos` path | Exact taught `q_d` + recorded continuous gripper at the skill FPS |
+
+Skill replay preserves the demonstration's normalized gripper commands by
+default, holding each value until the next source frame. For example, `0.4`
+remains a partial-close target rather than becoming fully open. To explicitly
+restore legacy binary replay, set `skill.binarize_gripper=true`; it uses
+`skill.gripper_closed_threshold` (default `0.65`). Policy evaluation continues
+to use that binary threshold. Each new replay episode records its gripper mode
+and threshold in `meta/dfc.json`. Physical motion still depends on the current
+gripper's width mapping, velocity, force, rate limit, and deadband.
+
+Grippers are discrete: their source value is held across each interpolated joint
+segment and switches at the next source waypoint; `>0.65` is closed. Raw policy
+predictions and horizon visualization remain unchanged; eval stores the raw chunk
+endpoint separately in `eval.raw_prediction`
+and the packed arm command in `eval.controller_action.<side>`.
+
+These are not three independent robot controllers. Collection has its own teleop
+producer; eval and skill replay share `ActionExecutor`; all three ultimately use
+the persistent arm interface, its deadman/safety checks, and the same Flexiv send
+boundary. Eval and skill replay use the same q-space interpolation helper and
+shared 200 Hz command-rate default. Collection's only host-side smoothing is the
+one-time start-pose ramp. The phases may select
+different coefficients (`task.collection.coeffs`,
+`task.eval.coeffs`, or `skill.coeffs`). Collection and skill replay currently
+require joint-position control. Eval can use any configured policy control kind,
+although its optional joint-home bootstrap only supports `qpos`/`delta_qpos`.
+
+**Dataset and policy boundary.** `action` remains the standard LeRobot storage and
+policy-wire key; it is a container name, not an adequate physical description. In
+a qpos demonstration its semantic name is **commanded follower joint target**:
+per arm, resolved `q_d` in radians plus a normalized gripper command. Do not call
+that value a follower pose—DFC reserves `pose_d` for a Cartesian TCP pose.
+`observation.state` is the measured follower state. `layout.py` derives their
+element names, dimensions, and per-arm slices from the selected rig and controller;
+collection and evaluation both reuse it. An
 endpoint adapter only implements an endpoint family's protocol. For OpenPI this
 means request key placement, image nesting/layout,
 prompt placement, and response parsing. Any checkpoint-specific embodiment
@@ -244,6 +310,31 @@ copies, constants, and measured-state holds. See
 `conf/policy/pi05_aloha.yaml`: the omitted Flexiv joints, ALOHA gripper slots,
 camera mapping, and the complete 14-D → 16-D return mapping are readable there;
 there is no ALOHA-specific Python adapter.
+
+Cosmos Policy is selectable with `policy=cosmos`. Its adapter sends
+`static_left`, `wrist_left`, `wrist_right`, and the full 14-D bimanual measured
+joint state to `POST /act`, then accepts only finite `(horizon, 16)` absolute-qpos
+actions (seven joints plus gripper for each arm). The default server is
+`borabora:8777`; override `policy.host` or `policy.port` for another deployment.
+
+For online RL consumers, `EvalLoop(..., on_rl_step=callback)` emits one `RLStep`
+per exact source policy waypoint. Each step contains per-arm `q`/`dq`, external
+joint torque, the policy action, source timestamps, rollout indices, terminal
+flags, and a reward fixed to `0.0`. The callback is independent of evaluation
+recording and is not called for intermediate 200 Hz interpolation commands:
+
+```python
+from dual_flexiv_control.policy import EvalLoop
+
+def consume(step):
+    learner_queue.put(step.to_dict())
+
+loop = EvalLoop(..., on_rl_step=consume)
+```
+
+Evaluation datasets also contain a float32 `reward` column fixed to zero. Full
+sensor telemetry, including `viz.<side>.tau_ext`, remains available in those
+recordings for offline consumers.
 
 **Controller coefficients** (motion/contact limits plus a joint-stiffness scale)
 default per phase from the schema. The named presets
@@ -267,21 +358,30 @@ loads that YAML object and atomically saves it. For managed FACTR processes, the
 DFC supervisor injects the leader object at launch. FACTR composes the calibrated
 `raw_to_dfc` mapping with the mechanism's `dfc_to_factr` axis signs for model state
 and motor torque; no second home-pose offset is calibrated. The DFC-owned
-`joint_torque_gain` vector scales FACTR's final
-command per arm joint from `0.0` to `1.0`; a zero entry commands zero torque.
+`joint_torque_gain` vector scales FACTR's final command per arm joint from
+`0.0` to `2.0`; `1.0` is nominal and a zero entry commands zero torque.
 `control_gains.static_friction_comp.gain` is likewise ordered J1 through J7,
 but its seven non-negative entries scale the static-friction term independently
 for each joint. FACTR still broadcasts a scalar value received from an older
 launch contract for backward compatibility.
 FACTR's hardware config retains only its gripper direction.
 
-Null-space regulation is collection-scoped. Energizing a leader from the
-dashboard leaves its null-space gain target at zero. When collection starts, DFC
-sends each configured `task.collection.start_qpos.<side>` in canonical DFC/Rizon
-coordinates together with `enabled=true`; FACTR converts that task vector to its
-model axes and ramps the term on. Collection sends the same target with
-`enabled=false` during teardown, including error and operator-stop paths. The
-leader's instantaneous pose is never captured as the null-space reference.
+The task row's **Enable leaders** action sends each configured
+`task.collection.start_qpos.<side>` in canonical DFC/Rizon coordinates together
+with `enabled=true`, enables follower force feedback, and then raises the
+gravity/static-friction and master torque ramps. FACTR converts that task vector
+to its model axes and ramps null-space regulation on. The configured
+`null_space_regulation.torque_gain` weights the J1..J7 posture PD objective
+before projection; the bimanual profile uses `[1.2, 1, 1, 1, 1, 1, 1]` so the
+base joint is held more strongly without scaling gravity or force feedback.
+Collection
+repeats the same task target at startup and sends it with `enabled=false` during teardown,
+including error and operator-stop paths. The per-leader torque toggles remain
+task-agnostic; use the task-row action when null-space torque is required. The
+task row's **Disable leaders** action uses the existing three-second master
+ramp-down path and explicitly clears the force-feedback and null-space activation
+targets so neither term returns on a later master re-enable. The leader's
+instantaneous pose is never captured as the null-space reference.
 
 Each leader WebSocket carries two outbound frame types: `reading` (raw encoder
 packet) and `telemetry` (live FACTR model/control state). DFC publishes telemetry
@@ -352,23 +452,27 @@ Supervision: an **arm** node dying is session-fatal; a **camera** node dying is
 not — it reads as down (launches are gated until every rig camera streams) and
 is respawned periodically, so a replugged/recovered camera rejoins on its own.
 
-The dashboard's top **User** card selects and tracks a reusable SSH connection
-to the training cluster. It includes `jross02@killarney.alliancecan.ca` and
-`kutyash@killarney.alliancecan.ca`, and `qtcc@killarney.alliancecan.ca`; each
-account has a separate protected Unix socket. **Connect** opens a local terminal
+The dashboard's top **User** card selects a training host and account and tracks a reusable SSH
+connection to either Killarney or Borabora. Killarney includes
+`jross02@killarney.alliancecan.ca`, `kutyash@killarney.alliancecan.ca`, and
+`qtcc@killarney.alliancecan.ca`; Borabora defaults to `james@borabora` for its
+RTX PRO 6000 Blackwell GPUs. Every host/account pair has a separate protected
+Unix socket. **Connect** opens a local terminal
 for the password/2FA ceremony, then
-OpenSSH backgrounds a `ControlMaster`; switching the dropdown swaps the cluster
+OpenSSH backgrounds a `ControlMaster`; switching the dropdown swaps the remote
 identity used by training and OopsieData exports. **Disconnect** explicitly
-closes the selected user's connection. Override or extend the accounts with
+closes the selected connection. Override or extend the Killarney accounts with
 `DFC_CLUSTER_USER` and `DFC_CLUSTER_USERS`, and override the endpoint with
 `DFC_CLUSTER_HOST` or `DFC_CLUSTER_SOCKET`. Socket overrides are automatically
 scoped by username; a `{user}` placeholder controls its exact placement. The
 workstation's `~/.ssh/id_ed25519_claude` default is used only for `jross02`.
-Configure another account with `DFC_CLUSTER_IDENTITY_<USERNAME>` (for example,
+Configure another Killarney account with `DFC_CLUSTER_IDENTITY_<USERNAME>` (for example,
 `DFC_CLUSTER_IDENTITY_KUTYASH`) or use `DFC_CLUSTER_IDENTITY` as a global
 override. If a configured identity is rejected, the login terminal retries with
 normal interactive authentication. Failed authentication remains visible in
-the terminal until the operator closes it.
+the terminal until the operator closes it. Training-host profiles, the Borabora
+direct runner, and the complete polling contract are documented in
+[docs/training-hosts.md](docs/training-hosts.md).
 
 The **left column** drives experiments — pick a **rig** (`conf/rig`) and a
 **task** (`conf/task`), ✏️ open either YAML in VSCode, then launch **Collection**
@@ -381,14 +485,42 @@ including VIEWING) topped by the teach-and-repeat bar (pick a taught skill,
 **💾 Storage** lists demonstration and evaluation episodes with streamed
 per-episode archives (Parquet data, camera MP4s, and an episode manifest), replay,
 and (bulk) delete. Eval rows retain the policy identity,
-rollout status, and a metrics object for success/reward annotations; teaching is
-available only for demonstrations. **Policy Learning** is a separate workspace
+rollout status, and a metrics object for success/reward annotations. While Eval
+is running, the **Success** and **Failure** buttons below its launch row write the
+chosen result to the episode's DFC-native `metrics.success`; opening OopsieData
+annotation prefills that outcome without creating a human annotation until the
+annotator saves. Teaching is available only for demonstrations. **Policy
+Learning** is a separate workspace
 with its own dataset selector, a π0/π0.5 base checkpoint, LoRA or full
-fine-tuning, an L40S/H100 GPU choice and count, and per-camera masks. Jobs run
-with a configurable Slurm walltime, detached from the dashboard. Persistent
+fine-tuning, a host-specific GPU choice and count, and per-camera masks. Jobs
+run through either Slurm or a detached direct-host runner. Persistent
 history below the launch form records their state, configuration, artifacts, and
 logs across dashboard restarts. Downloads stream finalized files from disk
 instead of buffering copies in the dashboard process.
+Pulled OpenPI checkpoints can be launched from the Policies shelf as either a
+standard **OpenPI** server or **OpenPI RTC**. For full test-time RTC, select the
+RTC server version there and the matching `openpi_rtc` policy type in Eval;
+inference then runs asynchronously while the current action tail executes, and
+the replacement chunk is flow-guided against that committed tail.
+Existing systemd-managed learners can be attached with **Register remote policy
+training**. DFC then mirrors their logs, parses native progress/loss/checkpoint
+events, polls the user service, and routes **Resume** back to that same unit.
+
+The PCsensor USB foot switch (`3553:b001`) toggles the selected Collection task:
+one tap starts it while VIEWING, and one tap stops and saves it. A double tap
+resets the active run: the first tap stops/saves immediately and the second queues
+an exact restart after cleanup. This applies to Collection, Eval, skill replay,
+and home-pose capture, preserving their launch parameters. Stop has priority and
+also cancels a queued follow-up. The dashboard reads the pedal's dedicated Linux
+event node, so its programmable keyboard character cannot collide with normal
+typing. Install the repository's narrowly scoped device permission once:
+
+```bash
+sudo install -o root -g root -m 0644 deploy/udev/70-dfc-foot-pedal.rules \
+  /etc/udev/rules.d/70-dfc-foot-pedal.rules
+sudo udevadm control --reload-rules
+# Replug the pedal (or trigger its event devices) before starting the dashboard.
+```
 
 ```bash
 pip install -e ".[dashboard]"     # adds Viser + Plotly Dash + Rerun + Streamlit
@@ -415,7 +547,8 @@ attach to producer-owned rings, so visualization adds no producer backpressure.
 Streamlit embeds both URLs and sends only low-rate scene commands such as
 calibration targets. Episode replay lazily starts its own Rerun
 web viewer on port 9093 and gives each selected episode a fresh, synchronized
-recording containing the 3D arms, camera video, state, and action timelines.
+recording containing the 3D arms, camera video, measured-state, and commanded-
+follower-target (`action`) timelines.
 
 The former Rerun *live-stream* implementation is retained but detached and
 deprecated. Launch `dfc-rerun` explicitly if that compatibility view is needed;
@@ -446,8 +579,9 @@ tearing down its own hardware nodes; the headless session daemon does too
 A **skill** is a taught joint trajectory saved as one JSON file under
 `skills/` (`skill.root`). Teach type 1 works **from a recorded episode**: every
 episode row in the Storage tab has a **🎓 Teach** button (beside ▶ replay) — one
-click extracts the episode's *measured* joint trajectory (plus the recorded
-gripper channel) straight from the dataset's proprio columns (no video decode)
+click extracts the episode's commanded follower joint-target trajectory (the
+`<side>.q_d.*` elements of the LeRobot `action` field), retains measured `q` as a
+diagnostic reference, and includes the recorded gripper command (no video decode)
 and saves it as `<dataset>-ep<index>`. The Viewer tab's bar then
 repeats it: **▶ Repeat** launches a `skill` run through the session daemon — the
 arm gets the `skill.coeffs` controller coefficients, MoveJ-bootstraps to the
@@ -458,6 +592,22 @@ flexivrdk 1.8 has no native record-and-replay API (plans are authored in Flexiv
 Elements), so replaying through the existing control path — with all of its
 guardrails — is deliberate. Also usable headless:
 `dual-flexiv-control runtime.phase=skill skill.name=<name>`.
+
+A task can designate one taught trajectory as its reusable physical-scene reset:
+
+```yaml
+reset_skill: replug-reset
+```
+
+Selecting that task adds **Reset task** to the Eval controls and **Reset +
+Collect** to the Task row; the actions become available when the named skill
+exists under `skill.root`. Reset + Collect runs the guarded reset skill first,
+waits for it and the arm control sessions to finish cleanly, then starts
+Collection automatically. Stopping or failing the reset cancels Collection.
+The setting belongs to the task, not either individual phase.
+The explicit task-to-skill link permits the reset demonstration to come from a
+separate reset-only task while ordinary skill replays retain their source-task
+provenance check.
 
 ## Use the brain API directly
 
@@ -509,7 +659,7 @@ src/dual_flexiv_control/
   persistent WebSocket per leader, and accepts `force_feedback` frames back on
   the same socket. Calibration is DFC-owned and not part of the wire protocol.
 * **Control is implemented** over the control channel (`control/`). `qpos` FACTR
-  teleop is verified end-to-end in sim; `qvel`/`end_effector`/`eef_vel`/`force` send
+  teleop is verified end-to-end in sim; `delta_qpos`/`end_effector`/`eef_vel`/`force` send
   paths are wired and verified against the flexivrdk 1.8 docs but **not yet
   hardware-tested**. The brain's `process()` runs FACTR→follower teleop by default;
   override it to post policy setpoints (`pack_streamed` + `Brain.command`).

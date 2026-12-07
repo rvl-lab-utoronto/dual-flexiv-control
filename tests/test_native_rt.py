@@ -45,8 +45,7 @@ def _arm():
         control_bootstrap_safety_check=True,
         control_tolerance=0.5,
         verbose_rdk=False,
-        rt_priority=0,
-        control_rate_hz=200.0,
+        rate_hz=200.0,
         gripper=gripper,
     )
 
@@ -61,12 +60,23 @@ def _coeffs():
 
 def test_controller_argv_contains_all_ipc_and_safety_inputs():
     telemetry = {
+        "robot_timestamp": "robot_timestamp",
         "q": "q",
+        "theta": "theta",
         "dq": "dq",
+        "dtheta": "dtheta",
         "tau": "tau",
+        "tau_des": "tau_des",
+        "tau_dot": "tau_dot",
         "tau_ext": "tau_ext",
         "tau_interact": "tau_interact",
+        "temperature": "temperature",
+        "flange_pose": "flange_pose",
         "ft_sensor_raw": "ft_sensor_raw",
+        "wrench_tcp": "wrench_tcp",
+        "wrench_world": "wrench_world",
+        "wrench_tcp_raw": "wrench_tcp_raw",
+        "wrench_world_raw": "wrench_world_raw",
         "wrench": "wrench",
         "eef": "eef",
         "eef_vel": "eef_vel",
@@ -93,6 +103,8 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
     assert pairs["--tool-name"] == "Flexiv-GN01"
     assert pairs["--setpoint-shm"] == "setpoint"
     assert pairs["--q-shm"] == "q"
+    assert pairs["--tau-des-shm"] == "tau_des"
+    assert pairs["--wrench-tcp-raw-shm"] == "wrench_tcp_raw"
     assert pairs["--tau-interact-shm"] == "tau_interact"
     assert pairs["--ft-sensor-raw-shm"] == "ft_sensor_raw"
     assert pairs["--status-shm"] == "status"
@@ -153,22 +165,6 @@ def test_native_binary_reads_python_ring_abi():
     finally:
         ring.close()
         ring.unlink()
-
-
-def test_native_trajectory_generator_respects_limits():
-    try:
-        executable = find_controller()
-    except FileNotFoundError:
-        pytest.skip("native controller has not been built")
-    result = subprocess.run(
-        [str(executable), "--validate-trajectory"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok trajectory" in result.stdout
 
 
 def test_native_joint_clipping_selects_nearest_branch():

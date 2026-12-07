@@ -8,6 +8,7 @@ import datetime as dt
 from functools import lru_cache
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -22,8 +23,10 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
+from pathlib import PurePosixPath
 
 from dual_flexiv_control.dashboard import cluster as _cluster
+from dual_flexiv_control.dashboard import training_hosts as _training_hosts
 from dual_flexiv_control.policy_artifact import PolicyArtifactFile
 from dual_flexiv_control.policy_artifact import PolicyArtifactMetadata
 from dual_flexiv_control.policy_artifact import PolicyArtifactSource
@@ -32,6 +35,7 @@ from dual_flexiv_control.policy_artifact import PolicyInputSpec
 from dual_flexiv_control.policy_artifact import PolicyModelSpec
 from dual_flexiv_control.policy_artifact import POLICY_OUTPUT_SPACES
 from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
+from dual_flexiv_control.policy_artifact import policy_action_source
 from dual_flexiv_control.policy_artifact import policy_output_space
 
 
@@ -45,6 +49,11 @@ FINETUNE_MODE_LABELS = {
     "lora": "LoRA",
     "full": "Full Rank",
 }
+FORCE_CONDITIONING_LABELS = {
+    "none": "No force",
+    "vae_adaln": "Force VAE → adaLN",
+    "raw_adaln": "Raw wrench → adaLN",
+}
 OUTPUT_SPACE_LABELS = {
     key: spec.label for key, spec in POLICY_OUTPUT_SPACES.items()
 }
@@ -53,10 +62,17 @@ DEFAULT_MASKED_CAMERAS: tuple[str, ...] = ()
 PROPRIO_ARMS = ("left", "right")
 DEFAULT_MASKED_PROPRIO: tuple[str, ...] = ()
 POLICY_SERVER_READY_TIMEOUT_S = 180.0
+POLICY_SERVER_TYPES = ("openpi", "openpi_rtc")
+POLICY_SERVER_LABELS = {
+    "openpi": "OpenPI",
+    "openpi_rtc": "OpenPI RTC",
+}
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TRAIN_SCRIPT = _REPO_ROOT / "deploy" / "openpi_dfc" / "train_dfc_policy.py"
+_HOST_AGENT = _REPO_ROOT / "deploy" / "openpi_dfc" / "training_host_agent.py"
 _JOB_RUNNER = Path(__file__).with_name("training_runner.py")
 _LOCK = threading.Lock()
+log = logging.getLogger(__name__)
 _ACTIVE_STATES = {"queued", "running"}
 DEFAULT_TRAIN_BACKEND = "cluster"
 DEFAULT_CLUSTER_ACCOUNT = "aip-florian7"
@@ -91,8 +107,24 @@ _OPENPI_PROGRESS = re.compile(
     rb"(?:it)?"
 )
 _OPENPI_CHECKPOINT_STEP = re.compile(rb"Saving checkpoint at step\s+([0-9]+)")
+_COSMOS_PROGRESS = re.compile(
+    rb"\]\s+(?P<current>[0-9]+)\s+:\s+iter_speed\s+"
+    rb"(?P<seconds>[0-9]+(?:\.[0-9]+)?)\s+seconds per iteration\s+\|\s+"
+    rb"Loss:\s+(?P<loss>[-+0-9.eE]+)"
+)
+_COSMOS_RESUME = re.compile(
+    rb"Resuming ckpt\s+\S*/iter_(?P<step>[0-9]+)"
+)
+_COSMOS_CHECKPOINT_NAME = re.compile(r"iter_0*(?P<step>[0-9]+)")
+_COSMOS_WARMUP_PROGRESS = re.compile(
+    rb"\]\s+Iteration\s+(?P<current>[0-9]+):\s+Hit counter:\s+"
+    rb"[0-9]+/[0-9]+\s+\|\s+Loss:\s+(?P<loss>[-+0-9.eE]+)"
+)
 _OPENPI_REMAINING = re.compile(
     rb"\bremaining:(?P<remaining>\?|[0-9]+(?::[0-9]{2}){1,2})"
+)
+_OPENPI_RATE = re.compile(
+    rb"\brate:(?P<rate>-|[0-9]+(?:\.[0-9]+)?)(?P<unit>s/it|it/s)"
 )
 _RSYNC_PROGRESS = re.compile(
     rb"(?P<bytes>[0-9][0-9,]*)\s+(?P<percent>[0-9]{1,3})%\s+"
@@ -136,6 +168,8 @@ class PolicyTrainingConfig:
     num_train_steps: int = 20_000
     batch_size: int = 8
     finetune_mode: str = DEFAULT_FINETUNE_MODE
+    force_conditioning: str = "none"
+    force_vae_checkpoint: str = ""
     gpu_devices: int = 1
     gpu_type: str = DEFAULT_CLUSTER_GPU_TYPE
     walltime: str = DEFAULT_CLUSTER_WALLTIME
@@ -166,6 +200,9 @@ class PolicyTrainingJob:
     record_path: str = ""
     detail: str = ""
     backend: str = "local"
+    training_host: str = ""
+    host_executor: str = ""
+    host_agent_python: str = ""
     cluster_target: str = ""
     cluster_job_id: str = ""
     remote_output_dir: str = ""
@@ -173,6 +210,8 @@ class PolicyTrainingJob:
     log_synced_at: str = ""
     dataset_num_episodes: int = 0
     dataset_duration_s: float = 0.0
+    model_family: str = "openpi"
+    remote_service: str = ""
 
     @property
     def running(self) -> bool:
@@ -187,6 +226,8 @@ class TrainingProgress:
     total_steps: int
     approximate: bool = False
     remaining_seconds: int | None = None
+    steps_per_second: float | None = None
+    loss: float | None = None
 
 
 @dataclass(frozen=True)
@@ -239,6 +280,7 @@ class LocalPolicyServer:
     norm_stats: str
     log_path: str
     started_at: str
+    server_type: str = "openpi"
     returncode: int | None = None
 
     @property
@@ -355,10 +397,20 @@ def _progress_remaining_seconds(line: bytes) -> int | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
+def _progress_steps_per_second(line: bytes) -> float | None:
+    match = _OPENPI_RATE.search(line)
+    if match is None or match.group("rate") == b"-":
+        return None
+    rate = float(match.group("rate"))
+    if rate <= 0:
+        return None
+    return 1.0 / rate if match.group("unit") == b"s/it" else rate
+
+
 @lru_cache(maxsize=512)
 def _training_progress_from_log(
     log_path: str, size: int, mtime_ns: int
-) -> tuple[int, int, bool, int | None] | None:
+) -> tuple[int, int, bool, int | None, float | None, float | None] | None:
     """Read the newest OpenPI step from a bounded tail of one log file."""
     del mtime_ns  # Invalidate the cache whenever an in-place log sync changes.
     try:
@@ -381,11 +433,45 @@ def _training_progress_from_log(
             ),
             bool(current_unit),
             _progress_remaining_seconds(line),
+            _progress_steps_per_second(line),
+            None,
+        )
+
+    cosmos_matches = list(_COSMOS_PROGRESS.finditer(tail))
+    cosmos_resumes = list(_COSMOS_RESUME.finditer(tail))
+    cosmos_warmups = list(_COSMOS_WARMUP_PROGRESS.finditer(tail))
+    cosmos_events = [
+        *((match.start(), "progress", match) for match in cosmos_matches),
+        *((match.start(), "resume", match) for match in cosmos_resumes),
+        *((match.start(), "warmup", match) for match in cosmos_warmups),
+    ]
+    if cosmos_events:
+        _, event, match = max(cosmos_events, key=lambda item: item[0])
+        if event == "resume":
+            return int(match.group("step")), 0, False, None, None, None
+        if event == "warmup":
+            return (
+                int(match.group("current")),
+                0,
+                False,
+                None,
+                None,
+                float(match.group("loss")),
+            )
+        seconds_per_step = float(match.group("seconds"))
+        current_step = int(match.group("current"))
+        return (
+            current_step,
+            0,
+            False,
+            None,
+            1.0 / seconds_per_step if seconds_per_step > 0 else None,
+            float(match.group("loss")),
         )
 
     checkpoints = list(_OPENPI_CHECKPOINT_STEP.finditer(tail))
     if checkpoints:
-        return int(checkpoints[-1].group(1)), 0, False, None
+        return int(checkpoints[-1].group(1)), 0, False, None, None, None
     return None
 
 
@@ -403,14 +489,31 @@ def training_progress(job: PolicyTrainingJob) -> TrainingProgress | None:
     )
     if parsed is None:
         return None
-    current_step, logged_total, approximate, remaining_seconds = parsed
+    (
+        current_step,
+        logged_total,
+        approximate,
+        remaining_seconds,
+        steps_per_second,
+        loss,
+    ) = parsed
     total_steps = logged_total or configured_total
     total_steps = max(total_steps, current_step, 1)
+    if (
+        remaining_seconds is None
+        and steps_per_second is not None
+        and steps_per_second > 0
+    ):
+        remaining_seconds = round(
+            max(0, total_steps - current_step) / steps_per_second
+        )
     return TrainingProgress(
         current_step=min(max(current_step, 0), total_steps),
         total_steps=total_steps,
         approximate=approximate,
         remaining_seconds=remaining_seconds,
+        steps_per_second=steps_per_second,
+        loss=loss,
     )
 
 
@@ -524,6 +627,7 @@ def _policy_artifact_metadata(
     repo_id: str,
     policy_type: str,
     policy_label: str,
+    model_family: str = "openpi",
     config: PolicyTrainingConfig,
     registered_at: str,
     checkpoint: str = "",
@@ -534,6 +638,13 @@ def _policy_artifact_metadata(
 ) -> PolicyArtifactMetadata:
     norm_path = Path(norm_stats).expanduser() if norm_stats else None
     norm_metadata_path, norm_metadata = _normalization_metadata(norm_path)
+    normalized_output_space = policy_output_space(config.output_space).key
+    stats_output_space = str(norm_metadata.get("output_space") or "")
+    if stats_output_space and stats_output_space != normalized_output_space:
+        raise ValueError(
+            f"normalization stats use {stats_output_space!r}, but the policy "
+            f"metadata selects {normalized_output_space!r}"
+        )
     action_horizon = int(
         norm_metadata.get("action_horizon")
         or (
@@ -546,11 +657,7 @@ def _policy_artifact_metadata(
     except ValueError:
         default_checkpoint = ""
     checkpoint_path = Path(checkpoint).expanduser() if checkpoint else None
-    checkpoint_step = (
-        int(checkpoint_path.name)
-        if checkpoint_path is not None and checkpoint_path.name.isdigit()
-        else None
-    )
+    checkpoint_step = _checkpoint_step(checkpoint_path)
     old_dataset = previous.dataset if previous is not None else None
     fingerprint = str(norm_metadata.get("parquet_sha256") or "")
     training_config = asdict(config)
@@ -558,14 +665,18 @@ def _policy_artifact_metadata(
     training_config["masked_proprio"] = list(config.masked_proprio)
     return PolicyArtifactMetadata(
         artifact_id=artifact_id,
-        artifact_state="available" if checkpoint and norm_stats else "planned",
+        artifact_state=(
+            "available"
+            if checkpoint and (norm_stats or model_family == "cosmos")
+            else "planned"
+        ),
         registered_at=registered_at,
         source=PolicyArtifactSource(
             job_id=source_job_id,
             backend=source_backend,
         ),
         model=PolicyModelSpec(
-            family="openpi",
+            family=model_family,
             model_type=policy_type,
             label=policy_label,
             base_policy=config.base_policy,
@@ -589,20 +700,33 @@ def _policy_artifact_metadata(
                 float(dataset_duration_s)
                 or (old_dataset.duration_s if old_dataset else 0.0)
             ),
+            action_source=(
+                dict(norm_metadata.get("action_source"))
+                if isinstance(norm_metadata.get("action_source"), dict)
+                else (dict(old_dataset.action_source) if old_dataset else {})
+            ),
         ),
         inputs=_policy_inputs(config),
         policy_contract=canonical_dfc_policy_contract(
-            output_space=config.output_space,
+            output_space=normalized_output_space,
             action_horizon=action_horizon
         ),
         checkpoint=PolicyArtifactFile(
             path=str(checkpoint_path) if checkpoint_path is not None else "",
-            format="orbax",
+            format=(
+                "torch_distributed_checkpoint"
+                if model_family == "cosmos"
+                else "orbax"
+            ),
             step=checkpoint_step,
         ),
         normalization=PolicyArtifactFile(
             path=str(norm_path) if norm_path is not None else "",
-            format="openpi_norm_stats",
+            format=(
+                "cosmos_native"
+                if model_family == "cosmos"
+                else "openpi_norm_stats"
+            ),
             metadata_path=(
                 str(norm_metadata_path) if norm_metadata_path is not None else ""
             ),
@@ -620,6 +744,10 @@ def _metadata_for_policy(policy: PulledPolicy) -> PolicyArtifactMetadata:
         repo_id=policy.repo_id,
         policy_type=policy.policy_type,
         policy_label=policy.policy_label,
+        model_family=(
+            policy.metadata.model.family
+            if policy.metadata is not None else "openpi"
+        ),
         config=policy.config,
         registered_at=policy.pulled_at,
         checkpoint=policy.checkpoint,
@@ -639,11 +767,14 @@ def _job_payload(job: PolicyTrainingJob) -> dict[str, object]:
         repo_id=job.repo_id,
         policy_type=job.policy_type,
         policy_label=job.policy_label,
+        model_family=job.model_family,
         config=job.config,
         registered_at=job.started_at,
         dataset_num_episodes=job.dataset_num_episodes,
         dataset_duration_s=job.dataset_duration_s,
     ).to_dict()
+    # Host metadata is additive; retain the v5 envelope so older dashboard
+    # readers continue to accept records produced by the host-aware backend.
     payload["version"] = 5
     return payload
 
@@ -690,7 +821,7 @@ def _write_server(server: LocalPolicyServer) -> None:
         f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     )
     payload = asdict(server)
-    payload["version"] = 1
+    payload["version"] = 2
     temporary.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -710,6 +841,7 @@ def _read_server(policy_id: str) -> LocalPolicyServer | None:
             norm_stats=str(payload["norm_stats"]),
             log_path=str(payload["log_path"]),
             started_at=str(payload["started_at"]),
+            server_type=str(payload.get("server_type", "openpi")),
             returncode=(
                 None
                 if payload.get("returncode") is None
@@ -717,6 +849,8 @@ def _read_server(policy_id: str) -> LocalPolicyServer | None:
             ),
         )
     except (KeyError, OSError, TypeError, ValueError):
+        return None
+    if server.server_type not in POLICY_SERVER_TYPES:
         return None
     return server if server.job_id == policy_id else None
 
@@ -726,6 +860,10 @@ def _policy_from_payload(payload: dict[str, object], path: Path) -> PulledPolicy
     if artifact_payload is not None:
         metadata = PolicyArtifactMetadata.from_dict(artifact_payload)
         config = _config_from_mapping(metadata.training_config)
+        config = replace(
+            config,
+            output_space=metadata.policy_contract.control_kind,
+        )
         return PulledPolicy(
             policy_id=metadata.artifact_id or path.stem,
             source_job_id=metadata.source.job_id or metadata.artifact_id,
@@ -768,6 +906,11 @@ def _job_from_payload(payload: dict[str, object], path: Path) -> PolicyTrainingJ
     config = _config_from_mapping(
         artifact.training_config if artifact is not None else payload.get("config")
     )
+    if artifact is not None:
+        config = replace(
+            config,
+            output_space=artifact.policy_contract.control_kind,
+        )
     return PolicyTrainingJob(
         job_id=str(payload.get("job_id") or path.stem),
         repo_id=(
@@ -799,6 +942,9 @@ def _job_from_payload(payload: dict[str, object], path: Path) -> PolicyTrainingJ
         record_path=str(path),
         detail=str(payload.get("detail") or ""),
         backend=str(payload.get("backend") or "local"),
+        training_host=str(payload.get("training_host") or ""),
+        host_executor=str(payload.get("host_executor") or ""),
+        host_agent_python=str(payload.get("host_agent_python") or ""),
         cluster_target=str(payload.get("cluster_target") or ""),
         cluster_job_id=str(payload.get("cluster_job_id") or ""),
         remote_output_dir=str(payload.get("remote_output_dir") or ""),
@@ -806,6 +952,12 @@ def _job_from_payload(payload: dict[str, object], path: Path) -> PolicyTrainingJ
         log_synced_at=str(payload.get("log_synced_at") or ""),
         dataset_num_episodes=int(payload.get("dataset_num_episodes") or 0),
         dataset_duration_s=float(payload.get("dataset_duration_s") or 0),
+        model_family=(
+            artifact.model.family
+            if artifact is not None
+            else str(payload.get("model_family") or "openpi")
+        ),
+        remote_service=str(payload.get("remote_service") or ""),
     )
 
 
@@ -866,14 +1018,14 @@ def _recover_dataset_snapshot(job: PolicyTrainingJob) -> PolicyTrainingJob:
 
 
 def _recover_cluster_job_from_manifest(job: PolicyTrainingJob) -> PolicyTrainingJob:
-    """Restore cluster fields omitted by a lossy legacy-log reconstruction.
+    """Restore remote-host fields omitted by a lossy legacy-log reconstruction.
 
     Cluster launches retain a sibling ``manifest.json`` and ``cluster_job.sh``
     even when the canonical history record is absent. The mirrored Slurm log
     also identifies the submitted job. Combine those durable artifacts instead
     of relabeling a cluster job as a local interrupted process.
     """
-    if job.backend == "cluster" or not job.output_dir:
+    if is_remote_job(job) or not job.output_dir:
         return job
     manifest_path = Path(job.output_dir) / "manifest.json"
     try:
@@ -885,6 +1037,10 @@ def _recover_cluster_job_from_manifest(job: PolicyTrainingJob) -> PolicyTraining
     if str(manifest.get("job_id") or "") != job.job_id:
         return job
     cluster_target = str(manifest.get("cluster_target") or "")
+    has_host_metadata = bool(manifest.get("training_host"))
+    training_host = str(manifest.get("training_host") or "killarney")
+    host_executor = str(manifest.get("host_executor") or "slurm")
+    host_agent_python = str(manifest.get("host_agent_python") or "")
     remote_root = str(manifest.get("remote_job_root") or "").rstrip("/")
     if "@" not in cluster_target or not remote_root.startswith("/"):
         return job
@@ -925,11 +1081,14 @@ def _recover_cluster_job_from_manifest(job: PolicyTrainingJob) -> PolicyTraining
             log_head = log_file.read(256 * 1024).decode(errors="replace")
     except OSError:
         log_head = ""
-    slurm_match = re.search(
-        r"(?:DFC policy-learning job|Submitted to Slurm as job)\s+(\d+)",
+    remote_match = re.search(
+        r"(?:DFC policy-learning job|Submitted to Slurm as job|"
+        r"Submitted direct job)\s+(\d+)",
         log_head,
     )
-    cluster_job_id = slurm_match.group(1) if slurm_match is not None else ""
+    cluster_job_id = str(manifest.get("remote_job_id") or "")
+    if not cluster_job_id and remote_match is not None:
+        cluster_job_id = remote_match.group(1)
     command = tuple(str(item) for item in (manifest.get("command") or ()))
     return replace(
         job,
@@ -941,12 +1100,24 @@ def _recover_cluster_job_from_manifest(job: PolicyTrainingJob) -> PolicyTraining
         config=config,
         state="unknown" if cluster_job_id else job.state,
         detail=(
-            f"Recovered cluster job {cluster_job_id}; its Slurm status has not "
-            "been verified."
+            (
+                f"Recovered remote job {cluster_job_id}; its status has not "
+                "been verified."
+                if has_host_metadata
+                else f"Recovered cluster job {cluster_job_id}; its Slurm status "
+                "has not been verified."
+            )
             if cluster_job_id
-            else "Recovered queued cluster job from its launch manifest."
+            else (
+                "Recovered queued remote job from its launch manifest."
+                if has_host_metadata
+                else "Recovered queued cluster job from its launch manifest."
+            )
         ),
-        backend="cluster",
+        backend="remote" if has_host_metadata else "cluster",
+        training_host=training_host if has_host_metadata else "",
+        host_executor=host_executor if has_host_metadata else "",
+        host_agent_python=host_agent_python if has_host_metadata else "",
         cluster_target=cluster_target,
         cluster_job_id=cluster_job_id,
         remote_output_dir=f"{remote_root}/output",
@@ -960,10 +1131,10 @@ def _normalize_unverified_recovered_cluster_job(
 ) -> PolicyTrainingJob:
     """Do not present artifact-only recovery as proof that a job is active."""
     if not (
-        job.backend == "cluster"
+        is_remote_job(job)
         and job.cluster_job_id
         and job.state in {*_ACTIVE_STATES, "interrupted"}
-        and job.detail.startswith("Recovered cluster job ")
+        and job.detail.startswith(("Recovered cluster job ", "Recovered remote job "))
     ):
         return job
     return replace(
@@ -973,17 +1144,20 @@ def _normalize_unverified_recovered_cluster_job(
         detail=(
             f"Recovered cluster job {job.cluster_job_id}; its Slurm status has not "
             "been verified."
+            if job.backend == "cluster" and not job.training_host
+            else f"Recovered remote job {job.cluster_job_id}; its status has not "
+            "been verified."
         ),
     )
 
 
 def _cluster_status_is_unverified(job: PolicyTrainingJob) -> bool:
     return bool(
-        job.backend == "cluster"
+        is_remote_job(job)
         and job.cluster_job_id
         and job.state == "unknown"
         and job.returncode is None
-        and job.detail.startswith("Recovered cluster job ")
+        and job.detail.startswith(("Recovered cluster job ", "Recovered remote job "))
     )
 
 
@@ -1019,30 +1193,44 @@ def _positive_env_int(name: str, fallback: int) -> int:
     return value
 
 
-def _normalize_gpu_type(value: object) -> str:
+def _normalize_gpu_type(
+    value: object,
+    host: _training_hosts.TrainingHostProfile | None = None,
+) -> str:
     gpu_type = str(value).strip().lower()
-    if gpu_type not in CLUSTER_GPU_TYPES:
-        choices = ", ".join(CLUSTER_GPU_TYPES)
+    choices_for_host = (
+        host.gpu_types if host is not None else CLUSTER_GPU_TYPES
+    )
+    if gpu_type not in choices_for_host:
+        choices = ", ".join(choices_for_host)
         raise ValueError(
             f"unknown GPU partition {value!r}; choose one of: {choices}"
         )
     return gpu_type
 
 
-def normalize_walltime(value: object) -> str:
-    """Return one supported Killarney GPU-partition walltime ceiling."""
+def normalize_walltime(
+    value: object,
+    host: _training_hosts.TrainingHostProfile | None = None,
+) -> str:
+    """Return one walltime supported by the selected training host."""
     walltime = str(value).strip()
     if walltime == "24:00:00":
         walltime = "1-00:00:00"
-    if walltime not in CLUSTER_WALLTIMES:
-        choices = ", ".join(CLUSTER_WALLTIMES)
+    choices_for_host = host.walltimes if host is not None else CLUSTER_WALLTIMES
+    if walltime not in choices_for_host:
+        choices = ", ".join(choices_for_host)
         raise ValueError(f"walltime must be one of: {choices}")
     return walltime
 
 
-def default_config(base_policy_key: str = DEFAULT_BASE_POLICY) -> PolicyTrainingConfig:
+def default_config(
+    base_policy_key: str = DEFAULT_BASE_POLICY,
+    training_host: str | None = None,
+) -> PolicyTrainingConfig:
     """Dashboard defaults, retaining the existing environment overrides."""
     policy = base_policy(base_policy_key)
+    host = _training_hosts.training_host(training_host)
     checkpoint = policy.checkpoint
     if policy.key == DEFAULT_BASE_POLICY:
         checkpoint = os.environ.get("DFC_OPENPI_BASE_CHECKPOINT", checkpoint)
@@ -1059,15 +1247,20 @@ def default_config(base_policy_key: str = DEFAULT_BASE_POLICY) -> PolicyTraining
         ),
         gpu_devices=_positive_env_int("DFC_OPENPI_GPU_DEVICES", 1),
         gpu_type=_normalize_gpu_type(
-            os.environ.get("DFC_CLUSTER_GPU_TYPE", DEFAULT_CLUSTER_GPU_TYPE)
+            host.default_gpu_type,
+            host,
         ),
         walltime=normalize_walltime(
-            os.environ.get("DFC_CLUSTER_WALLTIME", DEFAULT_CLUSTER_WALLTIME)
+            host.default_walltime,
+            host,
         ),
     )
 
 
-def _validated_config(config: PolicyTrainingConfig) -> tuple[PolicyTrainingConfig, BasePolicy]:
+def _validated_config(
+    config: PolicyTrainingConfig,
+    host: _training_hosts.TrainingHostProfile | None = None,
+) -> tuple[PolicyTrainingConfig, BasePolicy]:
     policy = base_policy(config.base_policy)
     output_space = policy_output_space(config.output_space).key
     try:
@@ -1086,13 +1279,31 @@ def _validated_config(config: PolicyTrainingConfig) -> tuple[PolicyTrainingConfi
         raise ValueError("GPU request must be positive")
     if batch_size % gpu_devices:
         raise ValueError("batch size must be divisible by the GPU request")
-    gpu_type = _normalize_gpu_type(config.gpu_type)
-    walltime = normalize_walltime(config.walltime)
+    gpu_type = _normalize_gpu_type(config.gpu_type, host)
+    walltime = normalize_walltime(config.walltime, host)
     finetune_mode = str(config.finetune_mode).strip().lower()
     if finetune_mode not in FINETUNE_MODE_LABELS:
         choices = ", ".join(FINETUNE_MODE_LABELS)
         raise ValueError(
             f"unknown fine-tuning mode {config.finetune_mode!r}; choose one of: {choices}"
+        )
+    force_conditioning = str(config.force_conditioning).strip().lower()
+    if force_conditioning not in FORCE_CONDITIONING_LABELS:
+        choices = ", ".join(FORCE_CONDITIONING_LABELS)
+        raise ValueError(
+            "unknown force conditioning mode "
+            f"{config.force_conditioning!r}; choose one of: {choices}"
+        )
+    force_vae_checkpoint = str(config.force_vae_checkpoint).strip()
+    if force_conditioning != "none" and policy.model_type != "pi05":
+        raise ValueError("force adaLN conditioning is only supported by π0.5")
+    if force_conditioning != "none" and not force_vae_checkpoint:
+        raise ValueError(
+            "a Force-VAE checkpoint is required for force conditioning"
+        )
+    if force_conditioning == "none" and force_vae_checkpoint:
+        raise ValueError(
+            "select a force conditioning mode when providing a Force-VAE checkpoint"
         )
     requested_masks = {str(camera).strip() for camera in config.masked_cameras}
     invalid_masks = sorted(requested_masks - set(TRAINING_CAMERAS))
@@ -1129,6 +1340,8 @@ def _validated_config(config: PolicyTrainingConfig) -> tuple[PolicyTrainingConfi
             num_train_steps=num_train_steps,
             batch_size=batch_size,
             finetune_mode=finetune_mode,
+            force_conditioning=force_conditioning,
+            force_vae_checkpoint=force_vae_checkpoint,
             gpu_devices=gpu_devices,
             gpu_type=gpu_type,
             walltime=walltime,
@@ -1193,22 +1406,28 @@ def _validate_dataset(
     features = info.get("features") or {}
     output = policy_output_space(output_space)
     contract = canonical_dfc_policy_contract(output_space=output.key)
-    expected = {
-        "observation.state": list(contract.state.shape),
-        "action": list(contract.action.shape),
-    }
-    for key, shape in expected.items():
-        actual = (features.get(key) or {}).get("shape")
-        if actual != shape:
-            raise ValueError(
-                f"dataset {repo_id!r} has {key} shape {actual}; expected {shape}"
-            )
-    action_names = tuple((features.get("action") or {}).get("names") or ())
-    if action_names and action_names != output.action_names:
+    expected_state_shape = list(contract.state.shape)
+    actual_state_shape = (features.get("observation.state") or {}).get("shape")
+    if actual_state_shape != expected_state_shape:
         raise ValueError(
-            f"dataset {repo_id!r} action names do not match the selected "
-            f"{output.label} output space"
+            f"dataset {repo_id!r} has observation.state shape "
+            f"{actual_state_shape}; expected {expected_state_shape}"
         )
+    state_names = tuple(
+        (features.get("observation.state") or {}).get("names") or ()
+    )
+    if state_names and state_names != contract.state.names:
+        raise ValueError(
+            f"dataset {repo_id!r} observation.state names do not match the "
+            "bimanual joint-position input contract"
+        )
+    try:
+        policy_action_source(features, output.key)
+    except ValueError as exc:
+        raise ValueError(
+            f"dataset {repo_id!r} cannot provide the selected "
+            f"{output.label} output space: {exc}"
+        ) from exc
     camera = features.get("observation.images.static_left") or {}
     if camera.get("dtype") not in {"image", "video"}:
         raise ValueError(
@@ -1394,7 +1613,7 @@ def _run_rsync_with_progress(
 
 def _server_artifact_root(job: PolicyTrainingJob) -> Path:
     root = Path(job.output_dir).expanduser().resolve()
-    return root / "cluster_output" if job.backend == "cluster" else root
+    return root / "cluster_output" if is_remote_job(job) else root
 
 
 def _checkpoint_is_complete(checkpoint: Path) -> bool:
@@ -1406,6 +1625,60 @@ def _checkpoint_is_complete(checkpoint: Path) -> bool:
         and (checkpoint / "_CHECKPOINT_METADATA").is_file()
         and (params / "_METADATA").is_file()
         and (params / "manifest.ocdbt").is_file()
+    )
+
+
+def _checkpoint_step(checkpoint: Path | None) -> int | None:
+    """Read an OpenPI numeric or Cosmos ``iter_`` checkpoint step."""
+    if checkpoint is None:
+        return None
+    if checkpoint.name.isdigit():
+        return int(checkpoint.name)
+    match = _COSMOS_CHECKPOINT_NAME.fullmatch(checkpoint.name)
+    return int(match.group("step")) if match is not None else None
+
+
+def _cosmos_checkpoint_is_complete(checkpoint: Path) -> bool:
+    """Whether a local Cosmos inference checkpoint has its model-only bundle."""
+    model = checkpoint / "model"
+    return bool(
+        checkpoint.is_dir()
+        and _COSMOS_CHECKPOINT_NAME.fullmatch(checkpoint.name)
+        and (checkpoint / "config.yaml").is_file()
+        and (model / ".metadata").is_file()
+        and any(model.glob("*.distcp"))
+    )
+
+
+def _policy_model_family(policy: PulledPolicy) -> str:
+    if policy.metadata is not None and policy.metadata.model.family:
+        return policy.metadata.model.family
+    return "cosmos" if policy.policy_type == "cosmos" else "openpi"
+
+
+def _find_cosmos_checkpoint(
+    root: Path,
+    *,
+    checkpoint_step: int | None = None,
+) -> Path | None:
+    if not root.is_dir():
+        return None
+    checkpoints = {
+        metadata.parent.parent
+        for metadata in root.rglob("model/.metadata")
+        if _cosmos_checkpoint_is_complete(metadata.parent.parent)
+    }
+    if checkpoint_step is not None:
+        checkpoints = {
+            checkpoint
+            for checkpoint in checkpoints
+            if _checkpoint_step(checkpoint) == checkpoint_step
+        }
+    if not checkpoints:
+        return None
+    return max(
+        checkpoints,
+        key=lambda path: (_checkpoint_step(path) or -1, path.stat().st_mtime_ns),
     )
 
 
@@ -1427,6 +1700,50 @@ def _checkpoint_server_artifacts(
         return None
     norm_stats = max(stats, key=lambda path: path.stat().st_mtime_ns)
     return checkpoint, norm_stats
+
+
+def _checkpoint_force_vae(checkpoint: Path) -> Path | None:
+    """Return the packaged Force-VAE dependency for one policy checkpoint."""
+    expected = checkpoint / "assets" / "dual_flexiv" / "force_vae.pt"
+    if expected.is_file():
+        return expected
+    candidates = list((checkpoint / "assets").rglob("force_vae.pt"))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime_ns)
+
+
+def _run_force_vae(checkpoint: Path) -> Path | None:
+    """Return a run-owned VAE asset for a local or interrupted training job."""
+    checkpoints_dir = next(
+        (parent for parent in checkpoint.parents if parent.name == "checkpoints"),
+        None,
+    )
+    if checkpoints_dir is None:
+        return None
+    candidate = checkpoints_dir.parent / "assets" / "force_vae.pt"
+    return candidate if candidate.is_file() else None
+
+
+def _pulled_policy_config(
+    config: PolicyTrainingConfig,
+    checkpoint: Path,
+) -> PolicyTrainingConfig:
+    """Replace a training-host Force-VAE path with a local packaged asset."""
+    if config.force_conditioning == "none":
+        return config
+    packaged = _checkpoint_force_vae(checkpoint)
+    if packaged is None:
+        packaged = _run_force_vae(checkpoint)
+    if packaged is not None:
+        return replace(config, force_vae_checkpoint=str(packaged.resolve()))
+    configured = Path(config.force_vae_checkpoint).expanduser()
+    if configured.is_file():
+        return replace(config, force_vae_checkpoint=str(configured.resolve()))
+    raise FileNotFoundError(
+        "force-conditioned policy has no local Force-VAE checkpoint; pull the "
+        "policy artifacts again while its training host is connected"
+    )
 
 
 def _find_server_artifacts(
@@ -1536,6 +1853,127 @@ def _latest_remote_checkpoint(
     return max(candidates, key=lambda checkpoint: (checkpoint.step, checkpoint.path))
 
 
+def _latest_remote_cosmos_checkpoint(
+    manager: _cluster.ClusterSocketManager,
+    remote_output_dir: str,
+) -> _RemoteCheckpoint:
+    """Find the newest committed Cosmos model checkpoint without optimizer state."""
+    remote_root = remote_output_dir.rstrip("/")
+    remote_parts = remote_root.split("/")[1:]
+    if not remote_root.startswith("/") or not remote_parts or any(
+        not re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in remote_parts
+    ):
+        raise ValueError(
+            f"cluster output must be an absolute safe path: {remote_output_dir!r}"
+        )
+    result = manager.run_login(
+        [
+            "find",
+            f"{remote_root}/checkpoints",
+            "-type",
+            "f",
+            "-path",
+            "*/iter_*/model/.metadata",
+            "-print",
+        ],
+        timeout=60,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(
+            "could not list remote Cosmos checkpoints"
+            + (f": {detail}" if detail else "")
+        )
+
+    prefix = remote_root + "/"
+    candidates: list[_RemoteCheckpoint] = []
+    for raw_path in result.stdout.splitlines():
+        metadata_path = raw_path.strip()
+        if not metadata_path.endswith("/model/.metadata"):
+            continue
+        checkpoint_path = metadata_path.removesuffix("/model/.metadata")
+        if not checkpoint_path.startswith(prefix):
+            continue
+        relative_path = checkpoint_path.removeprefix(prefix)
+        parts = relative_path.split("/")
+        if not parts or any(
+            not re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in parts
+        ):
+            continue
+        match = _COSMOS_CHECKPOINT_NAME.fullmatch(parts[-1])
+        if match is None:
+            continue
+        candidates.append(
+            _RemoteCheckpoint(
+                step=int(match.group("step")),
+                path=checkpoint_path,
+                relative_path=relative_path,
+            )
+        )
+    if not candidates:
+        raise FileNotFoundError(
+            f"no committed Cosmos checkpoint was found under {remote_root!r}"
+        )
+    return max(candidates, key=lambda checkpoint: (checkpoint.step, checkpoint.path))
+
+
+def _sync_cosmos_artifacts(
+    job: PolicyTrainingJob,
+    destination: Path,
+    *,
+    progress: Callable[[ArtifactTransferProgress], None] | None = None,
+) -> Path:
+    """Download a Cosmos model shard and run config, excluding training state."""
+    if not job.remote_output_dir:
+        raise RuntimeError("training job has no remote output directory")
+    host = job_training_host(job)
+    manager = _host_manager(host, target=job.cluster_target)
+    status = manager.status()
+    if not status.connected:
+        raise RuntimeError(
+            f"training host {host.label} is not connected; reconnect before syncing "
+            f"the checkpoint ({status.detail})"
+        )
+    remote_checkpoint = _latest_remote_cosmos_checkpoint(
+        manager,
+        job.remote_output_dir,
+    )
+    checkpoint = destination.joinpath(*remote_checkpoint.relative_path.split("/"))
+    try:
+        _rsync_from_cluster(
+            manager,
+            remote_checkpoint.path + "/model/",
+            checkpoint / "model",
+            timeout_s=1800,
+            progress=progress,
+        )
+        _rsync_from_cluster(
+            manager,
+            job.remote_output_dir.rstrip("/") + "/config.yaml",
+            checkpoint / "config.yaml",
+            timeout_s=60,
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        try:
+            still_exists = manager.run_login(
+                ["test", "-f", f"{remote_checkpoint.path}/model/.metadata"],
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise exc
+        if still_exists.returncode == 1:
+            raise RuntimeError(
+                f"Cosmos checkpoint {remote_checkpoint.step} was deleted while it "
+                "was being downloaded; retry with a retained checkpoint"
+            ) from exc
+        raise
+    if not _cosmos_checkpoint_is_complete(checkpoint):
+        raise RuntimeError(
+            f"downloaded Cosmos checkpoint {remote_checkpoint.step} is incomplete"
+        )
+    return checkpoint
+
+
 def _sync_cluster_artifacts(
     job: PolicyTrainingJob,
     destination: Path,
@@ -1545,16 +1983,12 @@ def _sync_cluster_artifacts(
     """Download one committed serving checkpoint, never the full training tree."""
     if not job.remote_output_dir:
         raise RuntimeError("training job has no remote output directory")
-    target_user, separator, target_host = job.cluster_target.rpartition("@")
-    manager = (
-        _cluster.ClusterSocketManager(user=target_user, host=target_host)
-        if separator and target_user and target_host
-        else _cluster.ClusterSocketManager()
-    )
+    host = job_training_host(job)
+    manager = _host_manager(host, target=job.cluster_target)
     status = manager.status()
     if not status.connected:
         raise RuntimeError(
-            "training cluster is not connected; reconnect before syncing the "
+            f"training host {host.label} is not connected; reconnect before syncing the "
             f"checkpoint ({status.detail})"
         )
     remote_checkpoint = _latest_remote_checkpoint(
@@ -1563,23 +1997,42 @@ def _sync_cluster_artifacts(
     )
     checkpoint = destination.joinpath(*remote_checkpoint.relative_path.split("/"))
     source = remote_checkpoint.path + "/"
-    if progress is None:
-        _rsync_from_cluster(
-            manager,
-            source,
-            checkpoint,
-            timeout_s=1800,
-            exclude=("/train_state/",),
-        )
-    else:
-        _rsync_from_cluster(
-            manager,
-            source,
-            checkpoint,
-            timeout_s=1800,
-            progress=progress,
-            exclude=("/train_state/",),
-        )
+    try:
+        if progress is None:
+            _rsync_from_cluster(
+                manager,
+                source,
+                checkpoint,
+                timeout_s=1800,
+                exclude=("/train_state/",),
+            )
+        else:
+            _rsync_from_cluster(
+                manager,
+                source,
+                checkpoint,
+                timeout_s=1800,
+                progress=progress,
+                exclude=("/train_state/",),
+            )
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        # A running trainer may rotate an ordinary checkpoint after a newer one
+        # commits. Distinguish that expected race from transport and rsync
+        # failures so the dashboard gives the operator an actionable message.
+        try:
+            still_exists = manager.run_login(
+                ["test", "-f", f"{remote_checkpoint.path}/_CHECKPOINT_METADATA"],
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise exc
+        if still_exists.returncode == 1:
+            raise RuntimeError(
+                f"checkpoint {remote_checkpoint.step} was deleted by checkpoint "
+                "rotation while it was being downloaded; wait for a retained "
+                "checkpoint or for training to finish, then retry"
+            ) from exc
+        raise
     if not _checkpoint_is_complete(checkpoint):
         raise RuntimeError(
             f"downloaded checkpoint {remote_checkpoint.step} is incomplete"
@@ -1601,6 +2054,40 @@ def _sync_cluster_artifacts(
                 destination / "assets",
                 timeout_s=300,
             )
+    if (
+        job.config.force_conditioning != "none"
+        and _checkpoint_force_vae(checkpoint) is None
+    ):
+        job_force_vae = job.remote_output_dir.rstrip("/") + "/assets/force_vae.pt"
+        force_status = manager.run_login(
+            ["test", "-f", job_force_vae],
+            timeout=30,
+        )
+        remote_force_vae = (
+            job_force_vae
+            if force_status.returncode == 0
+            else job.config.force_vae_checkpoint
+        )
+        if force_status.returncode:
+            force_status = manager.run_login(
+                ["test", "-f", remote_force_vae],
+                timeout=30,
+            )
+        if force_status.returncode:
+            detail = force_status.stderr.strip() or force_status.stdout.strip()
+            raise FileNotFoundError(
+                "Force-VAE checkpoint is no longer available on the training host: "
+                f"{remote_force_vae}"
+                + (f" ({detail})" if detail else "")
+            )
+        _rsync_from_cluster(
+            manager,
+            remote_force_vae,
+            checkpoint / "assets" / "dual_flexiv" / "force_vae.pt",
+            timeout_s=600,
+        )
+        if _checkpoint_force_vae(checkpoint) is None:
+            raise RuntimeError("downloaded Force-VAE checkpoint is missing")
     return checkpoint
 
 
@@ -1615,15 +2102,25 @@ def policy_server_artifacts(
     """Resolve local serving artifacts, optionally pulling one remote checkpoint."""
     root = _server_artifact_root(job)
     found = _find_server_artifacts(root, checkpoint_step=checkpoint_step)
+    missing_force_vae = bool(
+        found is not None
+        and job.config.force_conditioning != "none"
+        and _checkpoint_force_vae(found[0]) is None
+        and not Path(job.config.force_vae_checkpoint).expanduser().is_file()
+    )
     should_sync = (
-        job.backend == "cluster"
+        is_remote_job(job)
         and sync_cluster
-        and (found is None or force_cluster_sync)
+        and (found is None or force_cluster_sync or missing_force_vae)
     )
     if not should_sync:
         return found
     root.mkdir(parents=True, exist_ok=True)
-    checkpoint = _sync_cluster_artifacts(job, root, progress=progress)
+    checkpoint = _sync_cluster_artifacts(
+        job,
+        root,
+        progress=progress,
+    )
     return _checkpoint_server_artifacts(checkpoint, root=root)
 
 
@@ -1634,21 +2131,40 @@ def pull_policy(
     progress: Callable[[ArtifactTransferProgress], None] | None = None,
 ) -> PulledPolicy:
     """Make the newest finalized checkpoint locally available and register it."""
-    artifacts = policy_server_artifacts(
-        job,
-        sync_cluster=True,
-        # Pull is an explicit request for the newest remote checkpoint. A
-        # previous partial/stale mirror must not suppress the rsync merely
-        # because an older complete checkpoint is already available locally.
-        force_cluster_sync=job.backend == "cluster",
-        checkpoint_step=checkpoint_step,
-        progress=progress,
-    )
-    if artifacts is None:
-        raise FileNotFoundError(
-            f"no checkpoint and normalization stats were found for job {job.job_id!r}"
+    if job.model_family == "cosmos":
+        if not is_remote_job(job):
+            raise RuntimeError("Cosmos checkpoint pulls require a remote training host")
+        root = _server_artifact_root(job)
+        root.mkdir(parents=True, exist_ok=True)
+        checkpoint = _sync_cosmos_artifacts(job, root, progress=progress)
+        actual_step = _checkpoint_step(checkpoint)
+        if (
+            checkpoint_step is not None
+            and actual_step is not None
+            and actual_step < checkpoint_step
+        ):
+            raise RuntimeError(
+                f"requested Cosmos checkpoint {checkpoint_step}, but the newest "
+                f"retained remote checkpoint is {actual_step}"
+            )
+        norm_stats: Path | None = None
+    else:
+        artifacts = policy_server_artifacts(
+            job,
+            sync_cluster=True,
+            # Pull is an explicit request for the newest remote checkpoint. A
+            # previous partial/stale mirror must not suppress the rsync merely
+            # because an older complete checkpoint is already available locally.
+            force_cluster_sync=is_remote_job(job),
+            checkpoint_step=checkpoint_step,
+            progress=progress,
         )
-    checkpoint, norm_stats = artifacts
+        if artifacts is None:
+            raise FileNotFoundError(
+                f"no checkpoint and normalization stats were found for job {job.job_id!r}"
+            )
+        checkpoint, norm_stats = artifacts
+    config = _pulled_policy_config(job.config, checkpoint)
     policy = PulledPolicy(
         policy_id=job.job_id,
         source_job_id=job.job_id,
@@ -1656,8 +2172,8 @@ def pull_policy(
         policy_type=job.policy_type,
         policy_label=job.policy_label,
         checkpoint=str(checkpoint.resolve()),
-        norm_stats=str(norm_stats.resolve()),
-        config=job.config,
+        norm_stats=str(norm_stats.resolve()) if norm_stats is not None else "",
+        config=config,
         pulled_at=_now(),
         source_backend=job.backend,
         record_path=str(_policy_record_path(job.job_id)),
@@ -1671,6 +2187,7 @@ def pull_policy(
             repo_id=policy.repo_id,
             policy_type=policy.policy_type,
             policy_label=policy.policy_label,
+            model_family=job.model_family,
             config=policy.config,
             registered_at=policy.pulled_at,
             checkpoint=policy.checkpoint,
@@ -1684,27 +2201,51 @@ def pull_policy(
 
 
 def pulled_policy_available(policy: PulledPolicy) -> bool:
-    """Whether both artifacts referenced by a pulled-policy manifest still exist."""
+    """Whether every artifact referenced by a pulled-policy manifest exists."""
     checkpoint = Path(policy.checkpoint).expanduser()
-    return _checkpoint_is_complete(checkpoint) and Path(policy.norm_stats).is_file()
+    if _policy_model_family(policy) == "cosmos":
+        return _cosmos_checkpoint_is_complete(checkpoint)
+    if (
+        not _checkpoint_is_complete(checkpoint)
+        or not Path(policy.norm_stats).is_file()
+    ):
+        return False
+    return (
+        policy.config.force_conditioning == "none"
+        or Path(policy.config.force_vae_checkpoint).expanduser().is_file()
+    )
 
 
 def _repair_pulled_policy(policy: PulledPolicy) -> PulledPolicy:
     """Point a stale cluster policy record at its newest complete local mirror."""
-    if pulled_policy_available(policy) or policy.source_backend != "cluster":
+    if pulled_policy_available(policy) or policy.source_backend not in {
+        "cluster",
+        "remote",
+    }:
         return policy
     try:
         artifact_root = _downloaded_policy_artifact_root(policy)
     except ValueError:
         return policy
-    artifacts = _find_server_artifacts(artifact_root)
-    if artifacts is None:
-        return policy
-    checkpoint, norm_stats = artifacts
+    if _policy_model_family(policy) == "cosmos":
+        checkpoint = _find_cosmos_checkpoint(artifact_root)
+        if checkpoint is None:
+            return policy
+        norm_stats: Path | None = None
+    else:
+        artifacts = _find_server_artifacts(artifact_root)
+        if artifacts is None:
+            return policy
+        checkpoint, norm_stats = artifacts
+    try:
+        config = _pulled_policy_config(policy.config, checkpoint)
+    except FileNotFoundError:
+        config = policy.config
     repaired = replace(
         policy,
         checkpoint=str(checkpoint.resolve()),
-        norm_stats=str(norm_stats.resolve()),
+        norm_stats=str(norm_stats.resolve()) if norm_stats is not None else "",
+        config=config,
     )
     repaired = replace(repaired, metadata=_metadata_for_policy(repaired))
     _write_policy(repaired)
@@ -1713,6 +2254,7 @@ def _repair_pulled_policy(policy: PulledPolicy) -> PulledPolicy:
 
 def pulled_policies() -> list[PulledPolicy]:
     """Load the persistent local policy shelf, newest pull first."""
+    _resume_pending_policy_deletions()
     policies = []
     for path in _policies_root().glob("*.json"):
         try:
@@ -1731,11 +2273,15 @@ def pulled_policies() -> list[PulledPolicy]:
 
 def _downloaded_policy_artifact_root(policy: PulledPolicy) -> Path | None:
     """Return the exact disposable cluster mirror backing ``policy``."""
-    if policy.source_backend != "cluster":
+    if policy.source_backend not in {"cluster", "remote"}:
         return None
     output_root = _output_root().resolve()
     checkpoint = Path(policy.checkpoint).expanduser().resolve()
-    norm_stats = Path(policy.norm_stats).expanduser().resolve()
+    norm_stats = (
+        Path(policy.norm_stats).expanduser().resolve()
+        if policy.norm_stats
+        else None
+    )
     artifact_root = next(
         (parent for parent in checkpoint.parents if parent.name == "cluster_output"),
         None,
@@ -1743,7 +2289,10 @@ def _downloaded_policy_artifact_root(policy: PulledPolicy) -> Path | None:
     if (
         artifact_root is None
         or artifact_root.parent.parent != output_root
-        or not norm_stats.is_relative_to(artifact_root)
+        or (
+            norm_stats is not None
+            and not norm_stats.is_relative_to(artifact_root)
+        )
     ):
         raise ValueError(
             "refusing to delete policy artifacts outside a job's cluster_output "
@@ -1752,12 +2301,73 @@ def _downloaded_policy_artifact_root(policy: PulledPolicy) -> Path | None:
     return artifact_root
 
 
-def delete_pulled_policy(policy: PulledPolicy) -> None:
+_POLICY_DELETION_PREFIX = ".cluster_output.deleting-"
+_POLICY_DELETION_LOCK = threading.Lock()
+_POLICY_DELETION_THREADS: dict[Path, threading.Thread] = {}
+
+
+def _delete_detached_policy_artifacts(path: Path) -> None:
+    """Reclaim one already-detached policy mirror without blocking the UI."""
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        # Leave the tombstone in place. A later shelf refresh will retry it.
+        log.exception("Could not finish deleting policy artifacts at %s", path)
+    finally:
+        with _POLICY_DELETION_LOCK:
+            _POLICY_DELETION_THREADS.pop(path, None)
+
+
+def _start_policy_artifact_deletion(path: Path) -> None:
+    """Start at most one background deletion worker for ``path``."""
+    path = path.absolute()
+    with _POLICY_DELETION_LOCK:
+        current = _POLICY_DELETION_THREADS.get(path)
+        if current is not None and current.is_alive():
+            return
+        thread = threading.Thread(
+            target=_delete_detached_policy_artifacts,
+            args=(path,),
+            name=f"dfc-policy-delete-{path.name}",
+            daemon=True,
+        )
+        _POLICY_DELETION_THREADS[path] = thread
+        thread.start()
+
+
+def _resume_pending_policy_deletions() -> None:
+    """Resume cleanup of mirrors detached before a dashboard restart."""
+    output_root = _output_root().resolve()
+    for path in output_root.glob(f"*/{_POLICY_DELETION_PREFIX}*"):
+        if (
+            path.is_dir()
+            and not path.is_symlink()
+            and path.parent.parent.resolve() == output_root
+        ):
+            _start_policy_artifact_deletion(path)
+
+
+def _detach_policy_artifacts(artifact_root: Path) -> Path:
+    """Atomically hide a policy mirror and return its cleanup tombstone."""
+    detached = artifact_root.with_name(
+        f"{_POLICY_DELETION_PREFIX}{os.getpid()}-{time.time_ns()}"
+    )
+    artifact_root.rename(detached)
+    return detached
+
+
+def delete_pulled_policy(
+    policy: PulledPolicy,
+    *,
+    background_artifacts: bool = False,
+) -> None:
     """Remove one policy shelf entry and its disposable downloaded artifacts.
 
     Cluster pulls are local mirrors, so their complete ``cluster_output`` tree
     is removed. Local-training policies reference their source job directly;
     those training artifacts remain intact and only the shelf record is removed.
+    When ``background_artifacts`` is true, the mirror is atomically renamed
+    before a daemon worker reclaims it, keeping an interactive caller responsive.
     """
     from dual_flexiv_control.dashboard import policy_pulls
 
@@ -1776,7 +2386,11 @@ def delete_pulled_policy(policy: PulledPolicy) -> None:
     artifact_root = _downloaded_policy_artifact_root(policy)
 
     if artifact_root is not None and artifact_root.exists():
-        shutil.rmtree(artifact_root)
+        if background_artifacts:
+            detached = _detach_policy_artifacts(artifact_root)
+            _start_policy_artifact_deletion(detached)
+        else:
+            shutil.rmtree(artifact_root)
     record_path.unlink(missing_ok=True)
     safe_id = _safe_name(policy.policy_id)
     for log_path in policies_root.glob(f"{safe_id}.server-*.log"):
@@ -1869,6 +2483,8 @@ def _command_option(command: tuple[str, ...], option: str) -> str | None:
 def _server_command_matches(
     server: LocalPolicyServer, command: tuple[str, ...]
 ) -> bool:
+    if server.server_type not in POLICY_SERVER_TYPES:
+        return False
     script = str(_REPO_ROOT / "deploy" / "openpi_dfc" / "serve_dfc_policy.py")
     checkpoint = _command_option(command, "--checkpoint")
     norm_stats = _command_option(command, "--norm-stats")
@@ -1877,11 +2493,13 @@ def _server_command_matches(
         command_port = int(port) if port is not None else None
     except ValueError:
         return False
+    rtc = "--rtc" in command
     return bool(
         script in command
         and checkpoint == server.checkpoint
         and norm_stats == server.norm_stats
         and command_port == server.port
+        and rtc == (server.server_type == "openpi_rtc")
     )
 
 
@@ -1919,6 +2537,7 @@ def _discover_policy_server(policy_id: str) -> LocalPolicyServer | None:
                 / f"{_safe_name(policy_id)}.server-{port}.log"
             ),
             started_at=_now(),
+            server_type=("openpi_rtc" if "--rtc" in command else "openpi"),
         )
         if _server_command_matches(server, command):
             return server
@@ -1971,16 +2590,27 @@ def local_policy_server_status(policy_id: str) -> LocalPolicyServer | None:
 
 
 def _launch_policy_server(
-    policy: PulledPolicy, *, port: int, log_path: Path
+    policy: PulledPolicy,
+    *,
+    port: int,
+    log_path: Path,
+    server_type: str = "openpi",
 ) -> LocalPolicyServer:
     """Launch one already-local policy through the shared OpenPI server path."""
     port = int(port)
     if not 1 <= port <= 65535:
         raise ValueError("local policy server port must be between 1 and 65535")
+    if server_type not in POLICY_SERVER_TYPES:
+        raise ValueError(
+            f"unknown local policy server type {server_type!r}; "
+            f"expected one of {POLICY_SERVER_TYPES}"
+        )
+    if server_type == "openpi_rtc" and policy.config.output_space != "qpos":
+        raise ValueError("OpenPI RTC currently supports qpos policies only")
     if not pulled_policy_available(policy):
         raise FileNotFoundError(
             f"pulled policy {policy.policy_id!r} no longer has its checkpoint "
-            "and normalization stats"
+            "or required preprocessing artifacts"
         )
     checkpoint = Path(policy.checkpoint).expanduser().resolve()
     norm_stats = Path(policy.norm_stats).expanduser().resolve()
@@ -2029,8 +2659,25 @@ def _launch_policy_server(
             "--masked-proprio",
             ",".join(policy.config.masked_proprio),
         )
+        if policy.config.force_conditioning != "none":
+            command += (
+                "--force-conditioning",
+                policy.config.force_conditioning,
+                "--force-vae-checkpoint",
+                policy.config.force_vae_checkpoint,
+            )
         if policy.record_path and Path(policy.record_path).is_file():
             command += ("--artifact-metadata", str(Path(policy.record_path).resolve()))
+        if server_type == "openpi_rtc":
+            command += (
+                "--rtc",
+                "--rtc-execution-horizon",
+                "10",
+                "--rtc-max-guidance-weight",
+                "10.0",
+                "--rtc-prefix-attention-schedule",
+                "exp",
+            )
         command += ("--port", str(port))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
@@ -2060,6 +2707,7 @@ def _launch_policy_server(
             norm_stats=str(norm_stats),
             log_path=str(log_path),
             started_at=_now(),
+            server_type=server_type,
         )
         try:
             _write_server(server)
@@ -2090,17 +2738,27 @@ def _launch_policy_server(
 
 
 def launch_pulled_policy_server(
-    policy: PulledPolicy, *, port: int = 8000
+    policy: PulledPolicy, *, port: int = 8000, server_type: str = "openpi"
 ) -> LocalPolicyServer:
     """Serve a checkpoint selected from the persistent Policies shelf."""
+    if _policy_model_family(policy) == "cosmos":
+        raise RuntimeError(
+            "Cosmos checkpoints require a Cosmos /act server; the local launcher "
+            "currently supports OpenPI checkpoints only"
+        )
     log_path = _policies_root() / (
         f"{_safe_name(policy.policy_id)}.server-{int(port)}.log"
     )
-    return _launch_policy_server(policy, port=port, log_path=log_path)
+    return _launch_policy_server(
+        policy,
+        port=port,
+        log_path=log_path,
+        server_type=server_type,
+    )
 
 
 def launch_local_policy_server(
-    job: PolicyTrainingJob, *, port: int = 8000
+    job: PolicyTrainingJob, *, port: int = 8000, server_type: str = "openpi"
 ) -> LocalPolicyServer:
     """Compatibility wrapper for callers that still hold a completed job."""
     if job.state != "succeeded" or job.returncode not in (None, 0):
@@ -2111,6 +2769,7 @@ def launch_local_policy_server(
             f"no checkpoint and normalization stats were found for job {job.job_id!r}"
         )
     checkpoint, norm_stats = artifacts
+    config = _pulled_policy_config(job.config, checkpoint)
     policy = PulledPolicy(
         policy_id=job.job_id,
         source_job_id=job.job_id,
@@ -2119,12 +2778,17 @@ def launch_local_policy_server(
         policy_label=job.policy_label,
         checkpoint=str(checkpoint),
         norm_stats=str(norm_stats),
-        config=job.config,
+        config=config,
         pulled_at="",
         source_backend=job.backend,
     )
     log_path = Path(job.output_dir) / f"local-policy-server-{int(port)}.log"
-    return _launch_policy_server(policy, port=port, log_path=log_path)
+    return _launch_policy_server(
+        policy,
+        port=port,
+        log_path=log_path,
+        server_type=server_type,
+    )
 
 
 def stop_local_policy_server(policy_id: str) -> bool:
@@ -2160,8 +2824,203 @@ def _sync_cluster_log(
     return replace(job, log_synced_at=_now())
 
 
+def _poll_slurm_job(
+    job: PolicyTrainingJob,
+    manager: _cluster.ClusterSocketManager,
+) -> PolicyTrainingJob:
+    """Translate one Slurm accounting snapshot into DFC's job state."""
+    result = manager.run_login(
+        [
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            "-j",
+            job.cluster_job_id,
+            "--format=JobIDRaw,State,ExitCode",
+        ],
+        timeout=10,
+    )
+    if result.returncode:
+        return job
+    fields = next(
+        (
+            line.split("|")
+            for line in result.stdout.splitlines()
+            if line.split("|", 1)[0] == job.cluster_job_id
+        ),
+        None,
+    )
+    if fields is None or len(fields) < 3:
+        return job
+    slurm_state = fields[1].strip().upper().split(maxsplit=1)[0].rstrip("+")
+    state = {
+        "PENDING": "queued",
+        "CONFIGURING": "queued",
+        "RUNNING": "running",
+        "COMPLETING": "running",
+        "COMPLETED": "succeeded",
+        "BOOT_FAIL": "failed",
+        "CANCELLED": "failed",
+        "DEADLINE": "failed",
+        "FAILED": "failed",
+        "NODE_FAIL": "failed",
+        "OUT_OF_MEMORY": "failed",
+        "PREEMPTED": "failed",
+        "REVOKED": "failed",
+        "TIMEOUT": "failed",
+    }.get(slurm_state)
+    if state is None:
+        return job
+    terminal = state in {"succeeded", "failed"}
+    try:
+        returncode = int(fields[2].split(":", 1)[0]) if terminal else None
+    except ValueError:
+        returncode = 0 if state == "succeeded" else 1
+    return replace(
+        job,
+        state=state,
+        returncode=returncode,
+        finished_at=(job.finished_at or _now()) if terminal else None,
+        detail=(
+            f"Slurm job {job.cluster_job_id} is {slurm_state.lower()} on "
+            f"{job.cluster_target}."
+        ),
+    )
+
+
+def _poll_direct_job(
+    job: PolicyTrainingJob,
+    manager: _cluster.ClusterSocketManager,
+    host: _training_hosts.TrainingHostProfile,
+) -> PolicyTrainingJob:
+    """Read the durable status produced by the staged direct-host agent."""
+    remote_root = job.remote_output_dir.rstrip("/").removesuffix("/output")
+    agent = f"{remote_root}/repo/deploy/openpi_dfc/training_host_agent.py"
+    result = manager.run_login(
+        [
+            job.host_agent_python or host.agent_python,
+            agent,
+            "status",
+            "--state-path",
+            f"{remote_root}/host_state.json",
+        ],
+        timeout=10,
+    )
+    if result.returncode:
+        return job
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return job
+    state = str(payload.get("state") or "unknown")
+    if state not in {*_ACTIVE_STATES, "succeeded", "failed", "unknown"}:
+        state = "unknown"
+    returncode_value = payload.get("returncode")
+    try:
+        returncode = (
+            None if returncode_value is None else int(returncode_value)
+        )
+    except (TypeError, ValueError):
+        returncode = 1 if state == "failed" else None
+    terminal = state in {"succeeded", "failed"}
+    return replace(
+        job,
+        state=state,
+        returncode=returncode,
+        finished_at=(
+            str(payload.get("finished_at") or job.finished_at or _now())
+            if terminal
+            else None
+        ),
+        detail=(
+            str(payload.get("detail") or "")
+            or f"Direct job {job.cluster_job_id} is {state} on {host.label}."
+        ),
+    )
+
+
+def _systemd_service_name(value: object) -> str:
+    """Return one literal user-service unit safe to pass as an argv item."""
+    service = str(value).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,126}\.service", service):
+        raise ValueError(f"invalid systemd user service name: {service!r}")
+    return service
+
+
+def _poll_systemd_user_service(
+    job: PolicyTrainingJob,
+    manager: _cluster.ClusterSocketManager,
+) -> PolicyTrainingJob:
+    """Translate a registered remote systemd user service into DFC job state."""
+    service = _systemd_service_name(job.remote_service)
+    result = manager.run_login(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            service,
+            "--no-pager",
+            "--property=ActiveState",
+            "--property=SubState",
+            "--property=Result",
+            "--property=ExecMainStatus",
+        ],
+        timeout=10,
+    )
+    if result.returncode:
+        return replace(
+            job,
+            state="unknown",
+            returncode=None,
+            detail=(
+                result.stderr.strip()
+                or f"Could not read {service} on {manager.target}."
+            ),
+        )
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields[key] = value.strip()
+    active = fields.get("ActiveState", "unknown").lower()
+    substate = fields.get("SubState", "unknown").lower()
+    service_result = fields.get("Result", "").lower()
+    try:
+        exit_status = int(fields.get("ExecMainStatus", "0"))
+    except ValueError:
+        exit_status = 1
+
+    if active in {"activating", "reloading"}:
+        state, returncode = "queued", None
+    elif active == "active":
+        state, returncode = "running", None
+    elif active == "failed" or service_result not in {"", "success"}:
+        state, returncode = "failed", exit_status or 1
+    else:
+        progress = training_progress(job)
+        completed = bool(
+            progress is not None
+            and progress.current_step >= progress.total_steps
+        )
+        state, returncode = (
+            ("succeeded", 0) if completed else ("interrupted", None)
+        )
+    terminal = state in {"succeeded", "failed", "interrupted"}
+    return replace(
+        job,
+        state=state,
+        returncode=returncode,
+        finished_at=(job.finished_at or _now()) if terminal else None,
+        detail=(
+            f"Remote service {service} is {active}/{substate} on "
+            f"{manager.target}."
+        ),
+    )
+
+
 def _refresh_cluster_job(job: PolicyTrainingJob) -> PolicyTrainingJob:
-    """Refresh Slurm state and mirror its log without invalidating it offline."""
+    """Refresh one remote host and mirror its log without invalidating offline state."""
     if not job.cluster_job_id:
         return job
     status_is_unverified = _cluster_status_is_unverified(job)
@@ -2172,79 +3031,32 @@ def _refresh_cluster_job(job: PolicyTrainingJob) -> PolicyTrainingJob:
         and not status_is_unverified
         and job.log_synced_at
         and Path(job.log_path).is_file()
+        and not job.remote_service
     ):
         return job
-    target_user, separator, target_host = job.cluster_target.rpartition("@")
-    manager = (
-        _cluster.ClusterSocketManager(user=target_user, host=target_host)
-        if separator and target_user and target_host
-        else _cluster.ClusterSocketManager()
-    )
+    host = job_training_host(job)
+    manager = _host_manager(host, target=job.cluster_target)
     try:
         if not manager.status().connected:
             return job
-        result = None
+        refreshed = (
+            _sync_cluster_log(job, manager) if job.remote_service else job
+        )
         if job.running or status_is_unverified:
-            result = manager.run_login(
-                [
-                    "sacct",
-                    "-X",
-                    "-n",
-                    "-P",
-                    "-j",
-                    job.cluster_job_id,
-                    "--format=JobIDRaw,State,ExitCode",
-                ],
-                timeout=10,
-            )
+            if job.remote_service:
+                refreshed = _poll_systemd_user_service(refreshed, manager)
+            else:
+                refreshed = (
+                    _poll_slurm_job(job, manager)
+                    if host.executor == "slurm"
+                    else _poll_direct_job(job, manager, host)
+                )
+        elif job.remote_service:
+            refreshed = _poll_systemd_user_service(refreshed, manager)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return job
-
-    refreshed = job
-    if result is not None and not result.returncode:
-        fields = next(
-            (
-                line.split("|")
-                for line in result.stdout.splitlines()
-                if line.split("|", 1)[0] == job.cluster_job_id
-            ),
-            None,
-        )
-        if fields is not None and len(fields) >= 3:
-            slurm_state = fields[1].strip().upper().split(maxsplit=1)[0].rstrip("+")
-            state = {
-                "PENDING": "queued",
-                "CONFIGURING": "queued",
-                "RUNNING": "running",
-                "COMPLETING": "running",
-                "COMPLETED": "succeeded",
-                "BOOT_FAIL": "failed",
-                "CANCELLED": "failed",
-                "DEADLINE": "failed",
-                "FAILED": "failed",
-                "NODE_FAIL": "failed",
-                "OUT_OF_MEMORY": "failed",
-                "PREEMPTED": "failed",
-                "REVOKED": "failed",
-                "TIMEOUT": "failed",
-            }.get(slurm_state)
-            if state is not None:
-                terminal = state in {"succeeded", "failed"}
-                try:
-                    returncode = int(fields[2].split(":", 1)[0]) if terminal else None
-                except ValueError:
-                    returncode = 0 if state == "succeeded" else 1
-                refreshed = replace(
-                    job,
-                    state=state,
-                    returncode=returncode,
-                    finished_at=(job.finished_at or _now()) if terminal else None,
-                    detail=(
-                        f"Slurm job {job.cluster_job_id} is {slurm_state.lower()} on "
-                        f"{job.cluster_target}."
-                    ),
-                )
-    refreshed = _sync_cluster_log(refreshed, manager)
+    if not job.remote_service:
+        refreshed = _sync_cluster_log(refreshed, manager)
     if refreshed != job:
         _write_job(refreshed)
     return refreshed
@@ -2349,7 +3161,7 @@ def _history_unlocked(
         jobs[job.job_id] = job
         tracked_ids.add(job.job_id)
     for job_id, job in tuple(jobs.items()):
-        if job.backend == "cluster":
+        if is_remote_job(job):
             if refresh_cluster and (job.running or sync_terminal_logs):
                 jobs[job_id] = _refresh_cluster_job(job)
             continue
@@ -2393,6 +3205,69 @@ def statuses(repo_ids) -> dict[str, PolicyTrainingJob]:
     return latest
 
 
+def is_remote_job(job: PolicyTrainingJob) -> bool:
+    """Whether job artifacts/status live on an SSH training host."""
+    return job.backend in {"cluster", "remote"} or bool(job.training_host)
+
+
+def job_training_host(
+    job: PolicyTrainingJob,
+) -> _training_hosts.TrainingHostProfile:
+    """Resolve new host metadata and legacy Killarney records uniformly."""
+    try:
+        return _training_hosts.training_host(job.training_host or "killarney")
+    except ValueError:
+        # A custom profile file may be moved after launch. Persisted transport,
+        # executor and agent data are sufficient for polling and artifact pulls.
+        target_user, separator, target_host = job.cluster_target.rpartition("@")
+        if not separator or not target_user or not target_host:
+            raise
+        remote_job_root = job.remote_output_dir.rstrip("/").removesuffix("/output")
+        remote_root = remote_job_root.rsplit("/", 1)[0] or "/"
+        executor = job.host_executor or "direct"
+        gpu_type = job.config.gpu_type or "unknown"
+        walltime = job.config.walltime or "unlimited"
+        return _training_hosts.TrainingHostProfile(
+            key=job.training_host or "recovered",
+            label=job.training_host or target_host,
+            ssh_host=target_host,
+            users=(target_user,),
+            executor=executor,
+            remote_root=remote_root,
+            gpu_types=(gpu_type,),
+            gpu_labels=((gpu_type, gpu_type),),
+            default_gpu_type=gpu_type,
+            walltimes=(walltime,),
+            walltime_labels=((walltime, walltime),),
+            default_walltime=walltime,
+            openpi_root="/" if executor == "direct" else "",
+            python_executable=(
+                "/usr/bin/python3" if executor == "direct" else ""
+            ),
+            agent_python=job.host_agent_python or "/usr/bin/python3",
+            slurm_account="recovered" if executor == "slurm" else "",
+            openpi_sif="/recovered.sif" if executor == "slurm" else "",
+        )
+
+
+def _host_manager(
+    host: _training_hosts.TrainingHostProfile,
+    *,
+    user: str | None = None,
+    target: str = "",
+) -> _cluster.ClusterSocketManager:
+    """Construct the correctly scoped SSH connection for a host/job."""
+    target_user, separator, target_host = target.rpartition("@")
+    selected_user = target_user if separator else (user or host.users[0])
+    selected_host = target_host if separator else host.ssh_host
+    if host.key == "killarney" and not separator:
+        return _cluster.ClusterSocketManager(user=selected_user)
+    kwargs = {"user": selected_user, "host": selected_host}
+    if host.key != "killarney":
+        kwargs["socket_scope"] = host.key
+    return _cluster.ClusterSocketManager(**kwargs)
+
+
 def _cluster_value(name: str, fallback: str) -> str:
     value = str(os.environ.get(name, fallback)).strip()
     if not value:
@@ -2407,11 +3282,8 @@ def _safe_remote_value(label: str, value: str, pattern: str) -> str:
 
 
 def _cluster_root(manager: _cluster.ClusterSocketManager) -> str:
-    fallback = f"/scratch/{manager.user}/dfc-policy-learning/jobs"
-    root = _cluster_value("DFC_CLUSTER_TRAIN_ROOT", fallback).rstrip("/")
-    if not root.startswith("/") or any(part in {"", ".", ".."} for part in root.split("/")[1:]):
-        raise ValueError(f"DFC_CLUSTER_TRAIN_ROOT must be an absolute safe path: {root!r}")
-    return root
+    """Compatibility wrapper for the built-in Killarney profile."""
+    return _training_hosts.training_host("killarney").root_for(manager.user)
 
 
 def _rsync_to_cluster(
@@ -2458,24 +3330,28 @@ def _rsync_to_cluster(
         raise RuntimeError(f"cluster staging failed: {detail}")
 
 
-def _cluster_train_command(
+def _openpi_train_command(
     *,
     repo_id: str,
     policy: BasePolicy,
     config: PolicyTrainingConfig,
+    python_executable: str,
+    train_script: str,
+    dataset_path: str,
+    dataset_home: str,
+    output_dir: str,
 ) -> tuple[str, ...]:
-    dataset_path = f"/workspace/dfc_job/datasets/{repo_id}"
     command = (
-        "/workspace/openpi/.venv/bin/python",
-        "/workspace/dfc_job/repo/deploy/openpi_dfc/train_dfc_policy.py",
+        python_executable,
+        train_script,
         "--dataset-repo-id",
         repo_id,
         "--dataset-root",
         dataset_path,
         "--dataset-home",
-        "/workspace/dfc_job/datasets",
+        dataset_home,
         "--output-dir",
-        "/workspace/dfc_job/output",
+        output_dir,
         "--model-type",
         policy.model_type,
         "--output-space",
@@ -2500,8 +3376,67 @@ def _cluster_train_command(
             else "--no-freeze-paligemma-backbone"
         ),
     )
+    if config.force_conditioning != "none":
+        command += (
+            "--force-conditioning",
+            config.force_conditioning,
+            "--force-vae-checkpoint",
+            config.force_vae_checkpoint,
+        )
     return command + (
         ("--wandb",) if config.wandb_enabled else ("--no-wandb",)
+    )
+
+
+def _resume_command(command: tuple[str, ...]) -> tuple[str, ...]:
+    """Return an OpenPI command that restores its existing run checkpoint."""
+    if not command:
+        raise ValueError("this job does not have a recorded training command")
+    normalized = tuple(
+        item for item in command if item not in {"--resume", "--no-resume"}
+    )
+    return (*normalized, "--resume")
+
+
+def _cluster_train_command(
+    *,
+    repo_id: str,
+    policy: BasePolicy,
+    config: PolicyTrainingConfig,
+) -> tuple[str, ...]:
+    """Container-side OpenPI command retained for Killarney compatibility."""
+    return _openpi_train_command(
+        repo_id=repo_id,
+        policy=policy,
+        config=config,
+        python_executable="/workspace/openpi/.venv/bin/python",
+        train_script=(
+            "/workspace/dfc_job/repo/deploy/openpi_dfc/train_dfc_policy.py"
+        ),
+        dataset_path=f"/workspace/dfc_job/datasets/{repo_id}",
+        dataset_home="/workspace/dfc_job/datasets",
+        output_dir="/workspace/dfc_job/output",
+    )
+
+
+def _direct_train_command(
+    *,
+    remote_root: str,
+    repo_id: str,
+    policy: BasePolicy,
+    config: PolicyTrainingConfig,
+    host: _training_hosts.TrainingHostProfile,
+) -> tuple[str, ...]:
+    dataset_home = f"{remote_root}/datasets"
+    return _openpi_train_command(
+        repo_id=repo_id,
+        policy=policy,
+        config=config,
+        python_executable=host.python_executable,
+        train_script=f"{remote_root}/repo/deploy/openpi_dfc/train_dfc_policy.py",
+        dataset_path=f"{dataset_home}/{repo_id}",
+        dataset_home=dataset_home,
+        output_dir=f"{remote_root}/output",
     )
 
 
@@ -2512,10 +3447,12 @@ def _cluster_slurm_script(
     remote_log: str,
     command: tuple[str, ...],
     config: PolicyTrainingConfig,
+    host: _training_hosts.TrainingHostProfile | None = None,
 ) -> str:
+    host = host or _training_hosts.training_host("killarney")
     account = _safe_remote_value(
         "Slurm account",
-        _cluster_value("DFC_CLUSTER_SLURM_ACCOUNT", DEFAULT_CLUSTER_ACCOUNT),
+        host.slurm_account,
         r"[A-Za-z0-9_.-]+",
     )
     gpu_type = _safe_remote_value(
@@ -2528,7 +3465,7 @@ def _cluster_slurm_script(
         config.walltime,
         _SLURM_WALLTIME_RE.pattern,
     )
-    sif = _cluster_value("DFC_CLUSTER_OPENPI_SIF", DEFAULT_CLUSTER_OPENPI_SIF)
+    sif = host.openpi_sif
     job_name = _safe_name(f"dfc-{job_id}")[:96]
     train = shlex.join(command)
     return f"""#!/bin/bash -l
@@ -2566,14 +3503,93 @@ apptainer exec --nv \\
 """
 
 
+def _submit_slurm_job(
+    manager: _cluster.ClusterSocketManager,
+    *,
+    remote_root: str,
+) -> str:
+    submission = manager.run_login(
+        ["sbatch", "--parsable", "cluster_job.sh"],
+        cwd=remote_root,
+        timeout=30,
+    )
+    if submission.returncode:
+        raise RuntimeError(
+            submission.stderr.strip()
+            or submission.stdout.strip()
+            or "sbatch failed"
+        )
+    job_id = submission.stdout.strip().split(";", 1)[0]
+    if not re.fullmatch(r"[0-9]+", job_id):
+        raise RuntimeError(f"unexpected sbatch response: {submission.stdout!r}")
+    return job_id
+
+
+def _submit_direct_job(
+    manager: _cluster.ClusterSocketManager,
+    *,
+    remote_root: str,
+    command: tuple[str, ...],
+    config: PolicyTrainingConfig,
+    host: _training_hosts.TrainingHostProfile,
+) -> str:
+    """Start the staged agent; it queues on advisory per-GPU locks."""
+    agent = f"{remote_root}/repo/deploy/openpi_dfc/training_host_agent.py"
+    environment = (
+        f"PYTHONPATH={remote_root}/repo/src:{host.openpi_root}",
+        f"HF_LEROBOT_HOME={remote_root}/datasets",
+        "XLA_PYTHON_CLIENT_MEM_FRACTION=0.9",
+    )
+    agent_command = [
+        host.agent_python,
+        agent,
+        "submit",
+        "--state-path",
+        f"{remote_root}/host_state.json",
+        "--log-path",
+        f"{remote_root}/train.log",
+        "--working-directory",
+        host.openpi_root,
+        "--lock-root",
+        f"{host.root_for(manager.user)}/.gpu-locks",
+        "--gpu-count",
+        str(config.gpu_devices),
+    ]
+    for value in environment:
+        agent_command.extend(["--env", value])
+    agent_command.extend(["--", *command])
+    submission = manager.run_login(agent_command, timeout=30)
+    if submission.returncode:
+        raise RuntimeError(
+            submission.stderr.strip()
+            or submission.stdout.strip()
+            or "direct-host agent submission failed"
+        )
+    try:
+        payload = json.loads(submission.stdout)
+        job_id = str(payload["job_id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"unexpected direct-host response: {submission.stdout!r}"
+        ) from exc
+    if not re.fullmatch(r"[0-9]+", job_id):
+        raise RuntimeError(f"unexpected direct-host job id: {job_id!r}")
+    return job_id
+
+
 def _launch_cluster(
     ds,
     config: PolicyTrainingConfig | None = None,
     *,
     cluster_user: str | None = None,
+    training_host: str | None = None,
 ) -> PolicyTrainingJob:
-    """Stage one immutable dataset/code snapshot and submit it through Slurm."""
-    config, policy = _validated_config(config or default_config())
+    """Stage one immutable snapshot and submit through a host executor."""
+    host = _training_hosts.training_host(training_host)
+    config, policy = _validated_config(
+        config or default_config(training_host=host.key),
+        host,
+    )
     if int(ds.num_episodes) <= 0:
         raise ValueError(f"dataset {ds.repo_id!r} has no committed episodes")
     dataset_root = Path(ds.path).expanduser().resolve(strict=True)
@@ -2598,19 +3614,17 @@ def _launch_cluster(
             f"{', '.join(missing_cameras)}"
         )
     _validate_dataset(dataset_root, ds.repo_id, config.output_space)
-    manager = (
-        _cluster.ClusterSocketManager(user=cluster_user)
-        if cluster_user is not None
-        else _cluster.ClusterSocketManager()
-    )
+    manager = _host_manager(host, user=cluster_user)
     cluster_status = manager.status()
     if not cluster_status.connected:
         raise RuntimeError(
-            "training cluster is not connected; use the Cluster Connect control "
+            f"training host {host.label} is not connected; use the Connect control "
             f"first ({cluster_status.detail})"
         )
     if not _TRAIN_SCRIPT.is_file():
         raise RuntimeError(f"OpenPI DFC training script not found: {_TRAIN_SCRIPT}")
+    if host.executor == "direct" and not _HOST_AGENT.is_file():
+        raise RuntimeError(f"DFC training-host agent not found: {_HOST_AGENT}")
 
     with _LOCK:
         dataset_num_episodes, dataset_duration_s = _dataset_snapshot(ds)
@@ -2623,43 +3637,60 @@ def _launch_cluster(
         output_dir.mkdir(parents=True, exist_ok=True)
         job_id = output_dir.name
         started_at = _now()
-        remote_root = f"{_cluster_root(manager)}/{job_id}"
+        remote_root = f"{host.root_for(manager.user)}/{job_id}"
         remote_output = f"{remote_root}/output"
         remote_log = f"{remote_root}/train.log"
-        command = _cluster_train_command(
-            repo_id=ds.repo_id,
-            policy=policy,
-            config=config,
+        command = (
+            _cluster_train_command(
+                repo_id=ds.repo_id,
+                policy=policy,
+                config=config,
+            )
+            if host.executor == "slurm"
+            else _direct_train_command(
+                remote_root=remote_root,
+                repo_id=ds.repo_id,
+                policy=policy,
+                config=config,
+                host=host,
+            )
         )
         script_path = output_dir / "cluster_job.sh"
-        script_path.write_text(
-            _cluster_slurm_script(
-                job_id=job_id,
-                remote_root=remote_root,
-                remote_log=remote_log,
-                command=command,
-                config=config,
-            ),
-            encoding="utf-8",
-        )
+        if host.executor == "slurm":
+            script_path.write_text(
+                _cluster_slurm_script(
+                    job_id=job_id,
+                    remote_root=remote_root,
+                    remote_log=remote_log,
+                    command=command,
+                    config=config,
+                    host=host,
+                ),
+                encoding="utf-8",
+            )
         manifest_path = output_dir / "manifest.json"
         manifest_path.write_text(
             json.dumps(
                 {
-                    "version": 3,
+                    "version": 4,
                     "job_id": job_id,
                     "dataset": ds.repo_id,
                     "local_dataset": str(dataset_root),
                     "dataset_num_episodes": dataset_num_episodes,
                     "dataset_duration_s": dataset_duration_s,
                     "cluster_target": manager.target,
+                    "training_host": host.key,
+                    "host_executor": host.executor,
+                    "host_agent_python": host.agent_python,
                     "remote_job_root": remote_root,
                     "config": asdict(config),
                     "command": list(command),
                     "policy_artifact": _policy_artifact_metadata(
                         artifact_id=job_id,
                         source_job_id=job_id,
-                        source_backend="cluster",
+                        source_backend=(
+                            "cluster" if host.executor == "slurm" else "remote"
+                        ),
                         repo_id=ds.repo_id,
                         policy_type=policy.model_type,
                         policy_label=policy.label,
@@ -2675,7 +3706,9 @@ def _launch_cluster(
             + "\n",
             encoding="utf-8",
         )
-        log_path.write_text("Staging dataset and training adapter to cluster...\n")
+        log_path.write_text(
+            f"Staging dataset and training adapter to {host.label}...\n"
+        )
         record_path = _record_path(log_path, job_id)
         queued = PolicyTrainingJob(
             job_id=job_id,
@@ -2691,8 +3724,11 @@ def _launch_cluster(
             state="queued",
             started_at=started_at,
             record_path=str(record_path),
-            detail="Staging dataset and code to the training cluster.",
-            backend="cluster",
+            detail=f"Staging dataset and code to {host.label}.",
+            backend="cluster" if host.executor == "slurm" else "remote",
+            training_host=host.key,
+            host_executor=host.executor,
+            host_agent_python=host.agent_python,
             cluster_target=manager.target,
             remote_output_dir=remote_output,
             remote_log_path=remote_log,
@@ -2730,32 +3766,32 @@ def _launch_cluster(
                 [f"{dataset_root}{os.sep}"],
                 f"{remote_root}/datasets/{'/'.join(repo_parts)}/",
             )
+            transfer_files = [str(manifest_path)]
+            if script_path.is_file():
+                transfer_files.insert(0, str(script_path))
             _rsync_to_cluster(
                 manager,
-                [str(script_path), str(manifest_path)],
+                transfer_files,
                 f"{remote_root}/",
             )
-            submission = manager.run_login(
-                ["sbatch", "--parsable", "cluster_job.sh"],
-                cwd=remote_root,
-                timeout=30,
-            )
-            if submission.returncode:
-                raise RuntimeError(
-                    submission.stderr.strip()
-                    or submission.stdout.strip()
-                    or "sbatch failed"
+            cluster_job_id = (
+                _submit_slurm_job(manager, remote_root=remote_root)
+                if host.executor == "slurm"
+                else _submit_direct_job(
+                    manager,
+                    remote_root=remote_root,
+                    command=command,
+                    config=config,
+                    host=host,
                 )
-            cluster_job_id = submission.stdout.strip().split(";", 1)[0]
-            if not re.fullmatch(r"[0-9]+", cluster_job_id):
-                raise RuntimeError(f"unexpected sbatch response: {submission.stdout!r}")
+            )
         except Exception as exc:
             failed = replace(
                 queued,
                 state="failed",
                 returncode=1,
                 finished_at=_now(),
-                detail=f"Cluster submission failed: {exc}",
+                detail=f"{host.label} submission failed: {exc}",
             )
             _write_job(failed)
             log_path.write_text(f"{failed.detail}\n", encoding="utf-8")
@@ -2764,7 +3800,17 @@ def _launch_cluster(
         submitted = replace(
             queued,
             cluster_job_id=cluster_job_id,
-            detail=f"Submitted to Slurm as job {cluster_job_id} on {manager.target}.",
+            detail=(
+                f"Submitted to Slurm as job {cluster_job_id} on {manager.target}."
+                if host.executor == "slurm"
+                else f"Submitted direct job {cluster_job_id} on {manager.target}."
+            ),
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["remote_job_id"] = cluster_job_id
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
         _write_job(submitted)
         log_path.write_text(
@@ -2935,18 +3981,399 @@ def _launch_local(
         return job
 
 
+def _remote_absolute_path(value: object, label: str) -> str:
+    path = str(value).strip().rstrip("/")
+    parts = PurePosixPath(path).parts
+    if not path.startswith("/") or ".." in parts:
+        raise ValueError(f"{label} must be an absolute remote path without '..'")
+    return path
+
+
+def register_remote_service_job(
+    *,
+    repo_id: str,
+    job_name: str,
+    policy_type: str,
+    policy_label: str,
+    model_family: str,
+    output_space: str,
+    num_train_steps: int,
+    training_host: str,
+    cluster_user: str,
+    remote_service: str,
+    remote_output_dir: str,
+    remote_log_path: str,
+    dataset_num_episodes: int = 0,
+    dataset_duration_s: float = 0.0,
+) -> PolicyTrainingJob:
+    """Attach a systemd-managed remote learner to DFC's durable job history.
+
+    This is intentionally an adoption boundary, not an arbitrary remote-command
+    launcher. The unit already installed on the training host owns the exact
+    command, environment, checkpoint-resume semantics, and GPU binding. DFC
+    records its identity, mirrors its log, polls systemd, and can start the same
+    unit again through the normal Resume control.
+    """
+    host = _training_hosts.training_host(training_host)
+    if host.executor != "direct":
+        raise ValueError("remote service registration requires a direct GPU host")
+    user = _cluster.validate_cluster_username(cluster_user)
+    service = _systemd_service_name(remote_service)
+    output = _remote_absolute_path(remote_output_dir, "remote output directory")
+    remote_log = _remote_absolute_path(remote_log_path, "remote log path")
+    normalized_name = job_name_suffix(job_name)
+    if not normalized_name:
+        raise ValueError("job name is required")
+    normalized_type = job_name_suffix(policy_type)
+    normalized_family = job_name_suffix(model_family)
+    if not normalized_type or not normalized_family:
+        raise ValueError("policy type and model family are required")
+    total_steps = int(num_train_steps)
+    if total_steps < 1:
+        raise ValueError("training steps must be positive")
+    target_label = str(policy_label).strip()
+    if not target_label:
+        raise ValueError("policy label is required")
+
+    manager = _host_manager(host, target=f"{user}@{host.ssh_host}")
+    status = manager.status()
+    if not status.connected:
+        raise RuntimeError(
+            f"training host {host.label} is not connected; use the Connect "
+            f"control first ({getattr(status, 'detail', 'disconnected')})"
+        )
+
+    job_id = f"{host.key}_{normalized_name}"
+    local_output = _output_root() / job_id
+    local_output.mkdir(parents=True, exist_ok=True)
+    log_path = _output_root() / f"{job_id}.log"
+    log_path.touch(exist_ok=True)
+    record_path = _record_path(log_path, job_id)
+    config = PolicyTrainingConfig(
+        base_policy=normalized_type,
+        output_space=policy_output_space(output_space).key,
+        num_train_steps=total_steps,
+        batch_size=1,
+        finetune_mode="full",
+        gpu_devices=1,
+        gpu_type=host.default_gpu_type,
+        walltime=host.default_walltime,
+        job_name=normalized_name,
+        wandb_enabled=False,
+    )
+
+    with _LOCK:
+        existing = _record_jobs().get(job_id)
+        if existing is not None and (
+            existing.cluster_target != manager.target
+            or existing.remote_service != service
+        ):
+            raise ValueError(
+                f"job {job_id!r} already registers a different remote service"
+            )
+        if existing is None:
+            job = PolicyTrainingJob(
+                job_id=job_id,
+                repo_id=str(repo_id).strip() or "unknown",
+                policy_type=normalized_type,
+                policy_label=target_label,
+                pid=0,
+                output_dir=str(local_output),
+                log_path=str(log_path),
+                command=("systemctl", "--user", "start", service),
+                config=config,
+                returncode=None,
+                state="unknown",
+                started_at=_now(),
+                record_path=str(record_path),
+                detail=f"Registered remote service {service} on {manager.target}.",
+                backend="remote",
+                training_host=host.key,
+                host_executor=host.executor,
+                cluster_target=manager.target,
+                cluster_job_id=service,
+                remote_output_dir=output,
+                remote_log_path=remote_log,
+                dataset_num_episodes=max(0, int(dataset_num_episodes)),
+                dataset_duration_s=max(0.0, float(dataset_duration_s)),
+                model_family=normalized_family,
+                remote_service=service,
+            )
+        else:
+            job = replace(
+                existing,
+                repo_id=str(repo_id).strip() or existing.repo_id,
+                policy_type=normalized_type,
+                policy_label=target_label,
+                output_dir=str(local_output),
+                log_path=str(log_path),
+                command=("systemctl", "--user", "start", service),
+                config=config,
+                remote_output_dir=output,
+                remote_log_path=remote_log,
+                dataset_num_episodes=max(0, int(dataset_num_episodes)),
+                dataset_duration_s=max(0.0, float(dataset_duration_s)),
+                model_family=normalized_family,
+            )
+        _write_job(job)
+    return _refresh_cluster_job(job)
+
+
+def _resume_remote_service(
+    job: PolicyTrainingJob,
+    manager: _cluster.ClusterSocketManager,
+) -> PolicyTrainingJob:
+    service = _systemd_service_name(job.remote_service)
+    # A failed unit must be reset before it can become active again. Resetting
+    # an inactive successful unit is harmless and keeps this path idempotent.
+    manager.run_login(
+        ["systemctl", "--user", "reset-failed", service], timeout=10
+    )
+    result = manager.run_login(
+        ["systemctl", "--user", "start", service], timeout=30
+    )
+    if result.returncode:
+        raise RuntimeError(
+            result.stderr.strip() or f"could not start remote service {service}"
+        )
+    resumed = replace(
+        job,
+        returncode=None,
+        state="queued",
+        finished_at=None,
+        detail=f"Started remote service {service} on {manager.target}.",
+        log_synced_at="",
+    )
+    _write_job(resumed)
+    log_path = Path(job.log_path).expanduser()
+    with log_path.open("a", encoding="utf-8") as log_file:
+        log_file.write(f"\n{resumed.detail}\nRemote log: {job.remote_log_path}\n")
+    return resumed
+
+
+def _resume_remote(job: PolicyTrainingJob) -> PolicyTrainingJob:
+    """Resubmit a terminal remote job against its existing checkpoint tree."""
+    host = job_training_host(job)
+    manager = _host_manager(host, target=job.cluster_target)
+    status = manager.status()
+    if not status.connected:
+        raise RuntimeError(
+            f"training host {host.label} is not connected; use the Connect control "
+            f"first ({getattr(status, 'detail', 'disconnected')})"
+        )
+    if job.remote_service:
+        return _resume_remote_service(job, manager)
+    remote_root = job.remote_output_dir.rstrip("/").removesuffix("/output")
+    if not remote_root.startswith("/"):
+        raise ValueError("the job does not have a valid remote output directory")
+    if not _TRAIN_SCRIPT.is_file():
+        raise RuntimeError(f"OpenPI DFC training script not found: {_TRAIN_SCRIPT}")
+
+    command = _resume_command(job.command)
+    output_dir = Path(job.output_dir).expanduser()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    script_path = output_dir / "cluster_job.sh"
+    remote_log = job.remote_log_path or f"{remote_root}/train.log"
+
+    mkdir = manager.run_login(
+        ["mkdir", "-p", f"{remote_root}/repo/deploy/openpi_dfc"],
+        timeout=30,
+    )
+    if mkdir.returncode:
+        raise RuntimeError(mkdir.stderr.strip() or "remote mkdir failed")
+    staged_sources = [str(_TRAIN_SCRIPT)]
+    if host.executor == "direct":
+        if not _HOST_AGENT.is_file():
+            raise RuntimeError(f"DFC training-host agent not found: {_HOST_AGENT}")
+        staged_sources.append(str(_HOST_AGENT))
+    _rsync_to_cluster(
+        manager,
+        staged_sources,
+        f"{remote_root}/repo/deploy/openpi_dfc/",
+    )
+
+    if host.executor == "slurm":
+        script_path.write_text(
+            _cluster_slurm_script(
+                job_id=job.job_id,
+                remote_root=remote_root,
+                remote_log=remote_log,
+                command=command,
+                config=job.config,
+                host=host,
+            ),
+            encoding="utf-8",
+        )
+        _rsync_to_cluster(manager, [str(script_path)], f"{remote_root}/")
+        remote_job_id = _submit_slurm_job(manager, remote_root=remote_root)
+    else:
+        remote_job_id = _submit_direct_job(
+            manager,
+            remote_root=remote_root,
+            command=command,
+            config=job.config,
+            host=host,
+        )
+
+    resumed = replace(
+        job,
+        pid=0,
+        command=command,
+        returncode=None,
+        state="queued",
+        finished_at=None,
+        detail=(
+            f"Resumed through Slurm as job {remote_job_id} on {manager.target}."
+            if host.executor == "slurm"
+            else f"Resumed as direct job {remote_job_id} on {manager.target}."
+        ),
+        cluster_job_id=remote_job_id,
+        remote_log_path=remote_log,
+        log_synced_at="",
+    )
+    manifest_path = output_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        manifest = None
+    if isinstance(manifest, dict):
+        manifest["command"] = list(command)
+        manifest["remote_job_id"] = remote_job_id
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    _write_job(resumed)
+    log_path = Path(job.log_path).expanduser()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(f"\n{resumed.detail}\nRemote log: {remote_log}\n")
+    return resumed
+
+
+def _resume_local(job: PolicyTrainingJob) -> PolicyTrainingJob:
+    """Restart the persistent runner against one local job's checkpoint tree."""
+    output_dir = Path(job.output_dir).expanduser()
+    if not output_dir.is_dir():
+        raise FileNotFoundError(f"training output directory not found: {output_dir}")
+    openpi_root = _openpi_root().resolve(strict=True)
+    if not _JOB_RUNNER.is_file():
+        raise RuntimeError(f"policy-training job runner not found: {_JOB_RUNNER}")
+    command = _resume_command(job.command)
+    log_path = Path(job.log_path).expanduser()
+    record_path = (
+        Path(job.record_path).expanduser()
+        if job.record_path
+        else _record_path(log_path, job.job_id)
+    )
+
+    env = os.environ.copy()
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None:
+        devices = [
+            device.strip() for device in visible.split(",") if device.strip()
+        ]
+        if visible.strip() == "-1" or len(devices) < job.config.gpu_devices:
+            raise ValueError(
+                f"GPU request is {job.config.gpu_devices}, but CUDA_VISIBLE_DEVICES "
+                f"contains only "
+                f"{0 if visible.strip() == '-1' else len(devices)} device(s)"
+            )
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(
+            devices[: job.config.gpu_devices]
+        )
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(
+            str(index) for index in range(job.config.gpu_devices)
+        )
+    python_paths = [str(_REPO_ROOT / "src"), str(openpi_root)]
+    if env.get("PYTHONPATH"):
+        python_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(python_paths)
+
+    queued = replace(
+        job,
+        pid=0,
+        command=command,
+        returncode=None,
+        state="queued",
+        finished_at=None,
+        record_path=str(record_path),
+        detail="Resuming from the newest retained checkpoint.",
+    )
+    _write_job(queued)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write("\nResuming from the newest retained checkpoint.\n")
+    runner_command = (
+        sys.executable,
+        str(_JOB_RUNNER),
+        "--record-path",
+        str(record_path),
+        "--log-path",
+        str(log_path),
+        "--working-directory",
+        str(openpi_root),
+        "--",
+        *command,
+    )
+    try:
+        process = subprocess.Popen(
+            runner_command,
+            cwd=str(openpi_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        failed = replace(
+            queued,
+            state="failed",
+            returncode=1,
+            finished_at=_now(),
+            detail=f"Could not restart persistent runner: {exc}",
+        )
+        _write_job(failed)
+        raise
+    resumed = replace(queued, pid=process.pid, state="running")
+    _JOBS[job.job_id] = _TrackedJob(job=resumed, process=process)
+    return resumed
+
+
+def resume(job: PolicyTrainingJob) -> PolicyTrainingJob:
+    """Resume a failed or interrupted job from its newest OpenPI checkpoint."""
+    with _LOCK:
+        if job.running:
+            raise ValueError("an active policy-learning job cannot be resumed")
+        if job.state == "succeeded":
+            raise ValueError("a completed policy-learning job does not need resuming")
+        if job.state not in {"failed", "interrupted"}:
+            raise ValueError(
+                f"policy-learning job state {job.state!r} cannot be resumed"
+            )
+        return _resume_remote(job) if is_remote_job(job) else _resume_local(job)
+
+
 def launch(
     ds,
     config: PolicyTrainingConfig | None = None,
     *,
     cluster_user: str | None = None,
+    training_host: str | None = None,
 ) -> PolicyTrainingJob:
-    """Launch using the configured backend; cluster submission is the default."""
+    """Launch locally or through the selected remote training-host profile."""
     backend = os.environ.get("DFC_TRAIN_BACKEND", DEFAULT_TRAIN_BACKEND).strip().lower()
-    if backend == "cluster":
-        return _launch_cluster(ds, config, cluster_user=cluster_user)
+    if backend in {"cluster", "remote"}:
+        return _launch_cluster(
+            ds,
+            config,
+            cluster_user=cluster_user,
+            training_host=training_host,
+        )
     if backend == "local":
         return _launch_local(ds, config)
     raise ValueError(
-        f"unknown DFC_TRAIN_BACKEND {backend!r}; choose 'cluster' or 'local'"
+        f"unknown DFC_TRAIN_BACKEND {backend!r}; choose 'remote' or 'local'"
     )

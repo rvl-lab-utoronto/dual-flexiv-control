@@ -117,8 +117,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--rate",
         type=float,
-        default=1000.0,
-        help="Robot.states() polling rate in every phase [Hz] (default: 1000)",
+        default=200.0,
+        help="Robot.states() polling rate in every phase [Hz] (default: 200)",
     )
     parser.add_argument(
         "--settle-seconds",

@@ -106,6 +106,40 @@ class Brain:
         """The single newest sample of one stream."""
         return self._readers[name].latest()
 
+    def resample_history(self, name: str, frames: int, rate_hz: float) -> Samples:
+        """Sample a recent stream window on a fixed past-to-present time grid.
+
+        Each grid point uses the newest hardware sample at or before its target
+        time. If the stream has not accumulated a complete window yet, its
+        earliest real sample is repeated, matching LeRobot's episode-boundary
+        timestamp clamping.
+        """
+        if frames <= 0 or rate_hz <= 0:
+            raise ValueError("history frames and rate_hz must be positive")
+        reader = self._readers[name]
+        samples = reader.last(reader.capacity)
+        if samples.n == 0:
+            return samples
+        period_ns = 1e9 / float(rate_hz)
+        targets = samples.t_ns[-1] - np.rint(
+            np.arange(frames - 1, -1, -1, dtype=np.float64) * period_ns
+        ).astype(np.int64)
+        indices = np.searchsorted(samples.t_ns, targets, side="right") - 1
+        indices = np.clip(indices, 0, samples.n - 1)
+        return Samples(
+            data=samples.data[indices].copy(),
+            t_ns=samples.t_ns[indices].copy(),
+            seq=samples.seq[indices].copy(),
+            overrun=samples.overrun,
+        )
+
+    def reader(self, name: str) -> StreamReader:
+        """Expose an attached reader to consumers that must drain full history.
+
+        Ownership remains with this Brain; callers must not close the reader.
+        """
+        return self._readers[name]
+
     def observe(self) -> dict[str, Samples]:
         """Snapshot the newest sample of every subscribed stream."""
         return {name: reader.latest() for name, reader in self._readers.items()}

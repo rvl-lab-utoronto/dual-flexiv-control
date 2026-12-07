@@ -13,7 +13,7 @@ Three precision-engineered components, decoupled by shared-memory data streams:
 
 Configuration is composed by Hydra from ``conf/`` and validated against the
 structured schema in :mod:`dual_flexiv_control.configs`. Each arm carries its own
-control schema (qpos, qvel, end_effector, force), aligned with the flexivrdk
+control schema (qpos, delta_qpos, end_effector, force), aligned with flexivrdk
 command structs for the future control implementation.
 
 :func:`dual_flexiv_control.system.run_system` spawns and supervises the lot.

@@ -204,6 +204,160 @@ def test_force_feedback_command_fans_out_to_every_factr_leader(monkeypatch):
     assert "unknown leader side" in daemon.state.message
 
 
+def test_task_leader_enable_prepares_null_space_and_feedback_before_master(
+    monkeypatch,
+):
+    """All leaders receive the task target before any master torque turns on."""
+    from dual_flexiv_control import session as sess
+
+    requests = []
+
+    class Response:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            self.address = host, port, timeout
+
+        def request(self, method, route, body=None, headers=None):
+            requests.append((*self.address, method, route, body, headers))
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("http.client.HTTPConnection", Connection)
+    targets = {
+        "left": [0.1] * 7,
+        "right": [-0.2] * 7,
+    }
+    monkeypatch.setattr(
+        sess,
+        "compose_config",
+        lambda _overrides: SimpleNamespace(
+            task=SimpleNamespace(
+                collection=SimpleNamespace(start_qpos=targets)
+            )
+        ),
+    )
+    servers = {
+        "left": SimpleNamespace(
+            host="leader-a", port=5000, request_timeout_s=0.5, dof=8
+        ),
+        "right": SimpleNamespace(
+            host="leader-b", port=5001, request_timeout_s=0.7, dof=8
+        ),
+    }
+    daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+    daemon.config = SimpleNamespace(
+        runtime=SimpleNamespace(sim=False),
+        factr=SimpleNamespace(servers=servers),
+    )
+    daemon.overrides = ["rig=bimanual"]
+    daemon.state = SimpleNamespace(message=None)
+    daemon.run = None
+    daemon.pending = None
+
+    daemon._handle_leaders(enable=True, task="replug")
+
+    routes = [request[4] for request in requests]
+    assert routes == [
+        "/null_space_left",
+        "/enable_force_feedback_left",
+        "/null_space_right",
+        "/enable_force_feedback_right",
+        "/enable_grav_comp_left",
+        "/enable_grav_comp_right",
+    ]
+    null_payloads = {
+        request[4]: json.loads(request[5])
+        for request in requests
+        if request[4].startswith("/null_space_")
+    }
+    assert null_payloads == {
+        "/null_space_left": {
+            "enabled": True,
+            "target_dfc_rad": targets["left"],
+        },
+        "/null_space_right": {
+            "enabled": True,
+            "target_dfc_rad": targets["right"],
+        },
+    }
+    assert (
+        "gravity/static friction and master torque ramping"
+        in daemon.state.message
+    )
+
+    requests.clear()
+    daemon._handle_leaders(enable=False)
+    assert [request[4] for request in requests] == [
+        "/disable_grav_comp_left",
+        "/disable_grav_comp_right",
+        "/disable_force_feedback_left",
+        "/null_space_left",
+        "/disable_force_feedback_right",
+        "/null_space_right",
+    ]
+    disabled_null_payloads = [
+        json.loads(request[5])
+        for request in requests
+        if request[4].startswith("/null_space_")
+    ]
+    assert disabled_null_payloads == [{"enabled": False}, {"enabled": False}]
+    assert "force feedback and null space disabled" in daemon.state.message
+
+
+def test_task_leader_enable_refuses_missing_task_null_space_target(monkeypatch):
+    from dual_flexiv_control import session as sess
+
+    monkeypatch.setattr(
+        sess,
+        "compose_config",
+        lambda _overrides: SimpleNamespace(
+            task=SimpleNamespace(
+                collection=SimpleNamespace(start_qpos={"left": [0.1] * 7})
+            )
+        ),
+    )
+    daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+    daemon.config = SimpleNamespace(
+        runtime=SimpleNamespace(sim=False),
+        factr=SimpleNamespace(
+            servers={
+                side: SimpleNamespace(
+                    host="localhost",
+                    port=5000 + index,
+                    request_timeout_s=0.5,
+                    dof=8,
+                )
+                for index, side in enumerate(("left", "right"))
+            }
+        ),
+    )
+    daemon.overrides = ["rig=bimanual"]
+    daemon.state = SimpleNamespace(message=None)
+    daemon.run = None
+    daemon.pending = None
+    posted = []
+    monkeypatch.setattr(
+        daemon,
+        "_post_factr_control",
+        lambda *_args, **_kwargs: posted.append((_args, _kwargs)),
+    )
+
+    daemon._handle_leaders(enable=True, task="replug")
+
+    assert posted == []
+    assert "collection.start_qpos" in daemon.state.message
+    assert "right" in daemon.state.message
+
+
 def test_explicit_gripper_command_is_queued_only_while_idle():
     import queue
 
@@ -272,7 +426,6 @@ def _spawn_daemon(tmp_path) -> tuple[subprocess.Popen, Path, Path]:
         "skill.start_timeout_s=15",
         "runtime.save_grace_s=60",
         "arms.left.control_enabled=true",
-        "arms.left.control_rate_hz=100",
         "arms.left.rate_hz=200",
         "arms.right.rate_hz=200",
         "arms.left.control_attach_timeout_s=5",
@@ -407,6 +560,32 @@ def test_session_daemon_full_lifecycle_sim(tmp_path):
             tmp_path / "datasets" / "dfc" / "bimanual_skill_taught"
         ).is_dir()
 
+        # -- reset + collect: collection is success-gated daemon-side ---------
+        _send(proc, {
+            "cmd": "start",
+            "phase": "skill",
+            "task": "default",
+            "skill": "taught",
+            "on_success": {
+                "cmd": "start",
+                "phase": "collection",
+                "task": "default",
+            },
+        })
+        raw = _wait_state(runtime_dir, "skill", 30.0, log_path)
+        assert raw["pending"] == {
+            "phase": "collection",
+            "task": "default",
+            "skill": None,
+            "after_success_run_seq": raw["run_seq"],
+        }
+        _wait_state(runtime_dir, "collection", 60.0, log_path)
+        time.sleep(0.5)
+        _send(proc, {"cmd": "stop"})
+        raw = _wait_state(runtime_dir, "viewing", 90.0, log_path)
+        assert raw["last_outcome"]["outcome"] == "saved", raw["last_outcome"]
+        assert raw["last_outcome"]["phase"] == "collection"
+
         # -- an unknown skill is refused with a message; the session survives ----
         _send(proc, {
             "cmd": "start", "phase": "skill", "task": "default",
@@ -504,7 +683,7 @@ def test_arm_death_is_not_fatal_and_respawns(tmp_path, monkeypatch):
     from dual_flexiv_control.interfaces.flexiv.interface import EnterControl
 
     config, overrides = _compose_config(
-        tmp_path, extra=["arms.left.control_enabled=true", "arms.left.control_rate_hz=100"]
+        tmp_path, extra=["arms.left.control_enabled=true", "arms.left.rate_hz=100"]
     )
     monkeypatch.setattr(sess, "_ARM_RESPAWN_S", 0.5)
     monkeypatch.setattr(sess, "_ARM_FRESH_S", 5.0)
@@ -644,6 +823,66 @@ def test_preflight_run_gates(tmp_path):
     assert preflight_run(cfg_col, "home_pose") is None
 
 
+def test_advertised_policy_control_kind_reads_canonical_metadata(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control import policy
+    from dual_flexiv_control.session import advertised_policy_profile
+    from dual_flexiv_control.session import advertised_policy_control_kind
+    from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
+
+    config, _ = _compose_config(tmp_path, extra=["runtime.phase=eval"])
+    metadata = {
+        "policy_contract": canonical_dfc_policy_contract(output_space="delta_qpos").to_dict(),
+        "policy_artifact": {
+            "training_config": {"job_name": "delta qpos replug/70"},
+        },
+    }
+    monkeypatch.setattr(policy, "probe_policy_metadata", lambda *_a, **_kw: metadata)
+
+    assert advertised_policy_control_kind(config) == "delta_qpos"
+    assert advertised_policy_profile(config) == (
+        "delta_qpos", "delta qpos replug/70"
+    )
+
+
+def test_advertised_policy_profile_rejects_standard_server_for_rtc(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control import policy
+    from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
+    from dual_flexiv_control.session import advertised_policy_profile
+
+    config, _ = _compose_config(
+        tmp_path,
+        extra=["runtime.phase=eval", "policy=openpi_rtc"],
+    )
+    metadata = {
+        "policy_contract": canonical_dfc_policy_contract(
+            output_space="qpos"
+        ).to_dict()
+    }
+    monkeypatch.setattr(policy, "probe_policy_metadata", lambda *_a, **_kw: metadata)
+
+    with pytest.raises(ValueError, match="relaunch.*OpenPI RTC"):
+        advertised_policy_profile(config)
+
+
+def test_policy_eval_repo_id_uses_task_namespace_and_safe_policy_name():
+    from dual_flexiv_control.session import policy_eval_repo_id
+
+    assert policy_eval_repo_id(
+        task_name="replug",
+        collection_repo_id="dfc/replug-demos",
+        policy_name="delta qpos replug/70",
+    ) == "dfc/replug_eval_delta-qpos-replug-70"
+    assert policy_eval_repo_id(
+        task_name="pick task",
+        collection_repo_id="pick",
+        policy_name="OpenPI π0.5",
+    ) == "pick-task_eval_OpenPI-0.5"
+
+
 def test_factr_stale_sides_judges_the_leader_streams(tmp_path):
     """The collection start gate reads the factr/<side> streams: absent -> stale,
     stale sample -> stale, fresh sample -> ok. No factr node (rig without
@@ -761,6 +1000,9 @@ def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
         return _Consumer()
 
     monkeypatch.setattr(sess, "build_consumer", _build)
+    monkeypatch.setattr(
+        sess, "advertised_policy_profile", lambda _cfg: (None, "openpi")
+    )
     monkeypatch.setattr(sess, "preflight_run", lambda _cfg, _phase: "test stop")
     monkeypatch.setattr(
         daemon, "_arm_status",
@@ -772,6 +1014,122 @@ def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
     assert built and all(not arm.control_enabled for arm in built[0].arms.values())
     assert daemon.run is None
     assert daemon.session_qs["left"].empty(), "dry eval must not send EnterControl"
+
+
+def test_eval_server_metadata_recomposes_matching_controller(tmp_path, monkeypatch):
+    """A delta-qpos checkpoint must replace the endpoint policy's qpos default."""
+    import numpy as np
+
+    from dual_flexiv_control import session as sess
+
+    overrides = [
+        "rig=left_only",
+        "runtime.sim=true",
+        f"runtime.runtime_dir={tmp_path}/runtime",
+        "arms.left.control_enabled=true",
+    ]
+    config = sess.compose_config(overrides)
+    daemon = sess.SessionDaemon(config, overrides)
+    built = []
+
+    class _Consumer:
+        name = "eval"
+        drive_sides = None
+
+    def _build(run_config, _run_id, *, task_name=None):
+        built.append(run_config)
+        return _Consumer()
+
+    monkeypatch.setattr(
+        sess,
+        "advertised_policy_profile",
+        lambda _cfg: ("delta_qpos", "delta_qpos_fr_replug_70"),
+    )
+    monkeypatch.setattr(sess, "build_consumer", _build)
+    monkeypatch.setattr(sess, "preflight_run", lambda _cfg, _phase: "test stop")
+    monkeypatch.setattr(
+        daemon,
+        "_arm_status",
+        lambda _side: np.array([1.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+
+    assert built
+    assert built[0].policy.control.kind == "delta_qpos"
+    assert built[0].policy.require_server_contract is True
+    assert built[0].policy.name == "delta_qpos_fr_replug_70"
+    assert built[0].task.eval.repo_id == "dfc/default_eval_delta_qpos_fr_replug_70"
+    assert built[0].arms["left"].control.kind == "delta_qpos"
+
+
+def test_delta_qpos_eval_entercontrol_uses_shared_joint_command_path(tmp_path, monkeypatch):
+    import threading
+
+    import numpy as np
+
+    from dual_flexiv_control import session as sess
+
+    overrides = [
+        "rig=left_only",
+        "runtime.sim=true",
+        f"runtime.runtime_dir={tmp_path}/runtime",
+        "arms.left.control_enabled=true",
+    ]
+    config = sess.compose_config(overrides)
+    daemon = sess.SessionDaemon(config, overrides)
+
+    class Consumer:
+        name = "eval"
+        drive_sides = None
+
+        def bind_control_released_event(self, event):
+            self.control_released_event = event
+
+        def bind_eval_result(self, result):
+            self.eval_result = result
+
+    class Process:
+        pid = 123
+        exitcode = None
+
+        def start(self):
+            pass
+
+    class Context:
+        @staticmethod
+        def Event():
+            return threading.Event()
+
+        @staticmethod
+        def Value(_kind, value):
+            return SimpleNamespace(value=value)
+
+        @staticmethod
+        def Process(**kwargs):
+            return Process()
+
+    daemon.ctx = Context()
+    monkeypatch.setattr(
+        sess,
+        "advertised_policy_profile",
+        lambda _cfg: ("delta_qpos", "delta_qpos_fr_replug_70"),
+    )
+    monkeypatch.setattr(
+        sess, "build_consumer", lambda *_a, **_kw: Consumer()
+    )
+    monkeypatch.setattr(sess, "preflight_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        daemon,
+        "_arm_status",
+        lambda _side: np.array([1.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+
+    command = daemon.session_qs["left"].get(timeout=2.0)
+    assert command.control.kind == "delta_qpos"
+    assert not hasattr(command, "initial_q")
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +1148,10 @@ def test_validate_start_matrix():
         "control_enabled": {"left": True, "right": False},
     }) is None
     assert v({"cmd": "start", "phase": "skill", "task": "t", "skill": "s1"}) is None
+    assert v({
+        "cmd": "start", "phase": "skill", "task": "t", "skill": "reset",
+        "on_success": {"cmd": "start", "phase": "collection", "task": "t"},
+    }) is None
     assert "bad start" in v({"cmd": "start", "phase": "bogus", "task": "t"})
     assert "bad start" in v({"cmd": "start", "phase": "collection"})  # no task
     assert "bad start" in v({"cmd": "start", "phase": "skill", "skill": "s1"})
@@ -801,6 +1163,84 @@ def test_validate_start_matrix():
         "cmd": "start", "phase": "eval", "task": "t",
         "control_enabled": {"left": 1},
     })
+    assert "on_success" in v({
+        "cmd": "start", "phase": "skill", "task": "t", "skill": "reset",
+        "on_success": {"cmd": "stop"},
+    })
+    assert "nested" in v({
+        "cmd": "start", "phase": "skill", "task": "t", "skill": "reset",
+        "on_success": {
+            "cmd": "start", "phase": "collection", "task": "t",
+            "on_success": {"cmd": "start", "phase": "eval", "task": "t"},
+        },
+    })
+
+
+def test_success_continuation_fires_only_after_a_clean_run(tmp_path, monkeypatch):
+    from dual_flexiv_control import session as sess
+
+    class Process:
+        def __init__(self, exitcode):
+            self.exitcode = exitcode
+
+        def is_alive(self):
+            return False
+
+        def join(self):
+            pass
+
+    def daemon_with(exitcode):
+        daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+        daemon.config = SimpleNamespace(
+            runtime=SimpleNamespace(runtime_dir=str(tmp_path))
+        )
+        daemon.run_id = "test-run"
+        daemon.state = SimpleNamespace(
+            run_seq=7,
+            last_outcome=None,
+            state=sess.SKILL,
+            task="replug",
+            phase=sess.SKILL,
+            run_started_ts=1.0,
+            message=None,
+            pending={
+                "phase": "collection",
+                "task": "replug",
+                "skill": None,
+                "after_success_run_seq": 7,
+            },
+        )
+        daemon.run = sess._ActiveRun(
+            phase=sess.SKILL,
+            task="replug",
+            proc=Process(exitcode),
+            stop_event=None,
+            command_sides=["left", "right"],
+        )
+        daemon.pending = sess._PendingStart(
+            cmd={"cmd": "start", "phase": "collection", "task": "replug"},
+            after_success_run_seq=7,
+        )
+        return daemon
+
+    monkeypatch.setattr(sess, "cleanup_sub", lambda *_a, **_kw: 0)
+
+    successful = daemon_with(0)
+    assert successful._reap_consumer() is True
+    assert successful.pending is not None
+    started = []
+    successful._arms_still_in_control = lambda: []
+    successful._handle_start = lambda cmd: started.append(cmd)
+    assert successful._tend_pending() is True
+    assert started == [
+        {"cmd": "start", "phase": "collection", "task": "replug"}
+    ]
+
+    crashed = daemon_with(1)
+    assert crashed._reap_consumer() is True
+    assert crashed.pending is None
+    assert crashed.state.pending is None
+    assert "cancelled" in crashed.state.message
 
 
 def test_switch_and_pending_lifecycle(tmp_path, monkeypatch):
@@ -866,6 +1306,74 @@ def test_switch_and_pending_lifecycle(tmp_path, monkeypatch):
     daemon._handle_stop()
     assert daemon.pending is None and daemon.state.pending is None
     assert "cancelled" in daemon.state.message
+
+
+def test_restart_replays_exact_active_start_after_stop(tmp_path):
+    import threading
+
+    from dual_flexiv_control import session as sess
+
+    config, overrides = _compose_config(tmp_path)
+    daemon = sess.SessionDaemon(config, overrides)
+    start_cmd = {
+        "cmd": "start",
+        "phase": "skill",
+        "task": "t",
+        "skill": "reset",
+        "control_enabled": {"left": True, "right": False},
+        "on_success": {
+            "cmd": "start",
+            "phase": "collection",
+            "task": "t",
+        },
+    }
+    run = sess._ActiveRun(
+        phase="skill",
+        task="t",
+        proc=None,
+        stop_event=threading.Event(),
+        command_sides=["left"],
+        start_cmd=start_cmd,
+    )
+    daemon.run = run
+    daemon.state.state = sess.SKILL
+
+    daemon._handle_restart()
+
+    assert run.stopping and run.stop_event.is_set()
+    assert daemon.pending is not None
+    assert daemon.pending.cmd == start_cmd
+    assert "resetting skill" in daemon.state.message
+
+
+def test_eval_outcome_updates_shared_recorder_value():
+    from types import SimpleNamespace
+
+    from dual_flexiv_control import session as sess
+
+    daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+    result = SimpleNamespace(value=-1)
+    daemon.run = sess._ActiveRun(
+        phase=sess.EVAL,
+        task="pick",
+        proc=None,
+        stop_event=None,
+        command_sides=[],
+        eval_result=result,
+    )
+    daemon.state = SimpleNamespace(message=None, eval_success=None)
+
+    daemon._handle_eval_success({"success": True})
+    assert result.value == 1
+    assert daemon.state.eval_success is True
+
+    daemon._handle_eval_success({"success": False})
+    assert result.value == 0
+    assert daemon.state.eval_success is False
+
+    daemon._handle_eval_success({"success": "yes"})
+    assert result.value == 0
+    assert "bad eval outcome" in daemon.state.message
 
 
 @pytest.mark.slow

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,6 +21,7 @@ from hydra import initialize_config_module
 from omegaconf import OmegaConf
 
 from dual_flexiv_control.collection import FrameBuilder
+from dual_flexiv_control.brain import Brain
 from dual_flexiv_control.cameras import view_shape
 from dual_flexiv_control.configs import register_configs
 from dual_flexiv_control.policy import DFCStateActionLayout
@@ -30,7 +33,9 @@ from dual_flexiv_control.policy import PolicyError
 from dual_flexiv_control.policy import build_policy
 from dual_flexiv_control.policy import build_adapter
 from dual_flexiv_control.policy import eval_repo_id
-from dual_flexiv_control.policy import load_demo_initial_joint_positions
+from dual_flexiv_control.policy import policy_contract_from_metadata
+from dual_flexiv_control.policy import validate_runtime_policy_contract
+from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
 from dual_flexiv_control.policy.loop import _configured_visualization_stream_names
 from dual_flexiv_control.policy.recording import LiveVisualizationSidecar
 from dual_flexiv_control.streams.ring import Samples
@@ -59,10 +64,11 @@ def _empty_samples(dtype=np.float64) -> Samples:
     )
 
 
-def _observer(cfg) -> ObservationBuilder:
+def _observer(cfg, **kwargs) -> ObservationBuilder:
     observer = ObservationBuilder(
         cfg.arms, cfg.cameras,
         cfg.task.language_instruction, cfg.task.state_signals,
+        **kwargs,
     )
     metadata = {}
     for name in observer.stream_names:
@@ -121,6 +127,57 @@ def test_observation_none_until_streams_warm():
     snapshot = _full_observation(cfg)
     snapshot["cam/static/left"] = _empty_samples(np.uint8)
     assert ob.build(snapshot) is None
+
+
+def test_force_history_is_fixed_size_oldest_to_newest_and_sent_to_openpi():
+    cfg = _config("policy=openpi_force_adaln")
+    observer = _observer(
+        cfg,
+        wrench_history_stream="right/wrench",
+        wrench_history_frames=15,
+        wrench_history_hz=15.0,
+    )
+    snapshot = _full_observation(cfg)
+    wrench = np.arange(15 * 6, dtype=np.float64).reshape(15, 6)
+    snapshot["right/wrench"] = Samples(
+        data=wrench,
+        t_ns=np.arange(15, dtype=np.int64),
+        seq=np.arange(15, dtype=np.int64),
+    )
+
+    observation = observer.build(snapshot)
+    request = build_adapter(cfg.policy).encode_request(observation)
+
+    assert observer.recording_features()["observation.force_history"]["shape"] == (15, 6)
+    np.testing.assert_array_equal(request["observation/force_history"], wrench)
+    np.testing.assert_array_equal(
+        request["observation/force_history_valid"], np.ones(15, dtype=np.bool_)
+    )
+
+
+def test_brain_resamples_high_rate_wrench_over_a_real_one_second_window():
+    timestamps = np.arange(200, dtype=np.int64) * 10_000_000  # 100 Hz
+    samples = Samples(
+        data=np.repeat(np.arange(200, dtype=np.float64)[:, None], 6, axis=1),
+        t_ns=timestamps,
+        seq=np.arange(200, dtype=np.int64),
+    )
+
+    class Reader:
+        capacity = 200
+
+        def last(self, count):
+            assert count == self.capacity
+            return samples
+
+    brain = Brain.__new__(Brain)
+    brain._readers = {"right/wrench": Reader()}
+    history = brain.resample_history("right/wrench", 15, 15.0)
+
+    assert history.data.shape == (15, 6)
+    assert np.all(np.diff(history.t_ns) > 0)
+    assert history.t_ns[-1] == timestamps[-1]
+    assert 0.92 <= (history.t_ns[-1] - history.t_ns[0]) / 1e9 <= 0.94
 
 
 def test_observation_state_slices():
@@ -340,6 +397,58 @@ def test_acme_transport_encodes_torch_and_npz():
 
 
 # --------------------------------------------------------------------------- #
+# CosmosEndpointAdapter: bimanual JSON request + response parsing
+# --------------------------------------------------------------------------- #
+
+
+def test_cosmos_adapter_matches_replug_training_contract():
+    cfg = _config("policy=cosmos")
+    obs = _observer(cfg).build(_full_observation(cfg))
+    request = build_adapter(cfg.policy).encode_request(obs)
+
+    assert set(request) == {
+        "task_description",
+        "primary_image",
+        "left_wrist_image",
+        "right_wrist_image",
+        "proprio",
+        "return_all_query_results",
+    }
+    assert request["task_description"] == cfg.task.language_instruction
+    assert request["proprio"].shape == (14,)
+    assert request["proprio"].dtype == np.float32
+    assert request["primary_image"].shape == (720, 1280, 3)
+    assert request["left_wrist_image"].shape[-1] == 3
+    assert request["right_wrist_image"].shape[-1] == 3
+
+    adapter = build_adapter(cfg.policy)
+    actions = adapter.decode_actions({"actions": np.zeros((1, 50, 16))})
+    assert actions.shape == (50, 16)
+    with pytest.raises(PolicyError, match="horizon, 16"):
+        adapter.decode_actions({"actions": np.zeros((50, 14))})
+    with pytest.raises(PolicyError, match="non-finite"):
+        adapter.decode_actions({"actions": np.full((50, 16), np.nan)})
+
+
+def test_cosmos_json_numpy_codec_roundtrip():
+    from dual_flexiv_control.policy.client import _json_numpy_default
+    from dual_flexiv_control.policy.client import _json_numpy_object_hook
+
+    payload = {
+        "primary_image": np.arange(24, dtype=np.uint8).reshape(2, 4, 3),
+        "proprio": np.linspace(0, 1, 14, dtype=np.float32),
+    }
+    decoded = json.loads(
+        json.dumps(payload, default=_json_numpy_default),
+        object_hook=_json_numpy_object_hook,
+    )
+
+    for key in payload:
+        np.testing.assert_array_equal(decoded[key], payload[key])
+        assert decoded[key].dtype == payload[key].dtype
+
+
+# --------------------------------------------------------------------------- #
 # msgpack-numpy wire format (openpi-compatible)
 # --------------------------------------------------------------------------- #
 
@@ -431,6 +540,36 @@ def test_remote_policy_emits_comm_events():
     with pytest.raises(PolicyError):
         policy.infer({})
     assert [(k, s) for k, s, _ in events[2:]] == [(COMM_SENT, 2), (COMM_ERROR, 2)]
+
+
+def test_remote_policy_sends_versioned_rtc_envelope():
+    from dual_flexiv_control.policy.client import RemotePolicy
+
+    class Transport(_FakeTransport):
+        def infer(self, payload):
+            self.payload = payload
+            return {"actions": []}
+
+    transport = Transport()
+    policy = RemotePolicy(_PassthroughAdapter(), transport)
+    previous = np.arange(12, dtype=np.float32).reshape(4, 3)
+
+    policy.infer_rtc(
+        {"frame": 5},
+        previous_actions=previous,
+        inference_delay=3,
+        execution_horizon=10,
+        max_guidance_weight=10.0,
+        prefix_attention_schedule="exp",
+    )
+
+    assert transport.payload["obs"] == {"frame": 5}
+    rtc = transport.payload["_rtc"]
+    assert rtc["protocol_version"] == 1
+    assert rtc["inference_delay"] == 3
+    assert rtc["execution_horizon"] == 10
+    assert rtc["prefix_attention_schedule"] == "exp"
+    np.testing.assert_array_equal(rtc["previous_actions"], previous)
 
 
 def test_remote_policy_comm_hook_failure_is_not_fatal():
@@ -553,12 +692,8 @@ def test_eval_loop_records_every_executed_chunk_step():
     np.testing.assert_array_equal(recorded[0][3], np.arange(layout.dim))
 
 
-def test_eval_loop_smooths_actions_across_chunks_with_rollout_scoped_ema():
-    """The first action seeds the EMA; later rows and replans share its state.
-
-    Raw chunk endpoints remain untouched for prediction inspection, while the
-    action handed to execution/recording is the filtered canonical row.
-    """
+def test_eval_loop_executes_source_actions_without_filtering():
+    """Source-rate recording retains the exact policy waypoints."""
     layout = DFCStateActionLayout.bimanual_qpos()
 
     class Brain:
@@ -608,7 +743,6 @@ def test_eval_loop_smooths_actions_across_chunks_with_rollout_scoped_ema():
         horizon_arms={},
         frequency_hz=1000.0,
         num_timesteps=3,
-        action_ema_beta=0.95,
         on_step=lambda *values: recorded.append(values),
     )
 
@@ -618,23 +752,222 @@ def test_eval_loop_smooths_actions_across_chunks_with_rollout_scoped_ema():
     gripper_indices = [layout.gripper_index(side) for side in layout.sides]
     primary_indices = [i for i in range(layout.dim) if i not in gripper_indices]
     np.testing.assert_allclose(executed[0], 0.0)
-    np.testing.assert_allclose(executed[1, primary_indices], 0.5)
-    np.testing.assert_allclose(executed[2, primary_indices], -0.025)
-    # Repeat is the execution ground truth: grippers are thresholded after the
-    # continuous EMA, and eval records the canonical action actually dispatched.
-    np.testing.assert_allclose(executed[:, gripper_indices], 0.0)
+    np.testing.assert_allclose(executed[1, primary_indices], 10.0)
+    np.testing.assert_allclose(executed[2, primary_indices], -10.0)
+    np.testing.assert_allclose(
+        executed[:, gripper_indices], np.array([[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]])
+    )
     np.testing.assert_allclose(recorded[0][3], 10.0)  # raw first-chunk endpoint
     np.testing.assert_allclose(recorded[2][3], -10.0)  # raw second-chunk endpoint
     assert [side for side, _command in brain.commands] == ["left"] * 3
     assert [side for side, _value in brain.gripper_commands] == ["left"] * 3
     np.testing.assert_allclose(
         [value for _side, value in brain.gripper_commands],
-        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
     )
     np.testing.assert_allclose(
         np.stack([command[:7] for _side, command in brain.commands]),
-        np.array([[0.0] * 7, [0.5] * 7, [-0.025] * 7]),
+        np.array([[0.0] * 7, [10.0] * 7, [-10.0] * 7]),
     )
+
+
+def test_eval_loop_posts_qspace_interpolation_above_source_rate():
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Brain:
+        def __init__(self):
+            self.commands = []
+            self.gripper_commands = []
+
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            self.commands.append((side, np.asarray(setpoint).copy()))
+
+        def command_gripper(self, side, value):
+            self.gripper_commands.append((side, float(value)))
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    rows = np.zeros((3, layout.dim), dtype=np.float64)
+    rows[1, layout.primary_slice("left")] = 1.0
+    rows[2, layout.primary_slice("left")] = 2.0
+    rows[1:, layout.gripper_index("left")] = 1.0
+
+    class Policy:
+        def infer(self, observation):
+            return rows
+
+    control = SimpleNamespace(
+        kind="qpos",
+        command={"q_d": 7, "dq_d": 7},
+        streamed=["q_d", "dq_d"],
+    )
+    brain = Brain()
+    recorded = []
+    loop = EvalLoop(
+        brain,
+        Observer(),
+        Policy(),
+        layout,
+        control_arms={"left": SimpleNamespace(control=control)},
+        horizon_arms={},
+        frequency_hz=20.0,
+        command_frequency_hz=100.0,
+        num_timesteps=3,
+        on_step=lambda _obs, action, *_rest: recorded.append(action.copy()),
+    )
+    loop.run(threading.Event())
+
+    np.testing.assert_allclose(
+        np.stack(recorded)[:, layout.primary_slice("left")],
+        np.array([[0.0] * 7, [1.0] * 7, [2.0] * 7]),
+    )
+    live_q = np.stack([command[:7] for _side, command in brain.commands])[:, 0]
+    assert np.any((0.0 < live_q) & (live_q < 1.0))
+    assert np.any((1.0 < live_q) & (live_q < 2.0))
+    assert live_q[-1] == pytest.approx(2.0)
+
+
+def test_rtc_loop_executes_while_guided_replacement_is_in_flight():
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Brain:
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            raise AssertionError("dry-run RTC loop must not command an arm")
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class Policy:
+        def __init__(self):
+            self.calls = []
+
+        def infer_rtc(self, observation, **rtc):
+            call = {
+                "start": time.perf_counter(),
+                "thread": threading.current_thread().name,
+                "previous": np.asarray(rtc["previous_actions"]).copy(),
+                "delay": rtc["inference_delay"],
+            }
+            self.calls.append(call)
+            time.sleep(0.04)
+            rows = np.zeros((12, layout.dim), dtype=np.float64)
+            rows[:, 0] = len(self.calls) * 100 + np.arange(12)
+            call["end"] = time.perf_counter()
+            return rows
+
+    rtc = SimpleNamespace(
+        enabled=True,
+        execution_horizon=3,
+        max_guidance_weight=10.0,
+        prefix_attention_schedule="exp",
+        queue_threshold=8,
+        latency_margin_steps=1,
+        latency_window=3,
+    )
+    policy = Policy()
+    executed_at = []
+    loop = EvalLoop(
+        Brain(),
+        Observer(),
+        policy,
+        layout,
+        control_arms={},
+        horizon_arms={},
+        frequency_hz=100.0,
+        command_frequency_hz=100.0,
+        num_timesteps=14,
+        rtc_cfg=rtc,
+        on_step=lambda _obs, action, *_rest: executed_at.append(
+            (time.perf_counter(), action.copy())
+        ),
+    )
+
+    loop.run(threading.Event())
+
+    assert loop.timesteps_done == 14
+    assert len(policy.calls) >= 2
+    assert policy.calls[0]["previous"].shape == (0, layout.dim)
+    assert policy.calls[1]["previous"].shape[0] > 0
+    assert all(call["thread"].startswith("dfc-rtc") for call in policy.calls)
+    second = policy.calls[1]
+    assert any(second["start"] < timestamp < second["end"] for timestamp, _ in executed_at)
+
+
+def test_replan_one_uses_chunk_lookahead_without_early_reinference():
+    layout = DFCStateActionLayout.bimanual_qpos()
+
+    class Brain:
+        def __init__(self):
+            self.commands = []
+
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            self.commands.append(np.asarray(setpoint).copy())
+
+        def command_gripper(self, side, value):
+            pass
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class Policy:
+        def __init__(self):
+            self.calls = 0
+
+        def infer(self, observation):
+            base = float(self.calls)
+            self.calls += 1
+            rows = np.zeros((2, layout.dim))
+            rows[0, layout.primary_slice("left")] = base
+            rows[1, layout.primary_slice("left")] = base + 1.0
+            return rows
+
+    control = SimpleNamespace(
+        kind="qpos",
+        command={"q_d": 7, "dq_d": 7},
+        streamed=["q_d", "dq_d"],
+    )
+    brain = Brain()
+    policy = Policy()
+    loop = EvalLoop(
+        brain,
+        Observer(),
+        policy,
+        layout,
+        control_arms={"left": SimpleNamespace(control=control)},
+        horizon_arms={},
+        frequency_hz=20.0,
+        command_frequency_hz=100.0,
+        replan_steps=1,
+        num_timesteps=2,
+    )
+    loop.run(threading.Event())
+
+    assert policy.calls == 2
+    live_q = np.stack(brain.commands)[:, 0]
+    assert np.any((0.0 < live_q) & (live_q < 1.0))
+    assert live_q[-1] == pytest.approx(1.0)
 
 
 def test_eval_moves_to_task_home_before_first_policy_inference():
@@ -701,77 +1034,198 @@ def test_eval_moves_to_task_home_before_first_policy_inference():
     assert loop.timesteps_done == 1
 
 
-def test_load_demo_initial_joint_positions_selects_random_episode_first_frame(tmp_path):
-    import json
+def test_delta_qpos_eval_bootstraps_home_through_absolute_joint_setpoint():
+    cfg = _config("control@policy.control=delta_qpos")
+    layout = _layout(cfg, ["left", "right"])
+    target = np.asarray(cfg.task.collection.start_qpos["left"], dtype=float)
+    events = []
 
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    class Brain:
+        def latest(self, name):
+            assert name == "left/q"
+            return _samples(target)
 
-    repo_id = "dfc/start_pose"
-    dataset = tmp_path / "dfc" / "start_pose"
-    (dataset / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
-    (dataset / "data" / "chunk-000").mkdir(parents=True)
-    names = [
-        *(f"left.q.{joint}" for joint in range(7)),
-        *(f"right.q.{joint}" for joint in range(7)),
-    ]
-    (dataset / "meta" / "info.json").write_text(json.dumps({
-        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
-        "features": {
-            "observation.state": {
-                "dtype": "float32", "shape": [14], "names": names,
+        def observe(self):
+            return {}
+
+        def command(self, side, setpoint):
+            events.append(("command", side, np.asarray(setpoint).copy()))
+
+        def command_gripper(self, side, value):
+            pass
+
+    class Observer:
+        def build(self, snapshot):
+            return {"observation.state": np.zeros(14), "task": "test"}
+
+        def missing(self, snapshot):
+            return []
+
+    class Policy:
+        def infer(self, observation):
+            events.append(("infer", None, None))
+            return np.zeros((1, layout.dim))
+
+    loop = EvalLoop(
+        Brain(),
+        Observer(),
+        Policy(),
+        layout,
+        control_arms={"left": cfg.arms["left"]},
+        horizon_arms={},
+        frequency_hz=1000.0,
+        num_timesteps=1,
+        initial_q={"left": target},
+        initial_pose_settle_s=0.0,
+    )
+    loop.run(_StopAfter(100))
+
+    assert events[0][0] == "command"
+    np.testing.assert_allclose(events[0][2][:7], target)
+    np.testing.assert_array_equal(events[0][2][7:], np.zeros(7))
+    assert events[1][0] == "infer"
+
+
+def test_server_contract_distinguishes_delta_qpos_from_same_width_qpos():
+    contract = canonical_dfc_policy_contract(output_space="delta_qpos")
+    parsed = policy_contract_from_metadata(
+        {"policy_contract": contract.to_dict()}
+    )
+    assert parsed is not None and parsed.control_kind == "delta_qpos"
+
+    cfg = _config("control@policy.control=delta_qpos")
+    layout = _layout(cfg, ["left", "right"])
+    validate_runtime_policy_contract(parsed, cfg.policy.control, layout)
+
+    qpos_cfg = _config()
+    qpos_layout = _layout(qpos_cfg, ["left", "right"])
+    with pytest.raises(ValueError, match="controller kind.*qpos.*delta_qpos"):
+        validate_runtime_policy_contract(
+            parsed, qpos_cfg.policy.control, qpos_layout
+        )
+
+
+def test_advertised_noncanonical_contract_is_rejected():
+    payload = canonical_dfc_policy_contract(output_space="delta_qpos").to_dict()
+    payload["wire_action_representation"] = "absolute"
+    with pytest.raises(ValueError, match="non-canonical"):
+        policy_contract_from_metadata({"policy_contract": payload})
+
+
+def test_build_policy_closes_transport_on_contract_mismatch(monkeypatch):
+    from dual_flexiv_control.policy import PolicyUnavailable
+    from dual_flexiv_control.policy import client as policy_client
+
+    delta_qpos = canonical_dfc_policy_contract(output_space="delta_qpos")
+
+    class Transport:
+        server_metadata = {"policy_contract": delta_qpos.to_dict()}
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    transport = Transport()
+    monkeypatch.setattr(policy_client, "_build_transport", lambda *_a, **_kw: transport)
+    cfg = _config()  # configured qpos, advertised delta_qpos
+
+    with pytest.raises(PolicyUnavailable, match="unsafe policy contract"):
+        build_policy(cfg.policy, _layout(cfg, ["left", "right"]), _observer(cfg))
+    assert transport.closed
+
+
+def test_build_policy_requires_contract_after_metadata_driven_selection(monkeypatch):
+    from dual_flexiv_control.policy import PolicyUnavailable
+    from dual_flexiv_control.policy import client as policy_client
+
+    class Transport:
+        server_metadata = {}
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    transport = Transport()
+    monkeypatch.setattr(
+        policy_client, "_build_transport", lambda *_a, **_kw: transport
+    )
+    cfg = _config()
+    cfg.policy.require_server_contract = True
+
+    with pytest.raises(PolicyUnavailable, match="no policy_contract"):
+        build_policy(cfg.policy, _layout(cfg, ["left", "right"]), _observer(cfg))
+    assert transport.closed
+
+
+def test_openpi_rtc_profile_rejects_standard_openpi_server(monkeypatch):
+    from dual_flexiv_control.policy import PolicyUnavailable
+    from dual_flexiv_control.policy import client as policy_client
+
+    class Transport:
+        server_metadata = {
+            "policy_contract": canonical_dfc_policy_contract(
+                output_space="qpos"
+            ).to_dict()
+        }
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    transport = Transport()
+    monkeypatch.setattr(
+        policy_client, "_build_transport", lambda *_a, **_kw: transport
+    )
+    cfg = _config("policy=openpi_rtc")
+
+    with pytest.raises(PolicyUnavailable, match="did not advertise RTC support"):
+        build_policy(
+            cfg.policy,
+            _layout(cfg, ["left", "right"]),
+            _observer(cfg),
+        )
+    assert transport.closed
+
+
+def test_openpi_rtc_profile_accepts_matching_rtc_server(monkeypatch):
+    from dual_flexiv_control.policy import client as policy_client
+
+    class Transport:
+        server_metadata = {
+            "policy_contract": canonical_dfc_policy_contract(
+                output_space="qpos"
+            ).to_dict(),
+            "rtc": {
+                "enabled": True,
+                "protocol_version": 1,
+                "execution_horizon": 10,
+                "max_guidance_weight": 10.0,
+                "prefix_attention_schedule": "exp",
             },
-        },
-    }))
-    pq.write_table(
-        pa.table({
-            "episode_index": [1, 0],
-            "data/chunk_index": [0, 0],
-            "data/file_index": [3, 7],
-        }),
-        dataset / "meta" / "episodes" / "chunk-000" / "file-000.parquet",
+        }
+        closed = False
+
+        def infer(self, payload):
+            return {"actions": np.zeros((2, 16))}
+
+        def close(self):
+            self.closed = True
+
+    transport = Transport()
+    monkeypatch.setattr(
+        policy_client, "_build_transport", lambda *_a, **_kw: transport
     )
-    pq.write_table(
-        pa.table({
-            "observation.state": [np.full(14, 50.0).tolist()],
-            "episode_index": [1],
-            "frame_index": [0],
-        }),
-        dataset / "data" / "chunk-000" / "file-003.parquet",
-    )
-    first = np.r_[np.arange(7.0), np.arange(7.0) + 10.0]
-    pq.write_table(
-        pa.table({
-            # Deliberately store frame 1 first: selection must use frame_index.
-            "observation.state": [(first + 100.0).tolist(), first.tolist()],
-            "episode_index": [0, 0],
-            "frame_index": [1, 0],
-        }),
-        dataset / "data" / "chunk-000" / "file-007.parquet",
+    cfg = _config("policy=openpi_rtc")
+
+    policy = build_policy(
+        cfg.policy,
+        _layout(cfg, ["left", "right"]),
+        _observer(cfg),
     )
 
-    class SelectEpisode:
-        def __init__(self, episode_index):
-            self.episode_index = episode_index
-
-        def choice(self, episodes):
-            return next(
-                row for row in episodes
-                if int(row["episode_index"]) == self.episode_index
-            )
-
-    selected0 = load_demo_initial_joint_positions(
-        str(tmp_path), repo_id, rng=SelectEpisode(0)
-    )
-    selected1 = load_demo_initial_joint_positions(
-        str(tmp_path), repo_id, rng=SelectEpisode(1)
-    )
-
-    assert (selected0.episode_index, selected0.frame_index) == (0, 0)
-    np.testing.assert_array_equal(selected0.q["left"], np.arange(7.0))
-    np.testing.assert_array_equal(selected0.q["right"], np.arange(7.0) + 10.0)
-    assert (selected1.episode_index, selected1.frame_index) == (1, 0)
-    np.testing.assert_array_equal(selected1.q["left"], np.full(7, 50.0))
+    assert hasattr(policy, "infer_rtc")
+    assert not transport.closed
+    policy.close()
 
 
 def test_eval_node_uses_task_home_without_reading_demo_dataset(tmp_path):
@@ -801,6 +1255,20 @@ def test_eval_node_uses_task_home_without_reading_demo_dataset(tmp_path):
     assert not any(
         name.startswith("eval/") for name in node.live_visualization_stream_names
     )
+
+
+def test_eval_node_selected_success_tolerates_pre_reload_instance():
+    """A node created before the result field existed must still tear down."""
+    node = object.__new__(EvalNode)
+
+    assert node._selected_success() is None
+
+    node.bind_eval_result(SimpleNamespace(value=-1))
+    assert node._selected_success() is None
+    node._eval_result.value = 1
+    assert node._selected_success() is True
+    node._eval_result.value = 0
+    assert node._selected_success() is False
 
 
 def test_eval_frame_keeps_raw_prediction_and_posted_controller_action():
@@ -838,7 +1306,9 @@ def test_eval_frame_keeps_raw_prediction_and_posted_controller_action():
 
     assert features["eval.raw_prediction"]["shape"] == (layout.dim,)
     assert features["eval.controller_action.left"]["shape"] == (14,)
+    assert features["reward"]["shape"] == (1,)
     np.testing.assert_array_equal(frame["action"], action)
+    np.testing.assert_array_equal(frame["reward"], np.zeros(1, dtype=np.float32))
     np.testing.assert_array_equal(frame["eval.raw_prediction"], raw)
     np.testing.assert_array_equal(frame["eval.controller_action.left"], controller)
     assert frame["eval.commanded.left"][0] == 1
@@ -1052,7 +1522,7 @@ def test_loop_executes_chunk_and_replans():
 
 def test_action_layout_is_control_kind_aware():
     # Each arm's control kind sets its action space (primary field + width).
-    for kind, field, dim in [("qvel", "dq_d", 7), ("eef_vel", "twist_d", 6),
+    for kind, field, dim in [("delta_qpos", "delta_q_d", 7), ("eef_vel", "twist_d", 6),
                              ("end_effector", "pose_d", 7), ("force", "wrench_d", 6)]:
         cfg = _config(f"control@policy.control={kind}")
         layout = _layout(cfg, ["left"])
@@ -1064,15 +1534,54 @@ def test_action_layout_is_control_kind_aware():
         np.testing.assert_allclose(split["left"][field], np.arange(float(dim)))
 
 
-def test_loop_executes_qvel_and_zero_fills_nothing():
-    cfg = _config("control@policy.control=qvel")
+def test_loop_accumulates_delta_qpos_before_shared_impedance_setpoint():
+    cfg = _config("control@policy.control=delta_qpos")
     layout = _layout(cfg, ["left"])
     brain = _FakeBrain(cfg)
     policy = _ScriptedPolicy(layout.dim, horizon=3)
     _loop(cfg, brain, policy, layout, num_timesteps=3, replan_steps=0).run(_StopAfter(100))
     _, setpoint = brain.commands[0]
-    assert setpoint.shape == (7,)                             # streamed [dq_d]
-    np.testing.assert_allclose(setpoint, np.arange(7.0))      # dq_d = policy primary
+    assert setpoint.shape == (14,)
+    q0 = np.arange(7.0)
+    np.testing.assert_allclose(setpoint[:7], q0 + np.arange(7.0))
+    np.testing.assert_allclose(setpoint[7:], 0.0)
+
+
+def test_delta_qpos_is_accumulated_without_filtering():
+    cfg = _config("control@policy.control=delta_qpos")
+    layout = _layout(cfg, ["left"])
+    brain = _FakeBrain(cfg)
+
+    class Policy:
+        def infer(self, observation):
+            first = np.zeros(layout.dim)
+            second = np.zeros(layout.dim)
+            first[:7] = 1.0
+            second[:7] = 3.0
+            return np.stack((first, second))
+
+    applied = []
+    loop = EvalLoop(
+        brain,
+        _observer(cfg),
+        Policy(),
+        layout,
+        control_arms={"left": cfg.arms["left"]},
+        frequency_hz=1.0,
+        num_timesteps=2,
+        on_step=lambda _obs, action, _commands, *_rest: applied.append(action.copy()),
+    )
+    loop.run(_StopAfter(100))
+
+    # Accumulate source deltas exactly: targets [q0 + 1, q0 + 4].
+    q0 = np.arange(7.0)
+    np.testing.assert_allclose(brain.commands[0][1][:7], q0 + 1.0)
+    np.testing.assert_allclose(brain.commands[1][1][:7], q0 + 4.0)
+    np.testing.assert_allclose(brain.commands[0][1][7:], 0.0)
+    np.testing.assert_allclose(brain.commands[1][1][7:], 0.0)
+    # Canonical recording retains the policy's delta semantics.
+    np.testing.assert_allclose(applied[0][:7], 1.0)
+    np.testing.assert_allclose(applied[1][:7], 3.0)
 
 
 def test_loop_executes_end_effector_zeros_feedforward_twist():
@@ -1221,10 +1730,9 @@ def test_loop_announces_raw_horizon_endpoint_before_conversion():
     )
 
 
-def test_loop_announces_integrated_horizon_for_qvel():
-    """qvel has no joint target in the chunk: the horizon estimate integrates the
-    velocity actions forward from the measured q (Euler, one step per action)."""
-    cfg = _config("control@policy.control=qvel")
+def test_loop_announces_accumulated_horizon_for_delta_qpos():
+    """Delta qpos reconstructs its target horizon from the measured q."""
+    cfg = _config("control@policy.control=delta_qpos")
     layout = _layout(cfg, ["left"])
     brain = _FakeBrain(cfg)
     policy = _ScriptedPolicy(layout.dim, horizon=3)
@@ -1234,12 +1742,12 @@ def test_loop_announces_integrated_horizon_for_qvel():
     loop.run(_StopAfter(100))
     hk, vec = announced[0]["left"]
     assert hk == "q"
-    # snapshot's left/q = arange(7); every dq_d row = arange(7); dt = 1/1000
-    np.testing.assert_allclose(vec, np.arange(7.0) * (1.0 + 3 * 1e-3))
+    # snapshot's left/q = arange(7); every delta_q_d row = arange(7)
+    np.testing.assert_allclose(vec, np.arange(7.0) * 4.0)
 
 
-def test_loop_announces_full_integrated_qvel_trajectory():
-    cfg = _config("control@policy.control=qvel")
+def test_loop_announces_full_accumulated_delta_qpos_trajectory():
+    cfg = _config("control@policy.control=delta_qpos")
     layout = _layout(cfg, ["left"])
     brain = _FakeBrain(cfg)
     policy = _ScriptedPolicy(layout.dim, horizon=3)
@@ -1252,8 +1760,8 @@ def test_loop_announces_full_integrated_qvel_trajectory():
     assert kind == "q"
     assert path.shape == (3, 7)
     q0 = np.arange(7.0)
-    dq = np.tile(np.arange(7.0), (3, 1))
-    np.testing.assert_allclose(path, q0 + np.cumsum(dq, axis=0) / 1000.0)
+    delta_q = np.tile(np.arange(7.0), (3, 1))
+    np.testing.assert_allclose(path, q0 + np.cumsum(delta_q, axis=0))
 
 
 def test_loop_announces_eef_horizon_for_end_effector():
@@ -1353,28 +1861,34 @@ def test_policy_config_composes():
     assert cfg.policy.kind == "remote"
     assert cfg.policy.adapter == "openpi"
     assert cfg.policy.port == 8000
-    assert cfg.policy.action_ema_beta == pytest.approx(0.97)
+    assert cfg.brain.rate_hz == pytest.approx(200.0)
+    assert cfg.policy.require_server_contract is False
     assert cfg.task.eval.move_to_home is True
     assert cfg.task.eval.home_tolerance == pytest.approx(0.05)
     assert cfg.task.eval.frequency_hz == pytest.approx(15.0)
 
     cfg2 = _config(
         "policy.kind=hold", "policy.replan_steps=8", "policy.host=jeju",
-        "policy.action_ema_beta=0",
+        "brain.rate_hz=120",
     )
     assert (
         cfg2.policy.kind,
         cfg2.policy.replan_steps,
         cfg2.policy.host,
-        cfg2.policy.action_ema_beta,
-    ) == ("hold", 8, "jeju", 0.0)
+        cfg2.brain.rate_hz,
+    ) == ("hold", 8, "jeju", 120.0)
 
 
-def test_policy_config_rejects_invalid_action_ema_beta():
-    from dual_flexiv_control.configs import PolicyCfg
+def test_openpi_rtc_policy_config_composes():
+    cfg = _config("policy=openpi_rtc")
 
-    with pytest.raises(ValueError, match="0 <= beta < 1"):
-        PolicyCfg(action_ema_beta=1.0)
+    assert cfg.policy.name == "openpi_rtc"
+    assert cfg.policy.adapter == "openpi"
+    assert cfg.policy.transport == "websocket"
+    assert cfg.policy.replan_steps == 0
+    assert cfg.policy.rtc.enabled is True
+    assert cfg.policy.rtc.execution_horizon == 10
+    assert cfg.policy.rtc.prefix_attention_schedule == "exp"
 
 
 def test_eval_repo_defaults_beside_demo_and_can_be_overridden():

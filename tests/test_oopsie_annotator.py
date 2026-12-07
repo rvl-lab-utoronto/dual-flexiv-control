@@ -123,8 +123,8 @@ def _selection(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         oopsie_annotator,
-        "LeRobotEpisodeReader",
-        lambda *, decode_videos: FakeReader(),
+        "_ProjectedAnnotationReader",
+        lambda _sources: FakeReader(),
     )
     config = tmp_path / "oopsie-config"
     config.mkdir()
@@ -191,8 +191,8 @@ def test_task_workspace_tracks_rollouts_across_source_datasets(tmp_path, monkeyp
     monkeypatch.setattr(oopsie_annotator, "convert_episodes", fake_convert)
     monkeypatch.setattr(
         oopsie_annotator,
-        "LeRobotEpisodeReader",
-        lambda *, decode_videos: object(),
+        "_ProjectedAnnotationReader",
+        lambda _sources: object(),
     )
 
     workspace = oopsie_annotator.prepare_task_workspace(
@@ -211,6 +211,135 @@ def test_task_workspace_tracks_rollouts_across_source_datasets(tmp_path, monkeyp
         ]
     finally:
         shutil.rmtree(workspace.cleanup_root, ignore_errors=True)
+
+
+def test_projected_annotation_reader_filters_episode_and_required_columns(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    dataset_path = tmp_path / "projected"
+    dataset_path.mkdir()
+    parquet_path = dataset_path / "episodes.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0, 0, 1, 1],
+                "observation.state": [
+                    [0.0, 0.1],
+                    [0.2, 0.3],
+                    [1.0, 1.1],
+                    [1.2, 1.3],
+                ],
+                "action": [
+                    [0.0, 0.0],
+                    [0.2, 0.5],
+                    [1.0, 1.0],
+                    [1.2, 0.5],
+                ],
+                "viz.left.gripper": [
+                    [0.10, 0.0, 0.0],
+                    [0.09, 0.0, 0.0],
+                    [0.08, 0.0, 0.0],
+                    [0.07, 0.0, 0.0],
+                ],
+                "viz_meta.left.gripper.valid": [1.0, 1.0, 1.0, 1.0],
+                "unused.force.history": [
+                    list(range(96)),
+                    list(range(96)),
+                    list(range(96)),
+                    list(range(96)),
+                ],
+            }
+        ),
+        parquet_path,
+    )
+    video_path = dataset_path / "episode-1.mp4"
+    video_path.write_bytes(b"video")
+    features = {
+        "observation.state": {
+            "dtype": "float32",
+            "shape": [2],
+            "names": ["left.q.0", "left.q.1"],
+        },
+        "action": {
+            "dtype": "float32",
+            "shape": [2],
+            "names": ["left.q_d.0", "left.gripper"],
+        },
+        "viz.left.gripper": {"dtype": "float64", "shape": [3]},
+        "viz_meta.left.gripper.valid": {
+            "dtype": "float32",
+            "shape": [1],
+            "names": ["valid"],
+        },
+        "unused.force.history": {"dtype": "float32", "shape": [96]},
+        "observation.images.static": {
+            "dtype": "video",
+            "shape": [180, 180, 3],
+        },
+    }
+    dataset = storage.DatasetInfo(
+        repo_id="dfc/projected",
+        path=str(dataset_path),
+        num_episodes=2,
+        num_frames=4,
+        fps=15,
+        video_keys=("observation.images.static",),
+        size_bytes=parquet_path.stat().st_size,
+        kind="eval",
+        metadata={"kind": "eval", "episodes": {}},
+        features=features,
+    )
+    first = storage.EpisodeInfo(
+        dataset.episode_ref(0),
+        2,
+        2 / 15,
+        ("First.",),
+        data_path=str(parquet_path),
+    )
+    second = storage.EpisodeInfo(
+        dataset.episode_ref(1),
+        2,
+        2 / 15,
+        ("Second.",),
+        data_path=str(parquet_path),
+        videos=(
+            storage.EpisodeVideo(
+                key="observation.images.static",
+                label="static",
+                path=str(video_path),
+                filename=video_path.name,
+                size_bytes=video_path.stat().st_size,
+            ),
+        ),
+        metadata={"metrics": {"success": True}},
+    )
+    reader = oopsie_annotator._ProjectedAnnotationReader(
+        ((dataset, (first, second)),)
+    )
+
+    episode = reader.read_episode(second.ref)
+
+    assert episode.frame_count == 2
+    assert episode.tasks == ("Second.",)
+    assert episode.metadata == {"metrics": {"success": True}}
+    assert "unused.force.history" not in episode.features
+    assert set(episode.features) == {
+        "observation.state",
+        "action",
+        "viz.left.gripper",
+        "viz_meta.left.gripper.valid",
+        "observation.images.static",
+    }
+    np.testing.assert_allclose(episode.frames[0]["observation.state"], [1.0, 1.1])
+    np.testing.assert_allclose(episode.frames[1]["viz.left.gripper"], [0.07, 0, 0])
+    assert set(episode.assets) == {"observation.images.static"}
+    assert episode.source_metadata["projection"] == [
+        "observation.state",
+        "action",
+        "viz.left.gripper",
+        "viz_meta.left.gripper.valid",
+    ]
 
 
 def test_workspace_is_full_oopsie_episode_and_syncs_official_attrs(
@@ -243,8 +372,17 @@ def test_workspace_is_full_oopsie_episode_and_syncs_official_attrs(
             assert handle["actions/joint_position"].shape == (10, 1)
             assert handle["actions/gripper_position"].shape == (10, 1)
             assert "qtcc" in handle["episode_annotations"]
-            assert "kutyash" not in handle["episode_annotations"]
+            assert read_oopsie_annotation_attrs(
+                dict(handle["episode_annotations/kutyash"].attrs)
+            )["outcome"] == "success"
             assert "static" in handle["observations/video_paths"]
+
+        # The DFC metric only prefills the disposable workspace. Merely opening
+        # annotation must not create a human annotation in source metadata.
+        baseline = oopsie_annotator._workspace_annotation_fingerprints(workspace)
+        assert oopsie_annotator.sync_workspace(workspace, baseline) == 0
+        source_before_save = read_dataset_metadata(ds.path)["episodes"]["0"]
+        assert "kutyash" not in source_before_save["episode_annotations"]
 
         configure_runtime(workspace.root, "kutyash", browse_only=True)
         client = app.test_client()
@@ -274,9 +412,8 @@ def test_workspace_is_full_oopsie_episode_and_syncs_official_attrs(
         assert saved.status_code == 200
         assert saved.get_json()["status"] == "saved"
 
-        fingerprints = {}
-        assert oopsie_annotator.sync_workspace(workspace, fingerprints) == 1
-        assert oopsie_annotator.sync_workspace(workspace, fingerprints) == 0
+        assert oopsie_annotator.sync_workspace(workspace, baseline) == 1
+        assert oopsie_annotator.sync_workspace(workspace, baseline) == 0
 
         metadata = read_dataset_metadata(ds.path)
         attrs = metadata["episodes"]["0"]["episode_annotations"]["kutyash"]

@@ -3,137 +3,14 @@
 from __future__ import annotations
 
 import json
-import random
-from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
-from pathlib import Path
 
 import numpy as np
 
 from ..control import setpoint_dim
 from ..recording import LiveVisualizationSchema
 from ..recording import LiveVisualizationSidecar as LiveVisualizationSidecar
-
-
-@dataclass(frozen=True)
-class DemoInitialPose:
-    """One randomly selected demonstration's first measured joint pose."""
-
-    episode_index: int
-    frame_index: int
-    q: dict[str, np.ndarray]
-
-
-def _joint_positions_from_state(names, state) -> dict[str, np.ndarray]:
-    """Extract named ``<side>.q.<joint>`` blocks from one recorded state row."""
-    vector = np.asarray(state, dtype=np.float64).ravel()
-    names = [str(name) for name in names]
-    if len(names) != vector.size:
-        raise ValueError(
-            f"observation.state has {vector.size} values but {len(names)} names"
-        )
-    indexed: dict[str, list[tuple[int, int]]] = {}
-    for column, name in enumerate(names):
-        parts = name.split(".")
-        if len(parts) >= 3 and parts[1] == "q":
-            try:
-                joint = int(parts[2])
-            except ValueError:
-                continue
-            indexed.setdefault(parts[0], []).append((joint, column))
-    result = {}
-    for side, columns in indexed.items():
-        ordered = sorted(columns)
-        joints = [joint for joint, _column in ordered]
-        if joints != list(range(len(joints))):
-            raise ValueError(
-                f"observation.state joint names for {side} are not contiguous "
-                f"from q.0: {joints}"
-            )
-        result[side] = np.asarray(
-            [vector[column] for _joint, column in ordered], dtype=np.float64
-        )
-    for side, q in result.items():
-        if not np.all(np.isfinite(q)):
-            raise ValueError(
-                f"selected demonstration frame has non-finite {side} joints"
-            )
-    return result
-
-
-def load_demo_initial_joint_positions(
-    recording_root: str, repo_id: str, *, rng=None
-) -> DemoInitialPose:
-    """Measured arm joints from frame 0 of one random demonstration episode.
-
-    Reads the v3 episode metadata and one local parquet row directly: camera
-    videos are never decoded, and Hugging Face cache/network state is irrelevant.
-    A missing, empty, or incompatible dataset is a startup error for a controlled
-    eval.
-    """
-    dataset_dir = Path(recording_root).absolute().joinpath(*str(repo_id).split("/"))
-    if not (dataset_dir / "meta" / "info.json").is_file():
-        raise ValueError(
-            f"demonstration dataset {repo_id!r} was not found at {dataset_dir}"
-        )
-    try:
-        import pyarrow.parquet as pq
-
-        info = json.loads((dataset_dir / "meta" / "info.json").read_text())
-        state_feature = (info.get("features") or {}).get("observation.state") or {}
-        names = state_feature.get("names") or []
-        if not names:
-            raise ValueError(
-                "observation.state has no named columns; cannot identify arm joints"
-            )
-
-        episodes = []
-        for path in sorted((dataset_dir / "meta" / "episodes").rglob("*.parquet")):
-            episodes.extend(pq.read_table(path).to_pylist())
-        if not episodes:
-            raise ValueError("dataset has no committed demonstration episodes")
-        episode = (rng or random.SystemRandom()).choice(episodes)
-        episode_index = int(episode["episode_index"])
-        template = str(info["data_path"])
-        relative = template.format(
-            chunk_index=int(episode["data/chunk_index"]),
-            file_index=int(episode["data/file_index"]),
-            episode_index=episode_index,
-            episode_chunk=int(episode["data/chunk_index"]),
-        )
-        table = pq.read_table(
-            dataset_dir / relative,
-            columns=["observation.state", "episode_index", "frame_index"],
-        )
-        frames = [
-            row for row in table.to_pylist()
-            if int(row["episode_index"]) == episode_index
-        ]
-        if not frames:
-            raise ValueError(f"episode {episode_index} has no recorded frames")
-        first = min(frames, key=lambda row: int(row["frame_index"]))
-        frame_index = int(first["frame_index"])
-        state = first["observation.state"]
-    except (KeyError, ValueError):
-        raise
-    except Exception as exc:  # noqa: BLE001 - present one actionable startup error
-        raise ValueError(
-            f"could not read a random episode's first frame from demonstration dataset "
-            f"{repo_id!r} at {dataset_dir}: {type(exc).__name__}: {exc}"
-        ) from exc
-
-    joints = _joint_positions_from_state(names, state)
-    if not joints:
-        raise ValueError(
-            f"demonstration dataset {repo_id!r} has no named per-arm q columns "
-            "in observation.state"
-        )
-    return DemoInitialPose(
-        episode_index=episode_index,
-        frame_index=frame_index,
-        q=joints,
-    )
 
 
 def eval_repo_id(task) -> str:
@@ -145,10 +22,11 @@ def eval_repo_id(task) -> str:
 class EvalFrameBuilder:
     """Build synchronized eval frames from canonical observations and actions.
 
-    ``action`` is the canonical row actually executed: EMA-smoothed primary fields
-    and repeat-ground-truth binary grippers. The raw full-chunk endpoint is retained
-    separately for prediction inspection, while per-side controller vectors record
-    exactly what was posted after semantic packing.
+    ``action`` is the exact source policy waypoint with policy-thresholded binary
+    grippers. The raw full-chunk endpoint is retained separately for prediction
+    inspection, while per-side controller vectors retain the packed source
+    endpoint corresponding to the dataset row. Intermediate 200 Hz interpolation
+    samples are live transport commands and are not additional dataset rows.
     """
 
     def __init__(
@@ -177,6 +55,11 @@ class EvalFrameBuilder:
             "dtype": "float32",
             "shape": (self.layout.dim,),
             "names": self.layout.action_names,
+        }
+        features["reward"] = {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["reward"],
         }
         features["eval.raw_prediction"] = {
             "dtype": "float32",
@@ -222,6 +105,10 @@ class EvalFrameBuilder:
     ) -> dict:
         frame = dict(observation)
         frame["action"] = np.asarray(action, dtype=np.float32).ravel()
+        # Reward semantics are intentionally undefined for now.  Keeping the
+        # field in every eval row establishes the RL export contract without
+        # inventing task-specific logic.
+        frame["reward"] = np.zeros(1, dtype=np.float32)
         frame["eval.raw_prediction"] = np.asarray(
             raw_prediction, dtype=np.float32
         ).ravel()
@@ -259,11 +146,14 @@ def evaluation_metadata(
     inferences: int,
     completed: bool,
     error: BaseException | None,
+    success: bool | None = None,
     moved_to_home: bool = False,
     gripper_closed_threshold: float = 0.65,
+    command_frequency_hz: float = 100.0,
 ) -> dict:
     """One episode annotation with an explicit extension point for SR metrics."""
     server_metadata = getattr(policy, "server_metadata", {}) if policy is not None else {}
+    rtc_cfg = getattr(policy_cfg, "rtc", None)
     return {
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "run_id": run_id,
@@ -279,7 +169,27 @@ def evaluation_metadata(
             "endpoint": f"{policy_cfg.host}:{policy_cfg.port}",
             "control_kind": policy_cfg.control.kind,
             "replan_steps": int(policy_cfg.replan_steps),
-            "action_ema_beta": float(policy_cfg.action_ema_beta),
+            "rtc": {
+                "enabled": bool(getattr(rtc_cfg, "enabled", False)),
+                "execution_horizon": int(
+                    getattr(rtc_cfg, "execution_horizon", 0)
+                ),
+                "max_guidance_weight": float(
+                    getattr(rtc_cfg, "max_guidance_weight", 0.0)
+                ),
+                "prefix_attention_schedule": str(
+                    getattr(rtc_cfg, "prefix_attention_schedule", "")
+                ),
+                "queue_threshold": int(getattr(rtc_cfg, "queue_threshold", 0)),
+                "latency_margin_steps": int(
+                    getattr(rtc_cfg, "latency_margin_steps", 0)
+                ),
+                "latency_window": int(getattr(rtc_cfg, "latency_window", 0)),
+            },
+            "command_frequency_hz": float(command_frequency_hz),
+            "joint_interpolation": (
+                "linear" if policy_cfg.control.kind == "qpos" else None
+            ),
             "gripper_closed_threshold": float(gripper_closed_threshold),
             "server": _json_value(server_metadata),
         },
@@ -300,9 +210,9 @@ def evaluation_metadata(
             "completed": bool(completed),
             "error": None if error is None else f"{type(error).__name__}: {error}",
         },
-        # Future result annotations belong here (success, reward, failure mode,
-        # aggregate-SR inputs) without changing the LeRobot frame schema.
-        "metrics": {},
+        # Operator-labelled rollout results are DFC metrics, deliberately
+        # separate from OopsieData's per-human annotation namespace.
+        "metrics": {} if success is None else {"success": bool(success)},
     }
 
 

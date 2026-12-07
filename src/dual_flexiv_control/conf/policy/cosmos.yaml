@@ -1,0 +1,25 @@
+defaults:
+  - base_policy
+  - /control@control: qpos_impedance
+
+# Cosmos Policy runs on a GPU server; Curacao sends the exact three camera
+# views and bimanual proprio used by the replug fine-tune over POST /act.
+name: cosmos
+kind: remote
+adapter: cosmos
+transport: cosmos_http
+host: borabora
+port: 8777
+connect_timeout_s: 300
+infer_timeout_s: 120
+max_consecutive_errors: 3
+
+# Execute the complete 50-step chunk at the dataset's 15 Hz sampling rate.
+replan_steps: 0
+
+cosmos:
+  primary_image: static_left
+  left_wrist_image: wrist_left
+  right_wrist_image: wrist_right
+  proprio_dim: 14
+  action_dim: 16

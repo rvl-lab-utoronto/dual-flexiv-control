@@ -14,9 +14,15 @@ Each tick at :attr:`EvalCfg.frequency_hz` (one policy *timestep*):
 2. if the pending action chunk is empty, build the canonical observation and
    query the policy for a fresh chunk (keeping the first ``replan_steps``
    actions — receding horizon; 0 keeps the whole chunk),
-3. pass one action through the shared repeat/eval executor: rollout-scoped EMA,
-   strict binary gripper thresholding, per-side splitting, controller packing,
-   and posting to the control channels. Repeat is the behavioral ground truth.
+3. preserve the 15 Hz policy/recording clock while sampling adjacent qpos
+   waypoints at 200 Hz with timestamp-based joint-space linear interpolation,
+4. pass each command through the shared repeat/eval executor for strict binary
+   gripper thresholding, controller packing, and control-channel posting.
+
+With ``policy.rtc.enabled``, step 2 runs in a dedicated inference worker while
+the current chunk keeps executing. Each replacement is guided by the current
+chunk's unexecuted continuous-action tail, delay-aligned, and swapped only at a
+policy-rate boundary.
 
 A rollout has no operator, so it is bounded by :attr:`EvalCfg.num_timesteps`
 (plus the shared stop event). Incomplete observations and transient policy
@@ -25,7 +31,7 @@ then parks them at the last target, exactly as during a teleop dropout.
 
 For visualization, the node publishes each arm's complete predicted policy
 path once per inference. Joint kinds retain every absolute ``qpos`` row or
-Euler-integrate every ``qvel`` row from measured ``q``; their rows share a
+accumulate every ``delta_qpos`` row from measured ``q``; their rows share a
 timestamp on ``eval/<side>/q_horizon``. Cartesian kinds publish a base-frame TCP
 endpoint on ``eval/<side>/eef_horizon``; ``force`` predicts no motion. The
 metrics viewer poses a purple ghost at the final joint row and evaluates FK at
@@ -38,15 +44,19 @@ published, but no setpoints are posted.
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from dataclasses import replace
 
 import numpy as np
 
 from ..action_execution import ActionExecutor
 from ..action_execution import hold_stream_names
+from ..action_execution import interpolate_qpos_action
 from ..brain import Brain
 from ..configs import ArmCfg
 from ..configs import BrainCfg
@@ -54,8 +64,10 @@ from ..configs import CameraCfg
 from ..configs import FactrCfg
 from ..configs import PolicyCfg
 from ..configs import RecordingCfg
+from ..configs import RTCCfg
 from ..configs import RuntimeCfg
 from ..configs import TaskCfg
+from ..control import DEFAULT_COMMAND_FREQUENCY_HZ
 from ..control import GRIPPER
 from ..control import action_dim
 from ..control import action_field
@@ -81,6 +93,8 @@ from .observation import ObservationBuilder
 from .recording import EvalFrameBuilder
 from .recording import eval_repo_id
 from .recording import evaluation_metadata
+from .rl import DEFAULT_RL_PROPRIO_SIGNALS
+from .rl import RLStepBuilder
 
 log = logging.getLogger(__name__)
 
@@ -91,11 +105,20 @@ _MIN_INITIAL_POSE_POST_HZ = 20.0
 # its actual dimension.
 _ACTION_SIGNAL = {
     "q_d": "q",
+    "delta_q_d": "q",
     "dq_d": "dq",
     "pose_d": "eef",
     "twist_d": "eef_vel",
     "wrench_d": "wrench",
 }
+
+
+@dataclass(frozen=True)
+class _RTCActionRow:
+    action: np.ndarray
+    raw_prediction: np.ndarray
+    inference_index: int
+    chunk_step: int
 
 
 def _action_stream_name(side: str, ctrl_cfg) -> str:
@@ -189,19 +212,22 @@ class EvalLoop:
         frequency_hz: float = 15.0,
         num_timesteps: int = 1,
         replan_steps: int = 0,
-        action_ema_beta: float = 0.97,
+        command_frequency_hz: float = DEFAULT_COMMAND_FREQUENCY_HZ,
         gripper_closed_threshold: float = 0.65,
         initial_q: dict[str, np.ndarray] | None = None,
         initial_pose_tolerance: float = 0.05,
         initial_pose_timeout_s: float = 60.0,
         initial_pose_settle_s: float = 0.5,
         max_consecutive_errors: int = 3,
+        rtc_cfg: RTCCfg | None = None,
         on_raw_prediction=None,
         on_chunk=None,
         on_trajectory=None,
         on_step=None,
         horizon_arms: dict[str, ArmCfg] | None = None,
         on_step_snapshot=None,
+        on_rl_step=None,
+        rl_proprio_signals=DEFAULT_RL_PROPRIO_SIGNALS,
     ) -> None:
         self.brain = brain
         self.observer = observer
@@ -211,7 +237,9 @@ class EvalLoop:
         self.frequency_hz = frequency_hz
         self.num_timesteps = max(1, int(num_timesteps))
         self.replan_steps = int(replan_steps)
-        self.action_ema_beta = float(action_ema_beta)
+        self.command_frequency_hz = float(command_frequency_hz)
+        if self.command_frequency_hz <= 0.0:
+            raise ValueError("command_frequency_hz must be positive")
         self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.initial_q = {
             side: np.asarray(q, dtype=np.float64).ravel().copy()
@@ -230,10 +258,10 @@ class EvalLoop:
             arm = self.control_arms.get(side)
             if arm is None:
                 raise ValueError(f"initial pose includes non-controlled side {side!r}")
-            if arm.control.kind != "qpos":
+            if arm.control.kind not in {"qpos", "delta_qpos"}:
                 raise ValueError(
                     f"cannot move {side} to the configured home joint pose with "
-                    f"{arm.control.kind!r} control; select a qpos policy controller "
+                    f"{arm.control.kind!r} control; select a qpos/delta_qpos controller "
                     "or set task.eval.move_to_home=false"
                 )
             expected = action_dim(arm.control)
@@ -245,6 +273,22 @@ class EvalLoop:
             if not np.all(np.isfinite(target)):
                 raise ValueError(f"configured home pose for {side} is not finite")
         self.max_consecutive_errors = max(1, int(max_consecutive_errors))
+        self.rtc_cfg = rtc_cfg
+        if getattr(self.rtc_cfg, "enabled", False):
+            if self.replan_steps:
+                raise ValueError("RTC requires replan_steps=0")
+            if not hasattr(self.policy, "infer_rtc"):
+                raise ValueError("RTC requires an RTC-capable remote policy")
+            incompatible = [
+                side
+                for side, arm in self.control_arms.items()
+                if arm.control.kind != "qpos"
+            ]
+            if incompatible:
+                raise ValueError(
+                    "RTC currently supports absolute qpos control only; "
+                    f"incompatible sides: {incompatible}"
+                )
         #: callable ``{side: vector} -> None`` receiving the untouched final row
         #: of each inferred action chunk, split per side only (viz hook).
         self._on_raw_prediction = on_raw_prediction
@@ -256,13 +300,22 @@ class EvalLoop:
         #: every integrated/absolute point in the policy chunk for path rendering.
         self._on_trajectory = on_trajectory
         #: fatal recording hook called once per executed policy timestep with
-        #: (observation, smoothed action row, posted controller commands, raw
+        #: (observation, exact source action row, packed source endpoint, raw
         #: full-chunk endpoint, inference index, chunk step). Its established
         #: six-argument contract is retained for external EvalLoop users.
         self._on_step = on_step
         #: Internal extended recording hook carrying the same six values plus
         #: the raw synchronized stream snapshot needed by the full-viz recorder.
         self._on_step_snapshot = on_step_snapshot
+        #: Public RL hook called once per executed source policy waypoint with an
+        #: RLStep containing synchronized q/dq, external torque, action, and the
+        #: fixed zero reward. It is independent of the recording hook.
+        self._on_rl_step = on_rl_step
+        self._rl_step_builder = (
+            RLStepBuilder(layout.state_sides, rl_proprio_signals)
+            if on_rl_step is not None
+            else None
+        )
         #: arms the horizon estimate covers (viz): every layout side, not just the
         #: driven ones — a dry run still predicts. Defaults to ``control_arms``.
         self.horizon_arms = horizon_arms if horizon_arms is not None else control_arms
@@ -273,24 +326,35 @@ class EvalLoop:
         self._consecutive_policy_errors = 0
         self._raw_prediction: np.ndarray | None = None
         self._chunk_step = 0
+        self._executed_steps = 0
+        self._last_source_action: np.ndarray | None = None
+        self._lookahead_action: np.ndarray | None = None
         self.action_executor = ActionExecutor(
             brain,
             layout,
             control_arms,
-            action_ema_beta=self.action_ema_beta,
             gripper_closed_threshold=self.gripper_closed_threshold,
         )
 
     def run(self, stop_event) -> None:
         if not self._move_to_initial_pose(stop_event):
             return
+        if getattr(self.rtc_cfg, "enabled", False):
+            self._run_rtc(stop_event)
+            return
+        qpos_interpolation = bool(self.control_arms) and all(
+            arm.control.kind == "qpos" for arm in self.control_arms.values()
+        ) and self.command_frequency_hz > self.frequency_hz
+        if qpos_interpolation:
+            self._run_interpolated(stop_event)
+            return
         rate = RateLimiter(self.frequency_hz)
         rate.reset()
         log.info(
             "eval rollout: %d timesteps at %.1f Hz; control sides=%s; "
-            "replan_steps=%s; action_ema_beta=%.3f; gripper_threshold=%.3f",
+            "replan_steps=%s; direct source-rate commands; gripper_threshold=%.3f",
             self.num_timesteps, self.frequency_hz, list(self.control_arms),
-            self.replan_steps or "full chunk", self.action_ema_beta,
+            self.replan_steps or "full chunk",
             self.gripper_closed_threshold,
         )
         while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
@@ -302,13 +366,347 @@ class EvalLoop:
             self.timesteps_done, self.num_timesteps, self.inferences,
         )
 
+    def _run_rtc(self, stop_event) -> None:
+        """Run guided policy inference concurrently with source-rate execution."""
+        cfg = self.rtc_cfg
+        source_period = 1.0 / self.frequency_hz
+        command_period = 1.0 / self.command_frequency_hz
+        interpolate = (
+            bool(self.control_arms)
+            and self.command_frequency_hz > self.frequency_hz
+        )
+        active: deque[_RTCActionRow] = deque()
+        latencies: deque[float] = deque(maxlen=int(cfg.latency_window))
+        future = None
+        request = None
+        requests_started = 0
+
+        log.info(
+            "RTC eval rollout: %d timesteps at %.1f Hz; commands at %.1f Hz; "
+            "execution_horizon=%d; queue_threshold=%d; schedule=%s",
+            self.num_timesteps,
+            self.frequency_hz,
+            self.command_frequency_hz,
+            cfg.execution_horizon,
+            cfg.queue_threshold,
+            cfg.prefix_attention_schedule,
+        )
+
+        def observation():
+            snapshot = self._observation_snapshot()
+            built = self.observer.build(snapshot)
+            if built is None:
+                self._holds += 1
+                if self._holds % max(1, int(self.frequency_hz)) == 1:
+                    log.warning(
+                        "RTC observation incomplete; holding (missing: %s)",
+                        self.observer.missing(snapshot),
+                    )
+                return None, snapshot
+            self._holds = 0
+            return built, snapshot
+
+        def predicted_delay() -> int:
+            return int(math.ceil(max(latencies, default=0.0) * self.frequency_hz))
+
+        def submit(pool, built, snapshot) -> bool:
+            nonlocal future, request, requests_started
+            if future is not None:
+                return False
+            previous = (
+                np.stack([row.action for row in active]).astype(np.float32, copy=False)
+                if active
+                else np.empty((0, self.layout.dim), dtype=np.float32)
+            )
+            delay = min(predicted_delay(), len(previous))
+            requests_started += 1
+            request = {
+                "index": requests_started,
+                "started": time.perf_counter(),
+                "snapshot": snapshot,
+                "had_prefix": bool(len(previous)),
+                "delay": delay,
+            }
+
+            def infer():
+                chunk = self.policy.infer_rtc(
+                    built,
+                    previous_actions=previous,
+                    inference_delay=delay,
+                    execution_horizon=int(cfg.execution_horizon),
+                    max_guidance_weight=float(cfg.max_guidance_weight),
+                    prefix_attention_schedule=str(cfg.prefix_attention_schedule),
+                )
+                return chunk, time.perf_counter()
+
+            future = pool.submit(infer)
+            return True
+
+        def receive() -> bool:
+            nonlocal future, request, active
+            if future is None or not future.done():
+                return False
+            completed = future
+            current_request = request
+            future = None
+            request = None
+            try:
+                raw_chunk, finished = completed.result()
+                inference_elapsed = finished - current_request["started"]
+                latencies.append(inference_elapsed)
+                chunk = self._validate_chunk(raw_chunk)
+            except Exception as exc:
+                self._consecutive_policy_errors += 1
+                if self._consecutive_policy_errors >= self.max_consecutive_errors:
+                    raise PolicyError(
+                        "RTC policy inference failed "
+                        f"{self._consecutive_policy_errors} consecutive times; "
+                        f"aborting eval. Last error:\n{exc}"
+                    ) from exc
+                log.warning(
+                    "RTC policy inference failed (%d/%d); continuing queued actions: %s",
+                    self._consecutive_policy_errors,
+                    self.max_consecutive_errors,
+                    exc,
+                )
+                return False
+            self._consecutive_policy_errors = 0
+            self.inferences += 1
+            # The initial request primes a stationary robot, so none of its rows
+            # are stale. Later chunks are aligned to request time and must skip
+            # the policy-rate slots that elapsed while the server was working.
+            acceptance_elapsed = time.perf_counter() - current_request["started"]
+            real_delay = (
+                int(
+                    math.ceil(
+                        max(0.0, acceptance_elapsed - 1e-9)
+                        * self.frequency_hz
+                    )
+                )
+                if current_request["had_prefix"]
+                else 0
+            )
+            if real_delay >= len(chunk):
+                log.warning(
+                    "RTC response %d is entirely stale (%d delay steps for %d rows)",
+                    current_request["index"], real_delay, len(chunk),
+                )
+                return False
+            endpoint = chunk[-1].copy()
+            active = deque(
+                _RTCActionRow(
+                    action=row.copy(),
+                    raw_prediction=endpoint,
+                    inference_index=self.inferences,
+                    chunk_step=step,
+                )
+                for step, row in enumerate(chunk[real_delay:], start=real_delay)
+            )
+            self._raw_prediction = endpoint
+            self._announce_raw_prediction(chunk)
+            self._announce_horizon(chunk, current_request["snapshot"])
+            log.debug(
+                "accepted RTC chunk %d: %.3fs inference, predicted delay %d, "
+                "actual delay %d, %d rows ready",
+                current_request["index"], inference_elapsed, current_request["delay"],
+                real_delay, len(active),
+            )
+            return True
+
+        def maybe_submit(pool, built=None, snapshot=None) -> None:
+            if future is not None:
+                return
+            delay = predicted_delay()
+            threshold = max(
+                int(cfg.queue_threshold),
+                delay + int(cfg.execution_horizon) + int(cfg.latency_margin_steps),
+            )
+            if active and len(active) > threshold:
+                return
+            if built is None:
+                built, snapshot = observation()
+            if built is not None:
+                submit(pool, built, snapshot)
+
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfc-rtc")
+        try:
+            # Prime the queue before starting the rollout clock. The home target
+            # remains in the latest-wins mailbox during this one unavoidable wait.
+            while not stop_event.is_set() and not active:
+                receive()
+                if future is None and not active:
+                    built, snapshot = observation()
+                    if built is not None:
+                        submit(executor, built, snapshot)
+                if not active:
+                    time.sleep(min(command_period, 0.01))
+            if not active or stop_event.is_set():
+                return
+
+            first = active.popleft()
+            built, snapshot = observation()
+            if built is None:
+                return
+            self._execute_source_action(
+                first.action, snapshot, built,
+                first.raw_prediction, first.inference_index, first.chunk_step,
+            )
+            self.timesteps_done = 1
+            maybe_submit(executor, built, snapshot)
+
+            segment_start = time.perf_counter()
+            source_deadline = segment_start + source_period
+            next_command = segment_start + command_period
+            while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
+                start = self._last_source_action
+                end = active[0].action if active else None
+                while not stop_event.is_set():
+                    now = time.perf_counter()
+                    if now >= source_deadline:
+                        break
+                    if now < next_command:
+                        time.sleep(min(next_command, source_deadline) - now)
+                        continue
+                    if next_command < now - command_period:
+                        next_command += int((now - next_command) // command_period) * command_period
+                    if not interpolate or start is None or end is None:
+                        self.action_executor.repost()
+                    else:
+                        alpha = min(1.0, (next_command - segment_start) / source_period)
+                        self.action_executor.step(
+                            interpolate_qpos_action(
+                                start, end, alpha, self.layout, self.control_arms
+                            )
+                        )
+                    next_command += command_period
+
+                if stop_event.is_set():
+                    break
+                receive()  # chunk replacement is atomic at a source boundary
+                built, snapshot = observation()
+                if built is not None and active:
+                    row = active.popleft()
+                    final = self.timesteps_done + 1 >= self.num_timesteps
+                    self._execute_source_action(
+                        row.action, snapshot, built,
+                        row.raw_prediction, row.inference_index, row.chunk_step,
+                        post=final,
+                    )
+                    self.timesteps_done += 1
+                else:
+                    self.action_executor.repost()
+                    if not active:
+                        log.warning("RTC action queue starved; holding the last target")
+                maybe_submit(executor, built, snapshot)
+
+                segment_start = source_deadline
+                source_deadline += source_period
+                now = time.perf_counter()
+                if source_deadline < now:
+                    segment_start = now
+                    source_deadline = now + source_period
+                if next_command < now:
+                    next_command += (
+                        int((now - next_command) // command_period) + 1
+                    ) * command_period
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+        log.info(
+            "RTC eval finished: %d/%d timesteps executed (%d inference(s))",
+            self.timesteps_done, self.num_timesteps, self.inferences,
+        )
+
+    def _run_interpolated(self, stop_event) -> None:
+        """Execute policy waypoints at source rate and qpos commands at 200 Hz."""
+        log.info(
+            "eval rollout: %d timesteps at %.1f Hz; q-space commands at %.1f Hz; "
+            "control sides=%s; replan_steps=%s; gripper_threshold=%.3f",
+            self.num_timesteps,
+            self.frequency_hz,
+            self.command_frequency_hz,
+            list(self.control_arms),
+            self.replan_steps or "full chunk",
+            self.gripper_closed_threshold,
+        )
+        source_period = 1.0 / self.frequency_hz
+        command_period = 1.0 / self.command_frequency_hz
+
+        # The first policy waypoint defines the interpolation origin and is sent
+        # unchanged. Every later live command lies on the segment to the upcoming
+        # waypoint already present in the policy chunk.
+        while not stop_event.is_set() and self.timesteps_done == 0:
+            if self.tick():
+                self.timesteps_done = 1
+                break
+            time.sleep(min(source_period, command_period))
+        if self.timesteps_done == 0:
+            return
+
+        segment_start = time.perf_counter()
+        source_deadline = segment_start + source_period
+        next_command = segment_start + command_period
+        while not stop_event.is_set() and self.timesteps_done < self.num_timesteps:
+            start = self._last_source_action
+            if start is None:
+                raise RuntimeError("interpolation origin is unavailable")
+            # A receding-horizon chunk may retain one unexecuted row solely as a
+            # causal interpolation preview. The policy is still re-queried at the
+            # next source deadline; it is never queried twice at the same tick.
+            end = self._pending[0] if self._pending else self._lookahead_action
+
+            while not stop_event.is_set():
+                now = time.perf_counter()
+                if now >= source_deadline:
+                    break
+                if now < next_command:
+                    time.sleep(min(next_command, source_deadline) - now)
+                    continue
+                # Skip stale high-rate samples instead of issuing a catch-up burst.
+                if next_command < now - command_period:
+                    skipped = int((now - next_command) // command_period)
+                    next_command += skipped * command_period
+                if end is None:
+                    self.action_executor.repost()
+                else:
+                    alpha = min(
+                        1.0, (next_command - segment_start) / source_period
+                    )
+                    self.action_executor.step(
+                        interpolate_qpos_action(
+                            start, end, alpha, self.layout, self.control_arms
+                        )
+                    )
+                next_command += command_period
+
+            if stop_event.is_set():
+                break
+            # Source-rate callbacks retain the exact policy waypoint. Intermediate
+            # 200 Hz samples are transport commands, not additional dataset rows.
+            final = self.timesteps_done + 1 >= self.num_timesteps
+            if self.tick(post=final):
+                self.timesteps_done += 1
+            segment_start = source_deadline
+            source_deadline += source_period
+            now = time.perf_counter()
+            if source_deadline < now:
+                segment_start = now
+                source_deadline = now + source_period
+            if next_command < now:
+                next_command += (int((now - next_command) // command_period) + 1) * command_period
+
+        log.info(
+            "eval finished: %d/%d timesteps executed (%d inference(s))",
+            self.timesteps_done, self.num_timesteps, self.inferences,
+        )
+
     def _move_to_initial_pose(self, stop_event) -> bool:
         """Post and hold the task's configured follower home joint pose.
 
-        The arm process consumes this as its first qpos setpoint, so its existing
-        guarded MoveJ bootstrap performs the actual motion. A short continuous
-        settle prevents a policy action from replacing the mailbox value before
-        an arm that was already near the target has attached to it.
+        Both qpos and delta-qpos arms consume the same absolute q_d first setpoint.
+        delta_qpos keeps zero velocity feedforward; delta accumulation starts
+        only after this home transition completes.
+        A short continuous settle prevents a policy action from replacing the
+        mailbox value before every arm has attached and reached home.
         """
         if not self.initial_q:
             return True
@@ -324,8 +722,11 @@ class EvalLoop:
         settled_since = None
         while not stop_event.is_set():
             for side, target in self.initial_q.items():
+                control = self.control_arms[side].control
+                primary = target if control.kind == "qpos" else np.zeros_like(target)
+                held = {"q_d": target} if control.kind == "delta_qpos" else None
                 self.brain.command(
-                    side, pack_action(self.control_arms[side].control, target)
+                    side, pack_action(control, primary, held)
                 )
 
             far = []
@@ -364,55 +765,81 @@ class EvalLoop:
         log.info("eval initialization stopped before the start pose was reached")
         return False
 
-    def tick(self) -> bool:
+    def _infer_chunk(self):
+        """Populate the executable chunk queue; return readiness and its input."""
+        snapshot = self._observation_snapshot()
+        observation = self.observer.build(snapshot)
+        if observation is None:
+            self._holds += 1
+            if self._holds % max(1, int(self.frequency_hz)) == 1:
+                log.warning(
+                    "observation incomplete; holding (missing: %s)",
+                    self.observer.missing(snapshot),
+                )
+            return False, snapshot, None
+        self.action_executor.capture_holds(snapshot)
+        try:
+            chunk = self.policy.infer(observation)
+        except PolicyError as exc:
+            self._consecutive_policy_errors += 1
+            if self._consecutive_policy_errors >= self.max_consecutive_errors:
+                raise PolicyError(
+                    "policy inference failed "
+                    f"{self._consecutive_policy_errors} consecutive times; "
+                    f"aborting eval. Last error:\n{exc}"
+                ) from exc
+            log.warning(
+                "policy inference failed (%d/%d); holding this tick: %s",
+                self._consecutive_policy_errors,
+                self.max_consecutive_errors,
+                exc,
+            )
+            return False, snapshot, observation
+        self._consecutive_policy_errors = 0
+        self.inferences += 1
+        chunk = self._validate_chunk(chunk)
+        self._raw_prediction = chunk[-1].copy()
+        self._chunk_step = 0
+        self._announce_raw_prediction(chunk)
+        self._announce_horizon(chunk, snapshot)
+        # Receding horizon: execute only the chunk prefix before re-inferring
+        # (0 = the whole chunk, open-loop within it).
+        executable = self.replan_steps if self.replan_steps > 0 else len(chunk)
+        executable = min(executable, len(chunk))
+        self._pending.extend(chunk[:executable])
+        self._lookahead_action = (
+            chunk[executable].copy() if executable < len(chunk) else None
+        )
+        return True, snapshot, observation
+
+    def _observation_snapshot(self):
+        """Take a regular snapshot plus the optional fixed-rate force window."""
+        snapshot = self.brain.observe()
+        stream = getattr(self.observer, "wrench_history_stream", "")
+        if stream:
+            snapshot[stream] = self.brain.resample_history(
+                stream,
+                self.observer.wrench_history_frames,
+                self.observer.wrench_history_hz,
+            )
+        return snapshot
+
+    def tick(self, *, post: bool = True) -> bool:
         """One timestep: (re)infer if needed, execute one action. False = held."""
         snapshot = None
         observation = None
         if not self._pending:
-            snapshot = self.brain.observe()
-            observation = self.observer.build(snapshot)
-            if observation is None:
-                # A stream is not warm yet (or a camera stalled): hold. Say which
-                # streams are dry roughly once a second so a stall is diagnosable.
-                self._holds += 1
-                if self._holds % max(1, int(self.frequency_hz)) == 1:
-                    log.warning(
-                        "observation incomplete; holding (missing: %s)",
-                        self.observer.missing(snapshot),
-                    )
+            ready, snapshot, observation = self._infer_chunk()
+            if not ready:
                 return False
-            self.action_executor.capture_holds(snapshot)
-            try:
-                chunk = self.policy.infer(observation)
-            except PolicyError as exc:
-                self._consecutive_policy_errors += 1
-                if self._consecutive_policy_errors >= self.max_consecutive_errors:
-                    raise PolicyError(
-                        "policy inference failed "
-                        f"{self._consecutive_policy_errors} consecutive times; "
-                        f"aborting eval. Last error:\n{exc}"
-                    ) from exc
-                log.warning(
-                    "policy inference failed (%d/%d); holding this tick: %s",
-                    self._consecutive_policy_errors,
-                    self.max_consecutive_errors,
-                    exc,
-                )
-                return False
-            self._consecutive_policy_errors = 0
-            self.inferences += 1
-            chunk = self._validate_chunk(chunk)
-            self._raw_prediction = chunk[-1].copy()
-            self._chunk_step = 0
-            self._announce_raw_prediction(chunk)
-            self._announce_horizon(chunk, snapshot)
-            # Receding horizon: execute only the chunk prefix before re-inferring
-            # (0 = the whole chunk, open-loop within it).
-            self._pending.extend(chunk[: self.replan_steps] if self.replan_steps > 0 else chunk)
-        elif self._on_step is not None or self._on_step_snapshot is not None:
+        elif (
+            self._on_step is not None
+            or self._on_step_snapshot is not None
+            or self._on_rl_step is not None
+        ):
             # Recording is one synchronized frame per executed action, not merely
             # one frame per policy request. Re-snapshot while consuming a chunk.
-            snapshot = self.brain.observe()
+            snapshot = self._observation_snapshot()
             observation = self.observer.build(snapshot)
             if observation is None:
                 self._holds += 1
@@ -423,7 +850,33 @@ class EvalLoop:
                     )
                 return False
         self._holds = 0
-        action, commands = self.action_executor.step(self._pending.popleft())
+        source_action = self._pending.popleft()
+        self._execute_source_action(
+            source_action,
+            snapshot,
+            observation,
+            self._raw_prediction,
+            self.inferences,
+            self._chunk_step,
+            post=post,
+        )
+        self._chunk_step += 1
+        return True
+
+    def _execute_source_action(
+        self,
+        source_action,
+        snapshot,
+        observation,
+        raw_prediction,
+        inference_index: int,
+        chunk_step: int,
+        *,
+        post: bool = True,
+    ) -> None:
+        """Execute and record one exact policy-rate waypoint."""
+        action, commands = self.action_executor.step(source_action, post=post)
+        self._last_source_action = np.asarray(source_action).copy()
         if self._on_step is not None:
             # A recording failure is fatal: silently continuing would produce an
             # eval outcome with missing evidence.
@@ -431,22 +884,32 @@ class EvalLoop:
                 observation,
                 action,
                 commands,
-                self._raw_prediction,
-                self.inferences,
-                self._chunk_step,
+                raw_prediction,
+                inference_index,
+                chunk_step,
             )
         if self._on_step_snapshot is not None:
             self._on_step_snapshot(
                 observation,
                 action,
                 commands,
-                self._raw_prediction,
-                self.inferences,
-                self._chunk_step,
+                raw_prediction,
+                inference_index,
+                chunk_step,
                 snapshot,
             )
-        self._chunk_step += 1
-        return True
+        if self._on_rl_step is not None:
+            self._on_rl_step(
+                self._rl_step_builder.build(
+                    snapshot,
+                    action,
+                    inference_index=inference_index,
+                    chunk_step=chunk_step,
+                    step_index=self._executed_steps,
+                    truncated=self._executed_steps + 1 >= self.num_timesteps,
+                )
+            )
+        self._executed_steps += 1
 
     def _validate_chunk(self, chunk) -> np.ndarray:
         """Coerce a returned chunk to ``(horizon, action_dim)``.
@@ -486,7 +949,7 @@ class EvalLoop:
         """Hand each arm's full chunk trajectory and endpoint to viz hooks.
 
         The estimate covers the FULL chunk (the policy's intent, even when
-        ``replan_steps`` re-infers earlier). Joint velocity actions are integrated
+        ``replan_steps`` re-infers earlier). Delta joint actions are accumulated
         from measured ``q`` one step at a time; absolute joint actions retain every
         row. Endpoint hooks remain available for compatibility. Purely observational:
         a failure must never disturb the rollout.
@@ -558,18 +1021,21 @@ class EvalNode(ProcessNode):
         )
         self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.initial_q: dict[str, np.ndarray] = {}
+        self._eval_result = None
         control_sides = [side for side, arm in arms.items() if arm.control_enabled]
         if self.task.eval.move_to_home and control_sides:
             incompatible = [
-                side for side in control_sides if arms[side].control.kind != "qpos"
+                side
+                for side in control_sides
+                if arms[side].control.kind not in {"qpos", "delta_qpos"}
             ]
             if incompatible:
                 kinds = ", ".join(
                     f"{side}={arms[side].control.kind}" for side in incompatible
                 )
                 raise ValueError(
-                    "follower home initialization requires qpos control "
-                    f"({kinds}); select a qpos policy controller or set "
+                    "follower home initialization requires qpos or delta_qpos control "
+                    f"({kinds}); select a joint policy controller or set "
                     "task.eval.move_to_home=false"
                 )
             configured = self.task.collection.start_qpos
@@ -599,6 +1065,22 @@ class EvalNode(ProcessNode):
                 for side in control_sides
             }
 
+    def bind_eval_result(self, result) -> None:
+        """Bind the session-owned tri-state result shared with the dashboard."""
+        self._eval_result = result
+
+    def _selected_success(self) -> bool | None:
+        # Streamlit keeps imported classes alive across source reruns.  A node
+        # created by the pre-result-selection class can therefore be pickled
+        # into a freshly spawned eval process whose method set includes this
+        # helper but whose instance has no ``_eval_result`` attribute yet.
+        # Treat that mixed-version instance exactly like an unselected result.
+        result = getattr(self, "_eval_result", None)
+        if result is None:
+            return None
+        value = int(result.value)
+        return None if value < 0 else bool(value)
+
     def run(self, stop_event) -> None:
         control_sides = [s for s, arm in self.arms.items() if arm.control_enabled]
         # The action layout (what the policy emits) is decoupled from actuation:
@@ -618,6 +1100,9 @@ class EvalNode(ProcessNode):
             self.arms, self.cameras,
             self.task.language_instruction, self.task.state_signals,
             video=self.recording.video,
+            wrench_history_stream=self.policy_cfg.openpi.request.wrench_history_stream,
+            wrench_history_frames=self.policy_cfg.openpi.request.wrench_history_frames,
+            wrench_history_hz=self.policy_cfg.openpi.request.wrench_history_hz,
         )
         layout = DFCStateActionLayout.from_arms(
             self.arms, self.task.state_signals, action_sides
@@ -861,7 +1346,7 @@ class EvalNode(ProcessNode):
                 frequency_hz=self.task.eval.frequency_hz,
                 num_timesteps=self.task.eval.num_timesteps,
                 replan_steps=self.policy_cfg.replan_steps,
-                action_ema_beta=self.policy_cfg.action_ema_beta,
+                command_frequency_hz=self.brain_cfg.rate_hz,
                 gripper_closed_threshold=getattr(
                     self, "gripper_closed_threshold", 0.65
                 ),
@@ -870,6 +1355,7 @@ class EvalNode(ProcessNode):
                 initial_pose_timeout_s=self.task.eval.home_timeout_s,
                 initial_pose_settle_s=self.task.eval.home_settle_s,
                 max_consecutive_errors=self.policy_cfg.max_consecutive_errors,
+                rtc_cfg=self.policy_cfg.rtc,
                 on_raw_prediction=publish_raw_prediction,
                 on_chunk=publish_horizon if horizon_writers else None,
                 on_trajectory=publish_trajectory if horizon_writers else None,
@@ -905,10 +1391,12 @@ class EvalNode(ProcessNode):
                                 and error is None
                             ),
                             error=error,
+                            success=self._selected_success(),
                             moved_to_home=bool(self.initial_q),
                             gripper_closed_threshold=(
                                 getattr(self, "gripper_closed_threshold", 0.65)
                             ),
+                            command_frequency_hz=self.brain_cfg.rate_hz,
                         )
                         recorder.save_episode(episode_metadata)
                     else:

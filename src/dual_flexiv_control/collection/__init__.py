@@ -1,6 +1,6 @@
 """Teleoperated data collection: read FACTR + proprio, command the arms, record.
 
-FACTR-derived follower commands run at :attr:`BrainCfg.rate_hz` (default 100 Hz),
+FACTR-derived follower commands run at :attr:`BrainCfg.rate_hz` (default 200 Hz),
 independently from the :attr:`CollectionCfg.frequency_hz` recording loop (default
 15 Hz), which samples cameras software-synchronised and exports demonstrations in
 the LeRobot format.

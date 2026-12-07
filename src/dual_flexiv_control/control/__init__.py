@@ -15,6 +15,7 @@ the two categories never alias during discovery.
 """
 
 from .channel import COMMAND
+from .channel import DEFAULT_COMMAND_FREQUENCY_HZ
 from .channel import GRIPPER
 from .channel import SETPOINT
 from .channel import CommandCursor
@@ -65,5 +66,6 @@ __all__ = [
     "offsets_from_straight_pose",
     "SETPOINT",
     "COMMAND",
+    "DEFAULT_COMMAND_FREQUENCY_HZ",
     "GRIPPER",
 ]

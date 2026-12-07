@@ -2,8 +2,9 @@
 
 A policy emits, per control-enabled arm (side order), the action for that arm's
 control kind followed by one gripper scalar. The *kind* determines the primary
-field the policy outputs — ``q_d`` for ``qpos``, ``dq_d`` for ``qvel``, ``pose_d``
-for ``end_effector``, ``twist_d`` for ``eef_vel``, ``wrench_d`` for ``force`` (see
+field the policy outputs — ``q_d`` for ``qpos``, ``delta_q_d`` for
+``delta_qpos``, ``pose_d`` for ``end_effector``, ``twist_d`` for ``eef_vel``,
+``wrench_d`` for ``force`` (see
 :func:`~dual_flexiv_control.control.action_field`). For ``qpos`` this reproduces
 collection's ``[q_d, gripper]`` layout exactly (``FrameBuilder.action_names``);
 for other kinds it's the analogous ``[<primary>, gripper]``.

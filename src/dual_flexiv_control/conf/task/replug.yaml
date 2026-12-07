@@ -3,6 +3,7 @@ defaults:
   - _self_
 
 language_instruction: "Unplug the charger block and plug it into the middle outlet."
+reset_skill: replug-reset
 collection:
   repo_id: dfc/replug
   num_episodes: 50

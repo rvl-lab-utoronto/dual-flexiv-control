@@ -16,6 +16,7 @@ from hydra import initialize_config_module
 from omegaconf import OmegaConf
 
 from dual_flexiv_control.collection import CollectionLoop
+from dual_flexiv_control.collection import CollectionNode
 from dual_flexiv_control.collection import FrameBuilder
 from dual_flexiv_control.collection import keyboard
 from dual_flexiv_control.collection.loop import _collection_visualization_stream_shapes
@@ -157,6 +158,27 @@ def test_stream_names_cover_state_and_cameras():
     names = set(b.stream_names)
     assert {"left/q", "right/q"} <= names
     assert {"cam/wrist_left/color", "cam/static/right"} <= names
+
+
+def test_collection_selects_complete_source_rate_state_and_commands():
+    from dual_flexiv_control.proprio import FULL_RATE_PROPRIO_SIGNALS
+
+    cfg = _config()
+    node = CollectionNode(
+        cfg.task,
+        cfg.runtime,
+        cfg.factr,
+        cfg.brain,
+        cfg.recording,
+        "test-run",
+        cfg.arms,
+        cfg.cameras,
+    )
+    names = set(node.full_rate_stream_names)
+    for side in ("left", "right"):
+        assert {f"{side}/{signal}" for signal in FULL_RATE_PROPRIO_SIGNALS} <= names
+        assert f"factr/{side}" in names
+        assert f"factr/raw/{side}" in names
 
 
 # --------------------------------------------------------------------------- #
@@ -406,7 +428,7 @@ def test_loop_posts_gripper_command_from_leader():
 
 
 def test_recording_tick_does_not_throttle_or_post_follower_commands():
-    """The 15 Hz recorder and 100 Hz follower command paths are independent."""
+    """The 15 Hz recorder and 200 Hz follower command paths are independent."""
     cfg = _config()
     b = _builder(cfg)
     brain = _FakeBrain(cfg, b)

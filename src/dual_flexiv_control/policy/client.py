@@ -24,7 +24,9 @@ consecutive-error budget, and the transport reconnects on the next call.
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 import logging
 import time
 from typing import Protocol
@@ -336,6 +338,137 @@ class AcmeHttpTransport:
         pass
 
 
+def _json_numpy_default(value):
+    """Encode ndarray values in the compact format consumed by json-numpy."""
+    if isinstance(value, np.ndarray):
+        array = np.ascontiguousarray(value)
+        return {
+            "__numpy__": base64.b64encode(array.tobytes()).decode("ascii"),
+            "dtype": array.dtype.str,
+            "shape": list(array.shape),
+        }
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def _json_numpy_object_hook(value):
+    encoded = value.get("__numpy__")
+    if encoded is None:
+        return value
+    dtype = np.dtype(value["dtype"])
+    shape = tuple(int(item) for item in value["shape"])
+    return np.frombuffer(base64.b64decode(encoded), dtype=dtype).reshape(shape)
+
+
+class CosmosHttpTransport:
+    """Cosmos Policy HTTP protocol: compact JSON NumPy ``POST /act``."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        api_key: str | None = None,
+        connect_timeout_s: float = 60.0,
+        infer_timeout_s: float = 120.0,
+        stop_event=None,
+    ) -> None:
+        try:
+            import requests  # noqa: PLC0415
+        except ImportError as exc:
+            raise PolicyUnavailable(
+                "Cosmos policy eval requires requests; install "
+                "dual-flexiv-control[policy]"
+            ) from exc
+        self._requests = requests
+        self.base_url = f"http://{host}:{port}"
+        self._headers = (
+            {"Authorization": f"Api-Key {api_key}"} if api_key else {}
+        )
+        self._infer_timeout_s = infer_timeout_s
+        self.server_metadata: dict = {}
+        self._wait_ready(time.monotonic() + connect_timeout_s, stop_event)
+
+    def _wait_ready(self, deadline: float, stop_event=None) -> None:
+        attempt = 0
+        while True:
+            try:
+                response = self._requests.get(
+                    f"{self.base_url}/health",
+                    headers=self._headers,
+                    timeout=min(self._infer_timeout_s, 5.0),
+                )
+                if response.ok:
+                    try:
+                        metadata = self._requests.get(
+                            f"{self.base_url}/",
+                            headers=self._headers,
+                            timeout=min(self._infer_timeout_s, 5.0),
+                        )
+                        self.server_metadata = (
+                            metadata.json() if metadata.ok else {}
+                        )
+                    except (self._requests.RequestException, ValueError):
+                        self.server_metadata = {}
+                    return
+                last = f"HTTP {response.status_code}"
+            except self._requests.RequestException as exc:
+                last = str(exc)
+            if stop_event is not None and stop_event.is_set():
+                raise PolicyUnavailable(
+                    f"aborted waiting for {self.base_url} (shutdown)"
+                )
+            if time.monotonic() >= deadline:
+                raise PolicyUnavailable(
+                    "no Cosmos policy server at "
+                    f"{self.base_url} within the connect budget: {last}"
+                )
+            if attempt % 5 == 0:
+                log.info(
+                    "waiting for Cosmos policy server at %s ... (%s)",
+                    self.base_url,
+                    last,
+                )
+            attempt += 1
+            time.sleep(1.0)
+
+    def infer(self, payload: dict) -> dict:
+        # Double encoding preserves ndarray dtype/shape without turning images
+        # into multi-megabyte integer lists. The Cosmos server supports this.
+        encoded = json.dumps(payload, default=_json_numpy_default)
+        try:
+            response = self._requests.post(
+                f"{self.base_url}/act",
+                json={"encoded": encoded},
+                headers=self._headers,
+                timeout=self._infer_timeout_s,
+            )
+        except self._requests.RequestException as exc:
+            raise PolicyError(
+                f"Cosmos inference over {self.base_url} failed: {exc}"
+            ) from exc
+        if response.status_code != 200:
+            raise PolicyError(
+                f"Cosmos server {self.base_url} returned HTTP "
+                f"{response.status_code}: {response.text[:500]}"
+            )
+        try:
+            body = response.json()
+            if isinstance(body, str):
+                body = json.loads(body, object_hook=_json_numpy_object_hook)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PolicyError(
+                "Cosmos server returned an invalid JSON response: "
+                f"{response.text[:500]}"
+            ) from exc
+        if body == "error":
+            raise PolicyError("Cosmos server rejected the inference request")
+        return body
+
+    def close(self) -> None:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Policy facade
 # ---------------------------------------------------------------------------
@@ -383,8 +516,7 @@ class RemotePolicy:
         except Exception:  # noqa: BLE001 - viz hook only
             log.exception("policy comm hook failed (inference unaffected)")
 
-    def infer(self, obs: dict) -> np.ndarray:
-        payload = self._adapter.encode_request(obs)
+    def _request(self, payload: dict) -> np.ndarray:
         self._seq += 1
         seq = self._seq
         t0 = time.monotonic()
@@ -396,6 +528,42 @@ class RemotePolicy:
             raise
         self._emit(COMM_RECV, seq, time.monotonic() - t0)
         return self._adapter.decode_actions(response)
+
+    def infer(self, obs: dict) -> np.ndarray:
+        return self._request(self._adapter.encode_request(obs))
+
+    def infer_rtc(
+        self,
+        obs: dict,
+        *,
+        previous_actions,
+        inference_delay: int,
+        execution_horizon: int,
+        max_guidance_weight: float,
+        prefix_attention_schedule: str,
+    ) -> np.ndarray:
+        """Request one guided RTC chunk through the versioned OpenPI envelope.
+
+        ``previous_actions`` remains in the canonical continuous policy action
+        space. The RTC server transforms it back into its normalized model space
+        against the new observation before applying flow guidance.
+        """
+        payload = self._adapter.encode_request(obs)
+        previous = np.asarray(previous_actions, dtype=np.float32)
+        if previous.ndim != 2:
+            raise ValueError(
+                "RTC previous_actions must have shape (steps, action_dim), got "
+                f"{previous.shape}"
+            )
+        payload["_rtc"] = {
+            "protocol_version": 1,
+            "previous_actions": previous,
+            "inference_delay": max(0, int(inference_delay)),
+            "execution_horizon": int(execution_horizon),
+            "max_guidance_weight": float(max_guidance_weight),
+            "prefix_attention_schedule": str(prefix_attention_schedule),
+        }
+        return self._request(payload)
 
     def close(self) -> None:
         self._transport.close()
@@ -409,8 +577,8 @@ class HoldPolicy:
     side to where its measured ``q`` lands inside ``observation.state``.
 
     Stand-still per action space: for joint-position (``q_d``) sides it repeats the
-    measured joint positions; for velocity kinds (``qvel``/``eef_vel``) a zero action
-    already means "don't move", so those are left at zero.
+    measured joint positions; for relative kinds (``delta_qpos``/``eef_vel``) a
+    zero action already means "don't move", so those are left at zero.
     """
 
     def __init__(self, layout, q_slices: dict[str, slice], horizon: int = 10) -> None:
@@ -451,26 +619,126 @@ def build_policy(cfg, layout, observer, stop_event=None, on_comm=None) -> Policy
             ) from exc
         return HoldPolicy(layout, q_slices)
     if cfg.kind == "remote":
-        return RemotePolicy(
-            build_adapter(cfg), _build_transport(cfg, stop_event), on_comm=on_comm
-        )
+        from .contract import policy_contract_from_metadata  # noqa: PLC0415
+        from .contract import validate_runtime_policy_contract  # noqa: PLC0415
+
+        transport = _build_transport(cfg, stop_event)
+        try:
+            metadata = getattr(transport, "server_metadata", {})
+            contract = policy_contract_from_metadata(
+                metadata,
+                required=getattr(cfg, "require_server_contract", False),
+            )
+            if contract is None:
+                log.warning(
+                    "policy server advertised no canonical policy_contract; "
+                    "retaining configured %s controller",
+                    cfg.control.kind,
+                )
+            else:
+                validate_runtime_policy_contract(contract, cfg.control, layout)
+            validate_rtc_server_metadata(cfg, metadata)
+        except Exception as exc:
+            transport.close()
+            raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
+        return RemotePolicy(build_adapter(cfg), transport, on_comm=on_comm)
     raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote' or 'hold')")
 
 
-def _build_transport(cfg, stop_event=None) -> Transport:
+def validate_rtc_server_metadata(cfg, metadata: dict) -> None:
+    """Validate that an RTC client profile targets the matching RTC server.
+
+    Kept separate from :func:`build_policy` so the session daemon can apply the
+    exact same handshake check before it creates a consumer or sends either arm
+    an EnterControl message.
+    """
+    rtc_cfg = getattr(cfg, "rtc", None)
+    if rtc_cfg is None or not rtc_cfg.enabled:
+        return
+    if cfg.adapter != "openpi" or cfg.transport != "websocket":
+        raise ValueError("test-time RTC requires the OpenPI websocket endpoint")
+    if cfg.control.kind != "qpos":
+        raise ValueError(
+            "test-time RTC currently supports absolute qpos policies only"
+        )
+    rtc_metadata = metadata.get("rtc") if isinstance(metadata, dict) else None
+    if not isinstance(rtc_metadata, dict) or not rtc_metadata.get("enabled"):
+        raise ValueError(
+            "the selected policy profile requires an OpenPI RTC server, but this "
+            "endpoint is standard OpenPI and did not advertise RTC support; stop "
+            "it and relaunch the checkpoint with Server version 'OpenPI RTC'"
+        )
+    if int(rtc_metadata.get("protocol_version", 0)) != 1:
+        raise ValueError(
+            "unsupported OpenPI RTC protocol version "
+            f"{rtc_metadata.get('protocol_version')!r}"
+        )
+    expected_rtc = {
+        "execution_horizon": int(rtc_cfg.execution_horizon),
+        "prefix_attention_schedule": str(rtc_cfg.prefix_attention_schedule),
+    }
+    for key, expected in expected_rtc.items():
+        if rtc_metadata.get(key) != expected:
+            raise ValueError(
+                f"RTC client/server {key} mismatch: configured {expected!r}, "
+                f"server advertises {rtc_metadata.get(key)!r}"
+            )
+    advertised_weight = float(
+        rtc_metadata.get("max_guidance_weight", float("nan"))
+    )
+    if not np.isclose(advertised_weight, float(rtc_cfg.max_guidance_weight)):
+        raise ValueError(
+            "RTC client/server max_guidance_weight mismatch: configured "
+            f"{rtc_cfg.max_guidance_weight}, server advertises "
+            f"{rtc_metadata.get('max_guidance_weight')!r}"
+        )
+
+
+def probe_policy_metadata(
+    cfg, *, connect_timeout_s: float = 3.0, infer_timeout_s: float = 3.0
+) -> dict:
+    """Read one remote server's startup metadata without running inference."""
+    transport = _build_transport(
+        cfg,
+        connect_timeout_s=connect_timeout_s,
+        infer_timeout_s=infer_timeout_s,
+    )
+    try:
+        metadata = getattr(transport, "server_metadata", {})
+        return metadata if isinstance(metadata, dict) else {}
+    finally:
+        transport.close()
+
+
+def _build_transport(
+    cfg,
+    stop_event=None,
+    *,
+    connect_timeout_s: float | None = None,
+    infer_timeout_s: float | None = None,
+) -> Transport:
     """The transport named by ``cfg.transport``, chosen independently of the adapter."""
     kwargs = dict(
         host=cfg.host,
         port=cfg.port,
         api_key=cfg.api_key,
-        connect_timeout_s=cfg.connect_timeout_s,
-        infer_timeout_s=cfg.infer_timeout_s,
+        connect_timeout_s=(
+            cfg.connect_timeout_s
+            if connect_timeout_s is None
+            else float(connect_timeout_s)
+        ),
+        infer_timeout_s=(
+            cfg.infer_timeout_s if infer_timeout_s is None else float(infer_timeout_s)
+        ),
         stop_event=stop_event,
     )
     if cfg.transport == "websocket":
         return WebsocketTransport(**kwargs)
     if cfg.transport == "http":
         return AcmeHttpTransport(**kwargs)
+    if cfg.transport == "cosmos_http":
+        return CosmosHttpTransport(**kwargs)
     raise ValueError(
-        f"unknown policy.transport {cfg.transport!r} (expected 'websocket' or 'http')"
+        f"unknown policy.transport {cfg.transport!r} "
+        "(expected 'websocket', 'http', or 'cosmos_http')"
     )

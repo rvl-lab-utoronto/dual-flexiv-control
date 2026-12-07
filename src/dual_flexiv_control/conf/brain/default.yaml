@@ -2,6 +2,6 @@ defaults:
   - base_brain
   - _self_
 
-rate_hz: 100.0
+rate_hz: 200.0
 attach_timeout_s: 10.0
 subscribe: []          # empty => subscribe to both arms' proprio + all FACTR streams

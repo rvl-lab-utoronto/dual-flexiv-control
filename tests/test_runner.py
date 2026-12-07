@@ -103,6 +103,14 @@ class FakeManager:
         self.commands.append(("stop",))
         return True
 
+    def restart_run(self):
+        self.commands.append(("restart",))
+        return True
+
+    def set_eval_success(self, success):
+        self.commands.append(("set_eval_success", success))
+        return True
+
     def reconnect_arm(self, side):
         self.commands.append(("reconnect_arm", side))
         return True
@@ -135,6 +143,14 @@ class FakeManager:
         self.commands.append(("disable_force_feedback", side))
         return True
 
+    def enable_leaders(self, task):
+        self.commands.append(("enable_leaders", task))
+        return True
+
+    def disable_leaders(self):
+        self.commands.append(("disable_leaders",))
+        return True
+
     def log_tail(self, n=25):
         return self.tail
 
@@ -152,6 +168,44 @@ def test_launch_sends_start_command_from_viewing():
     assert mgr.commands == [
         ("start", "collection", "fake", None, None, None, None, None)
     ]
+
+
+def test_pedal_starts_selected_collection_when_viewing():
+    registry, mgr = _registry()
+    controls = {"left": True, "right": False}
+    registry.configure_pedal_collection(_task(), "bimanual", controls)
+
+    assert registry.handle_pedal_tap() == "collection"
+    assert mgr.commands == [
+        ("start", "collection", "fake", None, None, None, None, controls)
+    ]
+
+
+@pytest.mark.parametrize("phase", ("collection", "eval", "skill", "home_pose"))
+def test_pedal_stops_every_active_run_phase(phase):
+    registry, mgr = _registry()
+    mgr.set_view(state=phase, phase=phase)
+    registry.configure_pedal_collection(_task(), "bimanual")
+
+    assert registry.handle_pedal_tap() == "stop"
+    assert mgr.commands == [("stop",)]
+
+
+def test_pedal_stop_cancels_pending_followup_instead_of_starting_collection():
+    registry, mgr = _registry(pending={"phase": "collection", "task": "fake"})
+    registry.configure_pedal_collection(_task(), "bimanual")
+
+    assert registry.handle_pedal_tap() == "stop"
+    assert mgr.commands == [("stop",)]
+
+
+@pytest.mark.parametrize("phase", ("collection", "eval", "skill", "home_pose"))
+def test_pedal_double_tap_restarts_every_active_run_phase(phase):
+    registry, mgr = _registry()
+    mgr.set_view(state=phase, phase=phase)
+
+    assert registry.handle_pedal_double_tap() == "restart"
+    assert mgr.commands == [("restart",)]
 
 
 def test_home_pose_launch_is_a_control_only_session_phase():
@@ -192,6 +246,17 @@ def test_session_manager_serializes_per_arm_control_selection():
         "task": "fake",
         "control_enabled": {"left": False, "right": True},
     }]
+
+
+def test_session_manager_sends_active_run_restart():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    sent = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda command: sent.append(command) or True
+
+    assert manager.restart_run() is True
+    assert sent == [{"cmd": "restart"}]
 
 
 def test_session_manager_serializes_explicit_gripper_command():
@@ -242,6 +307,32 @@ def test_registry_forwards_per_side_leader_controls():
     ]
 
 
+def test_session_manager_serializes_task_aware_leader_controls():
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    sent = []
+    manager = SessionManager.__new__(SessionManager)
+    manager.send = lambda command: sent.append(command) or True
+
+    assert manager.enable_leaders("replug")
+    assert manager.disable_leaders()
+    assert sent == [
+        {"cmd": "enable_leaders", "task": "replug"},
+        {"cmd": "disable_leaders"},
+    ]
+
+
+def test_registry_forwards_task_aware_leader_controls():
+    registry, mgr = _registry()
+
+    assert registry.enable_leaders("replug")
+    assert registry.disable_leaders()
+    assert mgr.commands == [
+        ("enable_leaders", "replug"),
+        ("disable_leaders",),
+    ]
+
+
 def test_launch_forwards_eval_policy_overrides():
     registry, mgr = _registry()
     registry.launch(_task(), "eval", rig="bimanual",
@@ -256,6 +347,24 @@ def test_launch_skill_sends_start_command():
     registry.launch_skill("pick-ep0", rig="bimanual", task="pick")
     assert mgr.commands == [
         ("start", "skill", "pick", None, None, None, "pick-ep0", None)
+    ]
+
+
+def test_launch_skill_can_atomically_switch_with_selected_arms():
+    registry, mgr = _registry()
+    mgr.set_view(state="eval", task="pick", phase="eval")
+    controls = {"left": True, "right": False}
+
+    registry.launch_skill(
+        "pick-reset",
+        rig="bimanual",
+        task="pick",
+        control_enabled=controls,
+        switch=True,
+    )
+
+    assert mgr.commands == [
+        ("switch", "skill", "pick", None, None, None, "pick-reset", controls)
     ]
 
 
@@ -312,6 +421,18 @@ def test_recovery_command_passthroughs():
     assert ("reconnect_arm", "left") in mgr.commands
     assert ("respawn_camera", "zed:static") in mgr.commands
     assert ("restart_factr",) in mgr.commands
+
+
+def test_eval_outcome_passthrough_is_dfc_metadata():
+    registry, mgr = _registry()
+    mgr.set_view(state="eval", phase="eval", task="fake")
+
+    assert registry.set_eval_success(True) is True
+    assert registry.set_eval_success(False) is True
+    assert mgr.commands == [
+        ("set_eval_success", True),
+        ("set_eval_success", False),
+    ]
 
 
 def test_layout_key_follows_a_pending_switch():

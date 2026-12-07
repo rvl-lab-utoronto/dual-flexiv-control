@@ -1,12 +1,7 @@
 # @package _global_
-# Left-arm-only rig: the real left Rizon 4s, the static ZED 2i, and the left
-# FACTR leader. For single-arm work while the right arm / leader is offline
-# (no right server on :5001, so reads aren't dragged down).
-#
-# NOTE: a camera exists only if BOTH its defaults entry (`/camera@cameras.<name>`)
-# and its inline block below are present — to add the wrist cam back, restore
-#   - /camera@cameras.wrist_left: zedx_wrist
-# in defaults AND `wrist_left: { placement: wrist_left, serial: "" }` below.
+# Left-arm-only rig: the left arm and FACTR profile from bimanual,
+# with only the static ZED camera. Keep hardware settings synchronized
+# with bimanual.yaml; the composed-config equivalence test covers this.
 defaults:
   - /arm@arms.left: flexiv
   - /camera@cameras.static: zed2_static
@@ -33,8 +28,9 @@ arms:
       # verify in Elements Studio's device panel. Empty or wrong => not actuated
       # (warns, arm keeps running).
       name: "Flexiv-GN01"
-      velocity: 0.1          # Move velocity [m/s] (clamped to the gripper's params)
-      force: 40.0            # Move force [N]      (clamped to the gripper's params)
+      velocity: 1.0          # Move velocity [m/s] (clamped to the gripper's params)
+      force: 25.0            # Move force [N]      (clamped to the gripper's params)
+      deadband: 0.005
       # open_width: 0.10     # override physical width [m] at 0.0 (default: params max_width)
       # closed_width: 0.0    # override physical width [m] at 1.0 (default: params min_width)
       # move_rate_hz: 15.0   # max Move rate; deadband: 0.02; init_on_start: false

@@ -62,7 +62,7 @@ def discover() -> list[SkillInfo]:
 def teach_from_episode(
     ds, episode_index: int, name: str, *, task_name: str | None = None
 ) -> SkillInfo:
-    """Save one replayed episode's measured trajectory as skill ``name``.
+    """Save one episode's qpos commands and measured reference as skill ``name``.
 
     ``ds`` is a :class:`~.storage.DatasetInfo`. Reads only the proprio columns
     (no video decode), so teaching is quick even for long episodes. Overwrites

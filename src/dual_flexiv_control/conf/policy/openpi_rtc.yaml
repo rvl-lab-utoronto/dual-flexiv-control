@@ -1,0 +1,24 @@
+defaults:
+  - base_policy
+  - /control@control: qpos_impedance
+
+# Full inference-time Real-Time Chunking for the matching RTC-enabled DFC
+# OpenPI server. Unlike replan_steps, this keeps executing the current chunk
+# while the server generates and guides its replacement.
+name: openpi_rtc
+kind: remote
+adapter: openpi
+transport: websocket
+host: localhost
+port: 8000
+max_consecutive_errors: 3
+replan_steps: 0
+
+rtc:
+  enabled: true
+  execution_horizon: 10
+  max_guidance_weight: 10.0
+  prefix_attention_schedule: exp
+  queue_threshold: 30
+  latency_margin_steps: 2
+  latency_window: 10

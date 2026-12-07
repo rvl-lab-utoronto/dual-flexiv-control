@@ -1,0 +1,4 @@
+# PCsensor USB foot switch used by the DFC operator controls.
+# Restrict access to the local robot-operator group; the dashboard opens the
+# event interfaces read-only and matches the device by vendor/product ID.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="3553", ATTRS{idProduct}=="b001", GROUP:="flexiv", MODE:="0660"

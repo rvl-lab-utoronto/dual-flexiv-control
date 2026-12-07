@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import glob
 import multiprocessing as mp
+import threading
 import time
 
 import numpy as np
@@ -109,7 +110,7 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     config = _make_config(
         tmp_path,
         "arms.left.control_enabled=true",
-        "arms.left.control_rate_hz=200",
+        "arms.left.rate_hz=200",
         "arms.left.gripper.enabled=true",
         "arms.left.gripper.name=G",
     )
@@ -168,6 +169,41 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
             w.unlink()
         node._teardown(registry)
         cleanup_run(tmp_path, run_id)
+
+
+def test_control_session_treats_disappeared_mailboxes_as_start_failure(
+    tmp_path, monkeypatch
+):
+    """A producer teardown between manifest discovery and attach is non-fatal."""
+    from dual_flexiv_control.configs import ControlCoeffsCfg
+    from dual_flexiv_control.control import COMMAND
+    from dual_flexiv_control.control import SETPOINT
+    from dual_flexiv_control.control import control_channel_name
+
+    config = _make_config(tmp_path, "arms.left.control_enabled=true")
+    node = FlexivInterface(
+        "left", config.arms["left"], config.runtime, make_run_id()
+    )
+    node.open_source()
+    entries = {
+        control_channel_name("left", SETPOINT): object(),
+        control_channel_name("left", COMMAND): object(),
+    }
+    monkeypatch.setattr(node, "_await_channels", lambda *_args: entries)
+
+    def disappeared(_entry):
+        raise FileNotFoundError("producer already unlinked its shared memory")
+
+    monkeypatch.setattr(StreamReader, "attach", disappeared)
+    try:
+        with pytest.raises(
+            TimeoutError, match="producer exited during attachment"
+        ):
+            node._control_session(
+                threading.Event(), ControlCoeffsCfg()
+            )
+    finally:
+        node.close_source()
 
 
 def test_flexiv_sim_streams_cross_process(tmp_path):
@@ -382,6 +418,29 @@ def test_full_system_sim_clean_shutdown(tmp_path):
     assert not leaked, f"leaked shared-memory segments: {leaked}"
 
 
+@pytest.mark.slow
+def test_full_system_delta_qpos_eval_homes_then_runs(tmp_path):
+    """delta_qpos homes and runs through the same joint-impedance stream as qpos."""
+    config = _make_config(
+        tmp_path,
+        "runtime.phase=eval",
+        "policy.kind=hold",
+        "control@policy.control=delta_qpos",
+        "task.eval.num_timesteps=3",
+        "recording.video=false",
+        f"recording.root={tmp_path}/datasets",
+        "cameras.wrist_left.width=64", "cameras.wrist_left.height=48",
+        "cameras.wrist_right.width=64", "cameras.wrist_right.height=48",
+        "cameras.static.width=64", "cameras.static.height=48",
+    )
+
+    run_id = make_run_id()
+    run_system(config, run_id=run_id)
+
+    repo_id = config.task.eval.repo_id or f"{config.task.collection.repo_id}_eval"
+    assert (tmp_path / "datasets" / repo_id).is_dir()
+
+
 # ---------------------------------------------------------------------------
 # Shutdown grace: the recording node ("collection") gets the long save window
 # ---------------------------------------------------------------------------
@@ -493,7 +552,6 @@ def test_arm_session_idle_control_idle(tmp_path):
     config = _make_config(
         tmp_path,
         "arms.left.control_enabled=true",
-        "arms.left.control_rate_hz=100",
         "arms.left.rate_hz=100",
     )
     arm = config.arms["left"]

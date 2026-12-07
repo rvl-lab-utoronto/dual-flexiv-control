@@ -8,6 +8,9 @@ defaults:
 #
 # Controller/action semantics are selected by the policy, not the task.
 language_instruction: "Perform the bimanual task."
+# Optional task-level scene reset. Teach/rename a demonstration to this skill
+# name; once the JSON exists under skill.root, the Eval row offers Reset task.
+# reset_skill: bimanual-reset
 collection:
   repo_id: dfc/bimanual  # LeRobot dataset for this task (under the recording root)
   num_episodes: 50      # demonstrations to teleoperate and record

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import copy
 import contextlib
 import json
 import shutil
@@ -26,14 +27,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..collection.dataset_metadata import read_dataset_metadata
 from ..collection.dataset_metadata import set_episode_annotation
 from ..datasets import DfcGripperPositionTransform
+from ..datasets import EpisodeAsset
+from ..datasets import EpisodeData
 from ..datasets import EpisodeRef
-from ..datasets import LeRobotEpisodeReader
 from ..datasets import OopsieIdentity
 from ..datasets import OopsieSink
 from ..datasets import convert_episodes
+from ..datasets import oopsie_annotation_attrs
 from ..datasets import read_oopsie_annotation_attrs
 
 
@@ -58,6 +63,173 @@ class AnnotationWorkspace:
     annotator: str
     signature: tuple
     targets: tuple[AnnotationTarget, ...]
+
+
+class _ProjectedAnnotationReader:
+    """Read only the LeRobot columns required by the OopsieData sink."""
+
+    format_name = "lerobot"
+
+    def __init__(self, sources: tuple[tuple[Any, tuple], ...]) -> None:
+        targets = {}
+        for dataset, episodes in sources:
+            for episode in episodes:
+                key = episode.ref.key
+                if key in targets:
+                    raise ValueError(f"duplicate annotation episode {episode.ref.label}")
+                targets[key] = (dataset, episode)
+        self._targets = targets
+
+    @staticmethod
+    def _features(dataset) -> dict[str, dict]:
+        features = getattr(dataset, "features", None)
+        if isinstance(features, dict) and features:
+            return copy.deepcopy(features)
+        info_path = Path(dataset.path) / "meta" / "info.json"
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            features = info["features"]
+        except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"LeRobot dataset {dataset.repo_id!r} has no readable feature schema"
+            ) from exc
+        if not isinstance(features, dict):
+            raise ValueError(
+                f"LeRobot dataset {dataset.repo_id!r} features must be a mapping"
+            )
+        return copy.deepcopy(features)
+
+    @staticmethod
+    def _projection(features: dict[str, dict], ref: EpisodeRef) -> tuple[str, ...]:
+        required = ("observation.state", "action")
+        missing = [key for key in required if key not in features]
+        if missing:
+            raise ValueError(f"episode {ref.label} has no required feature(s) {missing}")
+
+        action_names = features["action"].get("names")
+        if not isinstance(action_names, (list, tuple)):
+            raise ValueError(f"episode {ref.label} action feature has no names")
+        sides = []
+        for raw_name in action_names:
+            parts = str(raw_name).split(".")
+            if len(parts) == 2 and parts[1] == "gripper" and parts[0] not in sides:
+                sides.append(parts[0])
+
+        projection = list(required)
+        direct_key = "observation.gripper_position"
+        if direct_key in features:
+            projection.append(direct_key)
+        for side in sides:
+            value_key = f"viz.{side}.gripper"
+            valid_key = f"viz_meta.{side}.gripper.valid"
+            if value_key in features:
+                projection.append(value_key)
+            if valid_key in features:
+                projection.append(valid_key)
+        return tuple(projection)
+
+    @staticmethod
+    def _array(value, spec: dict, *, key: str, frame_index: int) -> np.ndarray:
+        raw_dtype = spec.get("dtype")
+        try:
+            dtype = np.dtype(raw_dtype) if raw_dtype else None
+        except TypeError:
+            dtype = None
+        array = np.asarray(value, dtype=dtype)
+        shape = tuple(int(size) for size in (spec.get("shape") or ()))
+        if shape:
+            expected = int(np.prod(shape))
+            if array.size != expected:
+                raise ValueError(
+                    f"frame {frame_index} {key!r} has {array.size} values; "
+                    f"expected {expected} for shape {shape}"
+                )
+            array = array.reshape(shape)
+        return np.array(array, copy=True)
+
+    def read_episode(self, ref: EpisodeRef) -> EpisodeData:
+        try:
+            dataset, episode = self._targets[ref.key]
+        except KeyError as exc:
+            raise KeyError(f"unregistered annotation episode {ref.label}") from exc
+        if episode.data_path is None:
+            raise FileNotFoundError(f"episode {ref.label} has no Parquet data path")
+
+        try:
+            import pyarrow.compute as pa_compute
+            import pyarrow.parquet as pa_parquet
+        except ImportError as exc:
+            raise RuntimeError("projected annotation reads require pyarrow") from exc
+
+        features = self._features(dataset)
+        projection = self._projection(features, ref)
+        parquet_path = Path(episode.data_path).resolve(strict=True)
+        parquet = pa_parquet.ParquetFile(parquet_path)
+        available = set(parquet.schema_arrow.names)
+        missing = [key for key in projection[:2] if key not in available]
+        if missing:
+            raise ValueError(f"episode {ref.label} Parquet is missing {missing}")
+        columns = [key for key in projection if key in available]
+        if "episode_index" in available:
+            columns.append("episode_index")
+        table = pa_parquet.read_table(parquet_path, columns=columns)
+        if "episode_index" in table.column_names:
+            table = table.filter(
+                pa_compute.equal(table["episode_index"], ref.episode_index)
+            )
+        if table.num_rows != int(episode.length):
+            raise ValueError(
+                f"episode {ref.label} projected {table.num_rows} frame(s); "
+                f"metadata declares {episode.length}"
+            )
+
+        value_columns = [key for key in columns if key != "episode_index"]
+        values = {key: table[key].to_pylist() for key in value_columns}
+        frames = tuple(
+            {
+                key: self._array(
+                    values[key][frame_index],
+                    features[key],
+                    key=key,
+                    frame_index=frame_index,
+                )
+                for key in value_columns
+            }
+            for frame_index in range(table.num_rows)
+        )
+
+        selected_features = {
+            key: copy.deepcopy(features[key]) for key in value_columns
+        }
+        assets = {}
+        for video in episode.videos:
+            feature = copy.deepcopy(features.get(video.key, {}))
+            selected_features[video.key] = feature
+            assets[video.key] = EpisodeAsset(
+                key=video.key,
+                path=video.path,
+                media_type="video/mp4",
+                metadata={"feature": feature},
+            )
+        dataset_metadata = dict(getattr(dataset, "metadata", None) or {})
+        return EpisodeData(
+            ref=ref,
+            fps=float(dataset.fps),
+            features=selected_features,
+            frames=frames,
+            tasks=tuple(episode.tasks),
+            metadata=copy.deepcopy(dict(episode.metadata or {})),
+            source_metadata={
+                "format": self.format_name,
+                "projection": list(value_columns),
+                "dfc_dataset": {
+                    key: copy.deepcopy(value)
+                    for key, value in dataset_metadata.items()
+                    if key != "episodes"
+                },
+            },
+            assets=assets,
+        )
 
 
 def prepare_workspace(ds, episodes: tuple, annotator: str) -> AnnotationWorkspace:
@@ -114,7 +286,7 @@ def prepare_task_workspace(
         identity = OopsieIdentity.from_contributor_config(annotator)
         summary = convert_episodes(
             refs,
-            reader=LeRobotEpisodeReader(decode_videos=False),
+            reader=_ProjectedAnnotationReader(sources),
             transforms=(DfcGripperPositionTransform(),),
             sink=OopsieSink(root, identity=identity),
         )
@@ -154,6 +326,22 @@ def prepare_task_workspace(
                 raise RuntimeError(
                     f"episode {episode.index} changed while preparing annotation"
                 )
+            # A DFC eval result is not itself a human annotation. Seed it only
+            # into this disposable form so the annotator gets the information;
+            # sync baselining below prevents the seed from being persisted until
+            # the official UI actually writes an annotation.
+            metrics = (episode.metadata or {}).get("metrics") or {}
+            metric_success = metrics.get("success")
+            if source_attrs is None and isinstance(metric_success, bool):
+                seeded_attrs = oopsie_annotation_attrs(
+                    {"outcome": "success" if metric_success else "failure"}
+                )
+                with h5py.File(h5_path, "r+") as handle:
+                    group = handle.require_group("episode_annotations").require_group(
+                        annotator
+                    )
+                    for key, value in seeded_attrs.items():
+                        group.attrs[key] = value
             targets.append(
                 AnnotationTarget(
                     dataset_path=str(Path(ds.path).absolute()),
@@ -221,6 +409,25 @@ def _native_attrs(attrs: dict) -> dict:
     return {str(key): _native_attr_value(value) for key, value in attrs.items()}
 
 
+def _workspace_annotation_fingerprints(
+    workspace: AnnotationWorkspace,
+) -> dict[str, str]:
+    """Baseline annotations already present in the disposable workspace."""
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError("OopsieData annotation requires h5py") from exc
+
+    fingerprints: dict[str, str] = {}
+    for target in workspace.targets:
+        with h5py.File(target.h5_path, "r") as handle:
+            group = handle.get(f"episode_annotations/{workspace.annotator}")
+            if isinstance(group, h5py.Group):
+                attrs = _native_attrs(dict(group.attrs))
+                fingerprints[str(target.h5_path)] = json.dumps(attrs, sort_keys=True)
+    return fingerprints
+
+
 def sync_workspace(
     workspace: AnnotationWorkspace,
     fingerprints: dict[str, str] | None = None,
@@ -262,11 +469,16 @@ def sync_workspace(
             current_episode,
             workspace.annotator,
         )
-        expected_source = fingerprints.get(
-            target_key,
+        current_source_fingerprint = _attrs_fingerprint(current_attrs)
+        previous_workspace_fingerprint = fingerprints.get(target_key)
+        # Before the first human save, source must still match preparation time.
+        # After a sync, it may instead match the last workspace attrs. This
+        # distinction lets a DFC-only prefill differ from the untouched source
+        # without weakening concurrent-annotation detection.
+        if current_source_fingerprint not in {
             target.source_annotation_fingerprint,
-        )
-        if _attrs_fingerprint(current_attrs) != expected_source:
+            previous_workspace_fingerprint,
+        }:
             raise RuntimeError(
                 f"episode {target.episode.index} was annotated by "
                 f"{workspace.annotator!r} in another session; reload before saving"
@@ -292,7 +504,9 @@ class OopsieAnnotationService:
         self.url = f"http://127.0.0.1:{self.port}/"
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
-        self._last_attrs: dict[str, str] = {}
+        # Existing human attrs and DFC-metric prefills are the initial UI state,
+        # not a new save. Only a later official-writer change is synchronized.
+        self._last_attrs = _workspace_annotation_fingerprints(workspace)
         self._error = ""
         self._log_path = workspace.root / "annotator.log"
         self._log_stream = self._log_path.open("ab")

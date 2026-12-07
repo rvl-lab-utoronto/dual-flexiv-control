@@ -60,6 +60,7 @@ class SessionView:
     phase: str | None = None
     run_seq: int = 0
     run_started_ts: float | None = None
+    eval_success: bool | None = None
     message: str | None = None
     last_outcome: dict | None = None
     #: Camera nodes the daemon reports down/booting (runs are gated on empty).
@@ -135,6 +136,7 @@ class SessionManager:
         self._early_deaths = 0
         self._last_exit_code: int | None = None
         self._gave_up = False
+        self._stopped_by_user = False
         atexit.register(self._atexit)
 
     # -- lifecycle -------------------------------------------------------------
@@ -156,6 +158,8 @@ class SessionManager:
         hot-loop spawn→crash→spawn against the hardware.
         """
         with self._lock:
+            if getattr(self, "_stopped_by_user", False):
+                return False
             alive = self._proc is not None and self._proc.poll() is None
             if alive and (rig, sim) == (self._rig, self._sim):
                 return False
@@ -255,12 +259,37 @@ class SessionManager:
     def shutdown(self) -> None:
         """Stop the daemon (graceful; used by Reset services and atexit).
 
-        Also re-arms auto-respawn: an operator reset is the explicit "try again"
-        after a crash-loop give-up.
+        Clears crash-loop backoff. An explicit user stop remains in effect until
+        ``restart_session`` is called.
         """
         with self._lock:
             self._shutdown_locked()
             self._rearm_locked()
+
+    def stop_session(self) -> bool:
+        """Gracefully stop an idle session and inhibit automatic respawning."""
+        with self._lock:
+            view = self.view()
+            if view.run_active or view.pending is not None:
+                return False
+            self._stopped_by_user = True
+            self._shutdown_locked()
+            self._rearm_locked()
+            return True
+
+    def restart_session(self, rig: str | None, sim: bool) -> bool:
+        """Explicitly reload an idle session, preserving the selected rig."""
+        with self._lock:
+            view = self.view()
+            if view.run_active or view.pending is not None:
+                return False
+            # Leave auto-start inhibited if shutdown or spawning fails.
+            self._stopped_by_user = True
+            self._shutdown_locked()
+            self._rearm_locked()
+            self._spawn_locked(rig, sim)
+            self._stopped_by_user = False
+            return True
 
     def _atexit(self) -> None:
         try:
@@ -306,6 +335,32 @@ class SessionManager:
             "switch", phase, task, policy, host, port, skill, control_enabled
         )
 
+    def reset_and_collect(
+        self,
+        task: str,
+        reset_skill: str,
+        control_enabled: dict[str, bool] | None = None,
+    ) -> bool:
+        """Run a task reset skill, then collect only if reset finishes cleanly."""
+        controls = None
+        if control_enabled is not None:
+            controls = {
+                str(side): bool(enabled)
+                for side, enabled in control_enabled.items()
+            }
+        collection = {"cmd": "start", "phase": "collection", "task": task}
+        reset = {
+            "cmd": "start",
+            "phase": "skill",
+            "task": task,
+            "skill": reset_skill,
+            "on_success": collection,
+        }
+        if controls is not None:
+            reset["control_enabled"] = controls
+            collection["control_enabled"] = controls
+        return self.send(reset)
+
     def _send_run_cmd(
         self, kind: str, phase: str, task: str, policy: str | None,
         host: str | None, port: int | None, skill: str | None,
@@ -329,6 +384,14 @@ class SessionManager:
 
     def stop_run(self) -> bool:
         return self.send({"cmd": "stop"})
+
+    def restart_run(self) -> bool:
+        """Stop/save and relaunch the daemon's exact active run command."""
+        return self.send({"cmd": "restart"})
+
+    def set_eval_success(self, success: bool) -> bool:
+        """Label the active eval in DFC's own episode metadata."""
+        return self.send({"cmd": "set_eval_success", "success": bool(success)})
 
     def reconnect_arm(self, side: str) -> bool:
         """Replace one arm node now (fresh RDK connection, back to IDLE)."""
@@ -372,6 +435,16 @@ class SessionManager:
         """Disable follower-force feedback for one or every FACTR leader."""
         return self._send_factr_control("disable_force_feedback", side)
 
+    def enable_leaders(self, task: str) -> bool:
+        """Enable every leader, including task-specific null-space torque."""
+        if not isinstance(task, str) or not task:
+            raise ValueError("a task name is required to enable leaders")
+        return self.send({"cmd": "enable_leaders", "task": task})
+
+    def disable_leaders(self) -> bool:
+        """Ramp all leaders down and clear feedback/null-space activation."""
+        return self.send({"cmd": "disable_leaders"})
+
     def _send_factr_control(self, command: str, side: str | None) -> bool:
         payload = {"cmd": command}
         if side is not None:
@@ -396,6 +469,7 @@ class SessionManager:
                 phase=raw.get("phase"),
                 run_seq=int(raw.get("run_seq") or 0),
                 run_started_ts=raw.get("run_started_ts"),
+                eval_success=raw.get("eval_success"),
                 message=raw.get("message"),
                 last_outcome=raw.get("last_outcome"),
                 cameras_down=tuple(raw.get("cameras_down") or ()),
@@ -410,7 +484,9 @@ class SessionManager:
                                log_path=self._log_path)
         # Down: say why (and whether we are still retrying) so the UI can show it.
         message = None
-        if self._gave_up:
+        if getattr(self, "_stopped_by_user", False):
+            message = "Session stopped. Use Restart session to reconnect and reload configuration."
+        elif self._gave_up:
             message = (
                 f"session daemon crashed {self._early_deaths}× in a row on startup "
                 f"(last exit code {self._last_exit_code}) — auto-restart paused. "

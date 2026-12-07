@@ -4,8 +4,11 @@
   "episodes": 8,
   "frames": 936,
   "action_horizon": 50,
+  "output_space": "qpos",
   "state_layout": "left.q[7], right.q[7]",
   "action_layout": "left.q[7], left.gripper, right.q[7], right.gripper",
+  "model_action_representation": "delta_from_current_state",
+  "wire_action_representation": "absolute",
   "joint_action_space": "delta from current observation.state",
   "gripper_action_space": "absolute"
 }

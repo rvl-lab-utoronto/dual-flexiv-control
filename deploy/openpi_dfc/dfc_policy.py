@@ -16,6 +16,7 @@ import dataclasses
 import numpy as np
 
 from dual_flexiv_control.layout import DFCStateActionLayout
+from dual_flexiv_control.policy_artifact import policy_output_space
 
 
 DFC_STATE_ACTION_LAYOUT = DFCStateActionLayout.bimanual_qpos()
@@ -48,7 +49,11 @@ def parse_proprio_arms(value: str) -> tuple[str, ...]:
 
 
 def policy_warmup_observation(
-    camera_keys: tuple[str, ...], prompt: str | None = None
+    camera_keys: tuple[str, ...],
+    prompt: str | None = None,
+    *,
+    force_window_frames: int = 0,
+    force_wrench_dim: int = 6,
 ) -> dict[str, object]:
     """Build a shape-correct synthetic request for server-side JIT warm-up.
 
@@ -66,11 +71,36 @@ def policy_warmup_observation(
         observation[f"observation/images/{camera}"] = np.zeros(
             WARMUP_IMAGE_SHAPE, dtype=np.uint8
         )
+    if force_window_frames:
+        observation["observation/force_history"] = np.zeros(
+            (force_window_frames, force_wrench_dim), dtype=np.float32
+        )
+        observation["observation/force_history_valid"] = np.ones(
+            force_window_frames, dtype=np.bool_
+        )
     return observation
 
 
 def _canonical_proprio_arms(arms: tuple[str, ...]) -> tuple[str, ...]:
     return parse_proprio_arms(",".join(arms))
+
+
+def training_action_sequence_keys(
+    *,
+    action_source_direct: bool,
+    action_primary_keys: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Fields OpenPI must expand over the model action horizon.
+
+    A directly recorded action needs only the canonical ``action`` sequence.
+    Derived output spaces combine that sequence's gripper columns with per-arm
+    telemetry, so both telemetry fields must be sampled over the same horizon.
+    """
+    if action_source_direct:
+        return ("action",)
+    if len(action_primary_keys) != 2:
+        raise ValueError("derived policy actions need exactly two arm sources")
+    return ("action", *action_primary_keys)
 
 
 def _arm_joint_slices(
@@ -95,6 +125,59 @@ def _parse_image(value: object, key: str) -> np.ndarray:
     elif image.dtype != np.uint8:
         image = np.clip(image, 0, 255).astype(np.uint8)
     return image
+
+
+@dataclasses.dataclass(frozen=True)
+class DFCOutputSpaceActions:
+    """Assemble a selected action space from generic recorded telemetry.
+
+    If the dataset's action already has the selected layout, repacking writes it
+    directly as ``actions`` and this transform is a no-op. Otherwise the repack
+    exposes per-arm telemetry plus the original action used for grippers.
+    """
+
+    output_space: str
+    gripper_indices: tuple[int, int]
+
+    def __call__(self, data: dict) -> dict:
+        if "actions" in data or "recorded_action" not in data:
+            return data
+        output = policy_output_space(self.output_space)
+        recorded = np.asarray(data["recorded_action"], dtype=np.float32)
+        left = np.asarray(data["output/left"], dtype=np.float32)
+        right = np.asarray(data["output/right"], dtype=np.float32)
+        if left.shape[-1:] != (output.arm_dim,) or right.shape[-1:] != (
+            output.arm_dim,
+        ):
+            raise ValueError(
+                f"{output.label} telemetry must end in {output.arm_dim} values"
+            )
+        if recorded.ndim < 1 or max(self.gripper_indices) >= recorded.shape[-1]:
+            raise ValueError("recorded action does not contain both gripper columns")
+        if (
+            left.shape[:-1] != recorded.shape[:-1]
+            or right.shape[:-1] != recorded.shape[:-1]
+        ):
+            raise ValueError(
+                f"{output.label} telemetry and recorded action must share leading "
+                f"dimensions, got left {left.shape}, action {recorded.shape}, and "
+                f"right {right.shape}"
+            )
+        actions = np.concatenate(
+            (
+                left,
+                recorded[..., self.gripper_indices[0], None],
+                right,
+                recorded[..., self.gripper_indices[1], None],
+            ),
+            axis=-1,
+        )
+        result = dict(data)
+        result["actions"] = actions
+        result.pop("recorded_action", None)
+        result.pop("output/left", None)
+        result.pop("output/right", None)
+        return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,6 +236,21 @@ class OpenPIInputs:
             result["prompt"] = (
                 prompt.decode("utf-8") if isinstance(prompt, bytes) else prompt
             )
+        if "observation/force_history" in data:
+            history = np.asarray(data["observation/force_history"], dtype=np.float32)
+            if history.ndim != 2:
+                raise ValueError(
+                    "observation/force_history must have shape (time, axes), "
+                    f"got {history.shape}"
+                )
+            valid = np.asarray(data["observation/force_history_valid"])
+            if valid.size != history.shape[0]:
+                raise ValueError(
+                    "observation/force_history_valid must have one value per frame, "
+                    f"got {valid.shape} for history {history.shape}"
+                )
+            result["force_history"] = history
+            result["force_history_valid"] = valid.reshape(history.shape[0]).astype(np.bool_)
         return result
 
 
@@ -226,6 +324,47 @@ class OpenPIActionDeltas:
             if self.inverse and arm in self.masked_arms:
                 continue
             actions[..., action_slice] += sign * state[..., None, state_slice]
+        result = dict(data)
+        result["actions"] = actions
+        return result
+
+
+@dataclasses.dataclass(frozen=True)
+class OpenPIDeltaQpos:
+    """Finite-difference commanded q_d into per-policy-step joint deltas.
+
+    The first point in every action horizon is anchored to the observation's
+    measured q. Later points are differences between consecutive commanded q_d
+    rows. Cumulatively summing the result from the same measured q therefore
+    reconstructs the original commanded trajectory exactly. Grippers remain
+    absolute.
+    """
+
+    layout: DFCStateActionLayout = DFC_STATE_ACTION_LAYOUT
+
+    def __call__(self, data: dict) -> dict:
+        if "actions" not in data:
+            return data
+        state = np.asarray(data["state"])
+        actions = np.asarray(data["actions"]).copy()
+        if state.shape[-1] < self.layout.state_dim:
+            raise ValueError(
+                f"DFC state must contain {self.layout.state_dim} joints, "
+                f"got {state.shape}"
+            )
+        if actions.ndim < 2 or actions.shape[-1] < self.layout.action_dim:
+            raise ValueError(
+                "DFC commanded-qpos actions must contain a horizon of "
+                f"{self.layout.action_dim}-value rows, got {actions.shape}"
+            )
+        for state_slice, action_slice in self.layout.state_to_action_joint_slices():
+            commanded_q = actions[..., action_slice].copy()
+            actions[..., 0, action_slice] = (
+                commanded_q[..., 0, :] - state[..., state_slice]
+            )
+            actions[..., 1:, action_slice] = (
+                commanded_q[..., 1:, :] - commanded_q[..., :-1, :]
+            )
         result = dict(data)
         result["actions"] = actions
         return result

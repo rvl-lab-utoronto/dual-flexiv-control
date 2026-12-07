@@ -227,14 +227,49 @@ def _measured_gripper_positions(
         if len(parts) == 3 and parts[1] == "gripper" and parts[2] == "0":
             indices[parts[0]] = index
     missing = [side for side in sides if side not in indices]
-    if missing:
-        raise ValueError(
-            f"episode {episode.ref.label} has no measured gripper opening width for "
-            f"{missing}. OopsieData requires observations/robot_states/gripper_position; "
-            "the normalized action can reconstruct a command, not a measurement. "
-            "Download this legacy episode as LeRobot instead."
-        )
-    return state[:, [indices[side] for side in sides]]
+    if not missing:
+        return state[:, [indices[side] for side in sides]]
+
+    # Current DFC recordings preserve the Flexiv source's measured
+    # [opening_width_m, force_N, is_moving] signal in the visualization schema.
+    # It deliberately stays outside observation.state so policy proprio remains
+    # the configured joint-only vector. Promote only its first channel here;
+    # unlike action.gripper_position this is physical feedback, not a command.
+    viz_keys = {side: f"viz.{side}.gripper" for side in sides}
+    if all(key in episode.features for key in viz_keys.values()):
+        widths = []
+        for side in sides:
+            key = viz_keys[side]
+            values = _matrix(episode, key)
+            if values.shape[1] < 1:
+                raise ValueError(f"episode {episode.ref.label} {key!r} is empty")
+            valid_key = f"viz_meta.{side}.gripper.valid"
+            if valid_key not in episode.features:
+                raise ValueError(
+                    f"episode {episode.ref.label} has measured {key!r} but no "
+                    f"{valid_key!r} mask"
+                )
+            valid = _matrix(episode, valid_key)
+            if valid.shape[1] != 1:
+                raise ValueError(
+                    f"episode {episode.ref.label} {valid_key!r} must be scalar"
+                )
+            invalid = np.flatnonzero(valid[:, 0] < 0.5)
+            if invalid.size:
+                raise ValueError(
+                    f"episode {episode.ref.label} has invalid measured {side!r} "
+                    f"gripper telemetry in {invalid.size} frame(s), first at frame "
+                    f"{int(invalid[0])}"
+                )
+            widths.append(values[:, 0])
+        return np.stack(widths, axis=1)
+
+    raise ValueError(
+        f"episode {episode.ref.label} has no measured gripper opening width for "
+        f"{missing}. OopsieData requires observations/robot_states/gripper_position; "
+        "the normalized action can reconstruct a command, not a measurement. "
+        "Download this legacy episode as LeRobot instead."
+    )
 
 
 def _timestamp(metadata: dict[str, Any]) -> float | None:

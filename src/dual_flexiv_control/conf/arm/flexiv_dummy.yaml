@@ -8,12 +8,23 @@ defaults:
 # real camera against a robot that isn't connected. Actions can still come from a
 # real FACTR leader; keep `control_enabled: false` (there is no robot to drive).
 streams:
+  robot_timestamp: { dummy: true }
   q:       { dummy: true }
+  theta:   { dummy: true }
   dq:      { dummy: true }
+  dtheta:  { dummy: true }
   tau:     { dummy: true }
+  tau_des: { dummy: true }
+  tau_dot: { dummy: true }
   tau_ext: { dummy: true }
   tau_interact: { dummy: true }
+  temperature: { dummy: true }
+  flange_pose: { dummy: true }
   ft_sensor_raw: { dummy: true }
+  wrench_tcp: { dummy: true }
+  wrench_world: { dummy: true }
+  wrench_tcp_raw: { dummy: true }
+  wrench_world_raw: { dummy: true }
   wrench:  { dummy: true }
   eef:     { dummy: true }
   eef_vel: { dummy: true }

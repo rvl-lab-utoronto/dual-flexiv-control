@@ -49,6 +49,21 @@ def test_environment_socket_override_is_scoped_per_user(tmp_path, monkeypatch):
     assert kutyash.socket_path == tmp_path / "cluster-kutyash.sock"
 
 
+def test_training_hosts_with_same_user_get_distinct_control_sockets(monkeypatch):
+    monkeypatch.delenv("DFC_CLUSTER_SOCKET", raising=False)
+
+    killarney = ClusterSocketManager(host="killarney.example", user="robot")
+    borabora = ClusterSocketManager(
+        host="borabora",
+        user="robot",
+        socket_scope="borabora",
+    )
+
+    assert killarney.socket_path.name == "cluster-robot.sock"
+    assert borabora.socket_path.name == "cluster-borabora-robot.sock"
+    assert killarney.socket_path != borabora.socket_path
+
+
 def test_workstation_default_identity_is_not_reused_for_other_users(monkeypatch):
     monkeypatch.delenv("DFC_CLUSTER_IDENTITY", raising=False)
     monkeypatch.delenv("DFC_CLUSTER_IDENTITY_KUTYASH", raising=False)

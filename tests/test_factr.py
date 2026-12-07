@@ -667,21 +667,33 @@ def test_factr_interface_forwards_each_fresh_gripper_force_sample_once(tmp_path)
 
 def test_flexiv_state_mapping_exposes_joint_torques_and_raw_ft_sensor():
     from dual_flexiv_control.interfaces.flexiv.states import map_states
+    from dual_flexiv_control.proprio import FULL_RATE_PROPRIO_SIGNALS
 
     tau_ext = np.linspace(-3.0, 3.0, 7)
     tau_interact = np.linspace(7.0, 1.0, 7)
     ft_sensor_raw = np.linspace(-6.0, 6.0, 6)
     states = SimpleNamespace(
-        q=np.zeros(7), dq=np.zeros(7), tau=np.ones(7), tau_ext=tau_ext,
+        timestamp=(12, 34),
+        q=np.zeros(7), theta=np.full(7, 0.1),
+        dq=np.zeros(7), dtheta=np.full(7, 0.2),
+        tau=np.ones(7), tau_des=np.full(7, 0.3), tau_dot=np.full(7, 0.4),
+        tau_ext=tau_ext,
         tau_interact=tau_interact,
+        temperature=np.full(7, 30.0), flange_pose=np.arange(7.0),
         ft_sensor_raw=ft_sensor_raw,
         ext_wrench_in_tcp=np.zeros(6), ext_wrench_in_world=np.zeros(6),
+        ext_wrench_in_tcp_raw=np.ones(6),
+        ext_wrench_in_world_raw=np.full(6, 2.0),
         tcp_pose=np.zeros(7), tcp_vel=np.zeros(6),
     )
     mapped = map_states(states, "local")
+    assert set(mapped) == set(FULL_RATE_PROPRIO_SIGNALS)
     np.testing.assert_allclose(mapped["tau_ext"], tau_ext)
     np.testing.assert_allclose(mapped["tau_interact"], tau_interact)
     np.testing.assert_allclose(mapped["ft_sensor_raw"], ft_sensor_raw)
+    np.testing.assert_allclose(mapped["tau_des"], 0.3)
+    np.testing.assert_allclose(mapped["wrench_tcp_raw"], 1.0)
+    np.testing.assert_allclose(mapped["robot_timestamp"], [12.0, 34.0])
     assert not np.shares_memory(mapped["tau_ext"], mapped["tau"])
 
 

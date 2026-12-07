@@ -1,0 +1,10 @@
+defaults:
+  - base_task
+  - _self_
+language_instruction: "Position the right wrist camera for manual charger alignment with demo 22 at 2.4 seconds."
+reset_skill: null
+collection:
+  repo_id: dfc/charger_alignment
+  num_episodes: 1
+eval:
+  num_timesteps: 45

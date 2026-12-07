@@ -1,8 +1,9 @@
 """Canonical proprioception signal definitions for a Flexiv arm.
 
-These are the nine per-arm signals the brain observes, mapped one-to-one onto
-Flexiv RDK 1.8 ``RobotStates`` fields (see ``interfaces.flexiv.states``). Each
-becomes its own stream, named ``"<side>/<signal>"`` (e.g. ``"right/tau"``).
+``PROPRIO_SIGNALS`` is the compact live-visualization set retained for UI
+compatibility. ``FULL_RATE_PROPRIO_SIGNALS`` covers every Flexiv RDK 1.8
+``RobotStates`` value (with stable aliases for TCP pose/velocity and the selected
+wrench frame) and is the collection sidecar contract.
 
 Stream *dimensions* are no longer hard-coded here — they come from the Hydra
 config (``arm.streams.<signal>.dim``). :func:`streams_to_specs` turns a config
@@ -43,6 +44,16 @@ class Side(str, Enum):
 PROPRIO_SIGNALS: tuple[str, ...] = (
     "q", "dq", "tau", "tau_ext", "tau_interact", "ft_sensor_raw", "wrench",
     "eef", "eef_vel",
+)
+
+#: Complete source-rate collection set. The explicit wrench streams retain both
+#: frames and both filter states; ``wrench`` remains the configured-frame alias.
+FULL_RATE_PROPRIO_SIGNALS: tuple[str, ...] = (
+    "robot_timestamp",
+    "q", "theta", "dq", "dtheta",
+    "tau", "tau_des", "tau_dot", "tau_ext", "tau_interact", "temperature",
+    "eef", "eef_vel", "flange_pose", "ft_sensor_raw",
+    "wrench_tcp", "wrench_world", "wrench_tcp_raw", "wrench_world_raw", "wrench",
 )
 
 

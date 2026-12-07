@@ -9,6 +9,8 @@ import numpy as np
 from .client import PolicyError
 
 _IMAGE_PREFIX = "observation.images."
+_FORCE_HISTORY_KEY = "observation.force_history"
+_FORCE_HISTORY_VALID_KEY = "observation.force_history_valid"
 _ADAPTERS: dict[str, type] = {}
 
 
@@ -174,6 +176,28 @@ class OpenPIEndpointAdapter(PolicyEndpointAdapter):
                 if wire_key:
                     payload[wire_key] = self._image(value, "hwc", camera)
 
+        if request.wrench_history_stream:
+            try:
+                history = np.asarray(observation[_FORCE_HISTORY_KEY], dtype=np.float32)
+                valid = np.asarray(observation[_FORCE_HISTORY_VALID_KEY]).reshape(-1)
+            except KeyError as exc:
+                raise PolicyError(
+                    f"force-memory request is missing canonical field {exc.args[0]!r}"
+                ) from None
+            expected_frames = int(request.wrench_history_frames)
+            if history.shape != (expected_frames, 6):
+                raise PolicyError(
+                    f"force history must have shape ({expected_frames}, 6), got {history.shape}"
+                )
+            if valid.shape != (expected_frames,):
+                raise PolicyError(
+                    f"force validity must have shape ({expected_frames},), got {valid.shape}"
+                )
+            if not valid.astype(np.bool_).any():
+                raise PolicyError("force history has no valid sample")
+            payload[request.wrench_history_key] = history
+            payload[request.wrench_history_valid_key] = valid.astype(np.bool_)
+
         payload[request.prompt_key] = observation["task"]
         self._last_dfc_state = dfc_state.copy()
         return payload
@@ -282,3 +306,101 @@ class AcmeEndpointAdapter(PolicyEndpointAdapter):
             )
         return actions
 
+
+@register_adapter("cosmos")
+class CosmosEndpointAdapter(PolicyEndpointAdapter):
+    """Map the native bimanual DFC contract to Cosmos Policy ``POST /act``."""
+
+    @staticmethod
+    def _image(observation: dict, camera: str, field: str) -> np.ndarray:
+        canonical = _IMAGE_PREFIX + camera
+        try:
+            image = np.asarray(observation[canonical])
+        except KeyError:
+            available = sorted(
+                key[len(_IMAGE_PREFIX):]
+                for key in observation
+                if key.startswith(_IMAGE_PREFIX)
+            )
+            raise PolicyError(
+                f"Cosmos {field} maps to absent view {camera!r} "
+                f"(available: {available})"
+            ) from None
+        if image.ndim != 3 or image.shape[-1] != 3:
+            raise PolicyError(
+                f"Cosmos image {camera!r} must be HWC RGB, got {image.shape}"
+            )
+        if image.dtype != np.uint8:
+            if (
+                np.issubdtype(image.dtype, np.floating)
+                and image.size
+                and np.nanmax(image) <= 1
+            ):
+                image = image * 255.0
+            image = np.clip(image, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(image)
+
+    def encode_request(self, observation: dict) -> dict:
+        try:
+            proprio = np.asarray(
+                observation["observation.state"], dtype=np.float32
+            ).ravel()
+        except KeyError:
+            raise PolicyError(
+                "canonical observation has no 'observation.state'"
+            ) from None
+        expected = int(self.cfg.cosmos.proprio_dim)
+        if proprio.shape != (expected,):
+            raise PolicyError(
+                f"Cosmos proprio must have shape ({expected},), got {proprio.shape}"
+            )
+        return {
+            "task_description": str(observation["task"]),
+            "primary_image": self._image(
+                observation, self.cfg.cosmos.primary_image, "primary_image"
+            ),
+            "left_wrist_image": self._image(
+                observation,
+                self.cfg.cosmos.left_wrist_image,
+                "left_wrist_image",
+            ),
+            "right_wrist_image": self._image(
+                observation,
+                self.cfg.cosmos.right_wrist_image,
+                "right_wrist_image",
+            ),
+            "proprio": np.ascontiguousarray(proprio),
+            "return_all_query_results": False,
+        }
+
+    def decode_actions(self, response: dict) -> np.ndarray:
+        if isinstance(response, dict):
+            if "actions" not in response:
+                raise PolicyError(
+                    "Cosmos response has no 'actions' key "
+                    f"(got: {sorted(response)})"
+                )
+            raw = response["actions"]
+        elif isinstance(response, list):
+            raw = response
+        else:
+            raise PolicyError(
+                "Cosmos response must be a mapping or action list, got "
+                f"{type(response).__name__}"
+            )
+        actions = np.asarray(raw, dtype=np.float64)
+        if actions.ndim == 3 and actions.shape[0] == 1:
+            actions = actions[0]
+        expected = int(self.cfg.cosmos.action_dim)
+        if (
+            actions.ndim != 2
+            or actions.shape[0] == 0
+            or actions.shape[1] != expected
+        ):
+            raise PolicyError(
+                "expected Cosmos actions of shape "
+                f"(horizon, {expected}), got {actions.shape}"
+            )
+        if not np.isfinite(actions).all():
+            raise PolicyError("Cosmos returned non-finite actions")
+        return actions

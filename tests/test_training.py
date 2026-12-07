@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
+import itertools
 import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,15 @@ def _make_complete_checkpoint(path: Path) -> Path:
     (path / "_CHECKPOINT_METADATA").write_text("{}")
     (params / "_METADATA").write_text("{}")
     (params / "manifest.ocdbt").write_text("manifest")
+    return path
+
+
+def _make_complete_cosmos_checkpoint(path: Path) -> Path:
+    model = path / "model"
+    model.mkdir(parents=True)
+    (model / ".metadata").write_text("metadata")
+    (model / "__0_0.distcp").write_bytes(b"model")
+    (path / "config.yaml").write_text("model: {}\n")
     return path
 
 
@@ -90,7 +101,9 @@ def test_pulled_policy_uses_newest_checkpoint_and_matching_job_config(
 
     try:
         policy = training.pull_policy(job)
-        server = training.launch_pulled_policy_server(policy, port=8123)
+        server = training.launch_pulled_policy_server(
+            policy, port=8123, server_type="openpi_rtc"
+        )
         assert training._server_record_path(policy.policy_id).is_file()
         assert training.local_policy_server_status(policy.policy_id) == server
         assert training.stop_local_policy_server(policy.policy_id) is True
@@ -103,15 +116,21 @@ def test_pulled_policy_uses_newest_checkpoint_and_matching_job_config(
     assert server.checkpoint == str(checkpoint)
     assert server.norm_stats == str(norm_stats)
     assert server.port == 8123
+    assert server.server_type == "openpi_rtc"
     assert readiness_checks == [(4321, 8123)]
     command, kwargs = calls[0]
     assert command[command.index("--checkpoint") + 1] == str(checkpoint)
     assert command[command.index("--norm-stats") + 1] == str(norm_stats)
     assert command[command.index("--model-type") + 1] == "pi0"
+    assert command[command.index("--output-space") + 1] == "qpos"
     assert command[command.index("--finetune-mode") + 1] == "full"
     assert command[command.index("--camera-keys") + 1] == "static_left,wrist_left"
     assert command[command.index("--masked-proprio") + 1] == "left"
     assert command[command.index("--port") + 1] == "8123"
+    assert "--rtc" in command
+    assert command[command.index("--rtc-execution-horizon") + 1] == "10"
+    assert command[command.index("--rtc-max-guidance-weight") + 1] == "10.0"
+    assert command[command.index("--rtc-prefix-attention-schedule") + 1] == "exp"
     assert kwargs["cwd"] == str(openpi_root)
     assert kwargs["start_new_session"] is True
 
@@ -307,6 +326,57 @@ def test_delete_local_policy_preserves_source_training_artifacts(
     assert not record_path.exists()
     assert (checkpoint / "params").is_dir()
     assert norm_stats.is_file()
+
+
+def test_delete_cluster_policy_can_reclaim_mirror_in_background(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import training
+
+    output_root = tmp_path / "outputs"
+    artifact_root = output_root / "cluster-job" / "cluster_output"
+    checkpoint = artifact_root / "checkpoints" / "config" / "run" / "1000"
+    _make_complete_checkpoint(checkpoint)
+    norm_stats = artifact_root / "assets" / "config" / "norm_stats.json"
+    norm_stats.parent.mkdir(parents=True)
+    norm_stats.write_text("{}")
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(output_root))
+    record_path = output_root / "policies" / "cluster-job.json"
+    policy = training.PulledPolicy(
+        policy_id="cluster-job",
+        source_job_id="cluster-job",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        checkpoint=str(checkpoint),
+        norm_stats=str(norm_stats),
+        config=training.PolicyTrainingConfig(),
+        pulled_at="2026-09-01T01:00:00-04:00",
+        source_backend="cluster",
+        record_path=str(record_path),
+    )
+    training._write_policy(policy)
+    deletion_started = threading.Event()
+    allow_deletion = threading.Event()
+    deleted_paths = []
+
+    def slow_rmtree(path):
+        deleted_paths.append(Path(path))
+        deletion_started.set()
+        assert allow_deletion.wait(timeout=5)
+
+    monkeypatch.setattr(training.shutil, "rmtree", slow_rmtree)
+    training.delete_pulled_policy(policy, background_artifacts=True)
+
+    assert deletion_started.wait(timeout=5)
+    assert not artifact_root.exists()
+    assert not record_path.exists()
+    assert len(deleted_paths) == 1
+    assert deleted_paths[0].parent == artifact_root.parent
+    assert deleted_paths[0].name.startswith(training._POLICY_DELETION_PREFIX)
+    allow_deletion.set()
+    for thread in tuple(training._POLICY_DELETION_THREADS.values()):
+        thread.join(timeout=5)
 
 
 def test_delete_policy_rejects_active_server_and_unsafe_artifact_root(
@@ -556,6 +626,7 @@ def test_launch_honors_selected_base_policy_and_job_options(tmp_path, monkeypatc
     )
     config = training.PolicyTrainingConfig(
         base_policy="pi0_base",
+        output_space="end_effector",
         base_checkpoint="/models/pi0_custom",
         num_train_steps=12_345,
         batch_size=4,
@@ -582,6 +653,7 @@ def test_launch_honors_selected_base_policy_and_job_options(tmp_path, monkeypatc
     assert job.config.job_name == "cube-run"
     assert job.config == replace(config, job_name="cube-run")
     assert command[command.index("--model-type") + 1] == "pi0"
+    assert command[command.index("--output-space") + 1] == "end_effector"
     assert command[command.index("--base-checkpoint") + 1] == "/models/pi0_custom"
     assert command[command.index("--num-train-steps") + 1] == "12345"
     assert command[command.index("--batch-size") + 1] == "4"
@@ -592,6 +664,200 @@ def test_launch_honors_selected_base_policy_and_job_options(tmp_path, monkeypatc
     assert "--freeze-paligemma-backbone" in command
     assert command[-1] == "--wandb"
     assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "0,1"
+
+
+def test_resume_local_job_reuses_output_and_adds_resume_flag(tmp_path, monkeypatch):
+    from dual_flexiv_control.dashboard import training
+
+    output_dir = tmp_path / "outputs" / "local-run"
+    output_dir.mkdir(parents=True)
+    log_path = output_dir.with_suffix(".log")
+    log_path.write_text("Saving checkpoint at step 1000\n")
+    record_path = tmp_path / "outputs" / "history" / "local-run.json"
+    openpi_root = tmp_path / "openpi"
+    openpi_root.mkdir()
+    calls = []
+
+    class Process:
+        pid = 6543
+
+        @staticmethod
+        def poll():
+            return None
+
+    monkeypatch.setattr(training, "_openpi_root", lambda: openpi_root)
+    monkeypatch.setattr(
+        training.subprocess,
+        "Popen",
+        lambda command, **kwargs: calls.append((command, kwargs)) or Process(),
+    )
+    job = training.PolicyTrainingJob(
+        job_id="local-run",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=111,
+        output_dir=str(output_dir),
+        log_path=str(log_path),
+        command=("openpi-python", "train_dfc_policy.py", "--wandb"),
+        config=training.PolicyTrainingConfig(gpu_devices=1),
+        returncode=1,
+        state="failed",
+        started_at="2026-09-01T12:00:00-04:00",
+        finished_at="2026-09-01T13:00:00-04:00",
+        record_path=str(record_path),
+    )
+
+    training._JOBS.clear()
+    try:
+        resumed = training.resume(job)
+        tracked = training._JOBS[job.job_id]
+    finally:
+        training._JOBS.clear()
+
+    assert resumed.state == "running"
+    assert resumed.pid == 6543
+    assert resumed.finished_at is None
+    assert resumed.command[-1] == "--resume"
+    assert resumed.command.count("--resume") == 1
+    assert tracked.job == resumed
+    runner_command, kwargs = calls[0]
+    assert tuple(runner_command[runner_command.index("--") + 1 :]) == (
+        "openpi-python",
+        "train_dfc_policy.py",
+        "--wandb",
+        "--resume",
+    )
+    assert kwargs["cwd"] == str(openpi_root)
+    persisted = json.loads(record_path.read_text())
+    assert persisted["state"] == "queued"
+    assert persisted["finished_at"] is None
+    assert persisted["command"][-1] == "--resume"
+
+
+def test_resume_remote_job_resubmits_same_checkpoint_tree(tmp_path, monkeypatch):
+    from dual_flexiv_control.dashboard import training
+
+    output_dir = tmp_path / "outputs" / "cluster-run"
+    output_dir.mkdir(parents=True)
+    log_path = output_dir.with_suffix(".log")
+    log_path.write_text("Saving checkpoint at step 14000\n")
+    record_path = tmp_path / "outputs" / "history" / "cluster-run.json"
+    remote_root = "/scratch/jross02/dfc-policy-learning/jobs/cluster-run"
+    (output_dir / "manifest.json").write_text(
+        json.dumps({"job_id": "cluster-run", "remote_job_id": "5000"})
+    )
+    remote_calls = []
+    transfers = []
+
+    class Manager:
+        target = "jross02@killarney.alliancecan.ca"
+
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, **kwargs):
+            remote_calls.append((command, kwargs))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        training, "_host_manager", lambda *_args, **_kwargs: Manager()
+    )
+    monkeypatch.setattr(
+        training,
+        "_rsync_to_cluster",
+        lambda manager, sources, destination, **kwargs: transfers.append(
+            (sources, destination, kwargs)
+        ),
+    )
+    monkeypatch.setattr(
+        training, "_submit_slurm_job", lambda *_args, **_kwargs: "5001"
+    )
+    job = training.PolicyTrainingJob(
+        job_id="cluster-run",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=0,
+        output_dir=str(output_dir),
+        log_path=str(log_path),
+        command=(
+            "/workspace/openpi/.venv/bin/python",
+            "/workspace/dfc_job/repo/deploy/openpi_dfc/train_dfc_policy.py",
+            "--output-dir",
+            "/workspace/dfc_job/output",
+            "--wandb",
+        ),
+        config=training.PolicyTrainingConfig(
+            base_checkpoint="gs://openpi-assets/checkpoints/pi05_base",
+            job_name="replug",
+        ),
+        returncode=1,
+        state="failed",
+        started_at="2026-09-01T12:00:00-04:00",
+        finished_at="2026-09-02T12:00:00-04:00",
+        record_path=str(record_path),
+        backend="cluster",
+        training_host="killarney",
+        host_executor="slurm",
+        cluster_target=Manager.target,
+        cluster_job_id="5000",
+        remote_output_dir=f"{remote_root}/output",
+        remote_log_path=f"{remote_root}/train.log",
+        log_synced_at="2026-09-02T12:01:00-04:00",
+    )
+
+    resumed = training.resume(job)
+
+    assert resumed.state == "queued"
+    assert resumed.returncode is None
+    assert resumed.finished_at is None
+    assert resumed.cluster_job_id == "5001"
+    assert resumed.command[-1] == "--resume"
+    assert resumed.remote_output_dir == f"{remote_root}/output"
+    assert resumed.log_synced_at == ""
+    assert remote_calls == [
+        (
+            ["mkdir", "-p", f"{remote_root}/repo/deploy/openpi_dfc"],
+            {"timeout": 30},
+        )
+    ]
+    assert len(transfers) == 2
+    script = (output_dir / "cluster_job.sh").read_text()
+    assert "--output-dir /workspace/dfc_job/output" in script
+    assert "--resume" in script
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["remote_job_id"] == "5001"
+    assert manifest["command"][-1] == "--resume"
+    persisted = json.loads(record_path.read_text())
+    assert persisted["state"] == "queued"
+    assert persisted["cluster_job_id"] == "5001"
+
+
+def test_resume_rejects_active_and_completed_jobs():
+    from dual_flexiv_control.dashboard import training
+
+    base = training.PolicyTrainingJob(
+        job_id="run",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=1,
+        output_dir="/tmp/run",
+        log_path="/tmp/run.log",
+        command=("python", "train.py"),
+        config=training.PolicyTrainingConfig(),
+        returncode=None,
+        state="running",
+        started_at="2026-09-01T12:00:00-04:00",
+    )
+
+    with pytest.raises(ValueError, match="active"):
+        training.resume(base)
+    with pytest.raises(ValueError, match="completed"):
+        training.resume(replace(base, state="succeeded", returncode=0))
 
 
 def test_cluster_launch_stages_concurrent_jobs_from_same_dataset(tmp_path, monkeypatch):
@@ -741,6 +1007,26 @@ def test_policy_training_wandb_default_and_explicit_opt_out():
     assert "--no-freeze-paligemma-backbone" in default_command
     assert default_command[-1] == "--wandb"
     assert disabled_command[-1] == "--no-wandb"
+
+
+def test_policy_training_force_conditioning_is_preserved_in_command():
+    from dual_flexiv_control.dashboard import training
+
+    policy = training.base_policy(training.DEFAULT_BASE_POLICY)
+    checkpoint = "/models/force_vae.pt"
+    command = training._cluster_train_command(
+        repo_id="dfc/current",
+        policy=policy,
+        config=training.PolicyTrainingConfig(
+            base_checkpoint=policy.checkpoint,
+            force_conditioning="raw_adaln",
+            force_vae_checkpoint=checkpoint,
+        ),
+    )
+
+    assert command[command.index("--force-conditioning") + 1] == "raw_adaln"
+    assert command[command.index("--force-vae-checkpoint") + 1] == checkpoint
+    assert command[-1] == "--wandb"
 
 
 def test_cluster_history_refreshes_from_slurm(tmp_path, monkeypatch):
@@ -1087,6 +1373,361 @@ def test_pull_cluster_policy_syncs_with_progress_then_persists_on_policy_shelf(
     ]
 
 
+def test_pull_force_conditioned_policy_localizes_remote_vae_dependency(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import training
+
+    output_root = tmp_path / "outputs"
+    output_dir = output_root / "force-job"
+    remote_checkpoint = (
+        "/data/james/jobs/force-job/output/checkpoints/config/run/20000"
+    )
+    remote_force_vae = "/data/james/jobs/force-vae/output/force_vae.pt"
+    packaged_remote_force_vae = (
+        "/data/james/jobs/force-job/output/assets/force_vae.pt"
+    )
+    job = training.PolicyTrainingJob(
+        job_id="force-job",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=0,
+        output_dir=str(output_dir),
+        log_path=str(output_root / "force-job.log"),
+        command=(),
+        config=training.PolicyTrainingConfig(
+            force_conditioning="raw_adaln",
+            force_vae_checkpoint=remote_force_vae,
+        ),
+        returncode=0,
+        state="succeeded",
+        started_at="2026-09-03T12:00:00-04:00",
+        backend="remote",
+        training_host="borabora",
+        cluster_target="james@borabora",
+        remote_output_dir="/data/james/jobs/force-job/output",
+    )
+    transfers = []
+
+    class Manager:
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, *, timeout):
+            if command[0] == "find":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{remote_checkpoint}/_CHECKPOINT_METADATA\n",
+                    stderr="",
+                )
+            assert command == ["test", "-f", packaged_remote_force_vae]
+            assert timeout == 30
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def mirror(
+        _manager,
+        source,
+        destination,
+        *,
+        timeout_s,
+        progress=None,
+        exclude=(),
+    ):
+        transfers.append((source, destination, timeout_s, exclude))
+        if source.endswith("/"):
+            _make_complete_checkpoint(destination)
+            stats = destination / "assets" / "dual_flexiv" / "norm_stats.json"
+            stats.parent.mkdir(parents=True)
+            stats.write_text("{}")
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"force vae")
+
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(output_root))
+    monkeypatch.setattr(
+        training, "_host_manager", lambda *_args, **_kwargs: Manager()
+    )
+    monkeypatch.setattr(training, "_rsync_from_cluster", mirror)
+
+    policy = training.pull_policy(job)
+
+    local_force_vae = (
+        output_dir
+        / "cluster_output"
+        / "checkpoints"
+        / "config"
+        / "run"
+        / "20000"
+        / "assets"
+        / "dual_flexiv"
+        / "force_vae.pt"
+    )
+    assert transfers[-1] == (
+        packaged_remote_force_vae,
+        local_force_vae,
+        600,
+        (),
+    )
+    assert policy.config.force_vae_checkpoint == str(local_force_vae.resolve())
+    assert training.pulled_policy_available(policy) is True
+    assert training.pulled_policies()[0].config.force_vae_checkpoint == str(
+        local_force_vae.resolve()
+    )
+
+
+def test_pull_cosmos_policy_copies_only_model_and_run_config(tmp_path, monkeypatch):
+    from dual_flexiv_control.dashboard import training
+
+    output_root = tmp_path / "outputs"
+    output_dir = output_root / "cosmos-job"
+    remote_root = "/data/james/cosmos/output"
+    remote_checkpoint = f"{remote_root}/checkpoints/iter_000050000"
+    transfers = []
+    progress_updates = []
+
+    job = training.PolicyTrainingJob(
+        job_id="cosmos-job",
+        repo_id="dfc/replug",
+        policy_type="cosmos",
+        policy_label="Cosmos Policy/Predict2",
+        pid=0,
+        output_dir=str(output_dir),
+        log_path=str(output_root / "cosmos-job.log"),
+        command=(),
+        config=training.PolicyTrainingConfig(
+            job_name="cosmos-policy-replug",
+            finetune_mode="full",
+        ),
+        returncode=0,
+        state="succeeded",
+        started_at="2026-09-03T18:28:01-04:00",
+        backend="remote",
+        training_host="borabora",
+        cluster_target="james@borabora",
+        remote_output_dir=remote_root,
+        model_family="cosmos",
+    )
+
+    class Manager:
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, *, timeout):
+            assert command == [
+                "find",
+                f"{remote_root}/checkpoints",
+                "-type",
+                "f",
+                "-path",
+                "*/iter_*/model/.metadata",
+                "-print",
+            ]
+            assert timeout == 60
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"{remote_checkpoint}/model/.metadata\n",
+                stderr="",
+            )
+
+    def mirror(
+        _manager,
+        source,
+        destination,
+        *,
+        timeout_s,
+        progress=None,
+        exclude=(),
+    ):
+        transfers.append((source, destination, timeout_s, exclude))
+        if source.endswith("/model/"):
+            _make_complete_cosmos_checkpoint(destination.parent)
+            if progress is not None:
+                update = training.ArtifactTransferProgress(
+                    1024, 0.5, "10.00MB/s", "0:00:01"
+                )
+                progress(update)
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text("model: {}\n")
+
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(output_root))
+    monkeypatch.setattr(training, "_host_manager", lambda *_a, **_kw: Manager())
+    monkeypatch.setattr(training, "_rsync_from_cluster", mirror)
+
+    policy = training.pull_policy(
+        job,
+        checkpoint_step=50_000,
+        progress=progress_updates.append,
+    )
+
+    checkpoint = (
+        output_dir / "cluster_output" / "checkpoints" / "iter_000050000"
+    )
+    assert transfers == [
+        (
+            f"{remote_checkpoint}/model/",
+            checkpoint / "model",
+            1800,
+            (),
+        ),
+        (f"{remote_root}/config.yaml", checkpoint / "config.yaml", 60, ()),
+    ]
+    assert not (checkpoint / "optim").exists()
+    assert policy.checkpoint == str(checkpoint.resolve())
+    assert policy.norm_stats == ""
+    assert policy.metadata is not None
+    assert policy.metadata.model.family == "cosmos"
+    assert policy.metadata.checkpoint.format == "torch_distributed_checkpoint"
+    assert policy.metadata.checkpoint.step == 50_000
+    assert policy.metadata.normalization.format == "cosmos_native"
+    assert training.pulled_policy_available(policy)
+    assert training.pulled_policies() == [policy]
+    assert progress_updates == [
+        training.ArtifactTransferProgress(1024, 0.5, "10.00MB/s", "0:00:01")
+    ]
+    with pytest.raises(RuntimeError, match="Cosmos /act server"):
+        training.launch_pulled_policy_server(policy)
+
+    training.delete_pulled_policy(policy)
+    assert not (output_dir / "cluster_output").exists()
+    assert training.pulled_policies() == []
+
+
+def test_pull_cluster_policy_reports_checkpoint_rotated_during_transfer(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import training
+
+    output_root = tmp_path / "outputs"
+    job = training.PolicyTrainingJob(
+        job_id="rotated-checkpoint",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=0,
+        output_dir=str(output_root / "rotated-checkpoint"),
+        log_path=str(output_root / "rotated-checkpoint.log"),
+        command=(),
+        config=training.PolicyTrainingConfig(),
+        returncode=None,
+        state="running",
+        started_at="2026-09-02T19:00:00-04:00",
+        backend="cluster",
+        cluster_target="jross02@cluster.example",
+        remote_output_dir="/scratch/jross02/jobs/rotated-checkpoint/output",
+    )
+    checkpoint_path = (
+        "/scratch/jross02/jobs/rotated-checkpoint/output/checkpoints/"
+        "config/run/2000"
+    )
+
+    class Manager:
+        ssh_executable = "ssh"
+        socket_path = tmp_path / "cluster.sock"
+        target = "jross02@cluster.example"
+
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, *, timeout):
+            if command[0] == "find":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{checkpoint_path}/_CHECKPOINT_METADATA\n",
+                    stderr="",
+                )
+            assert command == [
+                "test",
+                "-f",
+                f"{checkpoint_path}/_CHECKPOINT_METADATA",
+            ]
+            assert timeout == 15
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(output_root))
+    monkeypatch.setattr(training, "_host_manager", lambda *_args, **_kwargs: Manager())
+    monkeypatch.setattr(
+        training,
+        "_rsync_from_cluster",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("cluster artifact sync failed: 0 0% 0.00kB/s 0:00:00")
+        ),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"checkpoint 2000 was deleted by checkpoint rotation.*retry",
+    ):
+        training.pull_policy(job)
+
+
+def test_pull_cluster_policy_preserves_rsync_error_when_checkpoint_still_exists(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import training
+
+    output_root = tmp_path / "outputs"
+    job = training.PolicyTrainingJob(
+        job_id="transfer-failure",
+        repo_id="dfc/replug",
+        policy_type="pi05",
+        policy_label="OpenPI π0.5 Base",
+        pid=0,
+        output_dir=str(output_root / "transfer-failure"),
+        log_path=str(output_root / "transfer-failure.log"),
+        command=(),
+        config=training.PolicyTrainingConfig(),
+        returncode=0,
+        state="succeeded",
+        started_at="2026-09-02T19:00:00-04:00",
+        backend="cluster",
+        cluster_target="jross02@cluster.example",
+        remote_output_dir="/scratch/jross02/jobs/transfer-failure/output",
+    )
+    checkpoint_path = (
+        "/scratch/jross02/jobs/transfer-failure/output/checkpoints/config/run/5000"
+    )
+
+    class Manager:
+        ssh_executable = "ssh"
+        socket_path = tmp_path / "cluster.sock"
+        target = "jross02@cluster.example"
+
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, *, timeout):
+            if command[0] == "find":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{checkpoint_path}/_CHECKPOINT_METADATA\n",
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(output_root))
+    monkeypatch.setattr(training, "_host_manager", lambda *_args, **_kwargs: Manager())
+    monkeypatch.setattr(
+        training,
+        "_rsync_from_cluster",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("cluster artifact sync failed: connection reset")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="connection reset"):
+        training.pull_policy(job)
+
+
 def test_rsync_progress_parser_reads_overall_transfer_line():
     from dual_flexiv_control.dashboard import training
 
@@ -1275,6 +1916,7 @@ def test_training_progress_uses_latest_openpi_log_entry(tmp_path):
         total_steps=20_000,
         approximate=True,
         remaining_seconds=5_025,
+        steps_per_second=1 / 1.2,
     )
 
 
@@ -1310,6 +1952,233 @@ def test_training_progress_handles_startup_checkpoint_and_success(tmp_path):
     ) == training.TrainingProgress(20_000, 20_000)
 
 
+def test_cosmos_training_progress_reads_iteration_rate_and_loss(tmp_path):
+    from dual_flexiv_control.dashboard import training
+
+    log_path = tmp_path / "cosmos.log"
+    log_path.write_text(
+        "[09-03 03:03:56|INFO|iter_speed.py] 18127 : iter_speed "
+        "3.17 seconds per iteration | Loss: 0.0831\n"
+        "[09-03 03:04:00|INFO|iter_speed.py] 18128 : iter_speed "
+        "3.14 seconds per iteration | Loss: 0.1699\n"
+    )
+    job = training.PolicyTrainingJob(
+        job_id="cosmos",
+        repo_id="dfc/replug",
+        policy_type="cosmos",
+        policy_label="Cosmos Policy/Predict2",
+        pid=0,
+        output_dir=str(tmp_path / "output"),
+        log_path=str(log_path),
+        command=(),
+        config=training.PolicyTrainingConfig(num_train_steps=50_000),
+        returncode=None,
+        state="running",
+        started_at="2026-09-02T13:53:40-04:00",
+        model_family="cosmos",
+    )
+
+    progress = training.training_progress(job)
+
+    assert progress is not None
+    assert progress.current_step == 18_128
+    assert progress.total_steps == 50_000
+    assert progress.steps_per_second == pytest.approx(1 / 3.14)
+    assert progress.remaining_seconds == round((50_000 - 18_128) * 3.14)
+    assert progress.loss == pytest.approx(0.1699)
+
+
+def test_cosmos_training_progress_uses_newer_resume_checkpoint(tmp_path):
+    from dual_flexiv_control.dashboard import training
+
+    log_path = tmp_path / "cosmos-resume.log"
+    log_path.write_text(
+        "[09-03 03:04:00|INFO|iter_speed.py] 18128 : iter_speed "
+        "3.14 seconds per iteration | Loss: 0.1699\n"
+        "[09-03 18:30:04|CRITICAL|dcp.py] Resuming ckpt "
+        "/data/output/checkpoints/iter_000015000 with keys: ['model']\n"
+    )
+    job = training.PolicyTrainingJob(
+        job_id="cosmos",
+        repo_id="dfc/replug",
+        policy_type="cosmos",
+        policy_label="Cosmos Policy/Predict2",
+        pid=0,
+        output_dir=str(tmp_path / "output"),
+        log_path=str(log_path),
+        command=(),
+        config=training.PolicyTrainingConfig(num_train_steps=50_000),
+        returncode=None,
+        state="running",
+        started_at="2026-09-02T13:53:40-04:00",
+        model_family="cosmos",
+    )
+
+    assert training.training_progress(job) == training.TrainingProgress(
+        15_000, 50_000
+    )
+
+    with log_path.open("a") as log:
+        log.write(
+            "[09-03 18:32:18|INFO|iter_speed.py] Iteration 15002: "
+            "Hit counter: 2/5 | Loss: 0.1509 | Time: 15.08s\n"
+        )
+    assert training.training_progress(job) == training.TrainingProgress(
+        15_002, 50_000, loss=pytest.approx(0.1509)
+    )
+
+
+def test_register_remote_service_job_mirrors_and_polls_systemd(
+    tmp_path, monkeypatch
+):
+    from dual_flexiv_control.dashboard import training
+
+    calls = []
+
+    class Manager:
+        target = "james@borabora"
+
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, **kwargs):
+            calls.append((command, kwargs))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "ActiveState=failed\nSubState=failed\nResult=exit-code\n"
+                    "ExecMainStatus=1\n"
+                ),
+                stderr="",
+            )
+
+    def mirror(_manager, source, destination):
+        assert source == "/data/cosmos/train.log"
+        destination.write_text(
+            "Saved checkpoint to /data/cosmos/checkpoints/iter_000015000\n"
+            "[09-03 03:04:00|INFO|iter_speed.py] 18128 : iter_speed "
+            "3.14 seconds per iteration | Loss: 0.1699\n"
+        )
+
+    monkeypatch.setenv("DFC_TRAIN_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setattr(training, "_host_manager", lambda *_a, **_kw: Manager())
+    monkeypatch.setattr(training, "_rsync_from_cluster", mirror)
+
+    job = training.register_remote_service_job(
+        repo_id="dfc/replug",
+        job_name="cosmos-policy-replug",
+        policy_type="cosmos",
+        policy_label="Cosmos Policy/Predict2",
+        model_family="cosmos",
+        output_space="qpos",
+        num_train_steps=50_000,
+        training_host="borabora",
+        cluster_user="james",
+        remote_service="cosmos-policy-replug.service",
+        remote_output_dir="/data/cosmos/output",
+        remote_log_path="/data/cosmos/train.log",
+        dataset_num_episodes=70,
+        dataset_duration_s=1299.0,
+    )
+
+    assert job.state == "failed"
+    assert job.returncode == 1
+    assert job.model_family == "cosmos"
+    assert job.remote_service == "cosmos-policy-replug.service"
+    assert job.cluster_target == "james@borabora"
+    assert Path(job.log_path).is_file()
+    assert training.training_progress(job).current_step == 18_128
+    payload = json.loads(Path(job.record_path).read_text())
+    assert payload["policy_artifact"]["model"]["family"] == "cosmos"
+    assert calls[0][0][:4] == [
+        "systemctl",
+        "--user",
+        "show",
+        "cosmos-policy-replug.service",
+    ]
+
+
+def test_resume_remote_service_uses_registered_unit(tmp_path, monkeypatch):
+    from dual_flexiv_control.dashboard import training
+
+    record = tmp_path / "history" / "cosmos.json"
+    log = tmp_path / "cosmos.log"
+    log.write_text("Saved checkpoint to /checkpoints/iter_000015000\n")
+    calls = []
+
+    class Manager:
+        target = "james@borabora"
+
+        @staticmethod
+        def status():
+            return SimpleNamespace(connected=True, detail="connected")
+
+        @staticmethod
+        def run_login(command, **kwargs):
+            calls.append((command, kwargs))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(training, "_host_manager", lambda *_a, **_kw: Manager())
+    job = training.PolicyTrainingJob(
+        job_id="cosmos",
+        repo_id="dfc/replug",
+        policy_type="cosmos",
+        policy_label="Cosmos Policy/Predict2",
+        pid=0,
+        output_dir=str(tmp_path / "output"),
+        log_path=str(log),
+        command=(
+            "systemctl",
+            "--user",
+            "start",
+            "cosmos-policy-replug.service",
+        ),
+        config=training.PolicyTrainingConfig(num_train_steps=50_000),
+        returncode=1,
+        state="failed",
+        started_at="2026-09-02T13:53:40-04:00",
+        finished_at="2026-09-03T03:05:25-04:00",
+        record_path=str(record),
+        backend="remote",
+        training_host="borabora",
+        cluster_target="james@borabora",
+        cluster_job_id="cosmos-policy-replug.service",
+        remote_output_dir="/data/cosmos/output",
+        remote_log_path="/data/cosmos/train.log",
+        model_family="cosmos",
+        remote_service="cosmos-policy-replug.service",
+    )
+
+    resumed = training.resume(job)
+
+    assert resumed.state == "queued"
+    assert resumed.returncode is None
+    assert resumed.finished_at is None
+    assert calls == [
+        (
+            [
+                "systemctl",
+                "--user",
+                "reset-failed",
+                "cosmos-policy-replug.service",
+            ],
+            {"timeout": 10},
+        ),
+        (
+            [
+                "systemctl",
+                "--user",
+                "start",
+                "cosmos-policy-replug.service",
+            ],
+            {"timeout": 30},
+        ),
+    ]
+    assert json.loads(record.read_text())["state"] == "queued"
+
+
 def test_policy_job_progress_renders_step_and_eta(monkeypatch):
     from dual_flexiv_control.dashboard import app
     from dual_flexiv_control.dashboard import training
@@ -1325,7 +2194,11 @@ def test_policy_job_progress_renders_step_and_eta(monkeypatch):
         training,
         "training_progress",
         lambda _job: training.TrainingProgress(
-            13_600, 20_000, True, remaining_seconds=3_600
+            13_600,
+            20_000,
+            True,
+            remaining_seconds=3_600,
+            steps_per_second=0.8,
         ),
     )
     monkeypatch.setattr(
@@ -1453,12 +2326,18 @@ def test_downloaded_intermediate_checkpoint_is_partial_gold_with_gold_marker(
         log_path="/tmp/downloaded-intermediate.log",
         state="running",
         running=True,
+        started_at="2026-08-31T18:30:00-04:00",
         config=SimpleNamespace(num_train_steps=20_000),
     )
     monkeypatch.setattr(
         training,
         "training_progress",
-        lambda _job: training.TrainingProgress(14_000, 20_000),
+        lambda _job: training.TrainingProgress(
+            14_000,
+            20_000,
+            remaining_seconds=3_600,
+            steps_per_second=0.75,
+        ),
     )
     monkeypatch.setattr(
         app, "_policy_checkpoint_steps", lambda _job: (5_000, 10_000, 14_000)
@@ -1477,7 +2356,9 @@ def test_downloaded_intermediate_checkpoint_is_partial_gold_with_gold_marker(
     )
 
     body = calls[0][0]
-    assert "Checkpoint 10,000 downloaded" in body
+    assert "Step 14,000 / 20,000" in body
+    assert "gradient steps/s" in body
+    assert "Policy available locally" not in body
     assert "width:50.000%;height:100%" in body
     assert "background:#facc15" in body
     assert 'title="Checkpoint 10,000 · downloaded">' in body
@@ -1600,7 +2481,7 @@ def test_active_checkpoint_pull_recovers_stale_cluster_record(
     assert checkpoint_step == 14_000
 
 
-def test_policy_job_eta_uses_openpi_remaining_duration():
+def test_policy_job_eta_uses_lifetime_average_gradient_step_rate():
     import datetime as dt
 
     from dual_flexiv_control.dashboard import app
@@ -1608,13 +2489,23 @@ def test_policy_job_eta_uses_openpi_remaining_duration():
 
     timezone = dt.timezone(dt.timedelta(hours=-4), "EDT")
     now = dt.datetime(2026, 8, 31, 23, 30, tzinfo=timezone)
-    job = SimpleNamespace(state="running", running=True)
+    job = SimpleNamespace(
+        state="running",
+        running=True,
+        started_at="2026-08-31T18:30:00-04:00",
+    )
     progress = training.TrainingProgress(
-        14_300, 20_000, True, remaining_seconds=7_200
+        14_400,
+        20_000,
+        True,
+        # The latest OpenPI estimate is deliberately very different. The UI
+        # should derive both values from 14,400 steps over five elapsed hours.
+        remaining_seconds=60,
+        steps_per_second=99,
     )
 
     assert app._policy_eta_text(job, progress, now=now) == (
-        "ETA Sep 1, 01:30 EDT"
+        "ETA Sep 1, 01:26 EDT · 0.8 gradient steps/s"
     )
 
 
@@ -1640,6 +2531,7 @@ def test_policy_job_eta_accepts_fresh_log_when_registry_is_stale(tmp_path):
         state="interrupted",
         running=False,
         log_path=str(log_path),
+        started_at="2026-08-31T18:33:00-04:00",
     )
     progress = training.TrainingProgress(
         14_400, 20_000, True, remaining_seconds=6_448
@@ -1649,7 +2541,7 @@ def test_policy_job_eta_accepts_fresh_log_when_registry_is_stale(tmp_path):
 
     assert app._policy_job_progress_is_live(job, progress) is True
     assert app._policy_eta_text(job, progress, now=now) == (
-        "ETA Sep 1, 01:20 EDT"
+        "ETA Sep 1, 01:29 EDT · 0.8 gradient steps/s"
     )
 
 
@@ -1677,6 +2569,7 @@ def test_policy_job_progress_supports_live_pre_upgrade_module(
     assert progress.total_steps == 20_000
     assert progress.approximate is True
     assert progress.remaining_seconds == 3_723
+    assert progress.steps_per_second == pytest.approx(1 / 1.2)
 
 
 def test_policy_job_summary_uses_mode_demos_and_dataset_hours():
@@ -1714,6 +2607,16 @@ def test_policy_job_summary_uses_mode_demos_and_dataset_hours():
             ),
         )
     ) == "LoRA · PaliGemma frozen · 18 demos · 1.50 h"
+    assert app._policy_job_dataset_summary(
+        replace(
+            job,
+            config=training.PolicyTrainingConfig(
+                finetune_mode="full",
+                force_conditioning="vae_adaln",
+                force_vae_checkpoint="/models/force_vae.pt",
+            ),
+        )
+    ) == "Full Rank · Force VAE → adaLN · 18 demos · 1.50 h"
 
 
 def test_training_config_rejects_invalid_mode_gpu_and_camera_masks():
@@ -1722,6 +2625,37 @@ def test_training_config_rejects_invalid_mode_gpu_and_camera_masks():
     with pytest.raises(ValueError, match="unknown fine-tuning mode"):
         training._validated_config(
             training.PolicyTrainingConfig(finetune_mode="adapter")
+        )
+    with pytest.raises(ValueError, match="unknown force conditioning mode"):
+        training._validated_config(
+            training.PolicyTrainingConfig(
+                force_conditioning="memory", job_name="force"
+            )
+        )
+    with pytest.raises(ValueError, match="Force-VAE checkpoint is required"):
+        training._validated_config(
+            training.PolicyTrainingConfig(
+                force_conditioning="raw_adaln", job_name="force"
+            )
+        )
+    with pytest.raises(ValueError, match="only supported by π0.5"):
+        training._validated_config(
+            training.PolicyTrainingConfig(
+                base_policy="pi0_base",
+                force_conditioning="vae_adaln",
+                force_vae_checkpoint="/models/force_vae.pt",
+                job_name="force",
+            )
+        )
+    with pytest.raises(ValueError, match="select a force conditioning mode"):
+        training._validated_config(
+            training.PolicyTrainingConfig(
+                force_vae_checkpoint="/models/force_vae.pt", job_name="force"
+            )
+        )
+    with pytest.raises(ValueError, match="unknown policy output space"):
+        training._validated_config(
+            training.PolicyTrainingConfig(output_space="cartesian")
         )
     with pytest.raises(ValueError, match="divisible by the GPU request"):
         training._validated_config(
@@ -1752,6 +2686,32 @@ def test_training_config_rejects_invalid_mode_gpu_and_camera_masks():
         training.PolicyTrainingConfig(job_name="  cube run  ")
     )
     assert normalized.job_name == "cube-run"
+
+
+def test_training_delta_qpos_uses_commanded_qpos_dataset_actions(tmp_path):
+    from dual_flexiv_control.dashboard import training
+
+    dataset = tmp_path / "dataset"
+    (dataset / "meta").mkdir(parents=True)
+    qpos = training.policy_output_space("qpos")
+    (dataset / "meta" / "info.json").write_text(
+        json.dumps(
+            {
+                "features": {
+                    "observation.state": {"shape": [14]},
+                    "action": {
+                        "shape": [qpos.action_dim],
+                        "names": list(qpos.action_names),
+                    },
+                    "observation.images.static_left": {"dtype": "video"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    training._validate_dataset(dataset, "dfc/commanded_q", "qpos")
+    training._validate_dataset(dataset, "dfc/commanded_q", "delta_qpos")
 
 
 def test_training_job_name_is_the_final_timestamped_id_suffix(
@@ -1933,10 +2893,19 @@ def test_policy_learning_workspace_selects_dataset_above_history(monkeypatch):
         kind="collection",
     )
     calls = []
+    monkeypatch.setattr(app.st, "session_state", {})
     monkeypatch.setattr(app._storage, "collection_root", lambda: "/data")
     monkeypatch.setattr(app._storage, "discover_datasets", lambda _root: [ds])
     monkeypatch.setattr(app._storage, "human_size", lambda _size: "1 KiB")
     monkeypatch.setattr(app.st, "caption", lambda message: calls.append(("caption", message)))
+    monkeypatch.setattr(
+        app.st,
+        "selectbox",
+        lambda label, options, **kwargs: (
+            calls.append(("selectbox", label, options, kwargs))
+            or "killarney"
+        ),
+    )
     monkeypatch.setattr(
         app.st,
         "multiselect",
@@ -1953,13 +2922,26 @@ def test_policy_learning_workspace_selects_dataset_above_history(monkeypatch):
     )
     monkeypatch.setattr(
         app,
-        "_render_policy_learning_history",
-        lambda: calls.append(("history",)),
+        "_render_remote_policy_registration",
+        lambda selected, host: calls.append(("register", selected, host.key)),
     )
+    monkeypatch.setattr(
+        app,
+        "_render_policy_learning_history",
+        lambda received_registry, summaries, revision: calls.append(
+            ("history", received_registry, summaries, revision)
+        ),
+    )
+    monkeypatch.setattr(app, "_policy_eval_metadata_revision", lambda _root: ())
     registry = object()
 
     app._render_policy_learning_workspace(registry)
 
+    host_selector = next(call for call in calls if call[0] == "selectbox")
+    assert host_selector[1:3] == (
+        "Training host",
+        ("killarney", "borabora"),
+    )
     selector = next(call for call in calls if call[0] == "multiselect")
     assert selector == (
         "multiselect",
@@ -1970,8 +2952,28 @@ def test_policy_learning_workspace_selects_dataset_above_history(monkeypatch):
             "placeholder": "Select one or more demonstration datasets…",
         },
     )
+    assert calls.index(host_selector) < calls.index(selector)
+    assert ("register", (ds,), "killarney") in calls
     assert calls.index(("panel", (ds,), registry)) < calls.index(("divider",))
-    assert calls.index(("divider",)) < calls.index(("history",))
+    history_call = next(call for call in calls if call[0] == "history")
+    assert history_call[1:] == (registry, {}, ())
+    assert calls.index(("divider",)) < calls.index(history_call)
+
+
+def test_policy_learning_host_selector_syncs_connection_and_user(monkeypatch):
+    from dual_flexiv_control.dashboard import app
+
+    state = {
+        app._TRAINING_HOST_STATE_KEY: "killarney",
+        app._LEARNING_HOST_STATE_KEY: "borabora",
+        app._CLUSTER_USER_STATE_KEY: "kutyash",
+    }
+    monkeypatch.setattr(app.st, "session_state", state)
+
+    app._select_learning_training_host()
+
+    assert state[app._TRAINING_HOST_STATE_KEY] == "borabora"
+    assert state[app._CLUSTER_USER_STATE_KEY] == "james"
 
 
 def test_policy_learning_history_offers_local_server_controls():
@@ -1983,17 +2985,22 @@ def test_policy_learning_history_offers_local_server_controls():
     policies = inspect.getsource(app._render_policies_section)
     history = inspect.getsource(app._render_policy_learning_history)
     pull_control = inspect.getsource(app._render_policy_pull_control)
+    resume_control = inspect.getsource(app._render_policy_resume_control)
     poller = inspect.getsource(app._poll_policy_learning_history)
 
     assert '"▶ Launch local server"' in controls
     assert "launch_pulled_policy_server" in controls
+    assert '"Server version"' in controls
+    assert "POLICY_SERVER_TYPES" in controls
+    assert "server_type=server_type" in controls
     assert 'f"`ws://localhost:{server.port}`"' in controls
     assert '"■ Stop local server"' in controls
     assert "_render_policy_server_log(server)" in controls
     assert controls.count('st.expander("Server log", expanded=False)') == 2
-    assert controls.index('st.expander("Server log", expanded=False)') < (
-        controls.index("return")
-    )
+    openpi_return = controls.index("return", controls.index("if running:"))
+    assert controls.index('st.expander("Server log", expanded=False)') < openpi_return
+    assert 'if model_family == "cosmos":' in controls
+    assert "Cosmos model bundle stored locally" in controls
     assert '@st.fragment(run_every="2s")' in controls
     assert '.st-key-learning_launch button:not(:disabled)' in app._PAGE_CSS
     assert '[class*="st-key-policy_server_launch"] button:not(:disabled)' in (
@@ -2007,26 +3014,37 @@ def test_policy_learning_history_offers_local_server_controls():
     assert '[class*="st-key-policy_delete"] button p' in app._PAGE_CSS
     assert '"✓ Confirm delete"' in policies
     assert '"policy_delete_pending"' in policies
-    assert "_training.delete_pulled_policy(policy)" in policies
-    assert 'with heading[2].popover(' in policies
+    assert "_training.delete_pulled_policy(" in policies
+    assert "background_artifacts=True" in policies
+    assert 'with heading[1].popover(' in policies
     assert 'key=f"policy_config::{policy.policy_id}"' in policies
     assert "policy.pulled_at" not in policies
     assert "st.json(asdict(policy.config), expanded=True)" in policies
     assert 'policy.policy_label.removeprefix("OpenPI ").removesuffix(' in policies
-    assert 'heading[0].markdown(f"**{model_label}: {mode}**")' in policies
+    assert "_pulled_policy_checkpoint_step(policy)" in policies
+    assert 'f"{checkpoint_step:,} grad steps"' in policies
+    assert 'f"**{model_label}: {mode}** · {checkpoint_step_label}' in policies
     assert "_training.job_name_suffix(policy.config.job_name)" in policies
     assert 'job_name_label = job_name or "Unnamed job"' in policies
-    assert 'heading[1].markdown(f"**`{job_name_label}`**")' in policies
-    assert policies.index("with heading[2].popover(") < policies.index(
-        "checkpoint_step = Path(policy.checkpoint).name"
+    assert 'f"**`{job_name_label}`**"' in policies
+    assert "card = st.columns((1, 1)" in policies
+    assert "with card[0]:" in policies
+    assert "with card[1]:" in policies
+    assert policies.index("_render_pulled_policy_server_controls(policy)") < (
+        policies.index("with card[1]:")
     )
-    assert policies.index("with heading[2].popover(") < policies.index(
+    assert "if summaries:" in policies
+    assert "_render_policy_eval_chart(policy.policy_id, summaries, registry)" in policies
+    assert policies.index("with heading[1].popover(") < policies.index(
+        "checkpoint_name = Path(policy.checkpoint).name"
+    )
+    assert policies.index("with heading[1].popover(") < policies.index(
         'st.caption(f"`{policy.checkpoint}`")'
     )
     assert '"Select training log"' not in policies
     assert '"policy_selected_job_log"' not in policies
     assert 'st.subheader("Policies")' in policies
-    assert "_render_policies_section(policies)" in history
+    assert "_render_policies_section(policies, registry, eval_summaries)" in history
     assert 'st.subheader("Job history")' in history
     assert "_training.job_name_suffix(job.config.job_name)" in history
     assert 'job_name_label = job_name or "Unnamed job"' in history
@@ -2035,7 +3053,7 @@ def test_policy_learning_history_offers_local_server_controls():
     assert "color: #22c55e" in app._PAGE_CSS
     assert "color: #75aeea" in app._PAGE_CSS
     assert history.index(
-        "_render_policies_section(policies)"
+        "_render_policies_section(policies, registry, eval_summaries)"
     ) < history.index(
         'st.subheader("Job history")'
     )
@@ -2048,6 +3066,10 @@ def test_policy_learning_history_offers_local_server_controls():
     assert "_render_policy_job_wandb_link(job)" in history
     assert '"Pull checkpoint"' in pull_control
     assert "_render_policy_pull_control(" in history
+    assert '"▶ Resume"' in resume_control
+    assert 'getattr(_training, "resume", None)' in resume_control
+    assert "_render_policy_resume_control(" in history
+    assert "checkpoint_steps=checkpoint_steps" in history
     assert '@st.fragment(run_every="1s")' in pull_control
     assert "_policy_pulls.start(" in pull_control
     assert "_pull_policy_checkpoint(" in pull_control
@@ -2063,8 +3085,255 @@ def test_policy_learning_history_offers_local_server_controls():
     assert "_render_pulled_policy_server_controls(job)" not in history
     assert "_training.history(refresh_cluster=False)" in history
     assert '@st.fragment(run_every="30s")' in poller
+    annotation_guard = poller.index(
+        "st.session_state.get(_OOPSIE_ANNOTATOR_SERVICE_KEY)"
+    )
+    assert annotation_guard < poller.index("_training.history()")
+    assert "return" in poller[annotation_guard:poller.index("_training.history()")]
     assert "_training.history()" in poller
     assert "st.rerun()" in poller
+
+
+def test_pulled_policy_checkpoint_step_prefers_artifact_metadata():
+    from dual_flexiv_control.dashboard import app
+
+    policy = SimpleNamespace(
+        checkpoint="/tmp/checkpoints/7000",
+        metadata=SimpleNamespace(checkpoint=SimpleNamespace(step=6000)),
+    )
+
+    assert app._pulled_policy_checkpoint_step(policy) == 6000
+    assert app._pulled_policy_checkpoint_step(
+        SimpleNamespace(checkpoint="/tmp/checkpoints/7000", metadata=None)
+    ) == 7000
+
+
+def test_policy_eval_summaries_group_exact_artifact_by_dataset(monkeypatch):
+    from dual_flexiv_control.dashboard import app
+
+    def episode(policy_id=None, success="missing"):
+        metadata = {"metrics": {}}
+        if policy_id is not None:
+            metadata["policy"] = {
+                "server": {"policy_artifact": {"artifact_id": policy_id}}
+            }
+        if success != "missing":
+            metadata["metrics"]["success"] = success
+        return SimpleNamespace(metadata=metadata)
+
+    first = SimpleNamespace(
+        kind="eval",
+        repo_id="dfc/replug_eval_a",
+        num_episodes=5,
+        metadata={"dataset": {"task": {"name": "replug"}}},
+    )
+    second = SimpleNamespace(
+        kind="eval",
+        repo_id="dfc/replug_eval_b",
+        num_episodes=2,
+        metadata={
+            "dataset": {
+                "task": {"collection_repo_id": "dfc/replug-variant"}
+            }
+        },
+    )
+    ignored_collection = SimpleNamespace(
+        kind="collection",
+        repo_id="dfc/replug",
+        num_episodes=99,
+        metadata={},
+    )
+    episodes = {
+        first.repo_id: [
+            episode("policy-a", True),
+            episode("policy-a", False),
+            episode("policy-a"),
+            episode("policy-b", True),
+            episode(None, True),
+        ],
+        second.repo_id: [episode("policy-a", True), episode("policy-a")],
+    }
+    monkeypatch.setattr(
+        app._storage,
+        "list_episodes",
+        lambda dataset: episodes[dataset.repo_id],
+    )
+
+    index = app._policy_eval_summary_index(
+        [first, second, ignored_collection]
+    )
+
+    assert set(index) == {"policy-a", "policy-b"}
+    assert [summary.dataset_repo_id for summary in index["policy-a"]] == [
+        "dfc/replug_eval_a",
+        "dfc/replug_eval_b",
+    ]
+    first_summary, second_summary = index["policy-a"]
+    assert (
+        first_summary.task_label,
+        first_summary.success,
+        first_summary.failure,
+        first_summary.unannotated,
+        first_summary.success_rate,
+    ) == ("replug", 1, 1, 1, 0.5)
+    assert (
+        second_summary.task_label,
+        second_summary.success,
+        second_summary.failure,
+        second_summary.unannotated,
+        second_summary.success_rate,
+    ) == ("replug-variant", 1, 0, 1, 1.0)
+    assert index["policy-b"][0].total == 1
+
+
+def test_policy_eval_summaries_prefer_human_oopsie_outcome(monkeypatch):
+    from dual_flexiv_control.dashboard import app
+
+    dataset = SimpleNamespace(
+        kind="eval",
+        repo_id="dfc/replug_eval",
+        num_episodes=1,
+        metadata={"dataset": {"task": {"name": "replug"}}},
+    )
+    episode = SimpleNamespace(
+        metadata={
+            "policy": {
+                "server": {"policy_artifact": {"artifact_id": "policy-a"}}
+            },
+            "metrics": {"success": False},
+            "test_oopsie": {"outcome": "success_suboptimal"},
+        }
+    )
+    monkeypatch.setattr(app._storage, "list_episodes", lambda _dataset: [episode])
+    monkeypatch.setattr(
+        app._storage,
+        "oopsie_annotation_from_metadata",
+        lambda metadata, annotator: (
+            metadata.get("test_oopsie") if annotator == "kutyash" else None
+        ),
+    )
+
+    human = app._policy_eval_summary_index([dataset], annotator="kutyash")
+    metric = app._policy_eval_summary_index([dataset])
+
+    assert (human["policy-a"][0].success, human["policy-a"][0].failure) == (1, 0)
+    assert (metric["policy-a"][0].success, metric["policy-a"][0].failure) == (0, 1)
+
+
+def test_policy_eval_annotation_sources_include_only_exact_policy(monkeypatch):
+    from dual_flexiv_control.dashboard import app
+
+    first = SimpleNamespace(kind="eval", repo_id="dfc/eval_a", num_episodes=2)
+    second = SimpleNamespace(kind="eval", repo_id="dfc/eval_b", num_episodes=1)
+    collection = SimpleNamespace(
+        kind="collection", repo_id="dfc/demo", num_episodes=1
+    )
+
+    def episode(policy_id):
+        return SimpleNamespace(
+            metadata={
+                "policy": {
+                    "server": {
+                        "policy_artifact": {"artifact_id": policy_id}
+                    }
+                }
+            }
+        )
+
+    first_a = episode("policy-a")
+    first_b = episode("policy-b")
+    second_a = episode("policy-a")
+    by_repo = {
+        first.repo_id: [first_a, first_b],
+        second.repo_id: [second_a],
+    }
+    monkeypatch.setattr(app._storage, "collection_root", lambda: "/datasets")
+    monkeypatch.setattr(
+        app._storage,
+        "discover_datasets",
+        lambda root: [first, second, collection] if root == "/datasets" else [],
+    )
+    monkeypatch.setattr(
+        app._storage,
+        "list_episodes",
+        lambda dataset: by_repo[dataset.repo_id],
+    )
+
+    sources = app._policy_eval_annotation_sources("policy-a")
+
+    assert sources == ((first, (first_a,)), (second, (second_a,)))
+
+
+def test_policy_eval_chart_has_policy_wide_oopsiedata_action():
+    import inspect
+
+    from dual_flexiv_control.dashboard import app
+
+    source = inspect.getsource(app._render_policy_eval_chart)
+
+    assert 'heading[0].markdown("**Evaluation outcomes**")' in source
+    assert "heading[1].button(" in source
+    assert 'f"📝 Annotate ({rollout_count})"' in source
+    assert "_refresh_oopsie_conversion_runtime()" in source
+    assert "_policy_eval_annotation_sources(policy_id)" in source
+    assert "_oopsie_annotator.start_task_service(" in source
+    assert "_render_oopsie_annotation_dialog(" in source
+
+
+def test_policy_eval_figure_stacks_all_three_outcomes_per_dataset():
+    from dual_flexiv_control.dashboard import app
+
+    summaries = (
+        app._PolicyEvalDatasetSummary(
+            policy_id="policy-a",
+            dataset_repo_id="dfc/eval_a",
+            task_label="task a",
+            success=3,
+            failure=1,
+            unannotated=2,
+        ),
+        app._PolicyEvalDatasetSummary(
+            policy_id="policy-a",
+            dataset_repo_id="dfc/eval_b",
+            task_label="task b",
+            success=0,
+            failure=0,
+            unannotated=4,
+        ),
+    )
+
+    figure = app._policy_eval_figure(summaries)
+
+    assert figure.layout.barmode == "stack"
+    assert [trace.name for trace in figure.data] == [
+        "Success",
+        "Failure",
+        "Unannotated",
+    ]
+    assert [tuple(trace.y) for trace in figure.data] == [
+        (3, 0),
+        (1, 0),
+        (2, 4),
+    ]
+    assert [annotation.text for annotation in figure.layout.annotations] == [
+        "SR 75%",
+        "SR —",
+    ]
+
+
+def test_policy_eval_metadata_revision_tracks_saved_annotations(tmp_path):
+    from dual_flexiv_control.dashboard import app
+
+    metadata = tmp_path / "dfc" / "eval" / "meta" / "dfc.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text("{}")
+    before = app._policy_eval_metadata_revision(str(tmp_path))
+
+    metadata.write_text('{"episodes":{"0":{"metrics":{"success":true}}}}')
+    after = app._policy_eval_metadata_revision(str(tmp_path))
+
+    assert before != after
+    assert after[0][0] == "dfc/eval/meta/dfc.json"
 
 
 def test_policy_learning_form_has_arm_proprio_masks_without_camera_flavor_text():
@@ -2081,11 +3350,127 @@ def test_policy_learning_form_has_arm_proprio_masks_without_camera_flavor_text()
     assert '"Freeze PaliGemma backbone"' in panel
     assert "freeze_paligemma_backbone=freeze_paligemma_backbone" in panel
     assert '"Job name"' in panel
-    assert "job_name_missing = not job_name.strip()" in panel
+    assert "normalized_job_name_prefix = _training.job_name_suffix" in panel
     assert "or job_name_missing" in panel
     assert '"Job name (optional)"' not in panel
     assert '"Base checkpoint"' not in panel
+    assert '"Base model"' in panel
+    assert '"Output space"' in panel
+    assert "output_spaces=selected_output_spaces" in panel
+    assert "training_shape = st.columns(3)" in panel
+    assert "resources = st.columns(3)" in panel
     assert "Checked cameras are omitted before video decode" not in panel
+
+
+def test_policy_learning_sweep_parsers_dedupe_and_validate():
+    from dual_flexiv_control.dashboard import app
+
+    assert app._comma_sweep_tokens("alpha, beta, alpha", "Job name") == (
+        ("alpha", "beta"),
+        "",
+    )
+    assert app._positive_int_sweep("8, 16, 8", "Batch size") == (
+        (8, 16),
+        "",
+    )
+    assert app._positive_int_sweep("8, nope", "Batch size") == (
+        (),
+        "Batch size values must be whole numbers; got 'nope'.",
+    )
+    assert app._comma_sweep_tokens("alpha,", "Job name")[0] == ()
+
+
+def test_policy_learning_sweep_builds_cartesian_configs():
+    from dual_flexiv_control.dashboard import app
+
+    configs = app._training_sweep_configs(
+        base_policies=("pi05_base", "pi0_base"),
+        output_spaces=("qpos", "delta_qpos"),
+        finetune_modes=("lora", "full"),
+        train_steps=(10_000, 20_000),
+        batch_sizes=(8,),
+        gpu_types=("h100",),
+        gpu_devices=(1,),
+        walltimes=("1-00:00:00",),
+        job_name_prefix="replug",
+        training_host="killarney",
+        masked_cameras=("wrist_left",),
+        masked_proprio=("left",),
+        freeze_paligemma_backbone=False,
+        wandb_enabled=True,
+    )
+
+    assert len(configs) == 16
+    assert {
+        (
+            config.base_policy,
+            config.output_space,
+            config.finetune_mode,
+            config.num_train_steps,
+        )
+        for config in configs
+    } == set(
+        itertools.product(
+            ("pi05_base", "pi0_base"),
+            ("qpos", "delta_qpos"),
+            ("lora", "full"),
+            (10_000, 20_000),
+        )
+    )
+    assert all(config.base_checkpoint for config in configs)
+    assert len({config.job_name for config in configs}) == 16
+    assert all(config.job_name.startswith("replug__") for config in configs)
+    assert all("__model-" in config.job_name for config in configs)
+    assert all("__output-" in config.job_name for config in configs)
+    assert all("__ft-" in config.job_name for config in configs)
+    assert all("__steps-" in config.job_name for config in configs)
+
+
+def test_policy_learning_sweep_active_field_css_is_blue():
+    from dual_flexiv_control.dashboard import app
+
+    assert "st-key-learning_sweep_field_" in app._PAGE_CSS
+    assert '[class*="_active"] label' in app._PAGE_CSS
+    assert "border-color: #3b82f6" in app._PAGE_CSS
+    assert '[data-baseweb="tag"]' in app._PAGE_CSS
+    assert "background: #17345f" in app._PAGE_CSS
+
+
+def test_policy_learning_training_dataset_tags_are_blue():
+    from dual_flexiv_control.dashboard import app
+
+    assert '.st-key-learning_datasets [data-baseweb="tag"]' in app._PAGE_CSS
+    assert "border: 1px solid #315b91" in app._PAGE_CSS
+    assert "background: #17345f" in app._PAGE_CSS
+    assert "color: #e6f0ff" in app._PAGE_CSS
+
+
+def test_policy_learning_sweep_label_shows_active_multiplier(monkeypatch):
+    from dual_flexiv_control.dashboard import app
+
+    class Target:
+        keys = []
+
+        def container(self, **_kwargs):
+            self.keys.append(_kwargs["key"])
+            return self
+
+    monkeypatch.setattr(
+        app.st,
+        "session_state",
+        {"learning_test_sweep": ["lora", "full"]},
+    )
+
+    _field, display_label = app._sweep_field_container(
+        Target(),
+        field_key="test",
+        widget_key="learning_test_sweep",
+        label="Fine-tuning method",
+        default=("lora",),
+    )
+
+    assert display_label == "Fine-tuning method `×2`"
+    assert Target.keys == ["learning_sweep_field_test_active"]
 
 
 def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
@@ -2125,18 +3510,24 @@ def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
     mask_headers = []
 
     class Column:
-        def selectbox(self, label, _options, **_kwargs):
+        def container(self, **_kwargs):
+            return self
+
+        def multiselect(self, label, _options, **_kwargs):
             return {
-                "Fine-tuning method": "Full Rank",
-                "GPU partition": "h100",
-                "Walltime": "3-00:00:00",
+                "Base model": ["OpenPI π0 Base"],
+                "Output space": ["Joint position"],
+                "Fine-tuning method": ["Full Rank"],
+                "GPU partition": ["h100"],
+                "Walltime": ["3-00:00:00"],
             }[label]
 
-        def number_input(self, label, **_kwargs):
+        def text_input(self, label, **_kwargs):
             return {
-                "Training steps": 12_000,
-                "Batch size": 4,
-                "GPU request": 2,
+                "Training steps": "12000",
+                "Batch size": "4",
+                "GPU request": "2",
+                "Job name": "cube run",
             }[label]
 
         def checkbox(self, label, **_kwargs):
@@ -2157,7 +3548,8 @@ def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
             }[label]
 
         def markdown(self, value, **_kwargs):
-            mask_headers.append((value, _kwargs))
+            if value.startswith("**"):
+                mask_headers.append((value, _kwargs))
 
     monkeypatch.setattr(
         app._training,
@@ -2202,15 +3594,15 @@ def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
     )
     monkeypatch.setattr(
         app.st,
-        "selectbox",
-        lambda *_args, **_kwargs: "OpenPI π0 Base",
+        "container",
+        lambda **_kwargs: Column(),
     )
-    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         app.st,
         "text_input",
-        lambda _label, **_kwargs: "cube run",
+        lambda label, **_kwargs: {"Job name": "cube run"}[label],
     )
+    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         app.st,
         "checkbox",
@@ -2242,6 +3634,7 @@ def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
     app._render_policy_learning_panel((ds, second), registry)
 
     assert compilations == [(ds, second)]
+    assert launch_buttons[0][0] == "Launch 1 policy learning job"
     assert launch_buttons[0][1]["key"] == "learning_launch"
     assert launch_buttons[0][1]["disabled"] is False
     assert [selected for selected, _config, _user in launched] == [compiled]
@@ -2261,10 +3654,10 @@ def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
         masked_cameras=("wrist_right",),
         masked_proprio=("left", "right"),
         freeze_paligemma_backbone=True,
-        job_name="cube run",
+        job_name="cube-run",
         wandb_enabled=True,
     )
-    assert "Launched one policy-learning job" in toasts[0][0]
+    assert "Launched 1 policy learning job" in toasts[0][0]
     assert "5-episode dataset" in toasts[0][0]
     assert reruns == [True]
     assert mask_headers == [

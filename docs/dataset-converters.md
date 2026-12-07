@@ -136,7 +136,7 @@ Oopsie stores one HDF5 file per episode and external MP4s. Its official
 | gripper state | measured `<side>.gripper.0` or `observation.gripper_position` | Must be physical opening width in metres. A commanded width is not substituted for a missing measurement; legacy `q`-only episodes are rejected for Oopsie export and remain downloadable as LeRobot. |
 | `observations/video_paths/*` | `EpisodeData.assets` | Copy each finalized MP4 beside the HDF5 and write a relative path. Camera keys must match the supplied profile. |
 | human annotation | `meta/dfc.json` episode `episode_annotations.<cluster-user>` | Store the exact native HDF5 attr map: `schema`, `source`, `timestamp`, `success`, `episode_description`, `taxonomy_schema`, serialized `taxonomy`, and `additional_notes`. Export copies it directly onto `episode_annotations/<username>`. |
-| DFC rollout metric | `meta/dfc.json` episode `metrics.success` | Keep it as DFC evaluation metadata. It is not a human Oopsie annotation and must never be stamped into a human annotator subgroup. |
+| DFC rollout metric | `meta/dfc.json` episode `metrics.success` | Keep it as DFC evaluation metadata. When annotation opens, use it to preselect success/failure in that disposable Oopsie workspace; do not create a source human annotation until the annotator saves. Generic Oopsie export never stamps it into a human subgroup. |
 | policy identity | DFC episode `policy` metadata | Use it when constructing/selecting the Oopsie robot-policy profile and retain full source metadata in the conversion manifest. |
 
 Raw predictions, inference indices, controller commands, and other DFC-specific
@@ -161,8 +161,9 @@ Implemented now:
 6. Storage embeds OopsieData's official annotation application. It operates on
    fully converted, officially validated disposable HDF5 episodes; native
    per-annotator attrs are synchronized into DFC's sidecar and copied directly on
-   export. Numeric DFC eval success remains separate rather than impersonating a
-   human annotation.
+   export. DFC eval success remains separate, but is supplied as the initial
+   outcome in the disposable annotation UI; it becomes a human annotation only
+   after the annotator saves through that UI.
 
 Remaining work is broader golden coverage (bimanual, velocity control, camera
 failures, and partial rollouts), persistent progress/cancellation for large

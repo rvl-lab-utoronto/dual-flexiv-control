@@ -251,6 +251,53 @@ def test_shared_episode_recorder_enriches_and_commits_depth(tmp_path):
 # create / resume round-trip (needs lerobot)
 # --------------------------------------------------------------------------- #
 
+
+def test_evaluation_metadata_keeps_operator_result_in_dfc_metrics():
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.policy import evaluation_metadata
+
+    task = SimpleNamespace(
+        language_instruction="pick",
+        collection=SimpleNamespace(repo_id="dfc/pick"),
+        eval=SimpleNamespace(
+            frequency_hz=10,
+            num_timesteps=100,
+            home_tolerance=0.1,
+            home_timeout_s=5,
+            home_settle_s=0.2,
+        ),
+    )
+    policy_cfg = SimpleNamespace(
+        name="pi",
+        kind="openpi",
+        adapter="openpi",
+        transport="websocket",
+        host="localhost",
+        port=8000,
+        control=SimpleNamespace(kind="qpos"),
+        replan_steps=5,
+    )
+    common = dict(
+        task=task,
+        policy_cfg=policy_cfg,
+        policy=SimpleNamespace(server_metadata={}),
+        run_id="run",
+        control_sides=["left"],
+        timesteps=3,
+        inferences=1,
+        completed=False,
+        error=None,
+    )
+
+    assert evaluation_metadata(**common, success=True)["metrics"] == {
+        "success": True
+    }
+    assert evaluation_metadata(**common, success=False)["metrics"] == {
+        "success": False
+    }
+    assert evaluation_metadata(**common)["metrics"] == {}
+
 pytest.importorskip("lerobot")
 
 
@@ -291,18 +338,21 @@ def test_eval_episode_metadata_roundtrip(tmp_path):
         "task": "test",
     })
     recorder.save_episode({
-        "policy": {"name": "openpi"}, "metrics": {},
+        "policy": {"name": "openpi"}, "metrics": {"success": False},
     })
     recorder.finalize()
 
     metadata = read_dataset_metadata(tmp_path / "dfc" / "eval")
     assert metadata["kind"] == "eval"
     assert metadata["episodes"]["0"]["policy"]["name"] == "openpi"
+    assert metadata["episodes"]["0"]["metrics"]["success"] is False
     assert metadata["episodes"]["0"]["recorded_at"]
     dataset = storage.discover_datasets(str(tmp_path))[0]
     assert dataset.kind == "eval"
-    assert storage.list_episodes(dataset)[0].metadata["policy"]["name"] == "openpi"
-    assert storage.list_episodes(dataset)[0].recorded_at
+    stored_episode = storage.list_episodes(dataset)[0]
+    assert stored_episode.metadata["policy"]["name"] == "openpi"
+    assert stored_episode.metadata["metrics"]["success"] is False
+    assert stored_episode.recorded_at
 
 
 def _cfg_and_features(root, repo_id):

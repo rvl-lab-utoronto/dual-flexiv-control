@@ -223,7 +223,7 @@ def test_recorded_visualization_sections_are_specific():
 
 
 def test_read_episode_uses_recorded_action_field_not_current_config(dataset, monkeypatch):
-    # Even if the current control kind changed to qvel, replay must reflect the
+    # Even if the current control kind changed to delta_qpos, replay must reflect the
     # dataset's recorded q_d action (ghost present), because it parses stored names.
     frames, _ = replay.read_episode(dataset, 0)
     # recorded action field is q_d -> both arms get a ghost

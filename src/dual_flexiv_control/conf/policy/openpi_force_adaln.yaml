@@ -1,0 +1,22 @@
+defaults:
+  - base_policy
+  - /control@control: qpos_impedance
+
+# DFC-native π0.5 checkpoint using a one-second force representation only as
+# adaptive-normalization conditioning. The client resamples the high-rate right
+# wrist wrench stream to 15 ordered frames and sends the raw window. The server
+# owns EMA, normalization, and either frozen-VAE encoding or the raw ablation.
+name: openpi_force_adaln
+kind: remote
+adapter: openpi
+host: localhost
+port: 8000
+max_consecutive_errors: 3
+
+openpi:
+  request:
+    wrench_history_stream: right/wrench
+    wrench_history_frames: 15
+    wrench_history_hz: 15.0
+    wrench_history_key: observation/force_history
+    wrench_history_valid_key: observation/force_history_valid

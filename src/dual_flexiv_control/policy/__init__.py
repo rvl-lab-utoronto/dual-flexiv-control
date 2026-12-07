@@ -29,6 +29,10 @@ from .client import PolicyUnavailable
 from .client import RemotePolicy
 from .client import WebsocketTransport
 from .client import build_policy
+from .client import probe_policy_metadata
+from .client import validate_rtc_server_metadata
+from .contract import policy_contract_from_metadata
+from .contract import validate_runtime_policy_contract
 from .loop import EvalLoop
 from .loop import EvalNode
 from .loop import eef_horizon_stream_name
@@ -36,16 +40,17 @@ from .loop import horizon_stream_name
 from .loop import raw_prediction_stream_name
 from .observation import ObservationBuilder
 from .recording import EvalFrameBuilder
-from .recording import DemoInitialPose
 from .recording import eval_repo_id
 from .recording import evaluation_metadata
-from .recording import load_demo_initial_joint_positions
+from .rl import DEFAULT_RL_PROPRIO_SIGNALS
+from .rl import RLStep
+from .rl import RLStepBuilder
 
 __all__ = [
     "AcmeHttpTransport",
     "AcmeEndpointAdapter",
     "DFCStateActionLayout",
-    "DemoInitialPose",
+    "DEFAULT_RL_PROPRIO_SIGNALS",
     "EvalLoop",
     "EvalNode",
     "EvalFrameBuilder",
@@ -57,14 +62,19 @@ __all__ = [
     "PolicyEndpointAdapter",
     "PolicyUnavailable",
     "RemotePolicy",
+    "RLStep",
+    "RLStepBuilder",
     "WebsocketTransport",
     "build_policy",
+    "probe_policy_metadata",
+    "policy_contract_from_metadata",
     "build_adapter",
     "eef_horizon_stream_name",
     "eval_repo_id",
     "evaluation_metadata",
     "horizon_stream_name",
-    "load_demo_initial_joint_positions",
     "raw_prediction_stream_name",
     "register_adapter",
+    "validate_runtime_policy_contract",
+    "validate_rtc_server_metadata",
 ]

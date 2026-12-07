@@ -15,6 +15,7 @@ from dual_flexiv_control.configs import ArmCfg
 from dual_flexiv_control.configs import CameraCfg
 from dual_flexiv_control.configs import Config
 from dual_flexiv_control.configs import ControlCfg
+from dual_flexiv_control.configs import FactrLeaderCfg
 from dual_flexiv_control.configs import FactrNullSpaceGainsCfg
 from dual_flexiv_control.configs import StreamCfg
 from dual_flexiv_control.configs import TaskCfg
@@ -32,11 +33,37 @@ def test_stream_dummy_flag_defaults_false():
     assert cfg.arms.left.streams.q.dummy is False  # real hardware by default
 
 
+def test_default_collection_rates_are_unified_at_200_hz_except_lerobot():
+    cfg = OmegaConf.to_object(_compose("rig=bimanual"))
+
+    assert cfg.brain.rate_hz == pytest.approx(200.0)
+    for arm in cfg.arms.values():
+        assert arm.rate_hz == pytest.approx(200.0)
+        assert all(
+            stream.rate_hz == pytest.approx(200.0)
+            for stream in arm.streams.values()
+        )
+        assert arm.control.channel.rate_hz == pytest.approx(200.0)
+
+    assert cfg.task.collection.frequency_hz == pytest.approx(15.0)
+
+
 def test_runtime_save_grace_default_and_override():
     # The shutdown window the recording node gets to finalize its episode video
     # (see system._shutdown). Generous by default; CLI-tunable like any field.
     assert _compose().runtime.save_grace_s == pytest.approx(300.0)
     assert _compose("runtime.save_grace_s=15").runtime.save_grace_s == pytest.approx(15.0)
+
+
+def test_force_adaln_policy_selects_one_second_right_wrench_window():
+    cfg = OmegaConf.to_object(
+        _compose("rig=bimanual", "policy=openpi_force_adaln")
+    )
+    request = cfg.policy.openpi.request
+    assert request.wrench_history_stream == "right/wrench"
+    assert request.wrench_history_frames == 15
+    assert request.wrench_history_hz == pytest.approx(15.0)
+    assert request.wrench_history_key == "observation/force_history"
 
 
 def test_bench_rig_is_dummy_arm_plus_real_static_camera():
@@ -49,6 +76,23 @@ def test_bench_rig_is_dummy_arm_plus_real_static_camera():
     assert all(s.dummy for s in cfg.arms["left"].streams.values())  # whole arm fabricated
     assert cfg.cameras["static"].auto_serial is True                # binds the connected ZED
     assert cfg.recording.root == "datasets/bench"                   # output quarantined
+
+
+@pytest.mark.parametrize(
+    "rig",
+    sorted(p.stem for p in (__import__("pathlib").Path(__import__("dual_flexiv_control").__file__).parent / "conf" / "rig").glob("*.yaml")),
+)
+def test_every_rig_includes_the_static_camera(rig):
+    """2026-11-30: recording without the static view is not allowed on any rig (dfc/replug_right lost it)."""
+    cfg = OmegaConf.to_object(_compose(f"rig={rig}"))
+    assert any(c.placement == "static" for c in cfg.cameras.values()), f"rig {rig} has no static camera"
+
+
+def test_right_wrist_rig_is_static_plus_right_wrist():
+    cfg = OmegaConf.to_object(_compose("rig=right_wrist"))
+    assert set(cfg.arms) == {"right"}
+    assert set(cfg.cameras) == {"static", "wrist_right"}
+    assert cfg.cameras["static"].auto_serial is True
 
 
 def test_left_only_rig_single_real_arm():
@@ -158,6 +202,20 @@ def test_base_joint_torque_gain_for_every_live_leader_profile():
             ]
 
 
+def test_joint_torque_gain_accepts_zero_through_two():
+    assert FactrLeaderCfg(
+        joint_torque_gain=[0.0, 0.5, 1.0, 1.25, 1.5, 1.75, 2.0]
+    )
+    for invalid in (
+        [1.0] * 6,
+        [-0.01] + [1.0] * 6,
+        [2.01] + [1.0] * 6,
+        [float("nan")] + [1.0] * 6,
+    ):
+        with pytest.raises(ValueError, match=r"7 finite values in \[0, 2\]"):
+            FactrLeaderCfg(joint_torque_gain=invalid)
+
+
 def test_null_space_torque_gain_biases_base_joint_for_every_live_profile():
     base_gain_by_rig = {
         "left_only": 1.5,
@@ -178,24 +236,25 @@ def test_null_space_torque_gain_defaults_to_neutral_and_validates_shape():
         FactrNullSpaceGainsCfg(torque_gain=[1.0] * 6)
 
 
-def test_right_only_rig_single_real_arm():
-    right = OmegaConf.to_container(_compose("rig=right_only"), resolve=True)
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_single_arm_rig_matches_bimanual_subset(side):
+    single = OmegaConf.to_container(_compose(f"rig={side}_only"), resolve=True)
     bimanual = OmegaConf.to_container(_compose("rig=bimanual"), resolve=True)
 
-    # right_only must remain exactly bimanual minus every left-side component.
-    bimanual["arms"] = {"right": bimanual["arms"]["right"]}
+    # Single-arm rigs retain the selected side and only the static camera.
+    bimanual["arms"] = {side: bimanual["arms"][side]}
     bimanual["cameras"] = {"static": bimanual["cameras"]["static"]}
     bimanual["factr"]["servers"] = {
-        "right": bimanual["factr"]["servers"]["right"]
+        side: bimanual["factr"]["servers"][side]
     }
     bimanual["factr"]["leaders"] = {
-        "right": bimanual["factr"]["leaders"]["right"]
+        side: bimanual["factr"]["leaders"][side]
     }
     bimanual["factr"]["launch"]["teleop_modules"] = {
-        "right": bimanual["factr"]["launch"]["teleop_modules"]["right"]
+        side: bimanual["factr"]["launch"]["teleop_modules"][side]
     }
 
-    assert right == bimanual
+    assert single == bimanual
 
 
 def test_rig_composes_with_task_and_field_overrides():
@@ -203,6 +262,16 @@ def test_rig_composes_with_task_and_field_overrides():
     assert cfg.task.collection.repo_id == "dfc/handover"  # task picks the dataset
     assert cfg.recording.root == "datasets/bench"         # rig picks the destination
     assert cfg.arms.left.serial == "Rizon4-XYZ"           # CLI still wins over the rig
+
+
+def test_task_reset_skill_is_optional_and_overrideable():
+    assert _compose().task.reset_skill is None
+    assert _compose("task.reset_skill=replug-reset").task.reset_skill == "replug-reset"
+
+
+def test_task_reset_skill_rejects_an_invalid_skill_name():
+    with pytest.raises(ValueError, match="reset_skill"):
+        TaskCfg(reset_skill="not a skill name")
 
 
 def test_flexiv_interface_uses_fake_source_when_streams_dummy(tmp_path):
@@ -238,10 +307,21 @@ def test_composes_to_typed_objects_and_pickles():
 
 
 def test_proprio_stream_schema_matches_rdk_dims():
+    from dual_flexiv_control.proprio import FULL_RATE_PROPRIO_SIGNALS
+
     cfg = _compose("rig=bimanual")
     s = cfg.arms.right.streams
+    assert set(s) == set(FULL_RATE_PROPRIO_SIGNALS)
     assert (s.q.dim, s.dq.dim, s.tau.dim, s.tau_interact.dim) == (7, 7, 7, 7)
     assert (s.ft_sensor_raw.dim, s.wrench.dim, s.eef.dim, s.eef_vel.dim) == (6, 6, 7, 6)
+    assert (s.theta.dim, s.dtheta.dim, s.tau_des.dim, s.tau_dot.dim) == (7, 7, 7, 7)
+    assert (s.temperature.dim, s.flange_pose.dim, s.robot_timestamp.dim) == (7, 7, 2)
+    assert (
+        s.wrench_tcp.dim,
+        s.wrench_world.dim,
+        s.wrench_tcp_raw.dim,
+        s.wrench_world_raw.dim,
+    ) == (6, 6, 6, 6)
     assert cfg.arms.left.serial != cfg.arms.right.serial  # per-arm override applied
 
 
@@ -251,17 +331,19 @@ def test_all_control_schemas_present_and_shaped():
     def ctrl(kind: str):
         return _compose(f"control@policy.control={kind}").policy.control
 
-    # qpos -> NRT_JOINT_POSITION / SendJointPosition(q_d, dq_d, dq_max, ddq_max)
+    # All joint action spaces share NRT joint impedance and one command schema.
     qpos = ctrl("qpos")
-    assert qpos.mode == "NRT_JOINT_POSITION"
+    assert qpos.mode == "NRT_JOINT_IMPEDANCE"
     assert qpos.send_fn == "SendJointPosition"
     assert dict(qpos.command) == {"q_d": 7, "dq_d": 7, "dq_max": 7, "ddq_max": 7}
     assert list(qpos.streamed) == ["q_d", "dq_d"]  # setpoint dim 14
 
-    # qvel -> velocity is the only streamed quantity (arm integrates q_d)
-    qvel = ctrl("qvel")
-    assert qvel.mode == "NRT_JOINT_POSITION"
-    assert list(qvel.streamed) == ["dq_d"]
+    # delta_qpos is accumulated before the same absolute controller boundary.
+    delta_qpos = ctrl("delta_qpos")
+    assert delta_qpos.mode == "NRT_JOINT_IMPEDANCE"
+    assert delta_qpos.command.delta_q_d == 7
+    assert list(delta_qpos.streamed) == ["q_d", "dq_d"]
+    assert delta_qpos.joint_impedance == qpos.joint_impedance
 
     # qpos_overdamped -> same schema as qpos, but NRT_JOINT_IMPEDANCE
     # tracking via SetJointImpedance instead of a fixed high-gain position loop)
@@ -335,11 +417,13 @@ def test_policies_select_controls_and_tasks_do_not():
     assert aloha.policy.control.joint_impedance.K_q_fraction == pytest.approx(1.0)
     assert all(arm.control == aloha.policy.control for arm in aloha.arms.values())
 
-    qvel = OmegaConf.to_object(
-        _compose("rig=bimanual", "control@policy.control=qvel")
+    delta_qpos = OmegaConf.to_object(
+        _compose("rig=bimanual", "control@policy.control=delta_qpos")
     )
-    assert qvel.policy.control.kind == "qvel"
-    assert all(arm.control.kind == "qvel" for arm in qvel.arms.values())
+    assert delta_qpos.policy.control.kind == "delta_qpos"
+    assert all(
+        arm.control.kind == "delta_qpos" for arm in delta_qpos.arms.values()
+    )
 
     # Changing only the task cannot change action/controller semantics.
     handover = OmegaConf.to_object(_compose("task=handover", "rig=bimanual"))
@@ -439,6 +523,7 @@ def test_task_switch_and_field_overrides():
 
 def test_replug_home_uses_zero_right_j7_and_matching_rdk_tcp_pose():
     obj = OmegaConf.to_object(_compose("task=replug"))
+    assert obj.task.reset_skill == "replug-reset"
     collection = obj.task.collection
     assert collection.start_qpos["right"] == pytest.approx(
         [

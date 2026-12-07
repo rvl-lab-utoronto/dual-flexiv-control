@@ -37,6 +37,32 @@ uv run deploy/openpi_dfc/serve_dfc_policy.py \
   --port 8000
 ```
 
+### Test-time RTC
+
+The same checkpoint can be served with inference-time Real-Time Chunking. This
+keeps the previous chunk executing while the next chunk is sampled and guides
+the flow sampler toward the still-committed prefix:
+
+```bash
+uv run deploy/openpi_dfc/serve_dfc_policy.py \
+  --checkpoint /path/to/checkpoint \
+  --norm-stats /path/to/norm_stats.json \
+  --output-space qpos \
+  --rtc \
+  --port 8000
+```
+
+In the dashboard's Policies shelf, choose **OpenPI RTC** from **Server
+version** before launching the local server. In Eval, choose the matching
+`openpi_rtc` policy type. The client verifies the server's RTC protocol and
+sampler settings before motion, so selecting `openpi_rtc` against a standard
+OpenPI endpoint fails closed.
+
+This path currently supports JAX π0/π0.5 checkpoints with absolute-qpos DFC
+actions. It uses test-time Jacobian guidance only; the checkpoint does not need
+RTC-specific training. The default execution horizon, guidance cap, and prefix
+taper are `10`, `10.0`, and `exp`, respectively.
+
 The base weights are not fine-tuned on DFC demonstrations. Keep follower
 control inhibited and validate the returned trajectories as a dry run before
 considering an explicitly fine-tuned checkpoint.
@@ -54,9 +80,10 @@ dashboard restarts. Existing pre-registry training logs are imported into that
 history on discovery.
 
 The detailed panel selects either low-memory **LoRA** (the default) or
-full-parameter fine-tuning, chooses an **L40S** or **H100** Slurm GPU type,
-requests the number of GPUs exposed to the job (and used by OpenPI's FSDP mesh),
-and controls camera masking. `static_left`
+full-parameter fine-tuning. Killarney offers **L40S** and **H100** Slurm jobs;
+Borabora offers direct jobs on its **RTX PRO 6000 Blackwell** GPUs. The GPU count
+is exposed to OpenPI's FSDP mesh on either executor. The panel also controls
+camera masking. `static_left`
 maps to OpenPI's base slot; the optional left/right wrist videos map to the two
 wrist slots. Checked or unavailable cameras are removed before decode, and
 `static_right` remains outside the three-slot OpenPI input contract. At least one
@@ -68,6 +95,9 @@ step, and batch environment overrides continue to apply. Cluster walltime is a
 per-job choice among the Killarney queue ceilings: 3 hours, 12 hours, 1 day,
 3 days, or 7 days. It defaults to 1 day, or to `DFC_CLUSTER_WALLTIME` when that
 variable is set to one of those ceilings before the dashboard starts.
+Borabora jobs run until completion and are supervised by the dependency-free
+staged `training_host_agent.py`; see `docs/training-hosts.md` for paths,
+overrides, custom host profiles, and polling behavior.
 Weights & Biases logging is enabled by default for both dashboard and direct
 launches. Uncheck it in Policy Learning or pass `--no-wandb` to opt out.
 
@@ -93,3 +123,44 @@ state offsets.
 
 The entry point includes a compatibility adapter for the DFC LeRobot v3
 layout because this OpenPI checkout pins an older LeRobot reader.
+
+## Force adaLN conditioning
+
+Pass the published fixed-window VAE when training a π0.5 policy:
+
+```bash
+python /path/to/dual-flexiv-control/deploy/openpi_dfc/train_dfc_policy.py \
+  ... \
+  --model-type pi05 \
+  --force-conditioning vae_adaln \
+  --force-vae-checkpoint /data/james/dfc-policy-learning/jobs/2026-09-02_17-29-03_force-vae-fixed-1s/output/force_vae.pt
+```
+
+The checkpoint consumes 15 samples at 15 Hz from the six-axis
+`viz.right.wrench` feature (and `viz_meta.right.wrench.valid`), not the
+seven-axis joint-torque streams. Its frozen posterior mean has shape `[8, 96]`.
+The frozen VAE's `[8, 96]` posterior mean is flattened and projected directly
+into the action expert's adaptive RMSNorm conditioning. It is not appended to
+the transformer sequence and there is no force-memory attention path. The new
+projection is zero-initialized and trains with the policy; the VAE remains
+frozen on CPU. Training keeps a run-owned copy and packages it into each
+committed checkpoint at `assets/dual_flexiv/force_vae.pt`, so pulled policies
+do not depend on another training run's filesystem.
+
+Use `--force-conditioning raw_adaln` for the matched raw-feature ablation. It
+applies the same EMA and q01/q99 scaling from the VAE checkpoint, then sends the
+normalized `[15, 6]` wrench history directly to the adaLN projection without
+running the VAE. Omit both force flags for the matched baseline.
+
+Serve the resulting checkpoint with its packaged VAE, and select
+`policy=openpi_force_adaln` on the robot so the 200 Hz wrist-wrench ring is
+resampled into the matching one-second history:
+
+```bash
+python /path/to/dual-flexiv-control/deploy/openpi_dfc/serve_dfc_policy.py \
+  --checkpoint /path/to/force-conditioned/checkpoint \
+  --norm-stats /path/to/norm_stats.json \
+  --model-type pi05 \
+  --force-conditioning vae_adaln \
+  --force-vae-checkpoint /path/to/force-conditioned/checkpoint/assets/dual_flexiv/force_vae.pt
+```

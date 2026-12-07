@@ -18,7 +18,14 @@ format.
 
 from __future__ import annotations
 
+import numpy as np
+
 from ..collection.features import FrameBuilder
+
+
+FORCE_HISTORY_KEY = "observation.force_history"
+FORCE_HISTORY_VALID_KEY = "observation.force_history_valid"
+FORCE_WRENCH_DIM = 6
 
 
 class ObservationBuilder:
@@ -37,19 +44,42 @@ class ObservationBuilder:
         instruction: str,
         state_signals,
         video: bool = True,
+        wrench_history_stream: str = "",
+        wrench_history_frames: int = 0,
+        wrench_history_hz: float = 15.0,
     ) -> None:
         # No teleop sides: the frame has an empty action, which build() drops.
         self._frames = FrameBuilder(
             arms, [], cameras, instruction, list(state_signals), video=video
         )
         self.layout = self._frames.layout
+        self.wrench_history_stream = str(wrench_history_stream)
+        self.wrench_history_frames = (
+            int(wrench_history_frames) if self.wrench_history_stream else 0
+        )
+        self.wrench_history_hz = float(wrench_history_hz)
+        if self.wrench_history_stream and self.wrench_history_frames <= 0:
+            raise ValueError(
+                "wrench_history_frames must be positive when force memory is enabled"
+            )
+        if self.wrench_history_stream and self.wrench_history_hz <= 0:
+            raise ValueError(
+                "wrench_history_hz must be positive when force memory is enabled"
+            )
 
     # -- canonical layout -------------------------------------------------------
 
     @property
     def stream_names(self) -> list[str]:
         """Every stream to subscribe to (proprio state + camera views)."""
-        return self._frames.stream_names
+        return list(
+            dict.fromkeys(
+                [
+                    *self._frames.stream_names,
+                    *([self.wrench_history_stream] if self.wrench_history_stream else []),
+                ]
+            )
+        )
 
     @property
     def state_dim(self) -> int:
@@ -79,11 +109,27 @@ class ObservationBuilder:
         """
         features = self._frames.features()
         features.pop("action", None)
+        if self.wrench_history_stream:
+            features[FORCE_HISTORY_KEY] = {
+                "dtype": "float32",
+                "shape": (self.wrench_history_frames, FORCE_WRENCH_DIM),
+            }
+            features[FORCE_HISTORY_VALID_KEY] = {
+                "dtype": "float32",
+                "shape": (self.wrench_history_frames,),
+            }
         return features
 
     def bind_stream_metadata(self, metadata: dict) -> None:
         """Derive observation dimensions from attached producer manifests."""
         self._frames.bind_stream_metadata(metadata)
+        if self.wrench_history_stream:
+            entry = metadata[self.wrench_history_stream]
+            if int(entry.dim) != FORCE_WRENCH_DIM:
+                raise ValueError(
+                    f"force-memory stream {self.wrench_history_stream!r} has dim {entry.dim}; "
+                    f"expected {FORCE_WRENCH_DIM}"
+                )
         self.layout = self._frames.layout
 
     def state_slice(self, side: str, signal: str) -> slice:
@@ -118,4 +164,32 @@ class ObservationBuilder:
         if frame is None:
             return None
         frame.pop("action")  # zero-length (no teleop sides) — not an observation
+        if self.wrench_history_stream:
+            samples = observation[self.wrench_history_stream]
+            history = np.asarray(samples.data, dtype=np.float32)
+            if history.ndim != 2 or history.shape[1] != FORCE_WRENCH_DIM:
+                raise ValueError(
+                    f"force-memory stream must have shape (time, {FORCE_WRENCH_DIM}), "
+                    f"got {history.shape}"
+                )
+            if history.shape[0] == 0:
+                return None
+            if history.shape[0] > self.wrench_history_frames:
+                history = history[-self.wrench_history_frames :]
+            elif history.shape[0] < self.wrench_history_frames:
+                history = np.concatenate(
+                    [
+                        np.repeat(
+                            history[:1],
+                            self.wrench_history_frames - history.shape[0],
+                            axis=0,
+                        ),
+                        history,
+                    ],
+                    axis=0,
+                )
+            frame[FORCE_HISTORY_KEY] = history
+            frame[FORCE_HISTORY_VALID_KEY] = (
+                np.isfinite(history).all(axis=-1).astype(np.float32)
+            )
         return frame

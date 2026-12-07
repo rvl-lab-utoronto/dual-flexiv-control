@@ -6,11 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 
 from dual_flexiv_control.policy_artifact import POLICY_ARTIFACT_SCHEMA
 from dual_flexiv_control.policy_artifact import POLICY_ARTIFACT_SCHEMA_VERSION
 from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
+from dual_flexiv_control.policy_artifact import policy_action_source
+from dual_flexiv_control.policy_artifact import policy_output_space
 
 if __package__:
     from .dfc_policy import CAMERA_KEYS
@@ -149,8 +152,24 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model-type", choices=("pi0", "pi05"), default="pi05")
     parser.add_argument(
+        "--output-space",
+        choices=("qpos", "delta_qpos", "end_effector", "eef_vel", "force"),
+        default="qpos",
+    )
+    parser.add_argument(
         "--base-checkpoint",
         help="Checkpoint directory (defaults to the selected model's public base)",
+    )
+    parser.add_argument(
+        "--force-vae-checkpoint",
+        type=Path,
+        help="Checkpoint supplying the VAE or raw-history preprocessing contract.",
+    )
+    parser.add_argument(
+        "--force-conditioning",
+        choices=("none", "vae_adaln", "raw_adaln"),
+        default="none",
+        help="Inject no force, VAE features, or raw history through adaptive RMSNorm only.",
     )
     parser.add_argument("--num-train-steps", type=int, default=20_000)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -194,6 +213,12 @@ def _parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable Weights & Biases logging (default: enabled)",
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Resume from the newest checkpoint in the existing output directory",
     )
     return parser.parse_args()
 
@@ -250,6 +275,20 @@ def _request_gpus(count: int) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
 
 
+def _package_force_vae_checkpoints(checkpoints_base: Path, source: Path) -> None:
+    """Add the frozen Force-VAE to every committed checkpoint in this run."""
+    for metadata in checkpoints_base.rglob("_CHECKPOINT_METADATA"):
+        checkpoint = metadata.parent
+        if not checkpoint.name.isdigit():
+            continue
+        params = checkpoint / "params"
+        if not (params / "_METADATA").is_file():
+            continue
+        target = checkpoint / "assets" / "dual_flexiv" / "force_vae.pt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
 def _model_freeze_filter(model_config, *, freeze_paligemma_backbone: bool):
     """Combine the fine-tuning mode's filter with optional VLM freezing."""
     import flax.nnx as nnx
@@ -291,6 +330,42 @@ def main() -> None:
         )
     masked_cameras = _masked_cameras(args.masked_cameras)
     masked_proprio = parse_proprio_arms(args.masked_proprio)
+    output = policy_output_space(args.output_space)
+    dataset_info = json.loads(
+        (dataset_root / "meta" / "info.json").read_text(encoding="utf-8")
+    )
+    force_contract = None
+    if args.force_conditioning != "none":
+        if args.force_vae_checkpoint is None:
+            raise ValueError("force conditioning requires --force-vae-checkpoint")
+        if args.model_type != "pi05":
+            raise ValueError("force conditioning requires --model-type pi05")
+        if __package__:
+            from .force_conditioning import load_force_vae_contract
+        else:
+            from force_conditioning import load_force_vae_contract
+
+        force_contract = load_force_vae_contract(
+            args.force_vae_checkpoint,
+            dataset_fps=float(dataset_info["fps"]),
+            compute_sha256=True,
+        )
+        features = dataset_info.get("features") or {}
+        missing_force_features = [
+            key
+            for key in (force_contract.wrench_key, force_contract.valid_key)
+            if key not in features
+        ]
+        if missing_force_features:
+            raise ValueError(
+                "dataset is missing Force-VAE input feature(s): "
+                + ", ".join(missing_force_features)
+            )
+    elif args.force_vae_checkpoint is not None:
+        raise ValueError("select --force-conditioning when passing a Force-VAE checkpoint")
+    action_source = policy_action_source(
+        dataset_info.get("features"), output.key
+    )
     active_cameras = _active_camera_keys(dataset_root, masked_cameras)
     _request_gpus(args.gpu_devices)
 
@@ -309,8 +384,21 @@ def main() -> None:
     from serve_dfc_policy import DFCDataConfig
 
     output_dir = args.output_dir.expanduser().resolve()
-    config_name = f"{args.model_type}_dfc_{args.finetune_mode}_finetune"
+    config_name = (
+        f"{args.model_type}_dfc_{args.finetune_mode}_finetune"
+        + (f"_{args.force_conditioning}" if force_contract is not None else "")
+    )
     model_kwargs = {"pi05": args.model_type == "pi05"}
+    if force_contract is not None:
+        feature_shape = (
+            (force_contract.num_tokens, force_contract.latent_dim)
+            if args.force_conditioning == "vae_adaln"
+            else (force_contract.window_frames, force_contract.wrench_dim)
+        )
+        model_kwargs.update(
+            force_feature_tokens=feature_shape[0],
+            force_feature_dim=feature_shape[1],
+        )
     if args.finetune_mode == "lora":
         model_kwargs.update(
             paligemma_variant="gemma_2b_lora",
@@ -320,7 +408,21 @@ def main() -> None:
     assets_base = output_dir / "assets"
     checkpoints_base = output_dir / "checkpoints"
     norm_stats = assets_base / config_name / "dual_flexiv" / "norm_stats.json"
-    compute_norm_stats(dataset_root, norm_stats, horizon=model_config.action_horizon)
+    compute_norm_stats(
+        dataset_root,
+        norm_stats,
+        horizon=model_config.action_horizon,
+        output_space=output.key,
+    )
+    packaged_force_vae = None
+    if force_contract is not None:
+        # Keep a run-owned copy from the beginning so even an in-progress or
+        # interrupted policy can be pulled after the original VAE run moves.
+        packaged_force_vae = assets_base / "force_vae.pt"
+        source_force_vae = Path(force_contract.checkpoint_path)
+        if source_force_vae.resolve() != packaged_force_vae.resolve():
+            packaged_force_vae.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_force_vae, packaged_force_vae)
 
     base_checkpoint = args.base_checkpoint or (
         f"gs://openpi-assets/checkpoints/{args.model_type}_base"
@@ -344,8 +446,22 @@ def main() -> None:
             repo_id=args.dataset_repo_id,
             camera_keys=active_cameras,
             masked_proprio=masked_proprio,
+            output_space=output.key,
+            action_source_direct=action_source.direct,
+            action_gripper_indices=action_source.gripper_indices,
+            action_primary_keys=action_source.primary_keys,
+            force_vae_checkpoint=(
+                str(packaged_force_vae.resolve()) if packaged_force_vae else None
+            ),
+            force_conditioning=args.force_conditioning,
+            force_wrench_key=(force_contract.wrench_key if force_contract else ""),
+            force_valid_key=(force_contract.valid_key if force_contract else ""),
+            force_window_frames=(force_contract.window_frames if force_contract else 0),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(checkpoint),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            checkpoint,
+            missing_regex=(r".*(lora|force_).*$" if force_contract else r".*lora.*"),
+        ),
         assets_base_dir=str(assets_base),
         checkpoint_base_dir=str(checkpoints_base),
         num_train_steps=args.num_train_steps,
@@ -357,11 +473,13 @@ def main() -> None:
         # proven July DFC training configuration.
         num_workers=0,
         fsdp_devices=args.gpu_devices,
+        resume=args.resume,
         wandb_enabled=args.wandb,
         policy_metadata={
             "policy_artifact_schema": POLICY_ARTIFACT_SCHEMA,
             "policy_artifact_schema_version": POLICY_ARTIFACT_SCHEMA_VERSION,
             "policy_contract": canonical_dfc_policy_contract(
+                output_space=output.key,
                 action_horizon=model_config.action_horizon
             ).to_dict(),
             "model_type": f"{args.model_type}_dfc_{args.finetune_mode}",
@@ -369,6 +487,7 @@ def main() -> None:
             "dataset": args.dataset_repo_id,
             "base_checkpoint": base_checkpoint,
             "finetune_mode": args.finetune_mode,
+            "output_space": output.key,
             "gpu_devices": args.gpu_devices,
             "camera_mapping": {
                 "base_0_rgb": (
@@ -390,10 +509,22 @@ def main() -> None:
             "masked_cameras": list(masked_cameras),
             "masked_proprio": list(masked_proprio),
             "freeze_paligemma_backbone": args.freeze_paligemma_backbone,
+            **(
+                {
+                    "force_conditioning": args.force_conditioning,
+                    "force_encoder": force_contract.to_dict(),
+                }
+                if force_contract is not None
+                else {}
+            ),
         },
         **mode_config,
     )
-    train_script.main(config)
+    try:
+        train_script.main(config)
+    finally:
+        if packaged_force_vae is not None:
+            _package_force_vae_checkpoints(checkpoints_base, packaged_force_vae)
 
 
 if __name__ == "__main__":

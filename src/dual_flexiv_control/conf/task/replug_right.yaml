@@ -1,0 +1,23 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Unplug the charger block and plug it into the middle outlet."
+# The existing replug-reset skill drives both arms; this task has no reset skill.
+reset_skill: null
+collection:
+  repo_id: dfc/replug_right
+  num_episodes: 50
+  # Raw follower home qpos [rad]; commanded TCP must match before teleop starts.
+  start_qpos:
+    right: [0.5556194186, -0.7086071372, 0.0268635117, 1.8783422709, -0.8714709878, 0.6721090674, 0.0]
+  # RDK RobotStates.tcp_pose corresponding to the raw qpos above. The right
+  # quaternion applies the local-J7 rotation from the recorded pose to J7=0.
+  # [x, y, z, qw, qx, qy, qz]. RDK FK of the command is compared to this target.
+  start_eef_pose:
+    right: [0.6176389456, 0.0495535769, 0.1837178469, 0.1487000974, -0.5438435653, 0.8258758429, 0.0071789026]
+  start_position_tolerance_m: 0.5
+  start_rotation_tolerance_rad: 0.6
+  start_control_ramp_s: 2.0
+eval:
+  num_timesteps: 2000

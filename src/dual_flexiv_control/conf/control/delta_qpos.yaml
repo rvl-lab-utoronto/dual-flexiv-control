@@ -1,0 +1,11 @@
+defaults:
+  - qpos
+  - _self_
+
+# Per-policy-step joint-position deltas over the same absolute impedance path as
+# qpos. The policy executor cumulatively integrates delta_q_d into an absolute
+# q_d, then streams it with zero velocity feedforward.
+kind: delta_qpos
+command:
+  delta_q_d: 7
+streamed: [q_d, dq_d]

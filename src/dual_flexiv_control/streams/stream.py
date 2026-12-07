@@ -105,6 +105,11 @@ class StreamReader:
     def capacity(self) -> int:
         return self._ring.capacity
 
+    @property
+    def write_count(self) -> int:
+        """Total samples published by the producer since this stream was created."""
+        return self._ring.write_count
+
     def last(self, k: int) -> Samples:
         """Return up to the newest ``k`` samples, oldest -> newest."""
         return self._ring.last(k)

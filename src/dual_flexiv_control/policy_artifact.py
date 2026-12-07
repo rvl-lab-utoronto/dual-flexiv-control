@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from dataclasses import dataclass
+from dataclasses import field
 from typing import ClassVar
 
 from .layout import DFCStateActionLayout
@@ -27,6 +28,7 @@ class PolicyOutputSpaceSpec:
     key: str
     label: str
     action_field: str
+    telemetry_signal: str
     arm_dim: int
     space: str
     model_representation: str
@@ -53,24 +55,27 @@ POLICY_OUTPUT_SPACES = {
         key="qpos",
         label="Joint position",
         action_field="q_d",
+        telemetry_signal="q",
         arm_dim=7,
         space="joint_position_target",
         model_representation="delta_from_current_state",
         wire_representation="absolute",
     ),
-    "qvel": PolicyOutputSpaceSpec(
-        key="qvel",
-        label="Joint velocity",
-        action_field="dq_d",
+    "delta_qpos": PolicyOutputSpaceSpec(
+        key="delta_qpos",
+        label="Delta joint position",
+        action_field="delta_q_d",
+        telemetry_signal="q",
         arm_dim=7,
-        space="joint_velocity",
+        space="delta_joint_position_target",
         model_representation="direct",
-        wire_representation="velocity",
+        wire_representation="delta",
     ),
     "end_effector": PolicyOutputSpaceSpec(
         key="end_effector",
         label="End-effector pose",
         action_field="pose_d",
+        telemetry_signal="eef",
         arm_dim=7,
         space="end_effector_pose",
         model_representation="direct",
@@ -80,6 +85,7 @@ POLICY_OUTPUT_SPACES = {
         key="eef_vel",
         label="End-effector velocity",
         action_field="twist_d",
+        telemetry_signal="eef_vel",
         arm_dim=6,
         space="end_effector_twist",
         model_representation="direct",
@@ -89,6 +95,7 @@ POLICY_OUTPUT_SPACES = {
         key="force",
         label="End-effector wrench",
         action_field="wrench_d",
+        telemetry_signal="wrench",
         arm_dim=6,
         space="end_effector_wrench",
         model_representation="direct",
@@ -106,6 +113,90 @@ def policy_output_space(value: object) -> PolicyOutputSpaceSpec:
             f"unknown policy output space {value!r}; choose one of: "
             f"{', '.join(POLICY_OUTPUT_SPACES)}"
         ) from None
+
+
+@dataclass(frozen=True)
+class PolicyActionSource:
+    """How to derive one selected output space from a recorded dataset row."""
+
+    direct: bool
+    gripper_indices: tuple[int, int] = ()
+    primary_keys: tuple[str, str] = ()
+    validity_keys: tuple[str, str] = ()
+
+
+def policy_action_source(
+    features: object, output_space: object
+) -> PolicyActionSource:
+    """Resolve a dataset action adapter without changing the source dataset."""
+    if not isinstance(features, dict):
+        raise ValueError("dataset has no feature metadata")
+    output = policy_output_space(output_space)
+    action = features.get("action")
+    if not isinstance(action, dict):
+        raise ValueError("dataset has no action feature")
+    shape = tuple(int(size) for size in (action.get("shape") or ()))
+    names = tuple(str(name) for name in (action.get("names") or ()))
+    if output.key == "delta_qpos":
+        qpos = policy_output_space("qpos")
+        if names == qpos.action_names and shape == (qpos.action_dim,):
+            # The OpenPI data transform finite-differences this commanded q_d
+            # horizon. Never substitute measured robot velocity telemetry.
+            return PolicyActionSource(direct=True)
+        raise ValueError(
+            "Delta joint position training requires a canonical commanded-qpos "
+            "action with named q_d and gripper columns"
+        )
+    if (names == output.action_names and shape == (output.action_dim,)) or (
+        not names and shape == (output.action_dim,)
+    ):
+        return PolicyActionSource(direct=True)
+
+    try:
+        gripper_indices = (
+            names.index("left.gripper"),
+            names.index("right.gripper"),
+        )
+    except ValueError:
+        raise ValueError(
+            "recorded action needs named left.gripper and right.gripper columns"
+        ) from None
+
+    primary_keys = tuple(
+        f"viz.{side}.{output.telemetry_signal}" for side in ("left", "right")
+    )
+    for key in primary_keys:
+        feature = features.get(key)
+        feature_shape = (
+            tuple(int(size) for size in (feature.get("shape") or ()))
+            if isinstance(feature, dict) else ()
+        )
+        if feature_shape != (output.arm_dim,):
+            raise ValueError(
+                f"dataset cannot derive {output.label}: {key} has shape "
+                f"{feature_shape or None}, expected ({output.arm_dim},)"
+            )
+    validity_keys = tuple(
+        key.replace("viz.", "viz_meta.", 1) + ".valid"
+        for key in primary_keys
+    )
+    for key in validity_keys:
+        feature = features.get(key)
+        feature_shape = (
+            tuple(int(size) for size in (feature.get("shape") or ()))
+            if isinstance(feature, dict) else ()
+        )
+        if feature_shape != (1,):
+            raise ValueError(
+                f"dataset cannot verify derived {output.label}: {key} has "
+                f"shape {feature_shape or None}, expected (1,)"
+            )
+    return PolicyActionSource(
+        direct=False,
+        gripper_indices=gripper_indices,
+        primary_keys=primary_keys,
+        validity_keys=validity_keys,
+    )
 
 
 def _mapping(value: object) -> dict[str, object]:
@@ -174,9 +265,10 @@ class PolicyVectorSpec:
 class PolicyIOContract:
     """Semantic contract at the robot/model boundary.
 
-    DFC sends absolute joint targets over the policy wire.  The OpenPI data
-    transform trains the joint portion as deltas and converts predictions back
-    to absolute targets before serving; grippers remain absolute throughout.
+    The selected control kind determines the action names, width, and physical
+    meaning. Qpos is normalized as model-space offsets and converted back to
+    absolute targets for serving. Delta qpos is finite-differenced from recorded
+    commanded q_d and remains relative on the wire. Grippers remain absolute.
     """
 
     contract_id: str
@@ -307,6 +399,7 @@ class PolicyDatasetSpec:
     num_episodes: int = 0
     num_frames: int = 0
     duration_s: float = 0.0
+    action_source: dict[str, object] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, payload: object) -> "PolicyDatasetSpec":
@@ -317,6 +410,10 @@ class PolicyDatasetSpec:
             num_episodes=int(value.get("num_episodes") or 0),
             num_frames=int(value.get("num_frames") or 0),
             duration_s=float(value.get("duration_s") or 0.0),
+            action_source=dict(
+                value.get("action_source")
+                if isinstance(value.get("action_source"), dict) else {}
+            ),
         )
 
 
@@ -409,11 +506,17 @@ class PolicyArtifactMetadata:
             raise ValueError(
                 "policy artifact state must be 'planned' or 'available'"
             )
-        if self.artifact_state == "available" and (
-            not self.checkpoint.path or not self.normalization.path
+        if self.artifact_state == "available" and not self.checkpoint.path:
+            raise ValueError(
+                "available policy artifacts require a checkpoint path"
+            )
+        if (
+            self.artifact_state == "available"
+            and self.model.family == "openpi"
+            and not self.normalization.path
         ):
             raise ValueError(
-                "available policy artifacts require checkpoint and normalization paths"
+                "available OpenPI artifacts require a normalization path"
             )
 
     def to_dict(self) -> dict[str, object]:

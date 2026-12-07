@@ -16,12 +16,15 @@ streams.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime as dt
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from functools import lru_cache
 import html
+import importlib
+import itertools
 import json
 import logging
 import math
@@ -43,6 +46,7 @@ from dual_flexiv_control.dashboard import cameras as _cameras
 from dual_flexiv_control.dashboard import cluster as _cluster
 from dual_flexiv_control.dashboard import downloads as _downloads
 from dual_flexiv_control.dashboard import factr_servers as _factr_srv
+from dual_flexiv_control.dashboard import foot_pedal as _foot_pedal
 from dual_flexiv_control.dashboard import logs as _logs
 from dual_flexiv_control.dashboard import oopsie_annotator as _oopsie_annotator
 from dual_flexiv_control.dashboard import policy_pulls as _policy_pulls
@@ -51,6 +55,7 @@ from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard import training as _training
 from dual_flexiv_control.dashboard import training_dataset as _training_dataset
+from dual_flexiv_control.dashboard import training_hosts as _training_hosts
 from dual_flexiv_control.dashboard.arms import ArmStatus
 from dual_flexiv_control.dashboard.arms import LeaderStatus
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
@@ -107,12 +112,21 @@ CONTROL_MODES = ("Run", "Calibrate")
 CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Logs")
 #: Storage's fast, single-selection episode filters, in display order.
 STORAGE_KINDS = ("Demo", "Skill", "Eval")
-#: Shared sidebar grid: label, selector, launch action, edit, trailing action.
-CONTROL_ROW_COLUMNS = (0.55, 2.45, 1.1, 0.55, 0.55)
-#: Task row gives the two-click home-pose action enough room for its full label.
-TASK_ROW_COLUMNS = (0.55, 1.75, 1.05, 1.45, 0.45)
-#: Eval uses the same label share, followed by policy, host, port, and launch.
-EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1)
+#: Skill row uses the same six-column/6.3-unit grid as Task and Eval. Its final
+#: cell is an alignment spacer so the label-to-first-control edge is identical.
+CONTROL_ROW_COLUMNS = (0.55, 2.9, 1.3, 0.55, 0.55, 0.45)
+#: Task row: label, task, collect, reset+collect, home pose, edit.
+TASK_ROW_COLUMNS = (0.55, 1.55, 1.0, 1.35, 1.4, 0.45)
+#: Task-aware leader row: wider label, toggle, then Task-grid alignment spacers.
+#: Keeping six columns preserves the exact inter-column gap and toggle width of
+#: the Task row; the extra 0.25 units fit "Leaders" without text overflow.
+LEADER_ROW_COLUMNS = (0.8, 1.55, 1.0, 1.1, 1.4, 0.45)
+#: Keep the task leader toggle responsive while the daemon processes its HTTP
+#: fan-out; live FACTR state replaces this optimistic label as soon as it agrees.
+_TASK_LEADER_ACTION_KEY = "_task_leader_next_action"
+_TASK_LEADER_ACTION_TTL_S = 5.0
+#: Eval uses the same label share, followed by policy, host, port, launch, reset.
+EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1, 1.1)
 #: Camera-view refresh cadence (live shm reads pace themselves; missing → error tile).
 CAMERA_REFRESH = "0.15s"
 #: Logs-view tail cadence while "Follow" is on (a running system logs a beat every ~2s).
@@ -267,11 +281,12 @@ _PAGE_CSS = """
 .dfc-inline-control-label {
     display: flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     height: 2.5rem;
     margin: 0 !important;
     padding: 0 !important;
     line-height: 1 !important;
+    white-space: nowrap !important;
     transform: translateY(-9px);
 }
 .st-key-storage_selector_section {
@@ -339,6 +354,9 @@ _PAGE_CSS = """
 .st-key-storage_selector_section [data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]:hover {
     background: var(--dfc-storage-kind-hover) !important;
 }
+.st-key-task_control_row,
+.st-key-task_leader_control_row,
+.st-key-skill_control_row,
 .st-key-eval_control_row {
     padding-block: 0.35rem;
 }
@@ -355,6 +373,15 @@ _PAGE_CSS = """
     background-color: #15803d !important;
     border-color: #15803d !important;
 }
+.st-key-reset_collect button:not(:disabled) {
+    background-color: #d97706 !important;
+    border-color: #d97706 !important;
+    color: white !important;
+}
+.st-key-reset_collect button:not(:disabled):hover {
+    background-color: #b45309 !important;
+    border-color: #b45309 !important;
+}
 .st-key-eval_launch button,
 .st-key-repeat_launch button {
     background-color: #16a34a !important;
@@ -366,6 +393,15 @@ _PAGE_CSS = """
     background-color: #15803d !important;
     border-color: #15803d !important;
 }
+.st-key-task_reset button:not(:disabled) {
+    background-color: #d97706 !important;
+    border-color: #d97706 !important;
+    color: white !important;
+}
+.st-key-task_reset button:not(:disabled):hover {
+    background-color: #b45309 !important;
+    border-color: #b45309 !important;
+}
 .st-key-learning_launch button:not(:disabled) {
     background-color: #2563eb !important;
     border-color: #2563eb !important;
@@ -374,6 +410,49 @@ _PAGE_CSS = """
 .st-key-learning_launch button:not(:disabled):hover {
     background-color: #1d4ed8 !important;
     border-color: #1d4ed8 !important;
+}
+/* Policy-learning sweep fields keep Streamlit's native above-widget label so
+   the Cartesian multiplier cannot be reordered below the input. A multi-valued
+   field advertises itself with the same blue on its label and input outline. */
+[class*="st-key-learning_sweep_field_"] {
+    gap: 0.2rem !important;
+}
+[class*="st-key-learning_sweep_field_"][class*="_active"] label,
+[class*="st-key-learning_sweep_field_"][class*="_active"] label p,
+[class*="st-key-learning_sweep_field_"][class*="_active"] label code {
+    color: #3b82f6;
+}
+[class*="st-key-learning_sweep_field_"][class*="_active"] label code {
+    margin-left: 0.15rem;
+    padding: 0;
+    background: transparent;
+    font-size: 0.75rem;
+    font-weight: 750;
+    line-height: 1;
+}
+[class*="st-key-learning_sweep_field_"] [data-baseweb="tag"],
+.st-key-learning_datasets [data-baseweb="tag"] {
+    border: 1px solid #315b91 !important;
+    background: #17345f !important;
+    color: #e6f0ff !important;
+}
+[class*="st-key-learning_sweep_field_"] [data-baseweb="tag"] span,
+[class*="st-key-learning_sweep_field_"] [data-baseweb="tag"] svg,
+.st-key-learning_datasets [data-baseweb="tag"] span,
+.st-key-learning_datasets [data-baseweb="tag"] svg {
+    color: #e6f0ff !important;
+    fill: #e6f0ff !important;
+}
+[class*="st-key-learning_sweep_field_"][class*="_active"]
+    [data-baseweb="select"] > div,
+[class*="st-key-learning_sweep_field_"][class*="_active"]
+    [data-baseweb="input"],
+[class*="st-key-learning_sweep_field_"][class*="_active"]
+    [data-baseweb="base-input"] {
+    border-color: #3b82f6 !important;
+    box-shadow: 0 0 0 1px #3b82f6 !important;
+    outline: 1px solid #3b82f6 !important;
+    outline-offset: -1px !important;
 }
 [class*="st-key-policy_server_launch"] button:not(:disabled) {
     background-color: #7c3aed !important;
@@ -809,20 +888,150 @@ def _registry() -> _runner.RunRegistry:
     return _runner.RunRegistry()
 
 
-_CLUSTER_USER_STATE_KEY = "cluster_user"
+def _configure_pedal_collection(
+    registry: _runner.RunRegistry,
+    task: TaskInfo | None,
+    rig: str,
+    control_enabled: dict[str, bool] | None = None,
+) -> None:
+    """Configure pedal intent, including on a cached pre-pedal registry."""
+    configure = getattr(registry, "configure_pedal_collection", None)
+    if configure is not None:
+        configure(task, rig, control_enabled)
+        return
+    controls = (
+        None
+        if control_enabled is None
+        else {str(side): bool(value) for side, value in control_enabled.items()}
+    )
+    registry._pedal_collection_compat = (task, rig, controls) if task else None
 
 
-def _active_cluster_username() -> str:
-    """Return the cluster account selected by this dashboard session."""
-    options = _cluster.configured_cluster_usernames()
-    selected = st.session_state.get(_CLUSTER_USER_STATE_KEY, options[0])
-    return _cluster.validate_cluster_username(selected)
+def _handle_pedal_tap() -> str:
+    """Dispatch one tap, tolerating a cached pre-pedal ``RunRegistry``."""
+    registry = _registry()
+    handle = getattr(registry, "handle_pedal_tap", None)
+    if handle is not None:
+        return handle()
+
+    view = registry.manager.view()
+    if view.run_active or getattr(view, "pending", None) is not None:
+        registry.stop_active()
+        return "stop"
+    target = getattr(registry, "_pedal_collection_compat", None)
+    if target is None or view.state != "viewing":
+        return "ignored"
+    task, rig, control_enabled = target
+    try:
+        registry.launch(
+            task,
+            "collection",
+            rig,
+            control_enabled=control_enabled,
+        )
+    except RuntimeError as exc:
+        log.warning("foot pedal collection start refused: %s", exc)
+        return "ignored"
+    return "collection"
+
+
+def _handle_pedal_double_tap() -> str:
+    """Upgrade the first tap's stop into an exact active-run restart."""
+    registry = _registry()
+    handle = getattr(registry, "handle_pedal_double_tap", None)
+    if handle is not None:
+        return handle()
+    restart = getattr(registry.manager, "restart_run", None)
+    if restart is None or not restart():
+        return "ignored"
+    return "restart"
 
 
 @st.cache_resource
-def _cluster_connection(username: str) -> _cluster.ClusterSocketManager:
-    """One SSH control-socket manager per selectable cluster account."""
-    return _cluster.ClusterSocketManager(user=username)
+def _pedal_monitor() -> _foot_pedal.FootPedalMonitor:
+    """Keep one hardware reader across Streamlit's top-to-bottom reruns."""
+    return _foot_pedal.FootPedalMonitor(
+        _handle_pedal_tap,
+        on_double_tap=_handle_pedal_double_tap,
+    )
+
+
+_CLUSTER_USER_STATE_KEY = "cluster_user"
+_TRAINING_HOST_STATE_KEY = "training_host"
+_LEARNING_HOST_STATE_KEY = "learning_training_host"
+
+
+def _active_training_host() -> _training_hosts.TrainingHostProfile:
+    hosts = _training_hosts.configured_training_hosts()
+    by_key = {host.key: host for host in hosts}
+    selected = str(
+        st.session_state.get(
+            _TRAINING_HOST_STATE_KEY,
+            os.environ.get("DFC_TRAIN_HOST", "killarney"),
+        )
+    )
+    host = by_key.get(selected, hosts[0])
+    if selected != host.key:
+        st.session_state[_TRAINING_HOST_STATE_KEY] = host.key
+    return host
+
+
+def _active_cluster_username() -> str:
+    """Return the selected training host's active SSH account."""
+    options = _active_training_host().users
+    selected = st.session_state.get(_CLUSTER_USER_STATE_KEY, options[0])
+    if selected not in options:
+        selected = options[0]
+        st.session_state[_CLUSTER_USER_STATE_KEY] = selected
+    return _cluster.validate_cluster_username(selected)
+
+
+def _select_learning_training_host() -> None:
+    """Apply the Policy Learning selector before Streamlit reruns the page."""
+    host = _training_hosts.training_host(
+        str(st.session_state[_LEARNING_HOST_STATE_KEY])
+    )
+    st.session_state[_TRAINING_HOST_STATE_KEY] = host.key
+    if st.session_state.get(_CLUSTER_USER_STATE_KEY) not in host.users:
+        st.session_state[_CLUSTER_USER_STATE_KEY] = host.users[0]
+
+
+def _render_learning_training_host_selector(
+) -> _training_hosts.TrainingHostProfile:
+    """Render the Policy Learning host choice and sync the connection card."""
+    hosts = _training_hosts.configured_training_hosts()
+    active = _active_training_host()
+    st.session_state[_LEARNING_HOST_STATE_KEY] = active.key
+    selected = st.selectbox(
+        "Training host",
+        tuple(host.key for host in hosts),
+        key=_LEARNING_HOST_STATE_KEY,
+        format_func=lambda value: next(
+            host.label for host in hosts if host.key == value
+        ),
+        on_change=_select_learning_training_host,
+        help=(
+            "Select where the dataset snapshot is staged and training runs. "
+            "This also switches the host shown in the top connection card."
+        ),
+    )
+    return _training_hosts.training_host(str(selected))
+
+
+@st.cache_resource
+def _cluster_connection(
+    username: str,
+    training_host: str = "killarney",
+) -> _cluster.ClusterSocketManager:
+    """One SSH control socket per training-host/account pair."""
+    host = _training_hosts.training_host(training_host)
+    if host.key == "killarney":
+        return _cluster.ClusterSocketManager(user=username, host=host.ssh_host)
+    return _cluster.ClusterSocketManager(
+        user=username,
+        host=host.ssh_host,
+        socket_scope=host.key,
+    )
 
 
 def _render_rig_status_card(rig: RigInfo | None) -> None:
@@ -861,10 +1070,12 @@ def _render_rig_status_card(rig: RigInfo | None) -> None:
 
 @st.fragment(run_every="5s")
 def _render_cluster_status_bar() -> None:
-    """Always-visible cluster connectivity plus explicit connect/disconnect."""
-    usernames = _cluster.configured_cluster_usernames()
+    """Always-visible training-host connectivity and account selection."""
+    hosts = _training_hosts.configured_training_hosts()
+    host = _active_training_host()
+    usernames = host.users
     username = _active_cluster_username()
-    manager = _cluster_connection(username)
+    manager = _cluster_connection(username, host.key)
     status = manager.status()
     dot = {
         "connected": _status_dot("green", "connected"),
@@ -881,14 +1092,26 @@ def _render_cluster_status_bar() -> None:
     ):
         st.markdown(f"{dot} **User**", unsafe_allow_html=True)
         st.selectbox(
-            "Cluster user",
+            "Training host",
+            tuple(item.key for item in hosts),
+            index=tuple(item.key for item in hosts).index(host.key),
+            key=_TRAINING_HOST_STATE_KEY,
+            format_func=lambda value: next(
+                item.label for item in hosts if item.key == value
+            ),
+            label_visibility="collapsed",
+            width=180,
+            help="Choose where datasets are staged and policy training executes.",
+        )
+        st.selectbox(
+            "Training host user",
             usernames,
             index=usernames.index(username),
             key=_CLUSTER_USER_STATE_KEY,
             format_func=lambda value: f"{value}@{manager.host}",
             label_visibility="collapsed",
             width=300,
-            help="Choose which cluster account dashboard actions authenticate as.",
+            help="Choose the SSH account used for training and annotations.",
         )
         if status.connected:
             clicked = st.button(
@@ -918,7 +1141,7 @@ def _render_cluster_status_bar() -> None:
         try:
             result = operation()
         except Exception as exc:  # noqa: BLE001 - keep auth failures visible
-            st.error(f"Cluster connection action failed: {exc}", icon="🛑")
+            st.error(f"Training-host connection action failed: {exc}", icon="🛑")
         else:
             if result.ok:
                 st.toast(result.message, icon="🔐")
@@ -944,6 +1167,7 @@ def _restart_platform_from_desktop() -> None:
             "--user",
             "--collect",
             f"--unit={unit}",
+            f"--setenv=DFC_DASHBOARD_RIG={_arms.active_rig() or 'bimanual'}",
             str(script),
         ],
         check=False,
@@ -981,21 +1205,88 @@ def _render_platform_restart_card() -> None:
         except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
             st.error(str(exc), icon="🛑")
         else:
-            st.toast("Restarting the complete platform…", icon="⏻")
+            st.toast("Restarting the complete platform…", icon="🔄")
 
 
 def _render_sidebar_platform_controls(rig: RigInfo | None) -> None:
-    """Full-width Rig/Cluster/Power row above the hardware statuses."""
-    with st.container(
-        key="sidebar_platform_controls",
-        horizontal=True,
-        horizontal_alignment="distribute",
-        vertical_alignment="center",
-        gap="small",
-    ):
-        _render_rig_status_card(rig)
+    """Rig/power row followed by a full-width User connection row."""
+    with st.container(key="sidebar_platform_controls"):
+        with st.container(
+            key="sidebar_platform_primary_row",
+            horizontal=True,
+            horizontal_alignment="distribute",
+            vertical_alignment="center",
+            gap="small",
+        ):
+            _render_rig_status_card(rig)
+            _render_platform_restart_card()
         _render_cluster_status_bar()
-        _render_platform_restart_card()
+
+
+def _restart_session_services(registry: _runner.RunRegistry) -> bool:
+    """Reload the full hardware session and its cached dashboard configuration."""
+    view = registry.session_view()
+    if view.run_active or view.pending is not None:
+        return False
+    _arms.reset()
+    _cameras.reset()
+    _storage.reset()
+    _skills.reset()
+    _calibration.reset()
+    return registry.restart_session(_arms.active_rig(), _arms.runtime_is_sim())
+
+
+def _render_session_service_controls(registry: _runner.RunRegistry) -> None:
+    """Visible controls for a persistent stop or a full configuration reload."""
+    view = registry.session_view()
+    busy = view.run_active or view.pending is not None
+    # Streamlit can retain a registry created before these methods were added.
+    # Do not replace its manager: it still owns live hardware subprocesses.
+    available = all(
+        callable(getattr(registry, name, None))
+        for name in ("stop_session", "restart_session")
+    )
+    with st.container(border=True, key="session_service_controls"):
+        st.markdown("**Session services**")
+        st.caption(
+            "Support the teacher before stopping or restarting: torque turns off. "
+            "Restart reloads calibration; recording stays off."
+        )
+        stop, restart = st.columns(2)
+        stop_clicked = stop.button(
+            "■ Stop session", key="stop_session_services",
+            use_container_width=True, disabled=not available or busy or view.state == "down",
+            help="Stop arm, camera, and teacher services. They stay stopped until restarted.",
+        )
+        restart_clicked = restart.button(
+            "↻ Restart session", key="restart_session_services",
+            use_container_width=True, disabled=not available or busy,
+            help="Reload all configuration and reconnect the current rig in viewing mode.",
+        )
+        if not available:
+            st.info("Restart the dashboard once to load these new session controls.")
+        elif busy:
+            st.caption("Stop the run and wait for saving to finish before changing services.")
+        elif view.state == "down":
+            st.caption(view.message or "Session services are stopped.")
+        if stop_clicked or restart_clicked:
+            try:
+                ok = (
+                    _restart_session_services(registry)
+                    if restart_clicked else registry.stop_session()
+                )
+            except Exception as exc:  # noqa: BLE001 - keep lifecycle errors visible
+                st.error(f"Could not change session services: {exc}", icon="🛑")
+            else:
+                if ok:
+                    st.session_state.pop(_TASK_LEADER_ACTION_KEY, None)
+                    st.toast(
+                        "Session restarted with current configuration."
+                        if restart_clicked else "Session services stopped."
+                    )
+                    st.rerun()
+                else:
+                    st.warning("A run is active or queued. Stop it before changing services.")
 
 
 def _reset_services(registry: _runner.RunRegistry) -> bool:
@@ -1014,7 +1305,8 @@ def _reset_services(registry: _runner.RunRegistry) -> bool:
     5. Re-spawn both visualization consumers and the session daemon. Replay
        remains lazy.
     """
-    if registry.session_view().run_active:
+    view = registry.session_view()
+    if view.run_active or view.pending is not None:
         return False
     registry.reset()
     registry.manager.shutdown()  # release the arms/cameras; respawned below
@@ -1033,8 +1325,7 @@ def _reset_services(registry: _runner.RunRegistry) -> bool:
     _plot_server()
     _runner.reset_viewer()
     # Fresh daemon on the (possibly re-read) rig/sim; the viewer discovers it.
-    registry.ensure_session(_arms.active_rig(), _arms.runtime_is_sim())
-    return True
+    return registry.restart_session(_arms.active_rig(), _arms.runtime_is_sim())
 
 
 def _eval_launchable(view) -> bool:
@@ -1123,12 +1414,24 @@ def _inspect_policy_server(policy: str, host: str, port: int) -> PolicyServerInf
 def _render_policy_server_info(info: PolicyServerInfo) -> None:
     """Compact server/checkpoint summary with full metadata on hover."""
     dot = _status_dot(
-        "green" if info.reachable else "red",
-        "reachable" if info.reachable else "unavailable",
+        "green" if info.reachable and info.compatible else "red",
+        (
+            "compatible"
+            if info.reachable and info.compatible
+            else "incompatible"
+            if info.reachable
+            else "unavailable"
+        ),
     )
     transport = "WebSocket" if info.transport == "websocket" else info.transport.upper()
     checkpoint = f" · checkpoint `{info.checkpoint}`" if info.checkpoint else ""
-    state = "" if info.reachable else " · unavailable"
+    state = (
+        ""
+        if info.reachable and info.compatible
+        else " · incompatible"
+        if info.reachable
+        else " · unavailable"
+    )
     with st.container(key="policy_server_details"):
         st.caption(
             f"{dot} **{info.display_type} · {transport}** · `{info.endpoint}`"
@@ -1217,7 +1520,10 @@ def _render_controls(
     # platform controls below this workspace. The task controls what is
     # demonstrated/evaluated here.
     by_name = {t.name: t for t in tasks}
-    task_cols = st.columns(TASK_ROW_COLUMNS, gap="small", vertical_alignment="center")
+    with st.container(key="task_control_row"):
+        task_cols = st.columns(
+            TASK_ROW_COLUMNS, gap="small", vertical_alignment="center"
+        )
     task_cols[0].markdown(
         '<h4 class="dfc-inline-control-label">Task</h4>',
         unsafe_allow_html=True,
@@ -1229,6 +1535,14 @@ def _render_controls(
         help="Manipulation task from conf/task — instruction, dataset, episode counts.",
     )
     task = by_name.get(selected)
+    _configure_pedal_collection(registry, task, rig.name, control_enabled)
+    skill_infos = _skills.discover()
+    reset_info = _reset_skill_for_task(task, skill_infos)
+    reset_skill_name = None if task is None else getattr(task, "reset_skill", None)
+    reset_sides_selected = bool(
+        reset_info is not None
+        and all(control_enabled.get(side, False) for side in reset_info.sides)
+    )
     home_pose_for_task = bool(
         task is not None
         and view.phase == "home_pose"
@@ -1247,12 +1561,48 @@ def _render_controls(
         use_container_width=True,
         disabled=task is None or not (collection_launchable or switching),
         help=(
-            "Teleoperated demonstration gathering (keyboard shortcut: C). While "
+            "Teleoperated demonstration gathering (keyboard shortcut: C; the "
+            "foot pedal toggles collection and a double tap resets the active "
+            "run). While "
             "a run is active this switches to it: the current run stops (its "
             "episode saves), then collection starts — no manual retries."
         ),
     )
-    home_pose_clicked = task_cols[3].button(
+    if task is None:
+        reset_collect_help = "Select a task first."
+    elif not reset_skill_name:
+        reset_collect_help = (
+            f"Task `{task.name}` has no reset_skill. Add one to its task YAML."
+        )
+    elif reset_info is None:
+        reset_collect_help = (
+            f"Task `{task.name}` names reset skill `{reset_skill_name}`, but that "
+            "skill is not available under skill.root."
+        )
+    elif not reset_sides_selected:
+        reset_collect_help = (
+            "Enable every arm taught in the reset skill before resetting and "
+            f"collecting: {', '.join(reset_info.sides)}."
+        )
+    else:
+        reset_collect_help = (
+            f"Run `{reset_info.name}` first, then automatically start Collection "
+            "only if reset finishes successfully. Stop or failure cancels Collection."
+        )
+    reset_collect_clicked = task_cols[3].button(
+        "↺ Reset + Collect",
+        key="reset_collect",
+        use_container_width=True,
+        disabled=(
+            task is None
+            or reset_info is None
+            or not reset_sides_selected
+            or not collection_launchable
+            or view.pending is not None
+        ),
+        help=reset_collect_help,
+    )
+    home_pose_clicked = task_cols[4].button(
         "Save home pose" if home_pose_for_task else "Record home pose",
         key="home_pose_record",
         use_container_width=True,
@@ -1270,7 +1620,7 @@ def _render_controls(
         ),
     )
     if task is not None:
-        if task_cols[4].button(
+        if task_cols[5].button(
             "✏️", key="task_edit", use_container_width=True,
             help=f"Open conf/task/{task.path.name} in VSCode on this machine.",
         ):
@@ -1281,6 +1631,18 @@ def _render_controls(
                 registry, task, "collection", rig.name,
                 control_enabled=control_enabled, switch=switching,
             )
+        if reset_collect_clicked and reset_info is not None:
+            try:
+                registry.reset_and_collect(
+                    task,
+                    reset_info.name,
+                    rig.name,
+                    control_enabled=control_enabled,
+                )
+            except RuntimeError as exc:
+                st.error(str(exc), icon="⚠️")
+            else:
+                st.rerun()
         if home_pose_clicked:
             capture_key = "_home_pose_capture"
             if home_pose_for_task:
@@ -1329,7 +1691,7 @@ def _render_controls(
                     st.error(str(exc), icon="⚠️")
                 else:
                     st.rerun()
-    _collection_keybinds()
+    _render_task_leader_controls(registry, task)
 
     # Skills are another launch choice, not a separate section. Keep their
     # selector adjacent to Task and reveal actions/details only after selection.
@@ -1398,6 +1760,48 @@ def _render_controls(
             policy=policy, host=host, port=port,
             control_enabled=control_enabled, switch=switching,
         )
+    reset_configured = bool(reset_skill_name)
+    if reset_configured:
+        if reset_info is None:
+            reset_help = (
+                f"Task `{task.name}` names reset skill `{reset_skill_name}`, but "
+                "that skill is not available under skill.root. Teach or rename "
+                "the reset demonstration first."
+            )
+        elif not reset_sides_selected:
+            reset_help = (
+                "Enable every arm taught in the reset skill before running it: "
+                f"{', '.join(reset_info.sides)}."
+            )
+        else:
+            reset_help = (
+                f"Run `{reset_info.name}` to restore the physical scene for this "
+                "task. During an active run, the current episode is stopped and "
+                "saved before reset starts."
+            )
+        if eval_cols[5].button(
+            "⇄ Reset task" if switching else "↺ Reset task",
+            key="task_reset",
+            use_container_width=True,
+            disabled=(
+                reset_info is None
+                or not reset_sides_selected
+                or not (_eval_launchable(view) or switching)
+            ),
+            help=reset_help,
+        ) and task is not None and reset_info is not None:
+            try:
+                registry.launch_skill(
+                    reset_info.name,
+                    rig.name,
+                    task=task.name,
+                    control_enabled=control_enabled,
+                    switch=switching,
+                )
+            except RuntimeError as exc:
+                st.error(str(exc), icon="⚠️")
+            else:
+                st.rerun()
     if port_error:
         st.caption(f":red[{port_error}]")
     elif policy is not None and host is not None and port is not None:
@@ -1408,17 +1812,192 @@ def _render_controls(
             f"{host or 'config host'}:{port or 'config port'}]"
         )
 
+    _render_eval_outcome_controls(registry, view)
     _render_active_run_stop(registry)
 
     if view.run_active:
         st.caption(
             "A run is active — ⇄ switches straight to a new run (the current "
-            "episode saves first), or ■ Stop just ends it."
+            "episode saves first), ■ Stop / one pedal tap ends it, and a pedal "
+            "double tap resets it."
         )
     elif view.state == "starting":
         st.caption("Session starting — arms and cameras coming up…")
     elif view.state == "down":
         st.caption("Session daemon is not running — see the Logs tab.")
+
+    # The zero-height keyboard bridge still owns a Streamlit layout node. Keep
+    # it after all control rows so it cannot alter Task↔Skill spacing.
+    _collection_keybinds()
+
+
+def _render_task_leader_controls(
+    registry: _runner.RunRegistry,
+    task: TaskInfo | None,
+) -> None:
+    """One task-aware, live-state leader toggle between Task and Skill."""
+    view = registry.session_view()
+    with st.container(key="task_leader_control_row"):
+        columns = st.columns(
+            LEADER_ROW_COLUMNS, gap="small", vertical_alignment="center"
+        )
+    columns[0].markdown(
+        '<h4 class="dfc-inline-control-label">Leaders</h4>',
+        unsafe_allow_html=True,
+    )
+    sides = configured_leader_sides()
+    statuses = [_arms.read_leader_grav_comp_status(side) for side in sides]
+    live_action = _factr_toggle_action(
+        [_arms.grav_comp_state(status) for status in statuses]
+    )
+    action = live_action
+    optimistic = st.session_state.get(_TASK_LEADER_ACTION_KEY)
+    if isinstance(optimistic, dict):
+        expected = optimistic.get("action")
+        expires_at = optimistic.get("expires_at")
+        if expected not in {"enable", "disable"} or not isinstance(
+            expires_at, (int, float)
+        ):
+            st.session_state.pop(_TASK_LEADER_ACTION_KEY, None)
+        elif live_action == expected or time.monotonic() >= expires_at:
+            st.session_state.pop(_TASK_LEADER_ACTION_KEY, None)
+        else:
+            action = expected
+    toggle_key = "task_leaders_toggle"
+    columns[5].markdown(
+        _factr_toggle_button_css(
+            toggle_key, solid=action == "enable", color="#16a34a"
+        ),
+        unsafe_allow_html=True,
+    )
+    label = {
+        "enable": "▶ Enable leaders",
+        "disable": "■ Disable leaders",
+        None: "Leaders unavailable",
+    }[action]
+    enable_blocked = bool(
+        action == "enable"
+        and (
+            task is None
+            or view.state != "viewing"
+            or view.pending is not None
+        )
+    )
+    if action == "enable" and task is not None:
+        help_text = (
+            "Enable every configured FACTR leader for the selected task. This "
+            "sets the task's saved home pose as the null-space target, enables "
+            "null-space regulation and follower force feedback, then starts "
+            "the gravity/static-friction/master torque ramp."
+        )
+    elif action == "enable":
+        help_text = (
+            "Select a task first so its saved home pose can be used for "
+            "null-space regulation."
+        )
+    elif action == "disable":
+        help_text = (
+            "De-energize every FACTR leader through the existing three-second "
+            "master torque ramp, then explicitly disable force feedback and "
+            "null-space regulation. During leader control this also stops the "
+            "run so the followers hold safely."
+        )
+    else:
+        help_text = "Wait for live leader status before changing leader torque."
+    clicked = columns[1].button(
+        label,
+        key=toggle_key,
+        use_container_width=True,
+        disabled=(
+            not sides
+            or action is None
+            or view.state in {"down", "starting"}
+            or enable_blocked
+        ),
+        help=help_text,
+    )
+    if clicked and action == "enable" and task is not None:
+        ok = registry.enable_leaders(task.name)
+        if ok:
+            st.session_state[_TASK_LEADER_ACTION_KEY] = {
+                "action": "disable",
+                "expires_at": time.monotonic() + _TASK_LEADER_ACTION_TTL_S,
+            }
+            st.toast(
+                f"Enabling leaders for task `{task.name}`…", icon="🤖"
+            )
+            st.rerun()
+        else:
+            st.warning("Session daemon not reachable.", icon="⚠️")
+    elif clicked and action == "disable":
+        ok = registry.disable_leaders()
+        if ok:
+            st.session_state[_TASK_LEADER_ACTION_KEY] = {
+                "action": "enable",
+                "expires_at": time.monotonic() + _TASK_LEADER_ACTION_TTL_S,
+            }
+            st.toast("Disabling leaders over three seconds…", icon="🔻")
+            st.rerun()
+        else:
+            st.warning("Session daemon not reachable.", icon="⚠️")
+
+
+def _render_eval_outcome_controls(registry: _runner.RunRegistry, view) -> None:
+    """Finish the current eval with one success/failure click."""
+    if view.state != "eval":
+        return
+    # Streamlit can re-execute this page while an imported SessionView class and
+    # cached RunRegistry instance still predate this feature. Keep that live
+    # upgrade usable until Reset services replaces the daemon and its facade.
+    cache_key = (
+        f"eval_outcome:{getattr(view, 'run_id', '')}:"
+        f"{getattr(view, 'run_seq', 0)}"
+    )
+    reported_success = getattr(view, "eval_success", None)
+    if reported_success is not None:
+        st.session_state[cache_key] = reported_success
+    selected_success = st.session_state.get(cache_key)
+    with st.container(key="eval_outcome_row"):
+        st.caption("Episode outcome · one click labels, stops, and saves this eval")
+        success_col, failure_col = st.columns(2, gap="small")
+        success = success_col.button(
+            "✓ Success" + (" · selected" if selected_success is True else ""),
+            key="eval_success",
+            type="primary" if selected_success is True else "secondary",
+            use_container_width=True,
+            help="Record metrics.success=true, stop the eval, and save its episode.",
+        )
+        failure = failure_col.button(
+            "✕ Failure" + (" · selected" if selected_success is False else ""),
+            key="eval_failure",
+            type="primary" if selected_success is False else "secondary",
+            use_container_width=True,
+            help="Record metrics.success=false, stop the eval, and save its episode.",
+        )
+    if success or failure:
+        selected = bool(success)
+        setter = getattr(registry, "set_eval_success", None)
+        if setter is None:
+            manager = registry.manager
+            setter = getattr(manager, "set_eval_success", None)
+            if setter is None:
+                setter = lambda value: manager.send(  # noqa: E731
+                    {"cmd": "set_eval_success", "success": value}
+                )
+        if setter(selected):
+            st.session_state[cache_key] = selected
+            if registry.stop_active():
+                st.toast(
+                    f"Eval marked {'success' if selected else 'failure'} · saving episode"
+                )
+                st.rerun(scope="app")
+            else:
+                st.error(
+                    "Outcome was recorded, but the session daemon did not accept the "
+                    "stop request. Use Stop to save the episode."
+                )
+        else:
+            st.error("Could not reach the session daemon; outcome was not recorded.")
 
 
 def _render_arm_row(s: ArmStatus) -> None:
@@ -2029,7 +2608,7 @@ def _render_active_run_stop(registry: _runner.RunRegistry) -> None:
             else "Stopping…"
         )
     else:
-        label = "■ Stop [Space]"
+        label = "■ Stop [Space / Pedal]"
     if st.button(
         label,
         key="collection_stop" if active.phase == "collection" else "run_stop",
@@ -2109,12 +2688,20 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
     if view.message and _service_message_section(view.message) is None:
         st.warning(view.message, icon="⚠️")
     if view.pending:
-        st.info(
-            f"⇄ Switching to **{view.pending.get('phase') or '?'}** — the "
-            "current run is stopping / the arms are winding down; the new run "
-            "starts automatically.",
-            icon="⏳",
-        )
+        pending_phase = view.pending.get("phase") or "?"
+        if view.pending.get("after_success_run_seq") is not None:
+            st.info(
+                f"↺ Reset in progress — **{pending_phase}** starts automatically "
+                "after a successful reset. Stop or failure cancels it.",
+                icon="⏳",
+            )
+        else:
+            st.info(
+                f"⇄ Switching to **{pending_phase}** — the current run is "
+                "stopping / the arms are winding down; the new run starts "
+                "automatically.",
+                icon="⏳",
+            )
     active = registry.active()
     if active is None:
         if view.state == "viewing":
@@ -2175,7 +2762,11 @@ def _run_status_panel(registry: _runner.RunRegistry) -> None:
 
 
 def _collection_keybinds() -> None:
-    """Bind C for collection start and Space for any active-run stop."""
+    """Bind C for collection start and Space for any active-run stop.
+
+    The pedal is deliberately handled through its dedicated Linux event device,
+    not as its programmable keyboard character, so typing cannot trigger it.
+    """
     components.html(
         """
         <script>
@@ -2519,6 +3110,17 @@ def _task_for_skill(
     return None
 
 
+def _reset_skill_for_task(
+    task: TaskInfo | None,
+    infos: list[_skills.SkillInfo],
+) -> _skills.SkillInfo | None:
+    """Resolve a task's configured reset only when its skill file is available."""
+    reset_skill = None if task is None else getattr(task, "reset_skill", None)
+    if not reset_skill:
+        return None
+    return next((info for info in infos if info.name == reset_skill), None)
+
+
 def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     """Compact sidebar controls for taught-skill management and replay.
 
@@ -2532,9 +3134,10 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     view = registry.session_view()
     infos = _skills.discover()
     if not infos:
-        empty = st.columns(
-            CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
-        )
+        with st.container(key="skill_control_row"):
+            empty = st.columns(
+                CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+            )
         empty[0].markdown(
             '<h4 class="dfc-inline-control-label">Skill</h4>',
             unsafe_allow_html=True,
@@ -2553,9 +3156,10 @@ def _render_skill_bar(registry: _runner.RunRegistry) -> None:
     staged = st.session_state.pop("_skill_sel_next", None)
     if staged in by_name:
         st.session_state["skill_sel_optional"] = staged
-    actions = st.columns(
-        CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
-    )
+    with st.container(key="skill_control_row"):
+        actions = st.columns(
+            CONTROL_ROW_COLUMNS, gap="small", vertical_alignment="center"
+        )
     actions[0].markdown(
         '<h4 class="dfc-inline-control-label">Skill</h4>',
         unsafe_allow_html=True,
@@ -2722,17 +3326,35 @@ def _close_oopsie_annotator() -> None:
         service.stop()
 
 
+def _refresh_oopsie_conversion_runtime() -> None:
+    """Load the current sink implementation into a hot-reloaded dashboard."""
+    # Streamlit re-executes app.py but retains imported package modules. This is
+    # especially visible when a newly recorded feature gains an OopsieData
+    # conversion path: the page and button update while prepare_task_workspace
+    # remains bound to the old sink class. Reload the leaf module and update the
+    # two globals used by the already-imported annotation bridge.
+    from dual_flexiv_control.datasets.sinks import oopsie as oopsie_sink
+
+    refreshed = importlib.reload(oopsie_sink)
+    # The bridge itself owns the projected reader used during workspace
+    # preparation, so refresh it as well before rebinding the mutually
+    # type-checked sink and identity classes.
+    importlib.reload(_oopsie_annotator)
+    _oopsie_annotator.OopsieIdentity = refreshed.OopsieIdentity
+    _oopsie_annotator.OopsieSink = refreshed.OopsieSink
+
+
 @st.dialog(
-    "Annotate task",
+    "Annotate rollouts",
     width="large",
     icon="📝",
     on_dismiss=_close_oopsie_annotator,
 )
-def _render_oopsie_annotation_dialog(service, task_label: str) -> None:
+def _render_oopsie_annotation_dialog(service, scope_label: str) -> None:
     """Embed the installed OopsieData annotator without recreating its form."""
     workspace = service.workspace
     st.caption(
-        f"Official OopsieData annotator · task `{task_label}` · "
+        f"Official OopsieData annotator · `{scope_label}` · "
         f"{len(workspace.targets)} rollout(s) "
         f"· annotator `{workspace.annotator}`"
     )
@@ -2790,6 +3412,7 @@ def _render_task_annotation(
         ),
     ):
         _close_oopsie_annotator()
+        _refresh_oopsie_conversion_runtime()
         try:
             with st.spinner(
                 "Converting the complete task and opening the official OopsieData "
@@ -3903,19 +4526,274 @@ def _render_storage_rollouts(
         _render_replay_panel(dataset_by_repo[replay_target[0]])
 
 
+def _comma_sweep_tokens(raw: object, label: str) -> tuple[tuple[str, ...], str]:
+    """Parse one comma-delimited sweep field, preserving order and uniqueness."""
+    text = str(raw)
+    parts = text.split(",")
+    if not text.strip():
+        return (), f"{label} requires at least one value."
+    if any(not part.strip() for part in parts):
+        return (), f"{label} contains an empty comma-separated value."
+    return tuple(dict.fromkeys(part.strip() for part in parts)), ""
+
+
+def _positive_int_sweep(raw: object, label: str) -> tuple[tuple[int, ...], str]:
+    """Parse unique positive integers from a comma-delimited sweep field."""
+    tokens, error = _comma_sweep_tokens(raw, label)
+    if error:
+        return (), error
+    values: list[int] = []
+    for token in tokens:
+        try:
+            value = int(token.replace("_", ""))
+        except ValueError:
+            return (), f"{label} values must be whole numbers; got {token!r}."
+        if value < 1:
+            return (), f"{label} values must be positive; got {value}."
+        if value not in values:
+            values.append(value)
+    return tuple(values), ""
+
+
+def _sweep_state_count(widget_key: str, default: object) -> int:
+    """Return the number displayed beside a sweep field before it is rendered."""
+    value = st.session_state.get(widget_key, default)
+    if isinstance(value, str):
+        return len(
+            dict.fromkeys(part.strip() for part in value.split(",") if part.strip())
+        )
+    try:
+        return len(value)
+    except TypeError:
+        return 1
+
+
+def _sweep_field_container(
+    target,
+    *,
+    field_key: str,
+    widget_key: str,
+    label: str,
+    default: object,
+    help_text: str = "",
+):
+    """Return a keyed field container and its native above-widget label."""
+    count = _sweep_state_count(widget_key, default)
+    active = count > 1
+    safe_key = re.sub(r"[^A-Za-z0-9_-]+", "_", field_key)
+    state = "active" if active else "single"
+    field = target.container(
+        key=f"learning_sweep_field_{safe_key}_{state}"
+    )
+    display_label = f"{label} `×{count}`" if active else label
+    return field, display_label
+
+
+def _sweep_multiselect(
+    target,
+    label: str,
+    options,
+    *,
+    default,
+    key: str,
+    field_key: str,
+    format_func=None,
+    help_text: str = "",
+) -> tuple:
+    """Render one checkbox-style multiselect with sweep-aware decoration."""
+    field, display_label = _sweep_field_container(
+        target,
+        field_key=field_key,
+        widget_key=key,
+        label=label,
+        default=default,
+        help_text=help_text,
+    )
+    kwargs = {}
+    if format_func is not None:
+        kwargs["format_func"] = format_func
+    return tuple(
+        field.multiselect(
+            display_label,
+            options,
+            default=default,
+            key=key,
+            help=help_text or None,
+            **kwargs,
+        )
+    )
+
+
+def _sweep_text_input(
+    target,
+    label: str,
+    *,
+    default: str,
+    key: str,
+    field_key: str,
+    help_text: str = "",
+    placeholder: str | None = None,
+) -> str:
+    """Render one comma-delimited text/numeric sweep input."""
+    field, display_label = _sweep_field_container(
+        target,
+        field_key=field_key,
+        widget_key=key,
+        label=label,
+        default=default,
+        help_text=help_text,
+    )
+    return field.text_input(
+        display_label,
+        value=default,
+        key=key,
+        placeholder=placeholder,
+        help=help_text or None,
+    )
+
+
+def _training_sweep_configs(
+    *,
+    base_policies: tuple[str, ...],
+    output_spaces: tuple[str, ...],
+    finetune_modes: tuple[str, ...],
+    train_steps: tuple[int, ...],
+    batch_sizes: tuple[int, ...],
+    gpu_types: tuple[str, ...],
+    gpu_devices: tuple[int, ...],
+    walltimes: tuple[str, ...],
+    job_name_prefix: str,
+    training_host: str,
+    masked_cameras: tuple[str, ...],
+    masked_proprio: tuple[str, ...],
+    freeze_paligemma_backbone: bool,
+    wandb_enabled: bool,
+) -> tuple[_training.PolicyTrainingConfig, ...]:
+    """Expand launcher selections into a deterministic Cartesian sweep."""
+    normalized_prefix = _training.job_name_suffix(job_name_prefix)
+    if not normalized_prefix:
+        return ()
+    dimensions = (
+        ("model", base_policies),
+        ("output", output_spaces),
+        ("ft", finetune_modes),
+        ("steps", train_steps),
+        ("batch", batch_sizes),
+        ("gpu", gpu_types),
+        ("gpus", gpu_devices),
+        ("time", walltimes),
+    )
+    varying_dimension_names = tuple(
+        name for name, values in dimensions if len(values) > 1
+    )
+    configs = []
+    for (
+        base_policy,
+        output_space,
+        finetune_mode,
+        num_train_steps,
+        batch_size,
+        gpu_type,
+        requested_gpus,
+        walltime,
+    ) in itertools.product(
+        base_policies,
+        output_spaces,
+        finetune_modes,
+        train_steps,
+        batch_sizes,
+        gpu_types,
+        gpu_devices,
+        walltimes,
+    ):
+        selected_values = {
+            "model": base_policy,
+            "output": output_space,
+            "ft": finetune_mode,
+            "steps": num_train_steps,
+            "batch": batch_size,
+            "gpu": gpu_type,
+            "gpus": requested_gpus,
+            "time": walltime,
+        }
+        generated_suffix = "__".join(
+            f"{name}-{_training.job_name_suffix(selected_values[name])}"
+            for name in varying_dimension_names
+        )
+        job_name = (
+            f"{normalized_prefix}__{generated_suffix}"
+            if generated_suffix
+            else normalized_prefix
+        )
+        policy_defaults = _training.default_config(base_policy, training_host)
+        configs.append(
+            _training.PolicyTrainingConfig(
+                base_policy=base_policy,
+                output_space=output_space,
+                base_checkpoint=policy_defaults.base_checkpoint,
+                num_train_steps=num_train_steps,
+                batch_size=batch_size,
+                finetune_mode=finetune_mode,
+                gpu_devices=requested_gpus,
+                gpu_type=gpu_type,
+                walltime=walltime,
+                masked_cameras=masked_cameras,
+                masked_proprio=masked_proprio,
+                freeze_paligemma_backbone=freeze_paligemma_backbone,
+                job_name=job_name,
+                wandb_enabled=wandb_enabled,
+            )
+        )
+    return tuple(configs)
+
+
 def _render_policy_learning_panel(
     datasets: tuple[_storage.DatasetInfo, ...],
     registry: _runner.RunRegistry,
 ) -> None:
-    """Configure and launch one job over the selected training datasets."""
+    """Configure and launch a policy sweep over selected training datasets."""
+    training_host = _active_training_host()
     policy_by_label = {policy.label: policy for policy in _training.BASE_POLICIES}
-    selected_policy = st.selectbox(
-        "Base policy",
-        list(policy_by_label),
-        key="learning_base_policy",
+    default_policy = next(
+        policy
+        for policy in _training.BASE_POLICIES
+        if policy.key == _training.DEFAULT_BASE_POLICY
     )
-    policy = policy_by_label[selected_policy]
-    defaults = _training.default_config(policy.key)
+    model_row = st.columns(2)
+    selected_policy_labels = _sweep_multiselect(
+        model_row[0],
+        "Base model",
+        tuple(policy_by_label),
+        default=(default_policy.label,),
+        key="learning_base_policy_sweep",
+        field_key="base_policy",
+    )
+    selected_policy_keys = tuple(
+        policy_by_label[label].key for label in selected_policy_labels
+    )
+    primary_policy_key = (
+        selected_policy_keys[0] if selected_policy_keys else default_policy.key
+    )
+    defaults = _training.default_config(primary_policy_key, training_host.key)
+    output_by_label = {
+        label: output_space
+        for output_space, label in _training.OUTPUT_SPACE_LABELS.items()
+    }
+    selected_output_labels = _sweep_multiselect(
+        model_row[1],
+        "Output space",
+        tuple(output_by_label),
+        default=(_training.OUTPUT_SPACE_LABELS[defaults.output_space],),
+        key="learning_output_space_sweep",
+        field_key="output_space",
+        help_text=(
+            "The action representation learned by OpenPI and emitted by the "
+            "policy server. It must match the selected datasets and eval control mode."
+        ),
+    )
+    selected_output_spaces = tuple(
+        output_by_label[label] for label in selected_output_labels
+    )
     st.caption(
         f"Training datasets: {len(datasets)} selected · "
         f"{sum(ds.num_episodes for ds in datasets)} episodes · "
@@ -3924,75 +4802,101 @@ def _render_policy_learning_panel(
     if len(datasets) > 1:
         st.caption(
             "The selected datasets will be compiled into one immutable LeRobot "
-            "snapshot and submitted as one job. Per-episode task instructions "
-            "and DFC annotations are preserved."
+            "snapshot and submitted to every job in the sweep. Per-episode task "
+            "instructions and DFC annotations are preserved."
         )
 
     mode_by_label = {
         label: mode for mode, label in _training.FINETUNE_MODE_LABELS.items()
     }
-    training_shape = st.columns(4)
-    selected_mode_label = training_shape[0].selectbox(
+    training_shape = st.columns(3)
+    selected_mode_labels = _sweep_multiselect(
+        training_shape[0],
         "Fine-tuning method",
-        list(mode_by_label),
-        index=list(mode_by_label).index(
+        tuple(mode_by_label),
+        default=(
             _training.FINETUNE_MODE_LABELS.get(
                 defaults.finetune_mode,
                 _training.FINETUNE_MODE_LABELS[_training.DEFAULT_FINETUNE_MODE],
-            )
+            ),
         ),
-        key="learning_finetune_mode",
-        help=(
+        key="learning_finetune_mode_sweep",
+        field_key="finetune_mode",
+        help_text=(
             "LoRA freezes the base weights and trains adapters; full fine-tuning "
             "updates all parameters."
         ),
     )
-    finetune_mode = mode_by_label[selected_mode_label]
-    gpu_type = training_shape[1].selectbox(
-        "GPU partition",
-        _training.CLUSTER_GPU_TYPES,
-        index=_training.CLUSTER_GPU_TYPES.index(defaults.gpu_type),
-        format_func=str.upper,
-        key="learning_gpu_type",
-        help="GPU model requested from Slurm for the policy-learning job.",
+    selected_finetune_modes = tuple(
+        mode_by_label[label] for label in selected_mode_labels
     )
-    gpu_devices = int(
-        training_shape[2].number_input(
-            "GPU request",
-            min_value=1,
-            value=defaults.gpu_devices,
-            step=1,
-            key="learning_gpu_devices",
-            help="Number of GPUs requested from Slurm and used by OpenPI's FSDP mesh.",
-        )
+    train_steps_raw = _sweep_text_input(
+        training_shape[1],
+        "Training steps",
+        default=str(defaults.num_train_steps),
+        key="learning_train_steps_sweep",
+        field_key="train_steps",
+        help_text="Enter one or more positive integers separated by commas.",
     )
-    walltime = training_shape[3].selectbox(
-        "Walltime",
-        _training.CLUSTER_WALLTIMES,
-        index=_training.CLUSTER_WALLTIMES.index(defaults.walltime),
-        format_func=_training.CLUSTER_WALLTIME_LABELS.__getitem__,
-        key="learning_walltime",
-        help="Requests the maximum walltime for the selected Killarney queue bucket.",
+    batch_sizes_raw = _sweep_text_input(
+        training_shape[2],
+        "Batch size",
+        default=str(defaults.batch_size),
+        key="learning_batch_size_sweep",
+        field_key="batch_size",
+        help_text="Enter one or more positive integers separated by commas.",
     )
 
-    knobs = st.columns(2)
-    num_train_steps = int(
-        knobs[0].number_input(
-            "Training steps",
-            min_value=1,
-            value=defaults.num_train_steps,
-            step=1_000,
-            key="learning_train_steps",
-        )
+    resources = st.columns(3)
+    selected_gpu_types = _sweep_multiselect(
+        resources[0],
+        "GPU partition",
+        training_host.gpu_types,
+        default=(defaults.gpu_type,),
+        format_func=training_host.gpu_label_map.__getitem__,
+        key=f"learning_gpu_type_sweep::{training_host.key}",
+        field_key=f"gpu_type_{training_host.key}",
+        help_text=(
+            "GPU model requested from Slurm."
+            if training_host.executor == "slurm"
+            else "GPU model installed on the direct training host."
+        ),
     )
-    batch_size = int(
-        knobs[1].number_input(
-            "Batch size",
-            min_value=1,
-            value=defaults.batch_size,
-            step=1,
-            key="learning_batch_size",
-        )
+    gpu_devices_raw = _sweep_text_input(
+        resources[1],
+        "GPU request",
+        default=str(defaults.gpu_devices),
+        key=f"learning_gpu_devices_sweep::{training_host.key}",
+        field_key=f"gpu_devices_{training_host.key}",
+        help_text=(
+            "Comma-separated GPU counts requested from Slurm and used by OpenPI's "
+            "FSDP mesh."
+            if training_host.executor == "slurm"
+            else "Comma-separated GPU counts locked on the host and used by OpenPI FSDP."
+        ),
+    )
+    selected_walltimes = _sweep_multiselect(
+        resources[2],
+        "Walltime",
+        training_host.walltimes,
+        default=(defaults.walltime,),
+        format_func=training_host.walltime_label_map.__getitem__,
+        key=f"learning_walltime_sweep::{training_host.key}",
+        field_key=f"walltime_{training_host.key}",
+        help_text=(
+            "Requests the maximum Slurm walltime."
+            if training_host.executor == "slurm"
+            else "Direct-host jobs run until they finish or the host is stopped."
+        ),
+    )
+    train_steps, train_steps_error = _positive_int_sweep(
+        train_steps_raw, "Training steps"
+    )
+    batch_sizes, batch_sizes_error = _positive_int_sweep(
+        batch_sizes_raw, "Batch size"
+    )
+    gpu_devices, gpu_devices_error = _positive_int_sweep(
+        gpu_devices_raw, "GPU request"
     )
     camera_sets = [
         {
@@ -4049,23 +4953,79 @@ def _render_policy_learning_panel(
         arm for arm in _training.PROPRIO_ARMS if proprio_masks[arm]
     )
     all_cameras_masked = len(masked_cameras) == len(_training.TRAINING_CAMERAS)
-    invalid_gpu_batch = batch_size % gpu_devices != 0
+    invalid_gpu_batches = tuple(
+        (batch_size, requested_gpus)
+        for batch_size, requested_gpus in itertools.product(
+            batch_sizes, gpu_devices
+        )
+        if batch_size % requested_gpus
+    )
+    incompatible_output_datasets: dict[str, list[str]] = {}
+    for output_space in selected_output_spaces:
+        for dataset in datasets:
+            features = getattr(dataset, "features", None)
+            if not isinstance(features, dict):
+                continue
+            try:
+                _training.policy_action_source(features, output_space)
+            except ValueError:
+                incompatible_output_datasets.setdefault(output_space, []).append(
+                    dataset.repo_id
+                )
     if all_cameras_masked:
         st.warning("Leave at least one available training camera unmasked.")
-    if invalid_gpu_batch:
-        st.warning("Batch size must be divisible by the GPU request.")
-    job_name = st.text_input(
+    parse_errors = tuple(
+        error
+        for error in (
+            train_steps_error,
+            batch_sizes_error,
+            gpu_devices_error,
+        )
+        if error
+    )
+    for error in parse_errors:
+        st.warning(error)
+    missing_selections = tuple(
+        label
+        for label, values in (
+            ("base model", selected_policy_keys),
+            ("output space", selected_output_spaces),
+            ("fine-tuning method", selected_finetune_modes),
+            ("GPU partition", selected_gpu_types),
+            ("walltime", selected_walltimes),
+        )
+        if not values
+    )
+    if missing_selections:
+        st.warning(f"Choose at least one {', '.join(missing_selections)} option.")
+    if invalid_gpu_batches:
+        pairs = ", ".join(
+            f"batch {batch} / {gpus} GPU{'s' if gpus != 1 else ''}"
+            for batch, gpus in invalid_gpu_batches
+        )
+        st.warning(f"Batch size must be divisible by GPU request: {pairs}.")
+    if incompatible_output_datasets:
+        details = "; ".join(
+            f"{_training.policy_output_space(output_space).label}: "
+            f"{', '.join(repo_ids)}"
+            for output_space, repo_ids in incompatible_output_datasets.items()
+        )
+        st.warning(
+            f"Selected output spaces do not match these datasets: {details}."
+        )
+    job_name_prefix = st.text_input(
         "Job name",
-        key="learning_job_name",
-        placeholder="Required, for example: replug-red-plug",
+        key="learning_job_name_prefix",
+        placeholder="Required prefix, for example: replug",
         help=(
-            "Required. It is normalized and appended to the timestamped job ID; "
-            "only this suffix is shown on saved policy cards."
+            "Required. Sweep member names are generated automatically by appending "
+            "the parameters that vary to this prefix."
         ),
     )
-    job_name_missing = not job_name.strip()
+    normalized_job_name_prefix = _training.job_name_suffix(job_name_prefix)
+    job_name_missing = not normalized_job_name_prefix
     if job_name_missing:
-        st.caption(":red[Enter a job name before launching training.]")
+        st.caption(":red[Enter a job name prefix before launching training.]")
     training_options = st.columns(2)
     freeze_paligemma_backbone = training_options[0].checkbox(
         "Freeze PaliGemma backbone",
@@ -4084,47 +5044,66 @@ def _render_policy_learning_panel(
         key="learning_wandb_default_on",
     )
 
+    configs = _training_sweep_configs(
+        base_policies=selected_policy_keys,
+        output_spaces=selected_output_spaces,
+        finetune_modes=selected_finetune_modes,
+        train_steps=train_steps,
+        batch_sizes=batch_sizes,
+        gpu_types=selected_gpu_types,
+        gpu_devices=gpu_devices,
+        walltimes=selected_walltimes,
+        job_name_prefix=normalized_job_name_prefix,
+        training_host=training_host.key,
+        masked_cameras=masked_cameras,
+        masked_proprio=masked_proprio,
+        freeze_paligemma_backbone=freeze_paligemma_backbone,
+        wandb_enabled=wandb_enabled,
+    )
+    sweep_job_count = len(configs)
+    if configs:
+        preview_limit = 6
+        preview = ", ".join(
+            f"`{config.job_name}`" for config in configs[:preview_limit]
+        )
+        remaining = len(configs) - preview_limit
+        if remaining > 0:
+            preview = f"{preview}, … (+{remaining})"
+        st.caption(
+            f"Generated job name{'s' if sweep_job_count != 1 else ''}: {preview}"
+        )
+    launch_label = (
+        f"Launch {sweep_job_count} policy learning "
+        f"job{'s' if sweep_job_count != 1 else ''}"
+    )
+    launch_disabled = (
+        any(ds.num_episodes <= 0 for ds in datasets)
+        or all_cameras_masked
+        or bool(parse_errors)
+        or bool(missing_selections)
+        or bool(invalid_gpu_batches)
+        or job_name_missing
+        or bool(incompatible_output_datasets)
+        or not configs
+    )
+
     if st.button(
-        (
-            "Compile & launch one policy-learning job"
-            if len(datasets) > 1
-            else "Launch policy-learning job"
-        ),
+        launch_label,
         type="primary",
         use_container_width=True,
         key="learning_launch",
-        disabled=(
-            any(ds.num_episodes <= 0 for ds in datasets)
-            or all_cameras_masked
-            or invalid_gpu_batch
-            or job_name_missing
-        ),
+        disabled=launch_disabled,
         help=(
-            "Enter a job name before launching training."
-            if job_name_missing
-            else "Compile all selected datasets and launch one cluster job over the "
-            "combined episodes. Slurm keeps running if the dashboard reruns or "
-            "disconnects."
+            "Resolve the highlighted sweep fields before launching."
+            if launch_disabled
+            else f"Compile all selected datasets once and launch "
+            f"{sweep_job_count} jobs on {training_host.label} over the combined "
+            "episodes. Remote executors keep running if the dashboard disconnects."
             if len(datasets) > 1
-            else "Launch one cluster job over this dataset. Slurm keeps running "
-            "if the dashboard reruns or disconnects."
+            else f"Launch {sweep_job_count} jobs on {training_host.label} over "
+            "this dataset. Remote executors keep running if the dashboard disconnects."
         ),
     ):
-        config = _training.PolicyTrainingConfig(
-            base_policy=policy.key,
-            base_checkpoint=defaults.base_checkpoint,
-            num_train_steps=num_train_steps,
-            batch_size=batch_size,
-            finetune_mode=finetune_mode,
-            gpu_devices=gpu_devices,
-            gpu_type=gpu_type,
-            walltime=walltime,
-            masked_cameras=masked_cameras,
-            masked_proprio=masked_proprio,
-            freeze_paligemma_backbone=freeze_paligemma_backbone,
-            job_name=job_name,
-            wandb_enabled=wandb_enabled,
-        )
         training_dataset = datasets[0]
         if len(datasets) > 1:
             try:
@@ -4140,25 +5119,41 @@ def _render_policy_learning_panel(
                 return
 
         cluster_user = _active_cluster_username()
-        try:
-            _training.launch(
-                training_dataset,
-                config,
-                cluster_user=cluster_user,
-            )
-        except Exception as exc:  # noqa: BLE001 - display the launch failure
+        launch_kwargs = {"cluster_user": cluster_user}
+        if training_host.key != "killarney":
+            launch_kwargs["training_host"] = training_host.key
+        launched = []
+        failures = []
+        with st.spinner(f"Launching {sweep_job_count} policy learning jobs…"):
+            for config in configs:
+                try:
+                    launched.append(
+                        _training.launch(
+                            training_dataset,
+                            config,
+                            **launch_kwargs,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 - report partial sweeps
+                    log.exception(
+                        "Could not launch policy sweep member %s", config.job_name
+                    )
+                    failures.append(f"{config.job_name}: {exc}")
+        if failures:
             st.error(
-                f"Could not start policy training on `{training_dataset.repo_id}`: "
-                f"{exc}"
+                f"Launched {len(launched)} of {sweep_job_count} policy learning "
+                f"jobs. Failed: {'; '.join(failures)}"
             )
             return
-        if len(datasets) > 1:
-            st.toast(
-                f"Launched one policy-learning job on the compiled "
-                f"{training_dataset.num_episodes}-episode dataset."
-            )
-        else:
-            st.toast("Launched one policy-learning job.")
+        dataset_detail = (
+            f" on the compiled {training_dataset.num_episodes}-episode dataset"
+            if len(datasets) > 1
+            else ""
+        )
+        st.toast(
+            f"Launched {sweep_job_count} policy learning "
+            f"job{'s' if sweep_job_count != 1 else ''}{dataset_detail}."
+        )
         st.rerun()
 
 
@@ -4183,6 +5178,12 @@ def _policy_job_dataset_summary(job: _training.PolicyTrainingJob) -> str:
         if getattr(job.config, "freeze_paligemma_backbone", False)
         else mode
     )
+    force_mode = getattr(job.config, "force_conditioning", "none")
+    if force_mode != "none":
+        force_label = _training.FORCE_CONDITIONING_LABELS.get(
+            force_mode, force_mode
+        )
+        mode_summary = f"{mode_summary} · {force_label}"
     demos = (
         f"{job.dataset_num_episodes:,} "
         f"{'demo' if job.dataset_num_episodes == 1 else 'demos'}"
@@ -4206,6 +5207,8 @@ class _CompatibleTrainingProgress:
     total_steps: int
     approximate: bool = False
     remaining_seconds: int | None = None
+    steps_per_second: float | None = None
+    loss: float | None = None
 
 
 _COMPAT_OPENPI_PROGRESS = re.compile(
@@ -4218,9 +5221,15 @@ _COMPAT_OPENPI_PROGRESS = re.compile(
 _COMPAT_OPENPI_REMAINING = re.compile(
     rb"\bremaining:(?P<remaining>\?|[0-9]+(?::[0-9]{2}){1,2})"
 )
+_COMPAT_OPENPI_RATE = re.compile(
+    rb"\brate:(?P<rate>-|[0-9]+(?:\.[0-9]+)?)(?P<unit>s/it|it/s)"
+)
 _OPENPI_CHECKPOINT_EVENT = re.compile(
     rb"Saving checkpoint at step\s+(?P<saved>[0-9]+)"
     rb"|(?:Deleting Checkpoint\[step=|Deleted step\s+)(?P<deleted>[0-9]+)"
+)
+_COSMOS_CHECKPOINT_EVENT = re.compile(
+    rb"Saved checkpoint to\s+\S*/iter_0*(?P<saved>[0-9]+)"
 )
 
 
@@ -4246,6 +5255,16 @@ def _compatible_remaining_seconds(line: bytes) -> int | None:
         return minutes * 60 + seconds
     hours, minutes, seconds = parts
     return hours * 3600 + minutes * 60 + seconds
+
+
+def _compatible_steps_per_second(line: bytes) -> float | None:
+    match = _COMPAT_OPENPI_RATE.search(line)
+    if match is None or match.group("rate") == b"-":
+        return None
+    rate = float(match.group("rate"))
+    if rate <= 0:
+        return None
+    return 1.0 / rate if match.group("unit") == b"s/it" else rate
 
 
 def _policy_training_progress(job: _training.PolicyTrainingJob):
@@ -4284,7 +5303,57 @@ def _policy_training_progress(job: _training.PolicyTrainingJob):
         total_steps,
         bool(current_unit),
         _compatible_remaining_seconds(line),
+        _compatible_steps_per_second(line),
     )
+
+
+def _policy_average_steps_per_second(
+    job: _training.PolicyTrainingJob,
+    progress,
+    *,
+    now: dt.datetime,
+) -> float | None:
+    """Return lifetime-average throughput from the job start and current step."""
+    try:
+        started_at = dt.datetime.fromisoformat(str(job.started_at))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if started_at.tzinfo is None:
+        started_at = started_at.astimezone()
+    if now.tzinfo is None:
+        now = now.astimezone()
+    elapsed_seconds = (now - started_at).total_seconds()
+    current_step = getattr(progress, "current_step", 0)
+    if elapsed_seconds <= 0 or current_step <= 0:
+        return None
+    rate = current_step / elapsed_seconds
+    return rate if math.isfinite(rate) and rate > 0 else None
+
+
+def _policy_steps_per_second(
+    job: _training.PolicyTrainingJob,
+    progress,
+    *,
+    now: dt.datetime,
+) -> float | None:
+    """Use the native live rate for external trainers and lifetime OpenPI rate."""
+    if getattr(job, "model_family", "openpi") != "openpi":
+        live_rate = getattr(progress, "steps_per_second", None)
+        if live_rate is not None and math.isfinite(live_rate) and live_rate > 0:
+            return float(live_rate)
+    return _policy_average_steps_per_second(job, progress, now=now)
+
+
+def _gradient_step_rate_text(
+    job: _training.PolicyTrainingJob,
+    progress,
+    *,
+    now: dt.datetime,
+) -> str:
+    rate = _policy_steps_per_second(job, progress, now=now)
+    if rate is None:
+        return ""
+    return f"{rate:.3g} gradient steps/s"
 
 
 def _policy_eta_text(
@@ -4295,17 +5364,27 @@ def _policy_eta_text(
 ) -> str:
     if job.state == "succeeded":
         return "completed"
-    remaining_seconds = getattr(progress, "remaining_seconds", None)
-    if remaining_seconds is None:
-        return "ETA calculating…" if job.running else "no ETA"
     if not _policy_job_progress_is_live(job, progress):
         return "no ETA"
     current_time = now or dt.datetime.now().astimezone()
+    average_rate = _policy_steps_per_second(
+        job, progress, now=current_time
+    )
+    rate = _gradient_step_rate_text(job, progress, now=current_time)
+    if average_rate is None:
+        return "ETA calculating…"
+    remaining_steps = max(
+        0,
+        int(getattr(progress, "total_steps", 0))
+        - int(getattr(progress, "current_step", 0)),
+    )
+    remaining_seconds = remaining_steps / average_rate
     completion = current_time + dt.timedelta(seconds=remaining_seconds)
-    return (
+    eta = (
         f"ETA {completion.strftime('%b')} {completion.day}, "
         f"{completion.strftime('%H:%M %Z')}"
     )
+    return f"{eta} · {rate}" if rate else eta
 
 
 def _policy_job_progress_is_live(
@@ -4343,6 +5422,10 @@ def _retained_policy_checkpoints(
             retained.add(int(saved))
         else:
             retained.discard(int(event.group("deleted")))
+    retained.update(
+        int(event.group("saved"))
+        for event in _COSMOS_CHECKPOINT_EVENT.finditer(log)
+    )
     return tuple(sorted(retained))
 
 
@@ -4366,7 +5449,7 @@ def _job_with_cluster_launch_metadata(
     job: _training.PolicyTrainingJob,
 ) -> _training.PolicyTrainingJob:
     """Recover enough launch metadata to pull from a stale live history record."""
-    if job.backend == "cluster":
+    if _training.is_remote_job(job):
         return job
     try:
         manifest = json.loads(
@@ -4385,7 +5468,10 @@ def _job_with_cluster_launch_metadata(
     return replace(
         job,
         repo_id=str(manifest.get("dataset") or job.repo_id),
-        backend="cluster",
+        backend="remote" if manifest.get("training_host") else "cluster",
+        training_host=str(manifest.get("training_host") or ""),
+        host_executor=str(manifest.get("host_executor") or ""),
+        host_agent_python=str(manifest.get("host_agent_python") or ""),
         cluster_target=cluster_target,
         remote_output_dir=f"{remote_root}/output",
         remote_log_path=f"{remote_root}/train.log",
@@ -4417,6 +5503,63 @@ def _pull_policy_checkpoint(
     )
 
 
+def _render_policy_resume_control(
+    job: _training.PolicyTrainingJob,
+    *,
+    checkpoint_steps: tuple[int, ...],
+) -> None:
+    """Resume a terminal job in place from its newest retained checkpoint."""
+    if job.running or job.state == "succeeded":
+        return
+    live_despite_stale_record = bool(
+        job.state == "interrupted" and _policy_job_progress_is_live(job)
+    )
+    resumable = bool(
+        job.state in {"failed", "interrupted"}
+        and job.command
+        and checkpoint_steps
+        and not live_despite_stale_record
+    )
+    if not checkpoint_steps:
+        help_text = "No retained checkpoint is available to resume from."
+    elif not job.command:
+        help_text = "This imported job does not have a recorded training command."
+    elif live_despite_stale_record:
+        help_text = "Training still appears active from its fresh log output."
+    elif job.state not in {"failed", "interrupted"}:
+        help_text = "Refresh the job status before resuming it."
+    else:
+        help_text = (
+            "Continue this job from its newest checkpoint, preserving optimizer "
+            "state and its existing Weights & Biases run."
+        )
+    if not st.button(
+        "▶ Resume",
+        key=f"policy_resume::{job.job_id}",
+        disabled=not resumable,
+        help=help_text,
+        use_container_width=True,
+    ):
+        return
+    resume_job = _job_with_cluster_launch_metadata(job)
+    resumer = getattr(_training, "resume", None)
+    if resumer is None:
+        st.error(
+            "The live dashboard backend predates resume support; reload the "
+            "dashboard process and try again."
+        )
+        return
+    try:
+        with st.spinner("Resubmitting from the newest checkpoint…"):
+            resumed = resumer(resume_job)
+    except Exception as exc:  # noqa: BLE001 - surface submission failures in UI
+        st.error(f"Could not resume policy-learning job: {exc}")
+        return
+    remote_id = f" ({resumed.cluster_job_id})" if resumed.cluster_job_id else ""
+    st.toast(f"Resumed policy-learning job `{job.job_id}`{remote_id}.", icon="▶")
+    st.rerun()
+
+
 @st.fragment(run_every="1s")
 def _render_policy_pull_control(
     job: _training.PolicyTrainingJob,
@@ -4425,6 +5568,7 @@ def _render_policy_pull_control(
     pulled_is_current: bool,
 ) -> None:
     """Start and monitor one independent background checkpoint transfer."""
+    cosmos = getattr(job, "model_family", "openpi") == "cosmos"
     pull_status = _policy_pulls.status(job.job_id)
     pulling = pull_status is not None and pull_status.running
     failed = pull_status is not None and pull_status.state == "failed"
@@ -4443,8 +5587,13 @@ def _render_policy_pull_control(
         disabled=not pullable or pulled_is_current or pulling,
         help=(
             "Download only the newest retained checkpoint's serving artifacts "
-            "(parameters and normalization stats) and add it to Policies. "
-            "Optimizer/training state and older checkpoints stay remote. "
+            + (
+                "(Cosmos model state and run config) "
+                if cosmos
+                else "(parameters and normalization stats) "
+            )
+            + "and add it to Policies. Optimizer/training state and older "
+            "checkpoints stay remote. "
             "Other checkpoint pulls can run at the same time."
         ),
         use_container_width=True,
@@ -4566,6 +5715,7 @@ def _render_policy_job_progress(
         else 0.0
     )
     gold_fraction = max(completed_gold_fraction, active_gold_fraction)
+    training_is_live = _policy_job_progress_is_live(job, progress)
 
     if pulling and pull_status is not None:
         percent = round(transfer_fraction * 100)
@@ -4577,12 +5727,15 @@ def _render_policy_job_progress(
             header_right += f" · {pull_status.rate}"
         if pull_status.elapsed:
             header_right += f" · {pull_status.elapsed} elapsed"
-    elif downloaded_step is not None:
+    elif downloaded_step is not None and not training_is_live:
         header_left = f"Checkpoint {downloaded_step:,} downloaded"
         header_right = "Policy available locally"
     else:
         header_left = f"Step {marker}{current_step:,} / {total_steps:,}"
-        header_right = eta
+        loss = getattr(progress, "loss", None)
+        header_right = (
+            f"{eta} · batch loss {loss:.4g}" if loss is not None else eta
+        )
 
     download_fill = (
         '<div class="dfc-policy-download-fill" '
@@ -4660,7 +5813,7 @@ def _render_policy_job_log(job: _training.PolicyTrainingJob) -> None:
     except OSError as exc:
         st.caption(f"Local log is not available yet: {exc}")
         return
-    if job.backend == "cluster" and not job.log_synced_at:
+    if _training.is_remote_job(job) and not job.log_synced_at:
         st.caption(
             "The local file currently contains submission details; connect to "
             "the cluster to mirror the Slurm run log."
@@ -4755,12 +5908,41 @@ def _render_pulled_policy_server_controls(
     policy: _training.PulledPolicy,
 ) -> None:
     """Launch or stop one checkpoint from the persistent Policies shelf."""
+    model_family = (
+        policy.metadata.model.family
+        if policy.metadata is not None
+        else ("cosmos" if policy.policy_type == "cosmos" else "openpi")
+    )
+    if model_family == "cosmos":
+        st.caption(
+            "Cosmos model bundle stored locally. Serving still runs through a "
+            "Cosmos `/act` server; the OpenPI local launcher is not compatible."
+        )
+        return
     server = _training.local_policy_server_status(policy.policy_id)
     running = server is not None and server.running
     available = _training.pulled_policy_available(policy)
-    controls = st.columns([1, 2], vertical_alignment="bottom")
+    controls = st.columns([1.1, 1, 2], vertical_alignment="bottom")
+    selected_server_type = (
+        server.server_type
+        if server is not None
+        and server.server_type in _training.POLICY_SERVER_TYPES
+        else "openpi"
+    )
+    server_type = controls[0].selectbox(
+        "Server version",
+        _training.POLICY_SERVER_TYPES,
+        index=_training.POLICY_SERVER_TYPES.index(selected_server_type),
+        format_func=_training.POLICY_SERVER_LABELS.__getitem__,
+        key=f"policy_server_type::{policy.policy_id}",
+        disabled=running,
+        help=(
+            "OpenPI RTC adds asynchronous test-time Real-Time Chunking with "
+            "committed-prefix guidance. It currently requires a JAX qpos policy."
+        ),
+    )
     port = int(
-        controls[0].number_input(
+        controls[1].number_input(
             "Local server port",
             min_value=1024,
             max_value=65535,
@@ -4771,11 +5953,12 @@ def _render_pulled_policy_server_controls(
         )
     )
     if running:
-        controls[1].caption(
-            f"🟢 Local OpenPI process `{server.pid}` · "
+        controls[2].caption(
+            f"🟢 Local {_training.POLICY_SERVER_LABELS[server.server_type]} "
+            f"process `{server.pid}` · "
             f"`ws://localhost:{server.port}`"
         )
-        if controls[1].button(
+        if controls[2].button(
             "■ Stop local server",
             key=f"policy_server_stop::{policy.policy_id}",
             use_container_width=True,
@@ -4789,7 +5972,7 @@ def _render_pulled_policy_server_controls(
             _render_policy_server_log(server)
         return
 
-    if controls[1].button(
+    if controls[2].button(
         "▶ Launch local server",
         key=f"policy_server_launch::{policy.policy_id}",
         type="primary",
@@ -4803,14 +5986,14 @@ def _render_pulled_policy_server_controls(
         try:
             with st.spinner("Launching the local policy server…"):
                 launched = _training.launch_pulled_policy_server(
-                    policy, port=port
+                    policy, port=port, server_type=server_type
                 )
         except Exception as exc:  # noqa: BLE001 - surface local launch failures
             st.error(f"Could not launch the local policy server: {exc}")
         else:
             st.toast(
-                f"Local policy server process {launched.pid} is warmed up and ready "
-                f"on port {launched.port}."
+                f"{_training.POLICY_SERVER_LABELS[launched.server_type]} process "
+                f"{launched.pid} is warmed up and ready on port {launched.port}."
             )
             st.rerun()
     if server is not None and not server.running:
@@ -4827,8 +6010,331 @@ def _render_pulled_policy_server_controls(
         )
 
 
+def _pulled_policy_checkpoint_step(
+    policy: _training.PulledPolicy,
+) -> int | None:
+    """Return the saved artifact's exact gradient step, including legacy records."""
+    metadata = getattr(policy, "metadata", None)
+    metadata_checkpoint = getattr(metadata, "checkpoint", None)
+    candidates = (
+        getattr(metadata_checkpoint, "step", None),
+        Path(policy.checkpoint).name,
+    )
+    for value in candidates:
+        try:
+            step = int(value)
+        except (TypeError, ValueError):
+            continue
+        if step >= 0:
+            return step
+    match = re.fullmatch(r"iter_0*([0-9]+)", Path(policy.checkpoint).name)
+    if match is not None:
+        return int(match.group(1))
+    return None
+
+
+@dataclass(frozen=True)
+class _PolicyEvalDatasetSummary:
+    """Outcome counts for one exact policy artifact in one eval dataset."""
+
+    policy_id: str
+    dataset_repo_id: str
+    task_label: str
+    success: int
+    failure: int
+    unannotated: int
+
+    @property
+    def annotated(self) -> int:
+        return self.success + self.failure
+
+    @property
+    def total(self) -> int:
+        return self.annotated + self.unannotated
+
+    @property
+    def success_rate(self) -> float | None:
+        return self.success / self.annotated if self.annotated else None
+
+
+def _mapping(value) -> Mapping:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _eval_episode_policy_id(metadata: Mapping | None) -> str:
+    """Resolve the immutable pulled-policy identity recorded by the server."""
+    policy = _mapping(_mapping(metadata).get("policy"))
+    server = _mapping(policy.get("server"))
+    artifact = _mapping(server.get("policy_artifact"))
+    artifact_id = artifact.get("artifact_id")
+    return str(artifact_id).strip() if artifact_id is not None else ""
+
+
+def _eval_dataset_task_label(
+    dataset: _storage.DatasetInfo,
+    episodes: list[_storage.EpisodeInfo],
+) -> str:
+    """Return a compact task identity without conflating eval datasets."""
+    dataset_meta = _mapping(_mapping(dataset.metadata).get("dataset"))
+    task_meta = _mapping(dataset_meta.get("task"))
+    if not task_meta and episodes:
+        task_meta = _mapping(_mapping(episodes[0].metadata).get("task"))
+    name = str(task_meta.get("name") or "").strip()
+    if name:
+        return name
+    collection_repo_id = str(task_meta.get("collection_repo_id") or "").rstrip("/")
+    if collection_repo_id:
+        return collection_repo_id.rsplit("/", 1)[-1]
+    return dataset.repo_id.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _eval_episode_outcome_bucket(metadata: Mapping, annotator: str) -> str:
+    """Resolve a human Oopsie outcome, falling back to the quick eval metric."""
+    if annotator:
+        try:
+            annotation = _storage.oopsie_annotation_from_metadata(
+                metadata,
+                annotator,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad label must not hide a card
+            log.warning("could not decode OopsieData eval annotation: %s", exc)
+        else:
+            if isinstance(annotation, Mapping):
+                outcome = str(annotation.get("outcome") or "").strip().lower()
+                if outcome == "failure":
+                    return "failure"
+                if outcome in {
+                    "success",
+                    "success_suboptimal",
+                    "success_side_effect",
+                }:
+                    return "success"
+
+    value = _mapping(metadata.get("metrics")).get("success")
+    return (
+        "success"
+        if value is True
+        else "failure"
+        if value is False
+        else "unannotated"
+    )
+
+
+def _policy_eval_summary_index(
+    datasets,
+    annotator: str = "",
+) -> dict[str, tuple[_PolicyEvalDatasetSummary, ...]]:
+    """Aggregate committed eval episodes by exact policy and eval dataset."""
+    counts: dict[tuple[str, str], dict[str, object]] = {}
+    for dataset in datasets:
+        if dataset.kind != "eval" or dataset.num_episodes <= 0:
+            continue
+        try:
+            episodes = _storage.list_episodes(dataset)
+        except Exception as exc:  # noqa: BLE001 - one bad eval must not hide others
+            log.warning("skipping unreadable eval dataset %s: %s", dataset.repo_id, exc)
+            continue
+        task_label = _eval_dataset_task_label(dataset, episodes)
+        for episode in episodes:
+            metadata = _mapping(episode.metadata)
+            policy_id = _eval_episode_policy_id(metadata)
+            if not policy_id:
+                # Legacy endpoint-only records cannot be assigned safely to an
+                # exact pulled checkpoint, so do not guess from a display name.
+                continue
+            key = (policy_id, dataset.repo_id)
+            row = counts.setdefault(
+                key,
+                {
+                    "task_label": task_label,
+                    "success": 0,
+                    "failure": 0,
+                    "unannotated": 0,
+                },
+            )
+            bucket = _eval_episode_outcome_bucket(metadata, annotator)
+            row[bucket] = int(row[bucket]) + 1
+
+    by_policy: dict[str, list[_PolicyEvalDatasetSummary]] = {}
+    for (policy_id, repo_id), row in counts.items():
+        by_policy.setdefault(policy_id, []).append(
+            _PolicyEvalDatasetSummary(
+                policy_id=policy_id,
+                dataset_repo_id=repo_id,
+                task_label=str(row["task_label"]),
+                success=int(row["success"]),
+                failure=int(row["failure"]),
+                unannotated=int(row["unannotated"]),
+            )
+        )
+    return {
+        policy_id: tuple(
+            sorted(rows, key=lambda row: (row.task_label, row.dataset_repo_id))
+        )
+        for policy_id, rows in by_policy.items()
+    }
+
+
+def _policy_eval_figure(summaries: tuple[_PolicyEvalDatasetSummary, ...]):
+    """Build one stacked column per eval dataset for a policy card."""
+    import plotly.graph_objects as go
+
+    repos = [summary.dataset_repo_id for summary in summaries]
+    hover = [
+        [summary.task_label, summary.dataset_repo_id, summary.annotated, summary.total]
+        for summary in summaries
+    ]
+    figure = go.Figure()
+    for label, field, color in (
+        ("Success", "success", "#22c55e"),
+        ("Failure", "failure", "#ef4444"),
+        ("Unannotated", "unannotated", "#64748b"),
+    ):
+        values = [int(getattr(summary, field)) for summary in summaries]
+        figure.add_bar(
+            name=label,
+            x=repos,
+            y=values,
+            marker_color=color,
+            customdata=hover,
+            text=[str(value) if value else "" for value in values],
+            textposition="inside",
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>%{customdata[1]}<br>"
+                + label
+                + ": %{y}<br>Annotated: %{customdata[2]}<br>"
+                "Total: %{customdata[3]}<extra></extra>"
+            ),
+        )
+    for summary in summaries:
+        rate = summary.success_rate
+        figure.add_annotation(
+            x=summary.dataset_repo_id,
+            y=summary.total,
+            text="SR —" if rate is None else f"SR {rate:.0%}",
+            showarrow=False,
+            yshift=12,
+            font={"size": 12, "color": "#e5e7eb"},
+        )
+    figure.update_layout(
+        barmode="stack",
+        height=330,
+        margin={"l": 42, "r": 12, "t": 54, "b": 95},
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font={"color": "#d1d5db"},
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.08,
+            "xanchor": "left",
+            "x": 0,
+        },
+        xaxis={
+            "title": None,
+            "tickangle": -24,
+            "automargin": True,
+            "gridcolor": "rgba(148,163,184,0.08)",
+        },
+        yaxis={
+            "title": "Evaluations",
+            "rangemode": "tozero",
+            "dtick": 1,
+            "gridcolor": "rgba(148,163,184,0.18)",
+        },
+        hovermode="x unified",
+    )
+    return figure
+
+
+def _render_policy_eval_chart(
+    policy_id: str,
+    summaries: tuple[_PolicyEvalDatasetSummary, ...],
+    registry: _runner.RunRegistry,
+) -> None:
+    """Render exact task rates plus the policy's per-dataset stacked bars."""
+    rollout_count = sum(summary.total for summary in summaries)
+    active = registry.active()
+    recording_locked = active is not None and active.phase in (
+        "collection",
+        "eval",
+        "skill",
+    )
+    annotator = _active_cluster_username()
+    heading = st.columns([2, 1.25], vertical_alignment="center")
+    heading[0].markdown("**Evaluation outcomes**")
+    annotate = heading[1].button(
+        f"📝 Annotate ({rollout_count})",
+        key=f"policy_eval_annotate::{policy_id}",
+        use_container_width=True,
+        disabled=rollout_count <= 0 or not annotator or recording_locked,
+        help=(
+            "Open every eval rollout recorded for this exact policy artifact in "
+            "the official OopsieData annotator. Stop the active recording first."
+            if recording_locked
+            else "Open every eval rollout recorded for this exact policy artifact "
+            "across all eval datasets in the official OopsieData annotator."
+        ),
+    )
+    if annotate:
+        _close_oopsie_annotator()
+        _refresh_oopsie_conversion_runtime()
+        try:
+            with st.spinner(
+                "Converting this policy's eval rollouts and opening the official "
+                "OopsieData annotator…"
+            ):
+                sources = _policy_eval_annotation_sources(policy_id)
+                service = _oopsie_annotator.start_task_service(
+                    sources,
+                    annotator,
+                )
+        except Exception as exc:  # noqa: BLE001 - leave policy cards usable
+            st.error(f"Could not open OopsieData annotator: {exc}", icon="⚠️")
+        else:
+            st.session_state[_OOPSIE_ANNOTATOR_SERVICE_KEY] = service
+            _render_oopsie_annotation_dialog(service, f"policy {policy_id}")
+
+    rate_parts = []
+    for summary in summaries:
+        rate = summary.success_rate
+        rate_text = "—" if rate is None else f"{rate:.0%}"
+        rate_parts.append(
+            f"**{summary.task_label}** · `{summary.dataset_repo_id}` · "
+            f"SR {rate_text} ({summary.success}/{summary.annotated} annotated) · "
+            f"{summary.unannotated} unannotated"
+        )
+    st.caption("  \n".join(rate_parts))
+    st.plotly_chart(
+        _policy_eval_figure(summaries),
+        key=f"policy_eval_chart::{policy_id}",
+        use_container_width=True,
+        config={"displayModeBar": False},
+    )
+
+
+def _policy_eval_annotation_sources(policy_id: str) -> tuple[tuple[object, tuple], ...]:
+    """Load all committed eval rollouts belonging to one exact policy artifact."""
+    sources = []
+    for dataset in _storage.discover_datasets(_storage.collection_root()):
+        if dataset.kind != "eval" or dataset.num_episodes <= 0:
+            continue
+        episodes = tuple(
+            episode
+            for episode in _storage.list_episodes(dataset)
+            if _eval_episode_policy_id(_mapping(episode.metadata)) == policy_id
+        )
+        if episodes:
+            sources.append((dataset, episodes))
+    if not sources:
+        raise ValueError("policy has no committed eval rollouts to annotate")
+    return tuple(sources)
+
+
 def _render_policies_section(
     policies: list[_training.PulledPolicy],
+    registry: _runner.RunRegistry,
+    eval_summaries: Mapping[str, tuple[_PolicyEvalDatasetSummary, ...]] | None = None,
 ) -> None:
     """Persistent local checkpoint shelf and its server controls."""
     st.subheader("Policies")
@@ -4841,6 +6347,7 @@ def _render_policies_section(
     if st.session_state.get("policy_delete_pending") not in policy_ids:
         st.session_state.pop("policy_delete_pending", None)
 
+    eval_summaries = eval_summaries or {}
     for policy in policies:
         available = _training.pulled_policy_available(policy)
         server = _training.local_policy_server_status(policy.policy_id)
@@ -4855,79 +6362,104 @@ def _render_policies_section(
         )
         job_name = _training.job_name_suffix(policy.config.job_name)
         job_name_label = job_name or "Unnamed job"
+        checkpoint_step = _pulled_policy_checkpoint_step(policy)
+        checkpoint_step_label = (
+            f"{checkpoint_step:,} grad steps"
+            if checkpoint_step is not None
+            else "grad steps unknown"
+        )
         with st.container(border=True):
-            heading = st.columns(
-                [2.4, 2, 1.2, 0.7], vertical_alignment="center"
-            )
-            heading[0].markdown(f"**{model_label}: {mode}**")
-            heading[1].markdown(f"**`{job_name_label}`**")
-            with heading[2].popover(
-                "View config",
-                key=f"policy_config::{policy.policy_id}",
-                use_container_width=True,
-            ):
-                checkpoint_step = Path(policy.checkpoint).name or "unknown"
-                state = "🟢 available" if available else "🔴 missing"
-                st.caption(
-                    f"{mode} · checkpoint `{checkpoint_step}` · {state} · "
-                    f"source job `{policy.source_job_id}`"
+            card = st.columns((1, 1), gap="large", vertical_alignment="top")
+            with card[0]:
+                heading = st.columns(
+                    [3, 1.2, 0.8], vertical_alignment="center"
                 )
-                st.caption(f"`{policy.checkpoint}`")
-                st.json(asdict(policy.config), expanded=True)
-            if heading[3].button(
-                "Delete",
-                key=f"policy_delete::{policy.policy_id}",
-                disabled=server_running or pull_running,
-                help=(
-                    "Stop the local server before deleting this policy."
-                    if server_running
-                    else "Wait for the checkpoint pull to finish before deleting."
-                    if pull_running
-                    else "Delete this stored policy and its downloaded artifacts."
-                ),
-            ):
-                st.session_state["policy_delete_pending"] = policy.policy_id
-                st.rerun()
-            _render_pulled_policy_server_controls(policy)
-            if st.session_state.get("policy_delete_pending") != policy.policy_id:
-                continue
-            consequence = (
-                "The locally downloaded checkpoint files will also be removed."
-                if policy.source_backend == "cluster"
-                else "The source training job and its checkpoint files will remain."
-            )
-            st.error(
-                f"Delete stored policy `{policy.policy_id}`? {consequence} "
-                "This cannot be undone."
-            )
-            delete_actions = st.columns(2)
-            if delete_actions[0].button(
-                "✓ Confirm delete",
-                key=f"policy_delete_confirm::{policy.policy_id}",
-                type="primary",
-                use_container_width=True,
-                disabled=server_running or pull_running,
-            ):
-                try:
-                    _training.delete_pulled_policy(policy)
-                except Exception as exc:  # noqa: BLE001 - keep the shelf usable
-                    st.error(f"Could not delete stored policy: {exc}")
-                else:
-                    st.session_state.pop("policy_delete_pending", None)
-                    st.toast(f"Deleted stored policy `{policy.policy_id}`.", icon="🗑️")
-                    st.rerun()
-            if delete_actions[1].button(
-                "Cancel",
-                key=f"policy_delete_cancel::{policy.policy_id}",
-                use_container_width=True,
-            ):
-                st.session_state.pop("policy_delete_pending", None)
-                st.rerun()
+                heading[0].markdown(
+                    f"**{model_label}: {mode}** · {checkpoint_step_label}  \n"
+                    f"**`{job_name_label}`**"
+                )
+                with heading[1].popover(
+                    "View config",
+                    key=f"policy_config::{policy.policy_id}",
+                    use_container_width=True,
+                ):
+                    checkpoint_name = Path(policy.checkpoint).name or "unknown"
+                    state = "🟢 available" if available else "🔴 missing"
+                    st.caption(
+                        f"{mode} · checkpoint `{checkpoint_name}` · {state} · "
+                        f"source job `{policy.source_job_id}`"
+                    )
+                    st.caption(f"`{policy.checkpoint}`")
+                    st.json(asdict(policy.config), expanded=True)
+                if heading[2].button(
+                    "Delete",
+                    key=f"policy_delete::{policy.policy_id}",
+                    disabled=server_running or pull_running,
+                    help=(
+                        "Stop the local server before deleting this policy."
+                        if server_running
+                        else "Wait for the checkpoint pull to finish before deleting."
+                        if pull_running
+                        else "Delete this stored policy and its downloaded artifacts."
+                    ),
+                ):
+                    st.session_state["policy_delete_pending"] = policy.policy_id
+                _render_pulled_policy_server_controls(policy)
+                if st.session_state.get("policy_delete_pending") == policy.policy_id:
+                    consequence = (
+                        "The locally downloaded checkpoint files will also be removed."
+                        if policy.source_backend in {"cluster", "remote"}
+                        else "The source training job and its checkpoint files will remain."
+                    )
+                    st.error(
+                        f"Delete stored policy `{policy.policy_id}`? {consequence} "
+                        "This cannot be undone."
+                    )
+                    delete_actions = st.columns(2)
+                    if delete_actions[0].button(
+                        "✓ Confirm delete",
+                        key=f"policy_delete_confirm::{policy.policy_id}",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=server_running or pull_running,
+                    ):
+                        try:
+                            _training.delete_pulled_policy(
+                                policy,
+                                background_artifacts=True,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - keep the shelf usable
+                            st.error(f"Could not delete stored policy: {exc}")
+                        else:
+                            st.session_state.pop("policy_delete_pending", None)
+                            cleanup_detail = (
+                                " Disk cleanup is continuing in the background."
+                                if policy.source_backend in {"cluster", "remote"}
+                                else ""
+                            )
+                            st.toast(
+                                f"Deleted stored policy `{policy.policy_id}`."
+                                f"{cleanup_detail}",
+                                icon="🗑️",
+                            )
+                            st.rerun()
+                    if delete_actions[1].button(
+                        "Cancel",
+                        key=f"policy_delete_cancel::{policy.policy_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state.pop("policy_delete_pending", None)
+                        st.rerun()
+            summaries = eval_summaries.get(policy.policy_id, ())
+            with card[1]:
+                if summaries:
+                    _render_policy_eval_chart(policy.policy_id, summaries, registry)
 
 
 def _policy_learning_view_signature(
     jobs: list[_training.PolicyTrainingJob],
     policies: list[_training.PulledPolicy],
+    eval_revision: tuple = (),
 ) -> tuple:
     """Small snapshot of fields whose changes require redrawing the shelf."""
     job_states = tuple(
@@ -4952,31 +6484,70 @@ def _policy_learning_view_signature(
                 None if server is None else server.returncode,
             )
         )
-    return job_states, tuple(policy_states)
+    return job_states, tuple(policy_states), eval_revision
+
+
+def _policy_eval_metadata_revision(root: str | None = None) -> tuple:
+    """Cheap fingerprint that changes whenever committed eval metadata changes."""
+    root_path = Path(root or _storage.collection_root())
+    if not root_path.is_dir():
+        return ()
+    revision = []
+    for metadata_path in root_path.rglob("meta/dfc.json"):
+        try:
+            stat = metadata_path.stat()
+            relative_path = metadata_path.relative_to(root_path).as_posix()
+        except OSError:
+            continue
+        revision.append((relative_path, stat.st_mtime_ns, stat.st_size))
+    return tuple(sorted(revision))
 
 
 @st.fragment(run_every="30s")
 def _poll_policy_learning_history(rendered_signature: tuple) -> None:
     """Poll remote state without rerendering the complete history on each tick."""
+    # The OopsieData sync thread updates meta/dfc.json after every saved
+    # annotation. Treating that expected write as a reason to rerun the whole
+    # Streamlit app dismisses the dialog; its on_dismiss callback then tears down
+    # the converted workspace. Keep the modal and its iframe stable until the
+    # operator explicitly closes it. That close already performs an app rerun.
+    if st.session_state.get(_OOPSIE_ANNOTATOR_SERVICE_KEY) is not None:
+        return
     jobs = _training.history()
     policies = _training.pulled_policies()
-    if _policy_learning_view_signature(jobs, policies) != rendered_signature:
+    eval_revision = _policy_eval_metadata_revision()
+    if (
+        _policy_learning_view_signature(jobs, policies, eval_revision)
+        != rendered_signature
+    ):
         # State transitions are infrequent; redraw the app only when visible
         # metadata actually changed, rather than on every five-second poll.
         st.rerun()
 
 
-def _render_policy_learning_history() -> None:
+def _render_policy_learning_history(
+    registry: _runner.RunRegistry,
+    eval_summaries: Mapping[str, tuple[_PolicyEvalDatasetSummary, ...]] | None = None,
+    eval_revision: tuple | None = None,
+) -> None:
     """Render stable policy and job cards, with polling isolated below them."""
     policies = _training.pulled_policies()
     jobs = _training.history(refresh_cluster=False)
-    _render_policies_section(policies)
+    if eval_summaries is None:
+        root = _storage.collection_root()
+        eval_summaries = _policy_eval_summary_index(
+            _storage.discover_datasets(root),
+            annotator=_active_cluster_username(),
+        )
+    if eval_revision is None:
+        eval_revision = _policy_eval_metadata_revision()
+    _render_policies_section(policies, registry, eval_summaries)
     st.divider()
     st.subheader("Job history")
     if not jobs:
         st.info("No policy-learning jobs have been launched yet.")
         _poll_policy_learning_history(
-            _policy_learning_view_signature(jobs, policies)
+            _policy_learning_view_signature(jobs, policies, eval_revision)
         )
         return
 
@@ -5004,14 +6575,11 @@ def _render_policy_learning_history() -> None:
             )
             checkpoint_steps = _policy_checkpoint_steps(job)
             latest_checkpoint_step = max(checkpoint_steps, default=None)
-            try:
-                pulled_checkpoint_step = (
-                    int(Path(pulled.checkpoint).name)
-                    if pulled_available and pulled is not None
-                    else None
-                )
-            except ValueError:
-                pulled_checkpoint_step = None
+            pulled_checkpoint_step = (
+                _pulled_policy_checkpoint_step(pulled)
+                if pulled_available and pulled is not None
+                else None
+            )
             pulled_is_current = bool(
                 pulled_available
                 and (
@@ -5022,8 +6590,15 @@ def _render_policy_learning_history() -> None:
                     )
                 )
             )
-            pullable = bool(checkpoint_steps) or (
-                job.state == "succeeded" and job.returncode in (None, 0)
+            pullable = bool(
+                getattr(job, "model_family", "openpi") in {"openpi", "cosmos"}
+                and (
+                    bool(checkpoint_steps)
+                    or (
+                        job.state == "succeeded"
+                        and job.returncode in (None, 0)
+                    )
+                )
             )
             download_target_checkpoint_step = latest_checkpoint_step or (
                 job.config.num_train_steps
@@ -5057,6 +6632,10 @@ def _render_policy_learning_history() -> None:
                         ),
                     )
             with progress_row[1]:
+                _render_policy_resume_control(
+                    job,
+                    checkpoint_steps=checkpoint_steps,
+                )
                 _render_policy_pull_control(
                     job,
                     pullable=pullable,
@@ -5071,8 +6650,13 @@ def _render_policy_learning_history() -> None:
                         f"Output: `{job.output_dir}`  \n"
                         f"Log: `{job.log_path}`  \n"
                     )
-                    if job.backend == "cluster":
+                    if _training.is_remote_job(job):
+                        try:
+                            host_label = _training.job_training_host(job).label
+                        except ValueError:
+                            host_label = job.training_host or "remote host"
                         artifact_paths += (
+                            f"Host: `{host_label}` · `{job.cluster_target}`  \n"
                             f"Remote output: `{job.remote_output_dir}`  \n"
                             f"Remote log: `{job.remote_log_path}`  \n"
                         )
@@ -5090,22 +6674,162 @@ def _render_policy_learning_history() -> None:
                 else:
                     _render_policy_job_wandb_link(job)
     _poll_policy_learning_history(
-        _policy_learning_view_signature(jobs, policies)
+        _policy_learning_view_signature(jobs, policies, eval_revision)
     )
+
+
+def _render_remote_policy_registration(
+    datasets: tuple[_storage.DatasetInfo, ...],
+    training_host: _training_hosts.TrainingHostProfile,
+) -> None:
+    """Attach an existing systemd-managed learner to the policy job shelf."""
+    with st.expander("Register remote policy training", expanded=False):
+        st.caption(
+            "Adopt an existing user service on a direct GPU host. DFC mirrors "
+            "its log, tracks steps/checkpoints, polls systemd, and uses the same "
+            "service for Resume; the service remains the owner of its command "
+            "and environment."
+        )
+        if not datasets:
+            st.info("Record a demonstration dataset before registering its learner.")
+            return
+        by_id = {dataset.repo_id: dataset for dataset in datasets}
+        default_repo = "dfc/replug" if "dfc/replug" in by_id else next(iter(by_id))
+        selected_repo = st.selectbox(
+            "Source dataset",
+            tuple(by_id),
+            index=tuple(by_id).index(default_repo),
+            key="learning_register_dataset",
+        )
+        dataset = by_id[selected_repo]
+        identity = st.columns(3)
+        model_family = identity[0].text_input(
+            "Model family", value="cosmos", key="learning_register_family"
+        )
+        policy_type = identity[1].text_input(
+            "Policy type", value="cosmos", key="learning_register_type"
+        )
+        policy_label = identity[2].text_input(
+            "Policy label",
+            value="Cosmos Policy/Predict2",
+            key="learning_register_label",
+        )
+        job = st.columns(3)
+        job_name = job[0].text_input(
+            "Job name",
+            value="cosmos-policy-replug",
+            key="learning_register_job_name",
+        )
+        service = job[1].text_input(
+            "systemd user service",
+            value="cosmos-policy-replug.service",
+            key="learning_register_service",
+        )
+        total_steps = int(
+            job[2].number_input(
+                "Training steps",
+                min_value=1,
+                value=50_000,
+                step=1_000,
+                key="learning_register_steps",
+            )
+        )
+        output_space = st.selectbox(
+            "Policy output space",
+            tuple(_training.OUTPUT_SPACE_LABELS),
+            index=tuple(_training.OUTPUT_SPACE_LABELS).index("qpos"),
+            format_func=_training.OUTPUT_SPACE_LABELS.__getitem__,
+            key="learning_register_output_space",
+        )
+        default_root = (
+            "/data/james/cosmos-policy-output/cosmos_policy/"
+            "cosmos_v2_finetune/cosmos_policy_replug_flexiv_single_blackwell"
+            if training_host.key == "borabora"
+            else ""
+        )
+        remote_output = st.text_input(
+            "Remote output directory",
+            value=default_root,
+            key=f"learning_register_output::{training_host.key}",
+        )
+        remote_log = st.text_input(
+            "Remote training log",
+            value=(
+                "/data/james/cosmos-policy-output/cosmos-policy-replug.log"
+                if training_host.key == "borabora"
+                else ""
+            ),
+            key=f"learning_register_log::{training_host.key}",
+        )
+        if training_host.executor != "direct":
+            st.info(
+                "Select a direct training host such as Borabora to register a "
+                "systemd-managed learner."
+            )
+        if not st.button(
+            "Register training job",
+            key="learning_register_remote",
+            disabled=(
+                training_host.executor != "direct"
+                or not remote_output.strip()
+                or not remote_log.strip()
+            ),
+            use_container_width=True,
+        ):
+            return
+        duration_s = (
+            float(dataset.num_frames) / float(dataset.fps)
+            if getattr(dataset, "fps", 0)
+            else 0.0
+        )
+        try:
+            registered = _training.register_remote_service_job(
+                repo_id=dataset.repo_id,
+                job_name=job_name,
+                policy_type=policy_type,
+                policy_label=policy_label,
+                model_family=model_family,
+                output_space=str(output_space),
+                num_train_steps=total_steps,
+                training_host=training_host.key,
+                cluster_user=_active_cluster_username(),
+                remote_service=service,
+                remote_output_dir=remote_output,
+                remote_log_path=remote_log,
+                dataset_num_episodes=dataset.num_episodes,
+                dataset_duration_s=duration_s,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface remote attach failures
+            st.error(f"Could not register remote policy training: {exc}")
+            return
+        st.toast(
+            f"Registered `{registered.config.job_name}`: "
+            f"{_policy_job_state(registered)}.",
+            icon="🔗",
+        )
+        st.rerun()
 
 
 def _render_policy_learning_workspace(registry: _runner.RunRegistry) -> None:
     """Multi-dataset policy configuration above persistent job history."""
+    training_host = _render_learning_training_host_selector()
     root = _storage.collection_root()
+    all_datasets = _storage.discover_datasets(root)
     datasets = [
-        dataset for dataset in _storage.discover_datasets(root)
+        dataset for dataset in all_datasets
         if dataset.kind == "collection"
     ]
+    eval_summaries = _policy_eval_summary_index(
+        all_datasets,
+        annotator=_active_cluster_username(),
+    )
+    eval_revision = _policy_eval_metadata_revision(root)
     st.caption(
         "Stage a complete local dataset and fine-tune an OpenPI base policy on "
-        "the connected L40S cluster. Slurm state is recorded under "
+        f"{training_host.label}. Remote state and mirrored logs are recorded under "
         "`outputs/train/history`."
     )
+    _render_remote_policy_registration(tuple(datasets), training_host)
     if datasets:
         by_id = {dataset.repo_id: dataset for dataset in datasets}
         selected = st.multiselect(
@@ -5127,7 +6851,7 @@ def _render_policy_learning_workspace(registry: _runner.RunRegistry) -> None:
     else:
         st.info(f"No demonstration datasets recorded yet under `{root}`.")
     st.divider()
-    _render_policy_learning_history()
+    _render_policy_learning_history(registry, eval_summaries, eval_revision)
 
 
 def _select_replay_episode(repo_id: str, index: int) -> None:
@@ -5193,7 +6917,8 @@ def _render_replay_panel(ds) -> None:
         st.toast(f"Loaded {n} frames — press play or scrub the timeline.", icon="▶")
 
     st.caption(
-        "Solid arms = recorded joint state · translucent ghost = action target · "
+        "Solid arms = measured follower joint state · translucent ghost = "
+        "commanded follower joint target (`action`) · "
         "press play (▶) or scrub the synchronized Rerun timeline."
     )
     st.iframe(_browser_url(viewer.web_url), height=VIEWER_HEIGHT_PX)
@@ -5359,6 +7084,7 @@ def main() -> None:
     servers = _servers()
     plots = _plot_server()
     registry = _registry()
+    _pedal_monitor()
     _show_run_alert()
     # The session daemon runs for the dashboard's lifespan: spawn it now (no-op when
     # already matching), restart it when the rig or runtime.sim changed.
@@ -5390,6 +7116,7 @@ def main() -> None:
                 _render_control_workspace(tasks, rig, registry)
                 st.divider()
                 _render_sidebar_platform_controls(rig)
+                _render_session_service_controls(registry)
                 _render_status(registry)
                 _render_mode_status(registry)
         with panel:

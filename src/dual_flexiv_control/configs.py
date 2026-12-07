@@ -7,11 +7,11 @@ so every node receives plain, picklable dataclasses across the spawn boundary.
 
 The hierarchy mirrors the stream paths discussed for the system:
 
-    arms.left.streams.{q,dq,tau,tau_ext,tau_interact,ft_sensor_raw,wrench,eef,eef_vel} -> "left/<sig>"
+    arms.left.streams.{q,theta,dq,dtheta,tau,...,wrench,eef,eef_vel} -> "left/<sig>"
     arms.right.streams.{...}                           -> streams "right/<sig>"
     factr.servers.{left,right}                         -> streams "factr/<side>"
     policy.control                                     -> policy action/controller semantics
-                                                          (qpos|qvel|end_effector|force)
+                                                (qpos|delta_qpos|end_effector|force)
     arms.{left,right}.control                          -> interpolation of policy.control
     task.{language_instruction, collection, eval}      -> active task + per-phase templates
 
@@ -24,6 +24,7 @@ sends each tick.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
@@ -32,6 +33,7 @@ from typing import List
 from typing import Optional
 
 from omegaconf import MISSING
+
 
 # ---------------------------------------------------------------------------
 # Stream schema
@@ -115,11 +117,13 @@ class ControlChannelCfg:
     and aborts the loop, bounding a crashed or hung brain.
     """
 
-    setpoint_capacity: int = 8       # ring depth for the latest-wins setpoint mailbox
+    # Also acts as the source-rate command-history buffer during collection.
+    # 4096 samples gives ~20 s of headroom at the default 200 Hz command rate.
+    setpoint_capacity: int = 4096
     command_capacity: int = 64       # ring depth for the reliable command queue
     command_dim: int = 8             # width of an encoded command vector [kind, *args]
     dtype: str = "float64"
-    rate_hz: float = 50.0            # nominal brain post rate (informational)
+    rate_hz: float = 200.0           # nominal brain post rate (informational)
     deadman_ms: float = 100.0        # soft-hold staleness threshold
     deadman_hard_ms: float = 500.0   # hard Stop() staleness threshold
 
@@ -228,27 +232,29 @@ def very_compliant_coeffs() -> ControlCoeffsCfg:
 class ControlCfg:
     """A control type: which RDK mode/method to use and the command schema.
 
-    ``command`` maps each command field to its dim; ``streamed`` lists which of
-    those fields the brain posts per tick on the setpoint channel (the rest are
-    static limits drawn from the per-phase :class:`ControlCoeffsCfg`). The
+    ``command`` maps each controller or policy-space field to its dim; ``streamed``
+    lists the physical fields the brain posts per tick on the setpoint channel.
+    Non-streamed fields are either policy-only inputs resolved upstream (such as
+    ``delta_q_d``) or static limits drawn from the per-phase
+    :class:`ControlCoeffsCfg`. The
     coefficients live in the ``control_coeffs`` group, imported per task phase —
     NOT here. Verified against flexivrdk 1.8.0 (all NRT, flat send API — the
-    command fields are the positional args of ``send_fn``, brain-driven over IPC)::
+    streamed command fields are the positional args of ``send_fn``, brain-driven
+    over IPC)::
 
-      qpos          NRT_JOINT_POSITION         SendJointPosition         (q_d primary)
-      qvel          NRT_JOINT_POSITION         SendJointPosition         (dq_d primary; q_d integrated)
+      qpos          NRT_JOINT_IMPEDANCE        SendJointPosition         (q_d primary)
+      delta_qpos    NRT_JOINT_IMPEDANCE        SendJointPosition         (delta_q_d accumulated into q_d)
       end_effector  NRT_CARTESIAN_MOTION_FORCE SendCartesianMotionForce  (pose_d primary)
       eef_vel       NRT_CARTESIAN_MOTION_FORCE SendCartesianMotionForce  (twist_d primary; pose_d integrated)
       force         NRT_CARTESIAN_MOTION_FORCE SendCartesianMotionForce  (wrench_d primary)
 
-    ``qpos``'s command/streamed schema also backs ``control/qpos_overdamped`` —
-    the same table row with NRT_JOINT_IMPEDANCE and explicit damping.
+    Every joint kind shares the qpos command schema and impedance execution path.
     """
 
-    kind: str = MISSING          # qpos | qvel | end_effector | eef_vel | force
-    mode: str = MISSING          # flexivrdk.Mode name, e.g. NRT_JOINT_POSITION
+    kind: str = MISSING          # qpos | delta_qpos | end_effector | eef_vel | force
+    mode: str = MISSING          # flexivrdk.Mode name, e.g. NRT_JOINT_IMPEDANCE
     send_fn: str = MISSING       # Robot send method, e.g. SendJointPosition
-    command: Dict[str, int] = MISSING   # command field -> dim (full command schema)
+    command: Dict[str, int] = MISSING   # controller/policy field -> dim
     streamed: List[str] = field(default_factory=list)   # fields posted per tick on the setpoint channel
 
     channel: ControlChannelCfg = field(default_factory=ControlChannelCfg)
@@ -416,12 +422,14 @@ class EvalCfg:
     """LeRobot dataset id for recorded evaluations. When omitted, evals are
     stored beside the task's demonstration dataset with an ``_eval`` suffix.
     Keeping this independently overrideable lets a changed eval schema start a
-    fresh dataset without moving demonstrations."""
+    fresh dataset without moving demonstrations. Dashboard/session evals replace
+    this with ``<task>_eval_<policy>`` so distinct policy schemas never mix."""
 
     move_to_home: bool = True
     """Before policy inference, move each controlled follower to the task's
-    configured :attr:`CollectionCfg.start_qpos`. Disable only for
-    observation-only/debug evals or controllers that cannot accept joint targets."""
+    configured :attr:`CollectionCfg.start_qpos`. Both qpos and delta_qpos use the
+    same absolute joint setpoint for this bootstrap. Disable only for
+    observation-only/debug evals or controllers without a joint-space bootstrap."""
 
     home_tolerance: float = 0.05
     """[rad] L-inf convergence tolerance for the configured follower home pose."""
@@ -466,8 +474,27 @@ class TaskCfg:
     """Proprio signals concatenated (per arm, side order) into ``observation.state``
     — shared by collection (recorded) and eval (observed) by construction."""
 
+    reset_skill: Optional[str] = None
+    """Optional taught skill that restores the physical scene for this task.
+
+    This is task-level (rather than eval-level) because the same reset is useful
+    between evaluation rollouts and collection demonstrations. The dashboard only
+    offers the reset action once the named skill exists under ``skill.root``.
+    """
+
     collection: CollectionCfg = field(default_factory=CollectionCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
+
+    def __post_init__(self) -> None:
+        name = self.reset_skill
+        if name is not None and (
+            not isinstance(name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None
+        ):
+            raise ValueError(
+                "reset_skill must be a valid skill name (letters, digits, '.', "
+                "'_', '-'), or null"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +667,7 @@ class FactrLeaderCfg:
     joint_torque_gain: List[float] = field(
         default_factory=lambda: [1.0] * 7
     )
-    """Per-arm-joint final FACTR torque gains in canonical joint order (0..1)."""
+    """Per-arm-joint final FACTR torque gains in canonical joint order (0..2)."""
 
     raw_to_dfc: JointConventionCfg = field(default_factory=JointConventionCfg)
     dfc_to_factr: FactrTransformCfg = field(default_factory=FactrTransformCfg)
@@ -648,6 +675,16 @@ class FactrLeaderCfg:
 
     control_gains: FactrControlGainsCfg = field(default_factory=FactrControlGainsCfg)
     """Physical torque gains passed to FACTR in the launch contract."""
+
+    def __post_init__(self) -> None:
+        values = self.joint_torque_gain
+        if len(values) != 7 or not all(
+            math.isfinite(float(value)) and 0.0 <= float(value) <= 2.0
+            for value in values
+        ):
+            raise ValueError(
+                "joint_torque_gain must contain 7 finite values in [0, 2]"
+            )
 
 
 @dataclass
@@ -684,7 +721,7 @@ class GripperCfg:
     """``Move`` force [N], clamped to the gripper's reported ``[min,max]_force``."""
 
     move_rate_hz: float = 15.0
-    """Max ``Move`` command rate. The control loop is far faster (``control_rate_hz``);
+    """Max ``Move`` command rate. The arm loop is faster (``ArmCfg.rate_hz``);
     grippers can't accept every-tick commands, so sends are throttled to this."""
 
     deadband: float = 0.02
@@ -722,13 +759,12 @@ class ArmCfg:
     wrench_frame: str = "local"          # local (TCP) | world
     require_operational: bool = False
     verbose_rdk: bool = False
-    rate_hz: float = 1000.0              # read-only telemetry loop rate (control off)
+    rate_hz: float = 200.0               # unified telemetry + arm-control rate
     streams: Dict[str, StreamCfg] = MISSING   # signal -> StreamCfg
     control: ControlCfg = MISSING        # this arm's control schema (composed from the `control` group)
 
     # -- control loop (opt-in; off => the legacy read-only telemetry node) -----
     control_enabled: bool = False        # run the merged telemetry+control loop and actuate
-    control_rate_hz: float = 200.0       # merged loop rate when control_enabled
     control_bootstrap_safety_check: bool = True
     """Apply the joint-error gate to the initial MoveJ target. Live rigs may disable
     this to permit a deliberate long home move without disabling runtime safety."""
@@ -742,8 +778,7 @@ class ArmCfg:
                                          # run start. Off: enable only after the channels
                                          # attach (the arm is never enabled for a consumer
                                          # that dies before publishing them).
-    rt_streaming: bool = True            # real qpos: hand off to RDK 1.8 C++ StreamJointPosition
-    rt_priority: int = 0                 # SCHED_FIFO priority; 0 = best-effort normal scheduling
+    rt_streaming: bool = True            # real joint control: hand off to the native NRT sidecar
     gripper: GripperCfg = field(default_factory=GripperCfg)   # follower gripper (opt-in)
 
 
@@ -888,7 +923,7 @@ class FactrCfg:
     leaders: Dict[str, FactrLeaderCfg] = field(default_factory=dict)
     """side → DFC-owned leader calibration. Its keys must match ``servers``."""
 
-    rate_hz: float = 100.0
+    rate_hz: float = 200.0
     """The producer's shared-memory publish rate. Far above the collection
     frequency (15 Hz) and below the FACTR WebSocket's 200 Hz broadcast rate."""
 
@@ -951,6 +986,17 @@ class OpenPIRequestCfg:
     prompt_key: str = "prompt"
     image_key_template: str = "observation/images/{camera}"
     image_keys: Dict[str, str] = field(default_factory=dict)
+    wrench_history_stream: str = ""
+    """Optional live six-axis wrench stream used by a force-memory checkpoint."""
+
+    wrench_history_frames: int = 15
+    """Number of oldest-to-newest samples sent for each inference."""
+
+    wrench_history_hz: float = 15.0
+    """Rate used to resample the hardware stream onto the VAE input window."""
+
+    wrench_history_key: str = "observation/force_history"
+    wrench_history_valid_key: str = "observation/force_history_valid"
 
 
 @dataclass
@@ -978,6 +1024,46 @@ class OpenPIEndpointCfg:
 
 
 @dataclass
+class CosmosEndpointCfg:
+    """Cosmos Policy ``POST /act`` mapping for a native DFC observation."""
+
+    primary_image: str = "static_left"
+    left_wrist_image: str = "wrist_left"
+    right_wrist_image: str = "wrist_right"
+    proprio_dim: int = 14
+    action_dim: int = 16
+
+
+@dataclass
+class RTCCfg:
+    """Inference-time Real-Time Chunking for compatible flow policies."""
+
+    enabled: bool = False
+    execution_horizon: int = 10
+    max_guidance_weight: float = 10.0
+    prefix_attention_schedule: str = "exp"
+    queue_threshold: int = 30
+    latency_margin_steps: int = 2
+    latency_window: int = 10
+
+    def __post_init__(self) -> None:
+        if self.execution_horizon <= 0:
+            raise ValueError("rtc.execution_horizon must be positive")
+        if self.max_guidance_weight <= 0.0:
+            raise ValueError("rtc.max_guidance_weight must be positive")
+        if self.prefix_attention_schedule not in {"exp", "linear", "ones", "zeros"}:
+            raise ValueError(
+                "rtc.prefix_attention_schedule must be exp, linear, ones, or zeros"
+            )
+        if self.queue_threshold <= 0:
+            raise ValueError("rtc.queue_threshold must be positive")
+        if self.latency_margin_steps < 0:
+            raise ValueError("rtc.latency_margin_steps cannot be negative")
+        if self.latency_window <= 0:
+            raise ValueError("rtc.latency_window must be positive")
+
+
+@dataclass
 class PolicyCfg:
     """The eval policy: which server to query and how to shape requests/actions.
 
@@ -992,9 +1078,9 @@ class PolicyCfg:
     """
 
     control: ControlCfg = MISSING
-    """Policy action semantics and matching physical controller. A qvel policy
-    selects qvel here; an absolute-joint policy selects qpos. Collection recording
-    remains controller-independent."""
+    """Policy action semantics and matching physical controller. A delta-qpos
+    policy selects delta_qpos here; an absolute-joint policy selects qpos.
+    Collection recording remains controller-independent."""
 
     name: str = "unnamed"
     """Stable policy identity recorded with every evaluation episode. Policy
@@ -1005,13 +1091,22 @@ class PolicyCfg:
     """``remote`` — a live policy server; ``hold`` — no server: repeat the measured
     joint positions (stand still), an end-to-end smoke test of the eval path."""
 
+    require_server_contract: bool = False
+    """Require canonical policy metadata on the inference connection.
+
+    The session daemon enables this after metadata-driven controller selection,
+    preventing a restarted or replaced server from silently dropping the contract
+    between the launch probe and the actual eval connection.
+    """
+
     adapter: str = "openpi"
     """Registered request/response endpoint adapter (see ``policy/adapter.py``)."""
 
     transport: str = "websocket"
     """Wire transport to the server, chosen independently of ``adapter``:
     ``websocket`` — openpi msgpack-numpy frames; ``http`` — the ACME
-    multipart/form-data ``POST /predict`` protocol (see ``policy/client.py``)."""
+    multipart/form-data ``POST /predict`` protocol; ``cosmos_http`` — Cosmos
+    Policy's JSON NumPy ``POST /act`` protocol (see ``policy/client.py``)."""
 
     host: str = "localhost"
     port: int = 8000
@@ -1034,25 +1129,23 @@ class PolicyCfg:
     """Actions executed from each returned chunk before re-inferring (receding
     horizon); 0 executes the full chunk (open-loop within a chunk)."""
 
-    action_ema_beta: float = 0.97
-    """EMA weight on the previously executed canonical action.
-
-    At each policy timestep, ``filtered = beta * previous + (1-beta) * new``.
-    The first action initializes the filter unchanged, and one filter state spans
-    all chunks/replans in a rollout. Set to 0 to disable smoothing.
-    """
+    rtc: RTCCfg = field(default_factory=RTCCfg)
+    """Full test-time RTC settings. RTC and synchronous ``replan_steps`` are
+    separate schedulers and cannot be enabled together."""
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.action_ema_beta < 1.0:
-            raise ValueError(
-                "action_ema_beta must satisfy 0 <= beta < 1, got "
-                f"{self.action_ema_beta}"
-            )
+        if self.replan_steps < 0:
+            raise ValueError("policy.replan_steps cannot be negative")
+        if self.rtc.enabled and self.replan_steps:
+            raise ValueError("policy.rtc.enabled requires policy.replan_steps=0")
 
     # -- OpenPI endpoint protocol and declarative embodiment projection ----------
     openpi: OpenPIEndpointCfg = field(default_factory=OpenPIEndpointCfg)
     """OpenPI request/response rules. All index copies and held dimensions are
     declared in the selected policy YAML rather than hard-coded per embodiment."""
+
+    cosmos: CosmosEndpointCfg = field(default_factory=CosmosEndpointCfg)
+    """Cosmos request camera mapping and expected state/action dimensions."""
 
     # -- request mapping (ACME endpoint adapter) --------------------------------
     acme_image_keys: Dict[str, str] = field(
@@ -1103,6 +1196,10 @@ class SkillCfg:
     """The skill to repeat (its file stem). Required for a skill run: set per run
     with ``skill.name=<name>`` (the dashboard's Repeat button does this)."""
 
+    recording_repo_id: Optional[str] = None
+    """Replay dataset override for rigs with a different recording schema.
+    Defaults to the source task's collection repo plus the skill name."""
+
     coeffs: ControlCoeffsCfg = field(default_factory=compliant_coeffs)
     """Controller coefficients during a skill replay; the compliant preset by
     default, matching collection and eval so a taught trajectory is replayed
@@ -1112,29 +1209,51 @@ class SkillCfg:
     frequency_hz: Optional[float] = None
     """Replay rate override; ``None`` replays at the fps the skill was taught at."""
 
-    gripper_closed_threshold: float = 0.65
-    """Shared repeat/eval gripper binarization threshold, owned by repeat as the
-    ground-truth control behavior. A filtered command strictly above this value is
-    sent as closed (1.0); the boundary and everything below it are open (0.0)."""
+    binarize_gripper: bool = False
+    """Opt into legacy binary skill replay. By default, replay preserves the
+    demo's recorded normalized gripper values, held between source frames."""
 
-    start_tolerance: float = 0.1
+    gripper_closed_threshold: float = 0.65
+    """Threshold used by policy eval and by explicitly enabled binary replay.
+    A command strictly above this value closes (1.0); other values open (0.0).
+    Ignored by skill replay when ``binarize_gripper`` is false."""
+
+    start_tolerance: float = 0.02
     """[rad] L-inf gate: the replay holds the first target until every driven
     arm's measured ``q`` is within this of it (the arm-side bootstrap MoveJs
     there first)."""
+
+    start_settle_s: float = 0.5
+    """How long every driven arm must remain continuously within
+    :attr:`start_tolerance` before the trajectory clock starts."""
 
     start_timeout_s: float = 60.0
     """Abort the run if an arm has not reached the start pose within this window
     (an E-stopped/halted arm must fail loudly, not freeze silently)."""
 
-    settle_s: float = 1.0
+    settle_s: float = 0.1
     """How long the final target is held after the last frame before the run ends."""
+
+    def __post_init__(self) -> None:
+        if self.start_tolerance <= 0.0:
+            raise ValueError("start_tolerance must be positive")
+        if self.start_timeout_s <= 0.0:
+            raise ValueError("start_timeout_s must be positive")
+        if self.start_settle_s < 0.0:
+            raise ValueError("start_settle_s cannot be negative")
+        if self.settle_s < 0.0:
+            raise ValueError("settle_s cannot be negative")
 
 
 @dataclass
 class BrainCfg:
     """The main processing pipeline (consumer)."""
 
-    rate_hz: float = 100.0
+    rate_hz: float = 200.0
+    """Shared live-command cadence. Collection samples FACTR at this rate;
+    qpos eval and skill replay sample their interpolated joint trajectories at
+    the same rate."""
+
     attach_timeout_s: float = 10.0
     # Streams to subscribe to; empty => default (both arms' proprio + FACTR).
     subscribe: List[str] = field(default_factory=list)

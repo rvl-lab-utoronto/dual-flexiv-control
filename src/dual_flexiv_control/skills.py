@@ -4,10 +4,10 @@ A **skill** is a joint-position trajectory (per side, at a fixed fps) saved as a
 single JSON file under the skills root (``skill.root``, default ``skills/`` in
 the launch cwd — beside ``datasets/``). Teaching **from a replayed episode** is
 the first (implemented) teach type: the dashboard's 🎓 Teach button extracts the
-*measured* joint trajectory (the ``<side>.q.*`` columns of ``observation.state``)
-plus the recorded gripper command from a LeRobot episode and saves it as a skill.
-The format is teach-source-agnostic, so a future live/freedrive teach writes the
-same files.
+commanded joint trajectory (the ``<side>.q_d.*`` columns of ``action``), the
+matching measured ``q`` reference, and the recorded gripper command from a
+LeRobot episode. The format is teach-source-agnostic, so a future live/freedrive
+teach writes the same files.
 
 Repeating a skill is a run phase (``runtime.phase=skill``) hosted exactly like
 collection/eval: the session daemon hands each driven arm an ``EnterControl``
@@ -32,8 +32,10 @@ import contextlib
 import json
 import logging
 import os
+import queue
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from dataclasses import field
@@ -44,6 +46,7 @@ from pathlib import Path
 import numpy as np
 
 from .action_execution import ActionExecutor
+from .action_execution import interpolate_qpos_action
 from .brain import Brain
 from .configs import ArmCfg
 from .configs import BrainCfg
@@ -52,6 +55,7 @@ from .configs import RecordingCfg
 from .configs import RuntimeCfg
 from .configs import SkillCfg
 from .configs import TaskCfg
+from .control import DEFAULT_COMMAND_FREQUENCY_HZ
 from .control import GRIPPER
 from .control import control_specs
 from .control import gripper_spec
@@ -80,6 +84,10 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 #: low-fps skill never trips the arm's staleness deadman (default soft 100 ms)
 #: between frames — the same target is simply posted again until the next frame.
 _MIN_POST_HZ = 20.0
+
+# A frame this late no longer represents the taught timing. Replay fails closed
+# instead of skipping it or posting multiple waypoints in a catch-up burst.
+_MAX_FRAME_LATENESS_S = 0.020
 
 #: The dashboard's 3D scene poses a purple target ghost from this stream (see
 #: ``dashboard.arms.HORIZON_STREAM``). The eval node publishes its chunk-end
@@ -115,15 +123,18 @@ def _hub_offline():
 
 @dataclass
 class Skill:
-    """One taught trajectory: per-side joint positions (+ gripper) at ``fps``."""
+    """One taught qpos command trajectory (+ measured reference) at ``fps``."""
 
     name: str
     fps: float
-    #: ``{side: (frames, dof) float64}`` — the joint trajectory to retrace.
+    #: ``{side: (frames, dof) float64}`` — absolute ``q_d`` to command.
     q: dict[str, np.ndarray]
     #: ``{side: (frames,) float64}`` — recorded normalized gripper command,
     #: replayed alongside the joint trajectory when that arm enables a gripper.
     gripper: dict[str, np.ndarray] = field(default_factory=dict)
+    #: ``{side: (frames, dof) float64}`` — measured ``q`` from the demonstration,
+    #: retained as a diagnostic reference and never used to compute replay commands.
+    measured_q: dict[str, np.ndarray] = field(default_factory=dict)
     #: Where this skill came from (teach provenance, e.g. dataset + episode).
     source: dict = field(default_factory=dict)
     created: str = ""
@@ -154,6 +165,17 @@ class Skill:
                 raise ValueError(
                     f"skill {self.name!r}: side {side!r} trajectory must be "
                     f"(frames, dof), got shape {arr.shape}"
+                )
+        for side, arr in self.measured_q.items():
+            if side not in self.q:
+                raise ValueError(
+                    f"skill {self.name!r}: measured reference side {side!r} has no "
+                    "command trajectory"
+                )
+            if arr.shape != self.q[side].shape:
+                raise ValueError(
+                    f"skill {self.name!r}: side {side!r} measured reference shape "
+                    f"{arr.shape} does not match command shape {self.q[side].shape}"
                 )
 
 
@@ -202,6 +224,10 @@ def save_skill(skill: Skill, root: str | os.PathLike[str]) -> Path:
         "frames": skill.frames,
         "source": skill.source,
         "q": {s: np.asarray(a, dtype=np.float64).tolist() for s, a in skill.q.items()},
+        "measured_q": {
+            s: np.asarray(a, dtype=np.float64).tolist()
+            for s, a in skill.measured_q.items()
+        },
         "gripper": {
             s: np.asarray(a, dtype=np.float64).ravel().tolist()
             for s, a in skill.gripper.items()
@@ -241,6 +267,10 @@ def load_skill(root: str | os.PathLike[str], name: str | None) -> Skill:
         gripper={
             s: np.asarray(a, dtype=np.float64).ravel()
             for s, a in (payload.get("gripper") or {}).items()
+        },
+        measured_q={
+            s: np.asarray(a, dtype=np.float64)
+            for s, a in (payload.get("measured_q") or {}).items()
         },
         source=dict(payload.get("source") or {}),
         created=str(payload.get("created") or ""),
@@ -318,6 +348,16 @@ def _state_q_index(state_names: list[str]) -> dict[str, list[int]]:
     return q_index
 
 
+def _action_qd_index(action_names: list[str]) -> dict[str, list[int]]:
+    """``{side: [indices of that side's q_d]}`` from stored action names."""
+    qd_index: dict[str, list[int]] = {}
+    for i, name in enumerate(action_names):
+        parts = str(name).split(".")
+        if len(parts) >= 3 and parts[1] == "q_d":  # e.g. "left.q_d.3"
+            qd_index.setdefault(parts[0], []).append(i)
+    return qd_index
+
+
 def _gripper_index(action_names: list[str]) -> dict[str, int]:
     """``{side: index of "<side>.gripper"}`` from the action column names."""
     out: dict[str, int] = {}
@@ -354,23 +394,30 @@ def _read_episode_arrays(ds_root: str, repo_id: str, episode_index: int):
 
 
 def skill_from_episode_ref(ref: EpisodeRef, name: str) -> Skill:
-    """Teach type 1: a skill from one recorded episode's MEASURED trajectory.
+    """Teach type 1: a skill from one recorded episode's commanded trajectory.
 
-    The joint trajectory is the ``<side>.q.*`` slice of ``observation.state`` —
-    what the follower actually did (smoother and truer to the demonstrated motion
-    than the raw teleop command ``q_d``); the gripper channel is the recorded
-    ``<side>.gripper`` action. Which sides exist comes from the dataset's stored
-    column names, so a single-arm episode teaches a single-arm skill.
+    Replay commands the ``<side>.q_d.*`` slice of ``action`` through the same qpos
+    controller used during collection. The corresponding measured ``q`` is retained
+    in :attr:`Skill.measured_q` for diagnostics, but never drives replay. The gripper
+    channel is the recorded ``<side>.gripper`` action. Which sides exist comes from
+    the stored action names, so a single-arm episode teaches a single-arm skill.
     """
     state_names, action_names, states, actions, fps, tasks = _read_episode_ref_arrays(ref)
-    q_index = _state_q_index(state_names)
-    if not q_index:
+    qd_index = _action_qd_index(action_names)
+    if not qd_index:
         raise ValueError(
-            f"episode {ref.episode_index} of {ref.repo_id!r} has no per-side q columns in "
-            "observation.state — nothing to teach from"
+            f"episode {ref.episode_index} of {ref.repo_id!r} has no per-side q_d "
+            "columns in action — qpos replay has nothing to teach from"
         )
+    state_q_index = _state_q_index(state_names)
     grip_index = _gripper_index(action_names)
-    q = {side: states[:, idx].astype(np.float64) for side, idx in q_index.items()}
+    q = {side: actions[:, idx].astype(np.float64) for side, idx in qd_index.items()}
+    measured_q = {
+        side: states[:, state_q_index[side]].astype(np.float64)
+        for side in q
+        if side in state_q_index
+        and len(state_q_index[side]) == q[side].shape[1]
+    }
     gripper = {
         side: actions[:, i].astype(np.float64)
         for side, i in grip_index.items()
@@ -381,11 +428,14 @@ def skill_from_episode_ref(ref: EpisodeRef, name: str) -> Skill:
         fps=fps,
         q=q,
         gripper=gripper,
+        measured_q=measured_q,
         source={
             "type": "episode",
             "repo_id": ref.repo_id,
             "episode_index": ref.episode_index,
             "task": tasks[0] if tasks else "",
+            "joint_command_source": "action.q_d",
+            "measured_reference_source": "observation.state.q",
         },
         created=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
@@ -460,9 +510,11 @@ def skill_replay_metadata(
     run_id: str,
     control_sides: list[str],
     frequency_hz: float,
+    command_frequency_hz: float,
     recorded_frames: int,
     completed: bool,
     error: BaseException | None,
+    gripper_closed_threshold: float | None = None,
 ) -> dict:
     """One skill-replay episode annotation stored in the DFC sidecar."""
     return {
@@ -479,6 +531,11 @@ def skill_replay_metadata(
         },
         "replay": {
             "frequency_hz": float(frequency_hz),
+            "command_frequency_hz": float(command_frequency_hz),
+            "joint_interpolation": "linear",
+            "gripper_mode": "recorded" if gripper_closed_threshold is None else "binary",
+            "gripper_closed_threshold": gripper_closed_threshold,
+            "gripper_interpolation": "zero_order_hold",
             "source_frames": int(skill.frames),
             "recorded_frames": int(recorded_frames),
             "control_sides": list(control_sides),
@@ -501,15 +558,14 @@ class SkillLoop:
     spawned-process shape. Two stages:
 
     1. **Converge** — post the trajectory's FIRST target repeatedly (keeping the
-       deadman fed) until every driven side's measured ``q`` is within
-       ``start_tolerance`` of it. The arm-side bootstrap MoveJs to that first
-       setpoint, so this stage simply outlasts the (multi-second) approach;
-       ``start_timeout_s`` bounds it (an E-stopped or halted arm raises, which
-       surfaces as a crashed run rather than a silent freeze).
-    2. **Replay** — step through the frames on the wall clock at the skill's fps
-       (elapsed-based indexing, so a late tick skips ahead instead of drifting),
-       re-posting at ≥ ``_MIN_POST_HZ`` so low-fps skills never starve the
-       deadman. After the last frame the final target is held for ``settle_s``.
+       deadman fed) until every driven side's measured ``q`` remains within
+       ``start_tolerance`` for ``start_settle_s`` continuously. The arm-side
+       bootstrap MoveJs to that first setpoint, so this stage simply outlasts the
+       (multi-second) approach; ``start_timeout_s`` bounds it.
+    2. **Replay** — retain every source frame at its absolute taught-time deadline
+       while posting linearly interpolated qpos commands at 200 Hz between those
+       frames. A missed source deadline aborts rather than skipping or compressing
+       frames. After the last frame the final target is held for ``settle_s``.
     """
 
     def __init__(
@@ -518,11 +574,13 @@ class SkillLoop:
         skill: Skill,
         control_arms: dict[str, ArmCfg],
         frequency_hz: float | None = None,
-        action_ema_beta: float = 0.97,
-        gripper_closed_threshold: float = 0.65,
-        start_tolerance: float = 0.1,
+        command_frequency_hz: float = DEFAULT_COMMAND_FREQUENCY_HZ,
+        gripper_closed_threshold: float | None = None,
+        start_tolerance: float = 0.02,
         start_timeout_s: float = 60.0,
-        settle_s: float = 1.0,
+        start_settle_s: float = 0.5,
+        settle_s: float = 0.1,
+        on_start_settle=None,
         on_step=None,
     ) -> None:
         self.brain = brain
@@ -535,17 +593,22 @@ class SkillLoop:
         self.fps = float(frequency_hz or skill.fps)
         if self.fps <= 0:
             raise ValueError(f"replay rate must be positive, got {self.fps}")
-        self.action_ema_beta = float(action_ema_beta)
-        self.gripper_closed_threshold = float(gripper_closed_threshold)
+        self.command_frequency_hz = float(command_frequency_hz)
+        if self.command_frequency_hz <= 0.0:
+            raise ValueError("command_frequency_hz must be positive")
+        self.gripper_closed_threshold = (
+            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
+        )
         self.start_tolerance = float(start_tolerance)
         self.start_timeout_s = float(start_timeout_s)
+        self.start_settle_s = float(start_settle_s)
         self.settle_s = float(settle_s)
+        self.on_start_settle = on_start_settle
         self.on_step = on_step
         self.frames_posted = 0
 
-        # Repeat defines the ground-truth control behavior. Its recorded q/gripper
-        # rows are packed into the same canonical action layout as eval, then sent
-        # through the one shared executor used by both modes.
+        # Preserve the recorded gripper targets by default. The shared executor
+        # can still apply a threshold when binary replay is explicitly requested.
         self.layout = DFCStateActionLayout.from_arms(
             self.control_arms, [], list(self.control_arms)
         )
@@ -557,12 +620,20 @@ class SkillLoop:
             brain,
             self.layout,
             self.control_arms,
-            action_ema_beta=self.action_ema_beta,
             gripper_closed_threshold=self.gripper_closed_threshold,
             gripper_sides=self._gripper_sides,
         )
         self._last_processed_index = -1
         self._last_executed_action: np.ndarray | None = None
+
+        if self.start_tolerance <= 0.0:
+            raise ValueError("start_tolerance must be positive")
+        if self.start_timeout_s <= 0.0:
+            raise ValueError("start_timeout_s must be positive")
+        if self.start_settle_s < 0.0:
+            raise ValueError("start_settle_s cannot be negative")
+        if self.settle_s < 0.0:
+            raise ValueError("settle_s cannot be negative")
 
     def _action(self, index: int) -> np.ndarray:
         return self.layout.pack_action(
@@ -574,7 +645,7 @@ class SkillLoop:
             dtype=np.float64,
         )
 
-    def _post(self, index: int) -> np.ndarray:
+    def _post(self, index: int, *, post: bool = True) -> np.ndarray:
         index = min(int(index), self.skill.frames - 1)
         if index < self._last_processed_index:
             raise ValueError(
@@ -582,18 +653,16 @@ class SkillLoop:
                 f"{self._last_processed_index} to {index}"
             )
         if index == self._last_processed_index:
-            self.action_executor.repost()
+            if post:
+                self.action_executor.repost()
             if self._last_executed_action is None:
                 raise RuntimeError("skill action state is unavailable for repost")
             return self._last_executed_action.copy()
 
-        # Advance across every recorded frame so an elapsed-time skip cannot alter
-        # EMA semantics. Only the newest target is posted to the hardware.
-        for frame in range(self._last_processed_index + 1, index + 1):
-            executed, _commands = self.action_executor.step(
-                self._action(frame), post=frame == index
-            )
-            self._last_executed_action = executed
+        executed, _commands = self.action_executor.step(
+            self._action(index), post=post
+        )
+        self._last_executed_action = executed
         self._last_processed_index = index
         return self._last_executed_action.copy()
 
@@ -614,25 +683,45 @@ class SkillLoop:
 
     def run(self, stop_event) -> bool:
         """Replay the skill; True if it ran to completion, False if stopped."""
-        post_hz = max(self.fps, _MIN_POST_HZ)
+        post_hz = max(self.command_frequency_hz, self.fps, _MIN_POST_HZ)
         n = self.skill.frames
         log.info(
-            "skill %r: driving %s to the start pose (tol %.3f rad, timeout %.0fs)…",
+            "skill %r: driving %s to the start pose "
+            "(tol %.3f rad, settle %.2fs, timeout %.0fs)…",
             self.skill.name, list(self.control_arms), self.start_tolerance,
-            self.start_timeout_s,
+            self.start_settle_s, self.start_timeout_s,
         )
         rate = RateLimiter(post_hz)
         rate.reset()
         deadline = time.monotonic() + self.start_timeout_s
+        settled_since = None
+        start_settle_notified = False
         while not stop_event.is_set():
             self._post(0)
             far = self._far_sides(0)
-            if not far:
-                break
-            if time.monotonic() > deadline:
+            now = time.monotonic()
+            if far:
+                settled_since = None
+            else:
+                if settled_since is None:
+                    settled_since = now
+                    if (
+                        not start_settle_notified
+                        and self.on_start_settle is not None
+                    ):
+                        if self._last_executed_action is None:
+                            raise RuntimeError("skill start action is unavailable")
+                        # This is a notification only: its return value cannot gate
+                        # replay. The production callback performs one queue put.
+                        self.on_start_settle(self._last_executed_action.copy())
+                        start_settle_notified = True
+                if now - settled_since >= self.start_settle_s:
+                    break
+            if now > deadline:
                 raise RuntimeError(
                     f"arm(s) {far} did not reach the skill's start pose within "
-                    f"{self.start_timeout_s:.0f}s (within {self.start_tolerance} rad) "
+                    f"{self.start_timeout_s:.0f}s (within {self.start_tolerance} rad "
+                    f"for {self.start_settle_s:.2f}s) "
                     "— check for an E-stop / fault / safety halt"
                 )
             rate.sleep()
@@ -642,30 +731,226 @@ class SkillLoop:
 
         log.info(
             "skill %r: start pose reached; replaying %d frames at %.1f fps "
-            "(%.1fs, action_ema_beta=%.3f, gripper=%s, gripper_threshold=%.3f)",
-            self.skill.name, n, self.fps, n / self.fps, self.action_ema_beta,
+            "(%.1fs, q-space commands at %.1f Hz, gripper=%s, "
+            "gripper_threshold=%s)",
+            self.skill.name, n, self.fps, n / self.fps, self.command_frequency_hz,
             sorted(self._gripper_sides) or "none", self.gripper_closed_threshold,
         )
-        end_t = (n - 1) / self.fps + self.settle_s
+        frame_period = 1.0 / self.fps
+        post_period = 1.0 / post_hz
+        allowed_lateness = min(_MAX_FRAME_LATENESS_S, 0.5 * frame_period)
         t0 = time.monotonic()
-        last_index = -1
+        next_keepalive = t0 + post_period
+        max_lateness = 0.0
+        for index in range(n):
+            frame_deadline = t0 + index * frame_period
+            segment_start = frame_deadline - frame_period
+            previous_action = self._action(max(0, index - 1))
+            target_action = self._action(index)
+            while not stop_event.is_set():
+                wake_at = min(frame_deadline, next_keepalive)
+                remaining = wake_at - time.monotonic()
+                if remaining > 0.0:
+                    stop_event.wait(remaining)
+                    continue
+                now = time.monotonic()
+                if now >= frame_deadline:
+                    break
+                if next_keepalive < now - post_period:
+                    next_keepalive += (
+                        int((now - next_keepalive) // post_period) * post_period
+                    )
+                alpha = min(
+                    1.0,
+                    max(0.0, (next_keepalive - segment_start) / frame_period),
+                )
+                self.action_executor.step(
+                    interpolate_qpos_action(
+                        previous_action,
+                        target_action,
+                        alpha,
+                        self.layout,
+                        self.control_arms,
+                    )
+                )
+                next_keepalive += post_period
+            if stop_event.is_set():
+                break
+
+            now = time.monotonic()
+            lateness = max(0.0, now - frame_deadline)
+            max_lateness = max(max_lateness, lateness)
+            if lateness > allowed_lateness:
+                raise RuntimeError(
+                    f"skill {self.skill.name!r}: frame {index}/{n - 1} missed its "
+                    f"deadline by {lateness * 1e3:.1f} ms (limit "
+                    f"{allowed_lateness * 1e3:.1f} ms); aborting instead of "
+                    "skipping or catch-up posting"
+                )
+            executed = self._post(index, post=index == 0 or index == n - 1)
+            self.frames_posted += 1
+            if self.on_step is not None:
+                self.on_step(index, executed)
+
+        if stop_event.is_set():
+            log.info(
+                "skill %r: stopped at frame %d/%d",
+                self.skill.name, max(self.frames_posted - 1, 0), n,
+            )
+            return False
+
+        end_deadline = t0 + (n - 1) * frame_period + self.settle_s
         while not stop_event.is_set():
-            elapsed = time.monotonic() - t0
-            index = min(int(elapsed * self.fps), n - 1)
-            executed = self._post(index)
-            if index != last_index:
-                if self.on_step is not None:
-                    self.on_step(index, executed)
-                self.frames_posted += index - last_index
-                last_index = index
-            if elapsed >= end_t:
-                log.info("skill %r: replay finished (%d frames)", self.skill.name, n)
+            now = time.monotonic()
+            if now >= end_deadline:
+                log.info(
+                    "skill %r: replay finished "
+                    "(%d frames, max timing lateness %.1f ms)",
+                    self.skill.name, n, max_lateness * 1e3,
+                )
                 return True
-            rate.sleep()
+            remaining = min(end_deadline, next_keepalive) - now
+            if remaining > 0.0:
+                stop_event.wait(remaining)
+                continue
+            self.action_executor.repost()
+            next_keepalive = time.monotonic() + post_period
         log.info(
-            "skill %r: stopped at frame %d/%d", self.skill.name, max(last_index, 0), n
+            "skill %r: stopped after the final frame during settle", self.skill.name
         )
         return False
+
+
+class _SkillRecordingWorker:
+    """Capture and serialize replay frames outside the actuation loop.
+
+    Replay only hands this worker an index, the already-commanded action, and a
+    timestamp. Camera/state observation and dataset encoding happen on worker
+    threads, never gate trajectory start, and only report failures after physical
+    control has been released.
+    """
+
+    _STOP = object()
+
+    def __init__(
+        self,
+        recorder,
+        brain,
+        observer,
+        frame_builder,
+        live_values,
+    ) -> None:
+        self.recorder = recorder
+        self.brain = brain
+        self.observer = observer
+        self.frame_builder = frame_builder
+        self.live_values = live_values
+        self.recorded_frames = 0
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        # These queues deliberately do not apply backpressure to the command loop.
+        # Capture requests contain only a small action vector; snapshots may be
+        # larger, but the writer normally drains them at the configured replay FPS.
+        self._capture_queue: queue.Queue = queue.Queue()
+        self._write_queue: queue.Queue = queue.Queue()
+        self._closed = False
+        self._writer_thread = threading.Thread(
+            target=self._write,
+            name="skill-recorder-writer",
+            daemon=True,
+        )
+        self._capture_thread = threading.Thread(
+            target=self._capture,
+            name="skill-recorder-capture",
+            daemon=True,
+        )
+        self._writer_thread.start()
+        self._capture_thread.start()
+
+    def check(self) -> None:
+        with self._error_lock:
+            error = self._error
+        if error is not None:
+            raise RuntimeError(
+                "asynchronous skill replay recording failed"
+            ) from error
+
+    def _set_error(self, error: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = error
+
+    def submit(
+        self,
+        index: int,
+        action: np.ndarray,
+        tick_timestamp_ns: int,
+    ) -> None:
+        # An unbounded Queue.put_nowait is a short in-memory handoff. In
+        # particular, it neither reads cameras nor waits for video encoding.
+        self._capture_queue.put_nowait(
+            (int(index), np.asarray(action).copy(), int(tick_timestamp_ns))
+        )
+
+    def _capture(self) -> None:
+        while True:
+            item = self._capture_queue.get()
+            try:
+                if item is self._STOP:
+                    self._write_queue.put(self._STOP)
+                    return
+                index, action, tick_ns = item
+                with self._error_lock:
+                    failed = self._error is not None
+                if failed:
+                    continue
+                snapshot = self.brain.observe()
+                self._write_queue.put((index, action, snapshot, tick_ns))
+            except BaseException as exc:  # noqa: BLE001 - owner thread re-raises it
+                self._set_error(exc)
+            finally:
+                self._capture_queue.task_done()
+
+    def _write(self) -> None:
+        while True:
+            item = self._write_queue.get()
+            try:
+                if item is self._STOP:
+                    return
+                index, action, snapshot, tick_ns = item
+                with self._error_lock:
+                    failed = self._error is not None
+                if failed:
+                    continue
+                observation = self.observer.build(snapshot)
+                if observation is None:
+                    raise RuntimeError(
+                        "skill replay observation is incomplete; missing "
+                        f"{self.observer.missing(snapshot)}"
+                    )
+                self.recorder.add_frame(
+                    self.frame_builder.build(
+                        observation, action, source_index=index
+                    ),
+                    live_snapshot=snapshot,
+                    live_values=self.live_values,
+                    tick_timestamp_ns=tick_ns,
+                )
+                self.recorded_frames += 1
+            except BaseException as exc:  # noqa: BLE001 - owner thread re-raises it
+                self._set_error(exc)
+            finally:
+                self._write_queue.task_done()
+
+    def close(self) -> None:
+        if self._closed:
+            self.check()
+            return
+        self._closed = True
+        self._capture_queue.put(self._STOP)
+        self._capture_thread.join()
+        self._writer_thread.join()
+        self.check()
 
 
 class SkillNode(ProcessNode):
@@ -691,8 +976,7 @@ class SkillNode(ProcessNode):
         recording: RecordingCfg,
         task_name: str | None,
         skill: Skill,
-        action_ema_beta: float = 0.97,
-        gripper_closed_threshold: float = 0.65,
+        gripper_closed_threshold: float | None = None,
         factr: FactrCfg | None = None,
     ) -> None:
         self.name = "skill"
@@ -706,12 +990,17 @@ class SkillNode(ProcessNode):
         self.recording = recording
         self.task_name = task_name
         self.skill = skill
+        self.recording_repo_id = (
+            skill_cfg.recording_repo_id or skill_replay_repo_id(task, skill)
+        )
         self.factr = factr
         self.live_visualization_stream_names = (
             configured_visualization_stream_names(arms, cameras, factr)
         )
-        self.action_ema_beta = float(action_ema_beta)
-        self.gripper_closed_threshold = float(gripper_closed_threshold)
+        self.command_frequency_hz = float(brain_cfg.rate_hz)
+        self.gripper_closed_threshold = (
+            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
+        )
         self.drive_sides = [
             side for side in skill.sides
             if side in arms and arms[side].control_enabled
@@ -806,6 +1095,7 @@ class SkillNode(ProcessNode):
             latest_skill_visualization[name] = (value.copy(), t_ns)
 
         recorder = None
+        recording_worker = None
         loop = None
         recorded_frames = 0
         completed = False
@@ -816,23 +1106,25 @@ class SkillNode(ProcessNode):
                 self.skill,
                 {side: self.arms[side] for side in self.drive_sides},
                 frequency_hz=self.skill_cfg.frequency_hz,
-                # A session daemon may have been started just before this field
-                # was added; spawned consumers import current code but unpickle
-                # the daemon-built node. Keep that in-flight upgrade safe.
-                action_ema_beta=getattr(self, "action_ema_beta", 0.97),
+                command_frequency_hz=getattr(
+                    self,
+                    "command_frequency_hz",
+                    getattr(self.brain_cfg, "rate_hz", DEFAULT_COMMAND_FREQUENCY_HZ),
+                ),
                 gripper_closed_threshold=getattr(
                     self,
                     "gripper_closed_threshold",
-                    getattr(self.skill_cfg, "gripper_closed_threshold", 0.65),
+                    None,
                 ),
                 start_tolerance=self.skill_cfg.start_tolerance,
                 start_timeout_s=self.skill_cfg.start_timeout_s,
+                start_settle_s=getattr(self.skill_cfg, "start_settle_s", 0.5),
                 settle_s=self.skill_cfg.settle_s,
             )
             frame_builder = SkillFrameBuilder(observer, loop.layout)
             recorder = EpisodeRecorder.create(
                 _SkillRecordingCfg(
-                    repo_id=skill_replay_repo_id(self.task, self.skill),
+                    repo_id=self.recording_repo_id,
                     frequency_hz=replay_hz,
                 ),
                 self.recording,
@@ -859,24 +1151,30 @@ class SkillNode(ProcessNode):
                     for side in self.drive_sides
                 },
             )
+            recording_worker = _SkillRecordingWorker(
+                recorder,
+                brain,
+                observer,
+                frame_builder,
+                latest_skill_visualization,
+            )
+
+            def record_start(action: np.ndarray) -> None:
+                # Start camera/video work as soon as the joints enter tolerance so
+                # encoder warm-up is absorbed by the fixed 0.5 s joint settle. This
+                # queue handoff cannot delay or gate trajectory t0.
+                recording_worker.submit(0, action, time.monotonic_ns())
 
             def record_step(index: int, action: np.ndarray) -> None:
-                nonlocal recorded_frames
-                snapshot = brain.observe()
-                observation = observer.build(snapshot)
-                if observation is None:
-                    raise RuntimeError(
-                        "skill replay observation is incomplete; missing "
-                        f"{observer.missing(snapshot)}"
-                    )
-                recorder.add_frame(
-                    frame_builder.build(observation, action, source_index=index),
-                    live_snapshot=snapshot,
-                    live_values=latest_skill_visualization,
-                    tick_timestamp_ns=time.monotonic_ns(),
+                if index == 0:
+                    return  # captured while frame 0 was held during joint settle
+                recording_worker.submit(
+                    index,
+                    action,
+                    time.monotonic_ns(),
                 )
-                recorded_frames += 1
 
+            loop.on_start_settle = record_start
             loop.on_step = record_step
             completed = loop.run(stop_event)
         finally:
@@ -885,6 +1183,12 @@ class SkillNode(ProcessNode):
             self.mark_control_released()
             brain.stop_arms()
             recording_error = None
+            if recording_worker is not None:
+                try:
+                    recording_worker.close()
+                except Exception as exc:  # noqa: BLE001 - finish all IPC teardown
+                    recording_error = exc
+                recorded_frames = recording_worker.recorded_frames
             if recorder is not None:
                 try:
                     if recorded_frames:
@@ -896,15 +1200,26 @@ class SkillNode(ProcessNode):
                                 run_id=self.run_id,
                                 control_sides=self.drive_sides,
                                 frequency_hz=replay_hz,
+                                command_frequency_hz=loop.command_frequency_hz,
                                 recorded_frames=recorded_frames,
-                                completed=completed and error is None,
-                                error=error,
+                                completed=(
+                                    completed
+                                    and error is None
+                                    and recording_error is None
+                                ),
+                                error=error or recording_error,
+                                gripper_closed_threshold=loop.gripper_closed_threshold,
                             )
                         )
                     else:
                         recorder.discard_episode()
                 except Exception as exc:  # noqa: BLE001 - finish IPC teardown first
-                    recording_error = exc
+                    if recording_error is None:
+                        recording_error = exc
+                    else:
+                        log.exception(
+                            "error saving skill replay after recorder worker failed"
+                        )
                 finally:
                     recorder.finalize()
             for side, writer in horizon_writers.items():

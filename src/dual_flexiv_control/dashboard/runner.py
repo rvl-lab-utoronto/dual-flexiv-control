@@ -98,6 +98,9 @@ class RunRegistry:
         self._lock = threading.Lock()
         self.manager = manager or SessionManager()
         self._history: list[RunRecord] = []
+        self._pedal_collection: tuple[
+            TaskInfo, str, dict[str, bool] | None
+        ] | None = None
         #: run_seq of the newest outcome already surfaced as an alert.
         self._seen_seq = 0
 
@@ -109,6 +112,24 @@ class RunRegistry:
 
     def session_view(self) -> SessionView:
         return self.manager.view()
+
+    def stop_session(self) -> bool:
+        """Stop idle hardware services until an explicit session restart."""
+        if not self.manager.stop_session():
+            return False
+        with self._lock:
+            self._pedal_collection = None
+        _log_event("session services stopped")
+        return True
+
+    def restart_session(self, rig: str | None, sim: bool) -> bool:
+        """Reload hardware configuration without automatically starting a run."""
+        if not self.manager.restart_session(rig, sim):
+            return False
+        with self._lock:
+            self._seen_seq = 0  # A new daemon starts its outcome counter at one.
+        _log_event(f"session services restarted · rig={rig}")
+        return True
 
     def restart_mirror(self) -> None:
         """Deprecated compatibility alias: restart both visualization services."""
@@ -270,17 +291,66 @@ class RunRegistry:
         verb = "switch to" if switch else "launch"
         _log_event(f"{verb} {phase} · task={task.name} · rig={rig}{detail}")
 
-    def launch_skill(self, skill: str, rig: str, *, task: str) -> None:
+    def launch_skill(
+        self,
+        skill: str,
+        rig: str,
+        *,
+        task: str,
+        control_enabled: dict[str, bool] | None = None,
+        switch: bool = False,
+    ) -> None:
         """Ask the daemon to repeat a taught skill; raises on a refusal.
 
         ``task`` is resolved from the skill's teaching provenance by the UI. The
         daemon composes it so the replay is recorded with that task's observation
-        schema and stored under that task in Storage.
+        schema and stored under that task in Storage. A task-configured reset may
+        deliberately use a skill taught under a separate reset-demo task.
+        ``switch`` and ``control_enabled`` make this same primitive usable from
+        both eval and collection controls.
         """
-        self._check_launchable(rig)
-        if not self.manager.start_run("skill", task, skill=skill):
+        self._check_launchable(rig, switching=switch)
+        send = self.manager.switch_run if switch else self.manager.start_run
+        if not send(
+            "skill",
+            task,
+            skill=skill,
+            control_enabled=control_enabled,
+        ):
             raise RuntimeError("could not reach the session daemon — see the Logs tab")
-        _log_event(f"launch skill · {skill} · task={task} · rig={rig}")
+        controlled = ""
+        if control_enabled is not None:
+            sides = [side for side, enabled in control_enabled.items() if enabled]
+            controlled = f" · control {', '.join(sides) if sides else 'none'}"
+        verb = "switch to" if switch else "launch"
+        _log_event(
+            f"{verb} skill · {skill} · task={task} · rig={rig}{controlled}"
+        )
+
+    def reset_and_collect(
+        self,
+        task: TaskInfo,
+        reset_skill: str,
+        rig: str,
+        *,
+        control_enabled: dict[str, bool] | None = None,
+    ) -> None:
+        """Run ``reset_skill`` and start collection only after clean completion."""
+        self._check_launchable(rig)
+        if not self.manager.reset_and_collect(
+            task.name,
+            reset_skill,
+            control_enabled=control_enabled,
+        ):
+            raise RuntimeError("could not reach the session daemon — see the Logs tab")
+        controlled = ""
+        if control_enabled is not None:
+            sides = [side for side, enabled in control_enabled.items() if enabled]
+            controlled = f" · control {', '.join(sides) if sides else 'none'}"
+        _log_event(
+            f"launch reset+collect · {reset_skill} → collection · "
+            f"task={task.name} · rig={rig}{controlled}"
+        )
 
     def stop_active(self) -> bool:
         """Ask the daemon to stop the active run (non-blocking; episode saves)."""
@@ -288,6 +358,74 @@ class RunRegistry:
         if ok:
             _log_event("stop requested — run winding down…")
         return ok
+
+    def set_eval_success(self, success: bool) -> bool:
+        """Label the active eval without stopping it."""
+        ok = self.manager.set_eval_success(success)
+        if ok:
+            _log_event(f"eval marked {'success' if success else 'failure'}")
+        return ok
+
+    def configure_pedal_collection(
+        self,
+        task: TaskInfo | None,
+        rig: str,
+        control_enabled: dict[str, bool] | None = None,
+    ) -> None:
+        """Set the collection launch selected by the dashboard for the pedal.
+
+        This is process-local operator intent, not daemon state.  The hardware
+        listener reads it only when the session is idle; an active or queued run
+        always turns the same tap into the universal daemon ``stop`` command.
+        """
+        target = None
+        if task is not None:
+            controls = (
+                None
+                if control_enabled is None
+                else {str(side): bool(value) for side, value in control_enabled.items()}
+            )
+            target = (task, rig, controls)
+        with self._lock:
+            self._pedal_collection = target
+
+    def handle_pedal_tap(self) -> str:
+        """Toggle selected collection, with stop taking priority over start.
+
+        Returns the chosen action for diagnostics/tests.  ``stop`` covers every
+        daemon run phase (collection, eval, skill, and home pose), saving an
+        in-progress recorded episode through the ordinary shutdown path.
+        """
+        view = self.manager.view()
+        if view.run_active or view.pending is not None:
+            self.stop_active()
+            return "stop"
+
+        with self._lock:
+            target = self._pedal_collection
+        if target is None or view.state != "viewing":
+            return "ignored"
+
+        task, rig, control_enabled = target
+        try:
+            self.launch(
+                task,
+                "collection",
+                rig,
+                control_enabled=control_enabled,
+            )
+        except RuntimeError as exc:
+            log.warning("foot pedal collection start refused: %s", exc)
+            return "ignored"
+        return "collection"
+
+    def handle_pedal_double_tap(self) -> str:
+        """Reset the active run after the first tap's immediate stop request."""
+        restart = getattr(self.manager, "restart_run", None)
+        if restart is None or not restart():
+            return "ignored"
+        _log_event("pedal reset requested — run will restart after cleanup…")
+        return "restart"
 
     def reconnect_arm(self, side: str) -> bool:
         """Ask the daemon to replace one arm node now (fresh RDK connection)."""
@@ -361,6 +499,20 @@ class RunRegistry:
         if ok:
             target = side or "all"
             _log_event(f"force feedback disable requested · {target}")
+        return ok
+
+    def enable_leaders(self, task: str) -> bool:
+        """Enable all FACTR torque terms with the selected task's null space."""
+        ok = self.manager.enable_leaders(task)
+        if ok:
+            _log_event(f"task leader enable requested · task={task}")
+        return ok
+
+    def disable_leaders(self) -> bool:
+        """Ramp all FACTR leaders down and clear auxiliary torque targets."""
+        ok = self.manager.disable_leaders()
+        if ok:
+            _log_event("task leader disable requested · all")
         return ok
 
     def reset(self) -> None:
