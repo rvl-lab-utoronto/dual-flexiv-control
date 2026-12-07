@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import html
+import itertools
 import logging
 import math
 import os
@@ -38,6 +39,7 @@ from dual_flexiv_control.dashboard import arms as _arms
 from dual_flexiv_control.dashboard import cameras as _cameras
 from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
+from dual_flexiv_control.dashboard import training as _training
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
 from dual_flexiv_control.dashboard.arms import discover_arms
 from dual_flexiv_control.dashboard.arms import read_live_joint_positions
@@ -65,6 +67,7 @@ FUNCTIONS = frozenset({
     "_service_message_section", "_task_for_skill", "_reset_skill_for_task",
     "_restart_service_group", "_restart_platform_from_desktop", "_render_arm_row", "_render_leader_row", "_render_camera_row",
     "_storage_task_groups", "_storage_datasets_for_kind",
+    "_comma_sweep_tokens", "_positive_int_sweep", "_training_sweep_configs", "_policy_job_state",
 })
 #: Top-level classes in ``app.py`` that only hold values.
 CLASSES = frozenset({"_StorageTaskGroup"})
@@ -132,7 +135,7 @@ def _load() -> types.ModuleType:
     module = types.ModuleType(f"{__name__}._app")
     module.__file__ = str(APP_PATH)
     module.__dict__.update(
-        st=_ST, dataclass=dataclass, TaskInfo=TaskInfo, _storage=_storage, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
+        st=_ST, dataclass=dataclass, itertools=itertools, _training=_training, TaskInfo=TaskInfo, _storage=_storage, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
         log=logging.getLogger("dual_flexiv_control.dashboard.app"),
         _arms=_arms, _cameras=_cameras, _skills=_skills, _theme=_theme, _MODE_BG=_MODE_BG,
         discover_arms=discover_arms, discover_camera_views=discover_camera_views,
@@ -184,6 +187,9 @@ restart_platform_from_desktop = _app._restart_platform_from_desktop
 StorageTaskGroup = _app._StorageTaskGroup
 storage_task_groups = _app._storage_task_groups
 storage_datasets_for_kind = _app._storage_datasets_for_kind
+positive_int_sweep = _app._positive_int_sweep
+training_sweep_configs = _app._training_sweep_configs
+policy_job_state = _app._policy_job_state
 
 
 def markdown_of(name: str, *args: Any, **kwargs: Any) -> str:

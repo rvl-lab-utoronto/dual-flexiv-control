@@ -529,6 +529,138 @@ def segmented(
                     buttons[option] = btn
 
 
+def _widget_label(label: str, help: str | None = None) -> None:  # noqa: A002
+    """The label above a widget; inline markdown (a sweep count is ``code``)."""
+    with el("label", "stx-label", testid="stWidgetLabel"):
+        raw(f"<p>{inline_md(esc(label))}</p>", "stx-md-small", testid="stMarkdownContainer")
+        if help:
+            with el("div").style("display:flex;flex:1 1 0%;justify-content:flex-end"):
+                _help_icon(help)
+
+
+_TAG_X_SVG = (
+    '<svg data-baseweb="icon" viewBox="0 0 8 8" fill="none" xmlns="http://www.w3.org/2000/svg">'
+    '<path d="M1 1l6 6M7 1L1 7" stroke="currentColor" stroke-width="1.4" '
+    'stroke-linecap="round"></path></svg>'
+)
+
+
+def multiselect(
+    options: Iterable[Any],
+    values: Iterable[Any] = (),
+    *,
+    key: str | None = None,
+    label: str,
+    on_change: Callable[[tuple], Any],
+    placeholder: str = "Choose options",
+    help: str | None = None,  # noqa: A002 - mirrors st.multiselect
+    format_func: Callable[[Any], str] = str,
+    disabled: bool = False,
+) -> None:
+    """``st.multiselect``. Stateless: ``on_change(new_values)`` should rebuild the form."""
+    options = list(options)
+    chosen = [value for value in values if value in options]
+
+    def without(value: Any) -> tuple:
+        return tuple(item for item in chosen if item != value)
+
+    with element_container(key):
+        with el("div", "stMultiSelect", testid="stMultiSelect"):
+            _widget_label(label, help)
+            with el("div"):
+                root = el(
+                    "div", "stx-select" + (" stx-select-disabled" if disabled else ""),
+                    data_baseweb="select",
+                )
+                with root, el("div", "stx-select-box stx-ms-box"):
+                    with el("div", "stx-ms-values"):
+                        for value in chosen:
+                            with el("span", "stx-ms-tag", data_baseweb="tag", role="button"):
+                                raw(esc(format_func(value)), "stx-ms-tag-text", tag="span")
+                                remove = raw(
+                                    _TAG_X_SVG, "stx-ms-tag-x", tag="span", role="presentation"
+                                )
+                                if not disabled:
+                                    remove.on(
+                                        "click.stop",
+                                        lambda _e, value=value: on_change(without(value)),
+                                    )
+                        if not chosen:
+                            raw(esc(placeholder), "stx-ms-placeholder")
+                    with el("div", "stx-select-arrow"):
+                        if chosen and not disabled:
+                            clear = raw(_CLEAR_SVG, "stx-ms-clear", role="button")
+                            clear.on("click.stop", lambda _e: on_change(()))
+                        raw(_CHEVRON_SVG, "stx-select-chevron")
+                    remaining = [option for option in options if option not in chosen]
+                    if not disabled:
+                        with ui.menu().classes("stx-menu").props(
+                            'fit auto-close :offset="[0, 4]"'
+                        ) as menu:
+                            for option in remaining:
+                                with el("div", "stx-option", role="option") as item:
+                                    raw(esc(format_func(option)), "stx-option-text")
+                                item.on(
+                                    "click",
+                                    lambda _e, option=option: on_change((*chosen, option)),
+                                )
+                            if not remaining:
+                                raw("No results", "stx-option stx-option-empty")
+                        menu.on("show", lambda: root.classes(add="stx-select-open"))
+                        menu.on("hide", lambda: root.classes(remove="stx-select-open"))
+
+
+def number_input(
+    value: int,
+    *,
+    key: str | None = None,
+    label: str,
+    on_change: Callable[[int], Any],
+    min_value: int = 0,
+    step: int = 1,
+) -> None:
+    """``st.number_input`` for whole numbers, with its −/+ step buttons."""
+    state = {"value": int(value)}
+
+    def apply(new: Any) -> None:
+        try:
+            number = max(int(min_value), int(float(new)))
+        except (TypeError, ValueError):
+            number = state["value"]
+        state["value"] = number
+        field._props["value"] = number
+        field.update()
+        on_change(number)
+
+    with element_container(key):
+        with el("div", "stNumberInput", testid="stNumberInput"):
+            _widget_label(label)
+            with el("div", "stx-number", testid="stNumberInputContainer"):
+                with el("div", "stx-number-base", data_baseweb="input"):
+                    with el("div", "stx-input-base", data_baseweb="base-input"):
+                        field = el(
+                            "input", "stx-input", type="number", value=state["value"],
+                            min=min_value, step=step, testid="stNumberInputField",
+                        )
+                with el("div", "stx-number-steps"):
+                    minus = raw("−", "stx-number-step", tag="button", type="button",
+                                testid="stNumberInputStepDown")
+                    plus = raw("+", "stx-number-step", tag="button", type="button",
+                               testid="stNumberInputStepUp")
+    field.on(
+        "change", lambda e: apply(e.args), js_handler="(event) => emit(event.target.value)"
+    )
+    minus.on("click", lambda _e: apply(state["value"] - step))
+    plus.on("click", lambda _e: apply(state["value"] + step))
+
+
+def subheader(text: str) -> None:
+    """``st.subheader``."""
+    with element_container():
+        with el("div", "stHeading stx-subheader", testid="stHeading"):
+            raw(md(f"### {text}"), "stx-md", testid="stMarkdownContainer")
+
+
 class Select:
     """Handle for an ``st.selectbox`` (closed state mirrors baseweb's DOM)."""
 
@@ -557,11 +689,7 @@ def selectbox(
     with element_container(key, width=width):
         with el("div", "stSelectbox", testid="stSelectbox"):
             if label:
-                with el("label", "stx-label", testid="stWidgetLabel"):
-                    raw(f"<p>{esc(label)}</p>", "stx-md-small", testid="stMarkdownContainer")
-                    if help:
-                        with el("div").style("display:flex;flex:1 1 0%;justify-content:flex-end"):
-                            _help_icon(help)
+                _widget_label(label, help)
             root = el(
                 "div", "stx-select" + (" stx-select-disabled" if disabled else ""),
                 data_baseweb="select",
@@ -629,16 +757,17 @@ def text_input(
     disabled: bool = False,
     help: str | None = None,  # noqa: A002 - mirrors st.text_input
     label: str | None = None,
+    commit: bool = False,
 ) -> Element:
-    """``st.text_input``; ``on_change`` per keystroke. ``label=None`` collapses the label."""
+    """``st.text_input``. ``label=None`` collapses the label.
+
+    ``on_change`` fires per keystroke, or with ``commit`` on Enter/blur as
+    Streamlit applies a text input (use it when the change rebuilds the form).
+    """
     with element_container(key):
         with el("div", "stTextInput", testid="stTextInput").style("position:relative"):
             if label:
-                with el("label", "stx-label", testid="stWidgetLabel"):
-                    raw(f"<p>{esc(label)}</p>", "stx-md-small", testid="stMarkdownContainer")
-                    if help:
-                        with el("div").style("display:flex;flex:1 1 0%;justify-content:flex-end"):
-                            _help_icon(help)
+                _widget_label(label, help)
             with el(
                 "div", "stx-input-root", data_baseweb="input",
                 testid="stTextInputRootElement",
@@ -654,7 +783,7 @@ def text_input(
                     tooltip(help)
     if on_change is not None:
         field.on(
-            "input",
+            "change" if commit else "input",
             lambda e: on_change(str(e.args or "")),
             js_handler="(event) => emit(event.target.value)",
         )

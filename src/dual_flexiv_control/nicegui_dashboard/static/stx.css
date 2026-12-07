@@ -316,7 +316,8 @@ html body {
   color: rgba(250, 250, 250, 0.75); background: rgba(250, 250, 250, 0.03); }
 
 /* --- Storage / Policy Learning additions ------------------------------------ */
-.stx-check-collapsed { margin-top: 0.5rem; }
+/* Streamlit drops a checkbox that sits directly in a column to the input baseline. */
+.stx-vb-col > .stx-ec > .stx-checkbox { margin-top: 0.5rem; }
 .stx-check-collapsed .stx-check-label-inner { display: none; }
 .stx-check-disabled label { cursor: not-allowed; }
 .stx-check-disabled .stx-check-box { opacity: 0.4; }
@@ -325,3 +326,31 @@ html body {
 .stx-iframe-fixed { display: block; }
 a.stx-link-btn { text-decoration: none; }
 a.stx-link-btn:hover { text-decoration: none; }
+.stx-ms-box { height: auto; min-height: 2.5rem; cursor: pointer; }
+.stx-ms-values { display: flex; flex: 1 1 0%; flex-wrap: wrap; align-items: center; min-width: 0;
+  padding: 5px 0 0 5px; }
+.stx-ms-tag { display: flex; align-items: center; box-sizing: border-box; height: 28px;
+  margin: 0 4px 5px 0; padding: 2px 8px; max-width: calc(100% - 16px); border-radius: 0.375rem;
+  border: 1px solid transparent; font-size: 0.875rem; line-height: 1.6; color: rgb(255, 255, 255);
+  background-color: rgb(255, 75, 75); }
+.stx-ms-tag-text { display: block; max-width: 128px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.stx-ms-tag-x { display: flex; align-items: center; margin-left: 8px; cursor: pointer; }
+.stx-ms-tag-x svg { display: block; width: 8.75px; height: 8.75px; }
+.stx-ms-placeholder { flex: 1 1 0%; padding-left: 8px; margin-bottom: 5px;
+  color: rgba(250, 250, 250, 0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stx-ms-clear { display: flex; cursor: pointer; color: rgba(250, 250, 250, 0.6); }
+.stx-ms-clear svg { display: block; width: 21px; height: 21px; padding: 2px; fill: currentColor; }
+.stx-option-empty { color: rgba(250, 250, 250, 0.6); cursor: default; }
+.stx-number { display: flex; box-sizing: border-box; height: 2.5rem; overflow: hidden;
+  border: 1px solid rgb(38, 39, 48); border-radius: 0.5rem; background-color: rgb(38, 39, 48); }
+.stx-number:focus-within { border-color: rgb(255, 75, 75); }
+.stx-number-base { display: flex; flex: 1 1 0%; min-width: 0; }
+.stx-number input::-webkit-outer-spin-button, .stx-number input::-webkit-inner-spin-button {
+  -webkit-appearance: none; margin: 0; }
+.stx-number input { -moz-appearance: textfield; }
+.stx-number-steps { display: flex; flex: 0 0 auto; }
+.stx-number-step { width: 2rem; height: 100%; border: none; background: transparent; cursor: pointer;
+  color: rgb(250, 250, 250); font-size: 1rem; line-height: 1; }
+.stx-number-step:hover { background-color: rgb(255, 75, 75); }
+.stx-subheader { width: 100%; margin-bottom: -1rem; }
