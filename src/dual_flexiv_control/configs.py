@@ -1121,6 +1121,51 @@ class CodePolicyCfg:
 
 
 @dataclass
+class StreamPolicyCfg:
+    """Streaming-policy settings (``policy.kind=stream``).
+
+    A streaming policy is a program the operator runs as its own process on the
+    rig machine (``clients/dfc_policy_client``). It reads telemetry from shared
+    memory and pushes absolute joint-position targets to the eval run through a
+    local socket; ``host``/``port``/``adapter``/``transport`` are ignored.
+    """
+
+    ready_timeout_s: float = 60.0
+    """How long a run holds the arm waiting for a program to connect before it
+    fails. Programs are normally started first and wait for the run."""
+
+    max_age_ms: float = 50.0
+    """A target sent longer ago than this is rejected instead of executed late."""
+
+    silence_timeout_s: float = 2.0
+    """End the run (saving the episode) when the connected program has delivered
+    no valid target for this long. ``0`` disables: the arm then simply holds."""
+
+    jump_guard: bool = True
+    """Reject a target further from the previous one than the eval velocity cap
+    (``task.eval.coeffs.max_joint_vel``) covers in the time between them."""
+
+    jump_margin: float = 1.5
+    """Slack on the jump guard, as a multiple of the velocity cap."""
+
+    jump_window_s: float = 0.2
+    """The longest gap the jump guard credits: after any silence a target may be
+    at most ``max_joint_vel * jump_margin * jump_window_s`` from the previous."""
+
+    def __post_init__(self) -> None:
+        if not self.ready_timeout_s > 0:
+            raise ValueError("policy.stream.ready_timeout_s must be positive")
+        if not self.max_age_ms > 0:
+            raise ValueError("policy.stream.max_age_ms must be positive")
+        if self.silence_timeout_s < 0:
+            raise ValueError("policy.stream.silence_timeout_s cannot be negative")
+        if self.jump_margin < 1.0:
+            raise ValueError("policy.stream.jump_margin must be at least 1")
+        if not self.jump_window_s > 0:
+            raise ValueError("policy.stream.jump_window_s must be positive")
+
+
+@dataclass
 class PolicyCfg:
     """The eval policy: which server to query and how to shape requests/actions.
 
@@ -1147,7 +1192,9 @@ class PolicyCfg:
     kind: str = "remote"
     """``remote`` — a live policy server; ``hold`` — no server: repeat the measured
     joint positions (stand still), an end-to-end smoke test of the eval path;
-    ``code`` — no server: run the local code-as-policy program in :attr:`code`."""
+    ``code`` — no server: run the local code-as-policy program in :attr:`code`;
+    ``stream`` — no server: an external policy program on this machine pushes
+    joint targets (see :attr:`stream`)."""
 
     require_server_contract: bool = False
     """Require canonical policy metadata on the inference connection.
@@ -1207,6 +1254,9 @@ class PolicyCfg:
 
     code: CodePolicyCfg = field(default_factory=CodePolicyCfg)
     """Code-as-policy program selection (used only when ``kind == "code"``)."""
+
+    stream: StreamPolicyCfg = field(default_factory=StreamPolicyCfg)
+    """Streaming-policy limits and timeouts (used only when ``kind == "stream"``)."""
 
     # -- request mapping (ACME endpoint adapter) --------------------------------
     acme_image_keys: Dict[str, str] = field(

@@ -81,6 +81,7 @@ from dual_flexiv_control.dashboard.policy_servers import PolicyServerInfo
 from dual_flexiv_control.dashboard.policy_servers import inspect_policy_server
 from dual_flexiv_control.dashboard.policy_servers import policy_server_help
 from dual_flexiv_control.dashboard.policy_servers import policy_is_local
+from dual_flexiv_control.dashboard.policy_servers import policy_local_note
 from dual_flexiv_control.dashboard.ssh_hosts import policy_server_hosts
 from dual_flexiv_control.dashboard.tasks import RigInfo
 from dual_flexiv_control.dashboard.tasks import TaskInfo
@@ -1856,7 +1857,7 @@ def _render_controls(
     if port_error:
         st.caption(f":red[{port_error}]")
     elif local_policy:
-        st.caption(f":gray[policy → {policy} (local, no server)]")
+        st.caption(f":gray[policy → {policy} ({policy_local_note(policy)})]")
     elif policy is not None and host is not None and port is not None:
         _render_policy_server_info(_inspect_policy_server(policy, host, port))
     elif policy is not None or host is not None or port is not None:

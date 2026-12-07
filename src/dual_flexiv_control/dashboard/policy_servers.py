@@ -164,6 +164,22 @@ def policy_is_local(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> bo
     return str(OmegaConf.load(path).get("kind", "remote")) != "remote"
 
 
+def policy_local_note(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> str:
+    """One line telling the operator what a serverless policy type needs.
+
+    A ``stream`` policy is driven by a program the operator runs themselves; the
+    eval run waits for it, so the launcher says to start it first.
+    """
+    path = policy_dir / f"{policy_type}.yaml"
+    kind = str(OmegaConf.load(path).get("kind", "remote")) if path.is_file() else "remote"
+    if kind == "stream":
+        return (
+            "your policy program drives the arm — start it first, it waits for the "
+            "run; the run fails if none connects"
+        )
+    return "local, no server"
+
+
 def _policy_protocol(policy_type: str, policy_dir: Path) -> tuple[str, str]:
     """Read adapter/transport overrides from one selectable policy group."""
     path = policy_dir / f"{policy_type}.yaml"

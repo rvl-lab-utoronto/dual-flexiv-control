@@ -189,7 +189,10 @@ def evaluation_metadata(
             },
             "command_frequency_hz": float(command_frequency_hz),
             "joint_interpolation": (
-                "linear" if policy_cfg.control.kind == "qpos" else None
+                # A streaming program's targets are followed as sent (latest wins).
+                "linear"
+                if policy_cfg.control.kind == "qpos" and policy_cfg.kind != "stream"
+                else None
             ),
             "gripper_closed_threshold": float(gripper_closed_threshold),
             "server": _json_value(server_metadata),

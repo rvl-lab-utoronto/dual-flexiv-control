@@ -9,10 +9,8 @@ It does not import the control service, and the control service does not import
 it. The two share only a ring-buffer layout (versioned) and a small socket
 protocol (versioned).
 
-> **Status.** The read side works against a running session today. The command
-> side talks to the control service's stream gateway, which ships with the
-> `stream` policy kind; until that is running, `PolicyClient.episodes()` simply
-> waits.
+The control-service side is the `stream` policy kind
+(`src/dual_flexiv_control/policy/stream.py`, `stream_gateway.py`).
 
 ## Install
 
@@ -59,6 +57,18 @@ Start the program whenever you like and leave it running. It connects when an
 eval run with the `stream` policy starts, drives that run, and goes back to
 waiting when the run ends. See `examples/`.
 
+Then start the eval: pick **stream** as the policy type in the dashboard's Eval
+row, or
+
+```bash
+dual-flexiv-control runtime.phase=eval policy=stream
+```
+
+The run first moves the arm to the task's home pose (as every eval does), then
+holds it there while it waits for the program — 60 s by default
+(`policy.stream.ready_timeout_s`), after which the run fails with a message
+saying no program connected.
+
 Inside a run:
 
 | Call | What it does |
@@ -70,7 +80,7 @@ Inside a run:
 | `episode.home(side)` | The task's home joint configuration. |
 | `episode.done(success=True)` | Finish the episode; the service ends the run and saves it. |
 | `episode.active`, `episode.end_reason` | Whether the run is live, and why it ended. |
-| `episode.rejected`, `episode.status` | Targets the service refused, and its last reason. |
+| `episode.rejected`, `episode.late`, `episode.status` | Targets the service refused or received too late, and its last reason. |
 
 ## What the program can and cannot do
 
@@ -79,13 +89,21 @@ Inside a run:
 - **Latest wins.** The service follows the newest fresh target at its command
   rate (`episode.command_rate_hz`). Sending more slowly holds each target
   longer; the service does not interpolate between them, so send smooth targets.
-- **The service validates every target** and drops, without actuating, any that
-  is malformed, older than `episode.max_age_ms`, or further from the previous
-  target than the velocity cap allows. Rejections are counted in
-  `episode.rejected` and logged with a reason.
-- **If the program stalls or crashes** the arm holds its last target, the run
-  ends, and the episode recorded so far is saved. Leaving the `for episode`
-  body, or the process exiting, does the same.
+- **The service validates every target** and refuses, without actuating, any
+  that is malformed or further from the previous target than the velocity cap
+  allows. Rejections are counted in `episode.rejected` and logged with a reason.
+- **A target older than `episode.max_age_ms`** by the time the service looks at
+  it is dropped and counted in `episode.late`. A few at the start of a run are
+  normal (the recorder's video encoders start up then); a steady stream of them
+  means the program or the machine is not keeping up.
+- **If the program exits, crashes or disconnects** the run ends and the episode
+  recorded so far is saved. Leaving the `for episode` body does the same. If it
+  stays connected but sends no valid target for 2 s
+  (`policy.stream.silence_timeout_s`) the arm holds its last target and the run
+  then ends the same way.
+- **The gripper is left alone until you command it.** Omitting `gripper` never
+  opens or closes a hand. Once commanded, the task's gripper threshold applies
+  (by default a value above 0.65 closes, anything else opens).
 - **Reads cannot disturb the robot.** Streams are mapped read-only. A reader
   that falls behind gets fewer samples (`Samples.overrun`), never torn ones.
 - **Timestamps are `CLOCK_MONOTONIC` nanoseconds** on the rig machine, which is

@@ -97,6 +97,7 @@ from .recording import eval_repo_id
 from .recording import evaluation_metadata
 from .rl import DEFAULT_RL_PROPRIO_SIGNALS
 from .rl import RLStepBuilder
+from .stream import StreamSession
 
 log = logging.getLogger(__name__)
 
@@ -387,6 +388,12 @@ class EvalLoop:
 
     def run(self, stop_event) -> None:
         if not self._move_to_initial_pose(stop_event):
+            return
+        if getattr(self.policy, "streaming", False):
+            # An external program pushes targets; nothing here calls infer().
+            from .stream import run_stream_rollout  # noqa: PLC0415
+
+            run_stream_rollout(self, stop_event)
             return
         if getattr(self.rtc_cfg, "enabled", False):
             self._run_rtc(stop_event)
@@ -1144,6 +1151,13 @@ class EvalNode(ProcessNode):
         except Exception:  # noqa: BLE001 - the episode itself is already safe
             log.exception("could not report the saved eval episode to the session")
 
+    def _episode_success(self, policy) -> bool | None:
+        """The operator's outcome, else the one a streaming program reported."""
+        selected = self._selected_success()
+        if selected is not None:
+            return selected
+        return getattr(policy, "reported_success", None)
+
     def _selected_success(self) -> bool | None:
         # Streamlit keeps imported classes alive across source reruns.  A node
         # created by the pre-result-selection class can therefore be pickled
@@ -1378,6 +1392,14 @@ class EvalNode(ProcessNode):
                     for side, q in self.task.collection.start_qpos.items()
                 },
                 frequency_hz=self.task.eval.frequency_hz,
+                # Stream policies only: which run the external program serves.
+                stream_session=StreamSession(
+                    runtime_dir=str(self.runtime.runtime_dir),
+                    run_id=self.run_id,
+                    task=str(self.task.collection.repo_id or ""),
+                    instruction=str(self.task.language_instruction or ""),
+                    max_joint_vel=float(self.task.eval.coeffs.max_joint_vel),
+                ),
             )
             eval_cfg = replace(self.task.eval, repo_id=eval_repo_id(self.task))
             recorder = EpisodeRecorder.create(
@@ -1492,7 +1514,7 @@ class EvalNode(ProcessNode):
                                 and error is None
                             ),
                             error=error,
-                            success=self._selected_success(),
+                            success=self._episode_success(policy),
                             moved_to_home=bool(self.initial_q),
                             gripper_closed_threshold=(
                                 getattr(self, "gripper_closed_threshold", 0.65)

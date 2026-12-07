@@ -1,0 +1,27 @@
+defaults:
+  - base_policy
+  - /control@control: qpos_impedance
+
+# Streaming policy: an external program on this machine drives the rollout. It
+# reads the live streams from shared memory and pushes absolute joint-position
+# targets through a local socket (see clients/dfc_policy_client). No server,
+# no chunks; host/port/adapter/transport are unused.
+#
+#   1. start the program (it waits for a run):
+#        python clients/dfc_policy_client/examples/hold_home.py <runtime_dir>
+#   2. start the eval:
+#        dual-flexiv-control runtime.phase=eval policy=stream
+#
+# The run moves the arm to the task home as usual, then holds while it waits
+# ready_timeout_s for the program. It ends when the horizon is reached, on stop,
+# when the program says done, disconnects, or sends no valid target for
+# silence_timeout_s; the episode recorded so far is saved in every case.
+name: stream
+kind: stream
+stream:
+  ready_timeout_s: 60.0
+  max_age_ms: 50.0
+  silence_timeout_s: 2.0
+  jump_guard: true
+  jump_margin: 1.5
+  jump_window_s: 0.2

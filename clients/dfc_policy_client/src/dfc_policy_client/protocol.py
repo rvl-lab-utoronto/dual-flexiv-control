@@ -29,7 +29,7 @@ Service -> program
 ``status`` — periodically and whenever a target is rejected::
 
     {"type": "status", "t_ns": int, "accepted": int, "rejected": int,
-     "last_reject": str | None}
+     "late": int, "last_reject": str | None}
 
 ``end`` — the run is over (or the connection is refused); the socket closes::
 
@@ -57,8 +57,11 @@ Semantics
 * Targets are *latest wins*: the service follows the newest fresh target at its
   command rate. Sending slower than that rate simply holds each target longer.
 * A target is rejected (never actuated) when it is malformed, names an arm the
-  program does not command, is older than ``max_age_ms``, or jumps further from
-  the previous target than the velocity cap allows in the time between them.
+  program does not command, or jumps further from the previous target than the
+  velocity cap allows in the time between them.
+* A valid target that is older than ``max_age_ms`` when the service looks at it
+  is dropped and counted as ``late`` rather than rejected: either side may have
+  stalled, and the next target supersedes it anyway.
 * When targets stop arriving the arm holds its last target, and the arm-side
   deadman stops it if the silence persists.
 * The program disconnecting ends the run; the episode recorded so far is saved.

@@ -274,11 +274,12 @@ def test_done_reports_the_outcome_and_returns_the_end_reason(rig):
 def test_status_tracks_rejected_targets(rig, caplog):
     gw = rig.gateway()
     with rig.client.wait_for_episode(2.0) as episode:
-        assert episode.rejected == 0
+        assert episode.rejected == 0 and episode.late == 0
         with caplog.at_level("WARNING", logger="dfc_policy_client"):
-            gw.send({"type": "status", "t_ns": 1, "accepted": 4, "rejected": 2,
+            gw.send({"type": "status", "t_ns": 1, "accepted": 4, "rejected": 2, "late": 3,
                      "last_reject": "right: jump of 0.8 rad exceeds 0.01"})
             assert _wait(lambda: episode.rejected == 2)
+            assert episode.late == 3
         assert episode.status["accepted"] == 4
         assert "jump of 0.8 rad" in caplog.text
         assert episode.active  # a rejection is reported, not fatal

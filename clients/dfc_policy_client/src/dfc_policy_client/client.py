@@ -96,7 +96,7 @@ class Episode:
         self._ended = threading.Event()
         self.end_reason: str | None = None
         self.end_detail: str = ""
-        self.status: dict = {"accepted": 0, "rejected": 0, "last_reject": None}
+        self.status: dict = {"accepted": 0, "rejected": 0, "late": 0, "last_reject": None}
         """The service's newest status (accepted/rejected target counts)."""
         self._thread = threading.Thread(
             target=self._receive, name="dfc-policy-episode", daemon=True
@@ -114,6 +114,11 @@ class Episode:
     def rejected(self) -> int:
         """How many of this program's targets the service has refused."""
         return int(self.status.get("rejected") or 0)
+
+    @property
+    def late(self) -> int:
+        """How many valid targets arrived too old to act on (and were dropped)."""
+        return int(self.status.get("late") or 0)
 
     def dof(self, side: str) -> int:
         return int(self._arm(side)["dof"])

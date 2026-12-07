@@ -607,6 +607,7 @@ def build_policy(
     *,
     home_q: dict | None = None,
     frequency_hz: float = 15.0,
+    stream_session=None,
 ) -> Policy:
     """The configured :class:`Policy` for an eval run.
 
@@ -617,7 +618,8 @@ def build_policy(
     ``on_comm`` (remote only) observes server round trips — see
     :class:`RemotePolicy`; the serverless hold policy has no comms to report.
     ``home_q`` (per-side home joints) and ``frequency_hz`` (the eval tick rate)
-    are used only by code policies (:mod:`.code`).
+    are used only by code policies (:mod:`.code`). ``stream_session`` (a
+    :class:`~.stream.StreamSession`) tells a streaming policy which run it serves.
     """
     from .adapter import build_adapter  # noqa: PLC0415 - avoid import cycle at module load
 
@@ -627,6 +629,10 @@ def build_policy(
         return build_code_policy(
             cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz
         )
+    if cfg.kind == "stream":
+        from .stream import build_stream_policy  # noqa: PLC0415
+
+        return build_stream_policy(cfg, layout, session=stream_session, home_q=home_q)
     if cfg.kind == "hold":
         try:
             q_slices = {side: observer.state_slice(side, "q") for side in layout.sides}
@@ -659,7 +665,7 @@ def build_policy(
             transport.close()
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
         return RemotePolicy(build_adapter(cfg), transport, on_comm=on_comm)
-    raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'code')")
+    raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', 'code', or 'stream')")
 
 
 def validate_rtc_server_metadata(cfg, metadata: dict) -> None:
