@@ -75,3 +75,40 @@ def test_joint_range_and_lead_limits():
     for _ in range(300):  # the real arm never moves
         target = stuck.step(np.array([30.0, 0.0, 0.0]), DT, q_measured=Q)
     assert np.abs(target - Q).max() <= 0.05 + 1e-9
+
+
+def _run_twist(arm, torque, seconds):
+    for _ in range(int(seconds / DT)):
+        arm.step(np.zeros(3), DT, torque=np.asarray(torque, dtype=float))
+    return arm
+
+
+def test_no_turning_inside_the_torque_deadband():
+    arm = _run_twist(Admittance(Q, tcp_offset=TCP), [0.0, 0.0, 1.0], 2.0)
+    assert arm.turned() < 1e-6
+
+
+@pytest.mark.parametrize("axis", [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0], [0, 0, -1.0]])
+def test_a_twist_turns_the_tool_about_its_axis_in_place(axis):
+    axis = np.asarray(axis)
+    arm = _run_twist(Admittance(Q, tcp_offset=TCP), 3.5 * axis, 1.0)
+    turn = kin.rot_to_vec(kin.fk(arm.q, TCP)[1] @ arm.r0.T)
+    expected = (3.5 - 1.5) / 10.0 * 1.0
+    assert abs(np.linalg.norm(turn) - expected) < 0.03
+    assert turn @ axis / np.linalg.norm(turn) > 0.99
+    assert np.linalg.norm(arm.displacement()) < 0.005
+    turned = arm.turned()
+    _run_twist(arm, [0.0, 0.0, 0.0], 1.0)  # released: stays turned
+    assert abs(arm.turned() - turned) < 0.01
+
+
+def test_turn_rate_scales_with_torque_and_respects_its_limits():
+    slow = _run_twist(Admittance(Q, tcp_offset=TCP), [0, 0, 2.5], 0.5).turned()
+    fast = _run_twist(Admittance(Q, tcp_offset=TCP), [0, 0, 4.5], 0.5).turned()
+    assert 2.5 < fast / slow < 3.5
+    arm = Admittance(Q, tcp_offset=TCP, max_turn_speed=0.6, max_turn=0.5)
+    for _ in range(300):
+        before = arm.turned()
+        arm.step(np.zeros(3), DT, torque=np.array([0.0, 0.0, 30.0]))
+        assert arm.turned() - before <= 0.6 * DT * 1.2 + 1e-6
+    assert arm.turned() <= 0.5 + 0.02
