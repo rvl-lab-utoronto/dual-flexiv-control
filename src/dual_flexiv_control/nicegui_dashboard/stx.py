@@ -472,15 +472,27 @@ def button(
 
 def segmented(
     options: Sequence[str],
-    value: str,
+    value: str | None,
     *,
     key: str,
-    on_change: Callable[[str], Any],
+    on_change: Callable[[Any], Any],
+    required: bool = True,
+    disabled: bool = False,
 ) -> None:
-    """``st.segmented_control(..., selection_mode="single", required=True)``."""
-    buttons: dict[str, Element] = {}
+    """``st.segmented_control(..., selection_mode="single")``.
 
-    def select(option: str) -> None:
+    With ``required=False`` clicking the active option clears the selection
+    (``on_change(None)``), as Streamlit does.
+    """
+    buttons: dict[str, Element] = {}
+    state = {"value": value}
+
+    def select(option: str | None) -> None:
+        if option == state["value"]:
+            if required:
+                return on_change(option)
+            option = None
+        state["value"] = option
         for name, btn in buttons.items():
             kind = "segmented_controlActive" if name == option else "segmented_control"
             if btn._props.get("kind") != kind:
@@ -503,6 +515,8 @@ def segmented(
                         type="button", role="radio",
                         aria_checked="true" if option == value else "false",
                     )
+                    if disabled:
+                        btn._props["disabled"] = True
                     with btn:
                         raw(
                             '<span class="stx-btn-label" data-has-shortcut="false">'
@@ -510,7 +524,8 @@ def segmented(
                             f"<p>{esc(option)}</p></div></span>",
                             "stx-btn-inner",
                         )
-                    btn.on("click", lambda _e, option=option: select(option))
+                    if not disabled:
+                        btn.on("click", lambda _e, option=option: select(option))
                     buttons[option] = btn
 
 
@@ -613,10 +628,17 @@ def text_input(
     placeholder: str = "",
     disabled: bool = False,
     help: str | None = None,  # noqa: A002 - mirrors st.text_input
+    label: str | None = None,
 ) -> Element:
-    """``st.text_input(label_visibility="collapsed")``; ``on_change`` per keystroke."""
+    """``st.text_input``; ``on_change`` per keystroke. ``label=None`` collapses the label."""
     with element_container(key):
         with el("div", "stTextInput", testid="stTextInput").style("position:relative"):
+            if label:
+                with el("label", "stx-label", testid="stWidgetLabel"):
+                    raw(f"<p>{esc(label)}</p>", "stx-md-small", testid="stMarkdownContainer")
+                    if help:
+                        with el("div").style("display:flex;flex:1 1 0%;justify-content:flex-end"):
+                            _help_icon(help)
             with el(
                 "div", "stx-input-root", data_baseweb="input",
                 testid="stTextInputRootElement",
@@ -628,7 +650,8 @@ def text_input(
                     )
                     if disabled:
                         field._props["disabled"] = True
-                tooltip(help)
+                if not label:
+                    tooltip(help)
     if on_change is not None:
         field.on(
             "input",
@@ -645,11 +668,18 @@ def checkbox(
     key: str | None = None,
     on_change: Callable[[bool], Any] | None = None,
     help: str | None = None,  # noqa: A002 - mirrors st.checkbox
+    collapsed: bool = False,
+    disabled: bool = False,
 ) -> None:
+    """``st.checkbox``. ``collapsed`` is ``label_visibility="collapsed"``."""
     state = {"value": bool(value)}
     with element_container(key, width="content"):
         root = el(
-            "div", "stx-checkbox" + (" stx-check-on" if value else ""), testid="stCheckbox",
+            "div",
+            "stx-checkbox" + (" stx-check-on" if value else "")
+            + (" stx-check-collapsed" if collapsed else "")
+            + (" stx-check-disabled" if disabled else ""),
+            testid="stCheckbox",
         )
         with root:
             with el("label", data_baseweb="checkbox") as lab:
@@ -673,7 +703,8 @@ def checkbox(
         if on_change is not None:
             on_change(state["value"])
 
-    lab.on("click", toggle)
+    if not disabled:
+        lab.on("click", toggle)
 
 
 def radio(
@@ -866,10 +897,27 @@ def popover(label: str) -> Element:
                         return el("div", "stx-vb", testid="stVerticalBlock")
 
 
-def iframe(url: str) -> Element:
-    """``st.iframe(url, height="stretch")``."""
+def iframe(url: str, *, height: int | None = None) -> Element:
+    """``st.iframe(url, height="stretch")``, or a fixed ``height`` in pixels."""
+    if height is not None:
+        with element_container():
+            return el(
+                "iframe", "stx-iframe stx-iframe-fixed", src=url, testid="stIFrame",
+                allowfullscreen=True,
+            ).style(f"height:{height}px")
     with element_container(stretch=True):
         return el("iframe", "stx-iframe", src=url, testid="stIFrame", allowfullscreen=True)
+
+
+def link_button(label: str, url: str, *, key: str | None = None, width: str = "stretch") -> None:
+    """``st.link_button``: a button-styled link that opens in a new tab."""
+    with element_container(key, width=width):
+        with el("div", "stx-w100", testid="stLinkButton"):
+            with el(
+                "a", "stx-btn stx-link-btn", kind="secondary", testid="stBaseLinkButton-secondary",
+                href=url, target="_blank", rel="noreferrer",
+            ):
+                raw(Button._label_html(label), "stx-btn-inner")
 
 
 def text(value: str) -> None:

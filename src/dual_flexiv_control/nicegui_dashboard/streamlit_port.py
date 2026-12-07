@@ -25,9 +25,11 @@ import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import types
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -35,11 +37,13 @@ from dual_flexiv_control import dashboard as _dashboard_pkg
 from dual_flexiv_control.dashboard import arms as _arms
 from dual_flexiv_control.dashboard import cameras as _cameras
 from dual_flexiv_control.dashboard import skills as _skills
+from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard.arms import configured_leader_sides
 from dual_flexiv_control.dashboard.arms import discover_arms
 from dual_flexiv_control.dashboard.arms import read_live_joint_positions
 from dual_flexiv_control.dashboard.arms import read_live_stream
 from dual_flexiv_control.dashboard.cameras import discover_camera_views
+from dual_flexiv_control.dashboard.tasks import TaskInfo
 from dual_flexiv_control.dashboard.tasks import save_start_qpos
 from dual_flexiv_control.visualization import theme as _theme
 from dual_flexiv_control.visualization.theme import MODE_BACKGROUNDS as _MODE_BG
@@ -60,7 +64,10 @@ FUNCTIONS = frozenset({
     "_factr_state_label", "_factr_torque_help", "_factr_toggle_button_css", "_parse_port",
     "_service_message_section", "_task_for_skill", "_reset_skill_for_task",
     "_restart_service_group", "_restart_platform_from_desktop", "_render_arm_row", "_render_leader_row", "_render_camera_row",
+    "_storage_task_groups", "_storage_datasets_for_kind",
 })
+#: Top-level classes in ``app.py`` that only hold values.
+CLASSES = frozenset({"_StorageTaskGroup"})
 
 
 class _Recorder:
@@ -110,10 +117,13 @@ def _load() -> types.ModuleType:
             node.decorator_list = []
             body.append(node)
             found.add(node.name)
+        elif isinstance(node, ast.ClassDef) and node.name in CLASSES:
+            body.append(node)
+            found.add(node.name)
         elif _assigned_names(node) & CONSTANTS:
             body.append(node)
             found |= _assigned_names(node)
-    missing = (CONSTANTS | FUNCTIONS) - found
+    missing = (CONSTANTS | FUNCTIONS | CLASSES) - found
     if missing:
         raise ImportError(
             f"{APP_PATH.name} no longer defines {sorted(missing)}; update "
@@ -122,7 +132,7 @@ def _load() -> types.ModuleType:
     module = types.ModuleType(f"{__name__}._app")
     module.__file__ = str(APP_PATH)
     module.__dict__.update(
-        st=_ST, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
+        st=_ST, dataclass=dataclass, TaskInfo=TaskInfo, _storage=_storage, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
         log=logging.getLogger("dual_flexiv_control.dashboard.app"),
         _arms=_arms, _cameras=_cameras, _skills=_skills, _theme=_theme, _MODE_BG=_MODE_BG,
         discover_arms=discover_arms, discover_camera_views=discover_camera_views,
@@ -130,6 +140,8 @@ def _load() -> types.ModuleType:
         read_live_stream=read_live_stream, save_start_qpos=save_start_qpos,
         configured_leader_sides=configured_leader_sides,
     )
+    # ``@dataclass`` looks its class's module up in ``sys.modules``.
+    sys.modules[module.__name__] = module
     exec(compile(ast.Module(body=body, type_ignores=[]), str(APP_PATH), "exec"), module.__dict__)
     return module
 
@@ -139,6 +151,8 @@ _app = _load()
 ARM_COLOR_HEX: dict[str, str] = _app._ARM_COLOR_HEX
 CONTROL_MODES: tuple[str, ...] = _app.CONTROL_MODES
 CONTENT_VIEWS: tuple[str, ...] = _app.CONTENT_VIEWS
+STORAGE_KINDS: tuple[str, ...] = _app.STORAGE_KINDS
+VIEWER_HEIGHT_PX: int = _app.VIEWER_HEIGHT_PX
 CONTROL_ROW_COLUMNS = _app.CONTROL_ROW_COLUMNS
 TASK_ROW_COLUMNS = _app.TASK_ROW_COLUMNS
 LEADER_ROW_COLUMNS = _app.LEADER_ROW_COLUMNS
@@ -167,6 +181,9 @@ task_for_skill = _app._task_for_skill
 reset_skill_for_task = _app._reset_skill_for_task
 restart_service_group = _app._restart_service_group
 restart_platform_from_desktop = _app._restart_platform_from_desktop
+StorageTaskGroup = _app._StorageTaskGroup
+storage_task_groups = _app._storage_task_groups
+storage_datasets_for_kind = _app._storage_datasets_for_kind
 
 
 def markdown_of(name: str, *args: Any, **kwargs: Any) -> str:

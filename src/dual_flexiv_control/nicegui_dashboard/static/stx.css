@@ -314,3 +314,14 @@ html body {
 .stx-dialog-close:hover { color: rgb(255, 75, 75); }
 .stx-placeholder { border: 1px dashed rgba(250, 250, 250, 0.35); border-radius: 0.5rem; padding: 1rem;
   color: rgba(250, 250, 250, 0.75); background: rgba(250, 250, 250, 0.03); }
+
+/* --- Storage / Policy Learning additions ------------------------------------ */
+.stx-check-collapsed { margin-top: 0.5rem; }
+.stx-check-collapsed .stx-check-label-inner { display: none; }
+.stx-check-disabled label { cursor: not-allowed; }
+.stx-check-disabled .stx-check-box { opacity: 0.4; }
+.stx-seg[disabled] { cursor: not-allowed; color: rgba(250, 250, 250, 0.4); }
+.stx-seg[disabled]:hover { background-color: transparent; }
+.stx-iframe-fixed { display: block; }
+a.stx-link-btn { text-decoration: none; }
+a.stx-link-btn:hover { text-decoration: none; }

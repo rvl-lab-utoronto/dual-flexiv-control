@@ -13,6 +13,7 @@ from dual_flexiv_control.dashboard import logs as _logs
 
 from . import stx
 from . import streamlit_port as sp
+from .storage import StoragePanel
 
 if TYPE_CHECKING:
     from .page import DashboardPage
@@ -53,6 +54,7 @@ class ContentPane:
         self.log_slot = None
         self.log_timer = None
         self.host_header: str | None = None
+        self.storage = StoragePanel(page)
 
     def build(self) -> None:
         try:
@@ -76,7 +78,8 @@ class ContentPane:
         self.view_name = name
         for other, body in self.bodies.items():
             body.style("display:none" if other != name else "display:contents")
-        if name not in self.bodies:
+        fresh = name not in self.bodies
+        if fresh:
             with self.holder:
                 body = stx.el("div", "stx-slot").style("display:contents")
             self.bodies[name] = body
@@ -93,12 +96,16 @@ class ContentPane:
             self.camera_slot.update(force=True)
         if name == "Logs":
             self._rescan_logs()
+        if name == "Storage" and not fresh:
+            self.storage.on_show()
         if self.log_timer is not None:
             self.log_timer.active = name == "Logs" and self.log_follow
 
     def on_snapshot(self) -> None:
         if self.view_name == "Cameras" and self.camera_slot is not None:
             self.camera_slot.update()
+        if self.view_name == "Storage":
+            self.storage.on_snapshot()
 
     # -- Viewer ------------------------------------------------------------------
 
@@ -192,14 +199,10 @@ class ContentPane:
                 f"{sp.status_dot('green', 'live')} live"
             )
 
-    # -- not ported yet ------------------------------------------------------------
+    # -- Storage / Policy Learning -------------------------------------------------
 
     def _build_storage(self) -> None:
-        stx.placeholder(
-            "Storage",
-            "Episode browsing, replay, annotation, download, move/delete and skill "
-            "teaching still live there.",
-        )
+        self.storage.build()
 
     def _build_learning(self) -> None:
         stx.placeholder(
