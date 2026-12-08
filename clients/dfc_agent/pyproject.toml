@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dfc-agent"
+version = "0.1.0"
+description = "An agent layer for dual-flexiv-control: a model writes run(robot) programs, they are checked offline, run through the streaming policy client when a person starts an eval, and revised from the result."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "dfc-policy-client",
+    "numpy>=1.24",
+    "opencv-python-headless",
+]
+
+[project.optional-dependencies]
+claude = ["anthropic"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+dfc-agent = "dfc_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: starts a simulated control session"]

@@ -52,6 +52,7 @@ def make_policy(args):
     cfg = compose_config(["rig=right_wrist", "policy=pick_orange_sponge", "task=pick_orange_sponge"])
     cfg.policy.code.tools.sam3_url = args.sam3_url
     cfg.policy.code.tools.foundationstereo_url = args.stereo_url
+    cfg.policy.code.tools.foundationstereo_fast_url = args.stereo_fast_url
     cfg.policy.code.tools.timeout_s = 120
     layout = DFCStateActionLayout.from_arms(cfg.arms, ["q"], ["right"])
     robot = Robot(layout, {"right": layout.state_slice("right", "q")}, {}, COMMAND_RATE_HZ,
@@ -68,6 +69,7 @@ def main():
     parser.add_argument("--program", default="pick_orange_sponge")
     parser.add_argument("--sam3-url", default="http://127.0.0.1:28091")
     parser.add_argument("--stereo-url", default="http://127.0.0.1:28092")
+    parser.add_argument("--stereo-fast-url", default="http://127.0.0.1:28093")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--report", default="/tmp/sponge-policy-result.json")
     args = parser.parse_args()

@@ -74,11 +74,14 @@ class FoundationStereo:
     """Disparity for a rectified RGB pair; optional metric depth from calibration.
 
     ``focal_length_px`` must match this image resolution; ``baseline_m`` is the
-    positive stereo baseline. No calibration, rectification, or resizing is guessed.
+    positive stereo baseline. No calibration or rectification is guessed, and the
+    result is always at the input resolution.
     """
 
+    _tool = "foundationstereo"
+
     def __init__(self, url: str = "", *, timeout_s: float = 60.0):
-        self._endpoint = Endpoint(url, "foundationstereo", timeout_s)
+        self._endpoint = Endpoint(url, self._tool, timeout_s)
 
     def __call__(self, left, right, *, focal_length_px=None, baseline_m=None) -> StereoResult:
         left, right = stereo_inputs(left, right)
@@ -94,7 +97,7 @@ class FoundationStereo:
             if disparity.shape != left.shape[:2]:
                 raise ValueError("disparity must have input-image shape (H, W)")
         except (KeyError, TypeError, ValueError) as exc:
-            raise ToolError(f"invalid FoundationStereo result: {exc}") from exc
+            raise ToolError(f"invalid {self._tool} result: {exc}") from exc
         valid = np.isfinite(disparity) & (disparity > 0)
         valid &= np.arange(disparity.shape[1])[None, :] - disparity >= 0
         depth = None
@@ -105,3 +108,14 @@ class FoundationStereo:
             valid &= np.isfinite(depth) & (depth > 0)
             depth[~valid] = np.nan
         return StereoResult(disparity, valid, depth)
+
+
+class FastFoundationStereo(FoundationStereo):
+    """The real-time stereo model: same call and result as ``FoundationStereo``.
+
+    Many times faster and somewhat less exact, most visibly at thin edges. Use it
+    where a program looks often (watching while it moves, re-checking a scene)
+    and ``FoundationStereo`` where one careful measurement decides a grasp.
+    """
+
+    _tool = "foundationstereo_fast"

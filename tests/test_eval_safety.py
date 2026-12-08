@@ -115,6 +115,80 @@ def test_closed_gripper_lock_holds_the_first_steps_closed():
     assert [value for _, value in brain.gripper_commands] == [1.0, 1.0, 0.0, 0.0]
 
 
+def test_closed_gripper_lock_lasts_its_seconds_whatever_the_step_rate():
+    """The interpolating eval loops step the executor at the 200 Hz command rate;
+    a lock counted in policy steps released ~14x early there."""
+    layout = DFCStateActionLayout.bimanual_qpos()
+    for step_hz in (15.0, 200.0):
+        now = [100.0]
+        brain = _Brain()
+        executor = ActionExecutor(
+            brain, layout, {"left": SimpleNamespace(control=_QPOS)},
+            gripper_closed_lock_s=2.0, clock=lambda: now[0],
+        )
+        closed_until = None
+        for i in range(int(4.0 * step_hz)):
+            now[0] = 100.0 + i / step_hz
+            executor.step(np.zeros(layout.dim))  # the policy says "open" throughout
+            if brain.gripper_commands[-1][1] == 1.0:
+                closed_until = i / step_hz
+        assert closed_until == pytest.approx(2.0, abs=1.5 / step_hz), step_hz
+        assert brain.gripper_commands[-1][1] == 0.0
+
+
+def test_closed_gripper_lock_can_be_restarted_and_is_off_by_default():
+    layout = DFCStateActionLayout.bimanual_qpos()
+    now = [0.0]
+    brain = _Brain()
+    executor = ActionExecutor(
+        brain, layout, {"left": SimpleNamespace(control=_QPOS)},
+        gripper_closed_lock_s=1.0, clock=lambda: now[0],
+    )
+
+    def step_at(t):
+        now[0] = t
+        executor.step(np.zeros(layout.dim))
+        return brain.gripper_commands[-1][1]
+
+    assert step_at(0.0) == 1.0 and step_at(5.0) == 0.0  # e.g. waited for a program
+    executor.restart_gripper_lock()
+    assert step_at(5.5) == 1.0 and step_at(6.1) == 0.0
+
+    plain = _Brain()
+    unlocked = ActionExecutor(plain, layout, {"left": SimpleNamespace(control=_QPOS)})
+    unlocked.step(np.zeros(layout.dim))
+    assert plain.gripper_commands[-1][1] == 0.0
+
+
+def test_interpolated_rollout_keeps_the_gripper_closed_for_the_whole_lock():
+    """Through the real 200 Hz interpolating loop: a 0.4 s lock on a 20 Hz policy.
+    Counted in policy steps (8) it released after ~40 ms."""
+    import time
+
+    brain = _Brain()
+    stamps = []
+    record = brain.command_gripper
+
+    def stamped(side, value):
+        stamps.append(time.monotonic())
+        record(side, value)
+
+    brain.command_gripper = stamped
+    layout = DFCStateActionLayout.bimanual_qpos()
+    loop = EvalLoop(
+        brain, _Observer(), _Policy(layout.dim, 0.0), layout,
+        control_arms={"left": SimpleNamespace(control=_QPOS)}, horizon_arms={},
+        frequency_hz=20.0, command_frequency_hz=200.0, num_timesteps=16,
+        gripper_closed_lock_s=0.4,
+    )
+    loop.run(_StopAfter(10**9))
+    values = [value for _, value in brain.gripper_commands]
+    assert len(values) > 100  # stepped at the command rate, not the policy rate
+    closed = [t - stamps[0] for t, value in zip(stamps, values) if value == 1.0]
+    assert 0.33 <= closed[-1] <= 0.45, closed[-1]
+    assert values[-1] == 0.0 and values.index(0.0) == len(closed)  # closed, then released once
+
+
 def test_eef_bounds_and_gripper_lock_are_validated():
     with pytest.raises(ValueError, match="set together"):
         ArmCfg(serial="x", eval_eef_min=[0, 0, 0])

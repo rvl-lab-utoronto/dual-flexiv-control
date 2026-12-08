@@ -1,0 +1,10 @@
+defaults:
+  - code
+  - _self_
+
+name: jenga_stack
+kind: code
+code:
+  program: jenga_stack
+  chunk_steps: 1
+  parameters_file: ""

@@ -3,7 +3,7 @@
 Importing this package never imports torch or loads model weights.
 """
 
-from .perception import FoundationStereo, SAM3, SegmentationResult, StereoResult
+from .perception import FastFoundationStereo, FoundationStereo, SAM3, SegmentationResult, StereoResult
 from .transport import ToolError, ToolUnavailable
 
 
@@ -49,10 +49,14 @@ def build_tools(cfg) -> ToolLibrary:
     library.register(
         "foundationstereo", FoundationStereo(cfg.foundationstereo_url, timeout_s=cfg.timeout_s)
     )
+    library.register(
+        "foundationstereo_fast",
+        FastFoundationStereo(cfg.foundationstereo_fast_url, timeout_s=cfg.timeout_s),
+    )
     return library
 
 
 __all__ = [
-    "ToolLibrary", "ToolError", "ToolUnavailable", "SAM3", "FoundationStereo",
+    "ToolLibrary", "ToolError", "ToolUnavailable", "SAM3", "FoundationStereo", "FastFoundationStereo",
     "SegmentationResult", "StereoResult", "build_tools",
 ]

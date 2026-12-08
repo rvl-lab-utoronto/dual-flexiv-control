@@ -97,10 +97,29 @@ from .recording import eval_repo_id
 from .recording import evaluation_metadata
 from .rl import DEFAULT_RL_PROPRIO_SIGNALS
 from .rl import RLStepBuilder
+from .stream import StreamSession
 
 log = logging.getLogger(__name__)
 
 _MIN_INITIAL_POSE_POST_HZ = 20.0
+#: A joint reading older than this is not evidence of where the arm is. When a
+#: run takes control the arm process hands the robot to the native controller,
+#: which publishes nothing for the ~1-2 s it needs to connect; the last reading
+#: from before the handover must not count as "the arm has reached home".
+MAX_JOINT_SAMPLE_AGE_S = 0.25
+
+
+def joint_sample_is_live(samples, max_age_s: float = MAX_JOINT_SAMPLE_AGE_S) -> bool:
+    """Whether the newest sample of a joint stream is recent enough to act on.
+
+    A sample without a timestamp (0) cannot be judged and is taken as live.
+    """
+    if not samples.n:
+        return False
+    t_ns = samples.newest_t_ns
+    if t_ns is None or t_ns <= 0:
+        return True
+    return (time.monotonic_ns() - int(t_ns)) <= max_age_s * 1e9
 
 # Producer stream whose payload defines the width of each policy action field.
 # Control config chooses the semantic field/kind; the attached arm stream owns
@@ -232,6 +251,7 @@ class EvalLoop:
         eef_bounds: dict | None = None,
         gripper_sides=None,
         gripper_closed_lock_steps: int = 0,
+        gripper_closed_lock_s: float = 0.0,
     ) -> None:
         self.brain = brain
         self.observer = observer
@@ -349,6 +369,7 @@ class EvalLoop:
             control_arms,
             gripper_sides=gripper_sides,
             gripper_closed_lock_steps=gripper_closed_lock_steps,
+            gripper_closed_lock_s=gripper_closed_lock_s,
         )
 
     def _eef_within_bounds(self) -> bool:
@@ -384,6 +405,12 @@ class EvalLoop:
 
     def run(self, stop_event) -> None:
         if not self._move_to_initial_pose(stop_event):
+            return
+        if getattr(self.policy, "streaming", False):
+            # An external program pushes targets; nothing here calls infer().
+            from .stream import run_stream_rollout  # noqa: PLC0415
+
+            run_stream_rollout(self, stop_event)
             return
         if getattr(self.rtc_cfg, "enabled", False):
             self._run_rtc(stop_event)
@@ -786,11 +813,14 @@ class EvalLoop:
                 )
 
             far = []
+            stale = []
             for side, target in self.initial_q.items():
                 samples = self.brain.latest(f"{side}/q")
                 measured = samples.newest if samples.n else None
-                if measured is None:
+                if measured is None or not joint_sample_is_live(samples):
+                    # No reading, or one from before the controller handover.
                     far.append(side)
+                    stale.append(side)
                     continue
                 measured = np.asarray(measured, dtype=np.float64).ravel()
                 if measured.size < target.size or float(
@@ -810,6 +840,13 @@ class EvalLoop:
                     )
                     return True
             if now > deadline:
+                if stale:
+                    raise RuntimeError(
+                        f"arm(s) {stale} published no live joint positions within "
+                        f"{self.initial_pose_timeout_s:.0f}s of taking control — the "
+                        "arm controller did not come up (check for an E-stop, "
+                        "fault, or safety halt)"
+                    )
                 raise RuntimeError(
                     f"arm(s) {far or list(self.initial_q)} did not settle at the "
                     "configured task home within "
@@ -1137,6 +1174,13 @@ class EvalNode(ProcessNode):
         except Exception:  # noqa: BLE001 - the episode itself is already safe
             log.exception("could not report the saved eval episode to the session")
 
+    def _episode_success(self, policy) -> bool | None:
+        """The operator's outcome, else the one a streaming program reported."""
+        selected = self._selected_success()
+        if selected is not None:
+            return selected
+        return getattr(policy, "reported_success", None)
+
     def _selected_success(self) -> bool | None:
         # Streamlit keeps imported classes alive across source reruns.  A node
         # created by the pre-result-selection class can therefore be pickled
@@ -1364,13 +1408,21 @@ class EvalNode(ProcessNode):
             policy = build_policy(
                 self.policy_cfg, layout, observer, stop_event=stop_event,
                 on_comm=publish_comm,
-                # Code policies only: every configured home (dry runs cover
-                # all arms, not just the controlled ones in initial_q).
+                # Stream policies only: every configured home (a dry run covers
+                # all arms, not just the controlled ones in initial_q), and which
+                # run the external program serves.
                 home_q={
                     side: np.asarray(q, dtype=np.float64)
                     for side, q in self.task.collection.start_qpos.items()
                 },
                 frequency_hz=self.task.eval.frequency_hz,
+                stream_session=StreamSession(
+                    runtime_dir=str(self.runtime.runtime_dir),
+                    run_id=self.run_id,
+                    task=str(self.task.collection.repo_id or ""),
+                    instruction=str(self.task.language_instruction or ""),
+                    max_joint_vel=float(self.task.eval.coeffs.max_joint_vel),
+                ),
             )
             eval_cfg = replace(self.task.eval, repo_id=eval_repo_id(self.task))
             recorder = EpisodeRecorder.create(
@@ -1444,11 +1496,11 @@ class EvalNode(ProcessNode):
                 gripper_sides=(
                     set() if self.task.eval.ignore_policy_gripper else None
                 ),
-                gripper_closed_lock_steps=(
-                    0 if self.task.eval.ignore_policy_gripper
-                    else round(
-                        self.task.eval.gripper_closed_lock_s * self.task.eval.frequency_hz
-                    )
+                # In seconds, not steps: the interpolating loops step the
+                # executor at the command rate, the direct one at the policy rate.
+                gripper_closed_lock_s=(
+                    0.0 if self.task.eval.ignore_policy_gripper
+                    else float(self.task.eval.gripper_closed_lock_s)
                 ),
             )
             if self.task.eval.ignore_policy_gripper:
@@ -1482,7 +1534,7 @@ class EvalNode(ProcessNode):
                                 and error is None
                             ),
                             error=error,
-                            success=self._selected_success(),
+                            success=self._episode_success(policy),
                             moved_to_home=bool(self.initial_q),
                             command_frequency_hz=self.brain_cfg.rate_hz,
                             stop_reason=(

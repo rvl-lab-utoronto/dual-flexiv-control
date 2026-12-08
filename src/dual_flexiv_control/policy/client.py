@@ -606,6 +606,7 @@ def build_policy(
     on_comm=None,
     *,
     home_q: dict | None = None,
+    stream_session=None,
     frequency_hz: float = 15.0,
 ) -> Policy:
     """The configured :class:`Policy` for an eval run.
@@ -616,17 +617,20 @@ def build_policy(
     layout). Remote construction blocks until the server is reachable.
     ``on_comm`` (remote only) observes server round trips — see
     :class:`RemotePolicy`; the serverless hold policy has no comms to report.
-    ``home_q`` (per-side home joints) and ``frequency_hz`` (the eval tick rate)
-    are used only by code policies (:mod:`.code`).
+    ``home_q`` (per-side home joints) and ``stream_session`` (a
+    :class:`~.stream.StreamSession`: which run this is) are used only by
+    streaming policies (:mod:`.stream`).
     """
     from .adapter import build_adapter  # noqa: PLC0415 - avoid import cycle at module load
 
     if cfg.kind == "code":
-        from .code import build_code_policy  # noqa: PLC0415
+        from .code import build_code_policy
 
-        return build_code_policy(
-            cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz
-        )
+        return build_code_policy(cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz)
+    if cfg.kind == "stream":
+        from .stream import build_stream_policy  # noqa: PLC0415
+
+        return build_stream_policy(cfg, layout, session=stream_session, home_q=home_q)
     if cfg.kind == "hold":
         try:
             q_slices = {side: observer.state_slice(side, "q") for side in layout.sides}
@@ -678,7 +682,9 @@ def build_policy(
             transport.close()
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
         return RemotePolicy(adapter, transport, on_comm=on_comm)
-    raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'code')")
+    raise ValueError(
+        f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', 'code', or 'stream')"
+    )
 
 
 def validate_rtc_server_metadata(cfg, metadata: dict) -> None:

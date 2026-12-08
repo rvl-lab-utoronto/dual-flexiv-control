@@ -86,6 +86,7 @@ from dual_flexiv_control.dashboard.policy_servers import camera_requirement
 from dual_flexiv_control.dashboard.policy_servers import camera_requirement_label
 from dual_flexiv_control.dashboard.policy_servers import policy_server_help
 from dual_flexiv_control.dashboard.policy_servers import policy_is_local
+from dual_flexiv_control.dashboard.policy_servers import policy_local_note
 from dual_flexiv_control.dashboard.ssh_hosts import policy_server_hosts
 from dual_flexiv_control.dashboard.tasks import RigInfo
 from dual_flexiv_control.dashboard.tasks import TaskInfo
@@ -1828,7 +1829,7 @@ def _render_controls(
         help=EVAL_POLICY_TYPE_HELP,
     )
     policy = None if policy_choice in (AUTO_POLICY, "default") else policy_choice
-    # Local policy types (e.g. code-as-policy) run in the eval process: no
+    # Local policy types (e.g. a streaming policy program) have no policy
     # server, so no host/port override and no server probe.
     local_policy = policy is not None and policy_is_local(policy)
     local_help = f"Unused: the '{policy}' policy runs locally, without a server."
@@ -1960,9 +1961,9 @@ def _render_controls(
     if port_error:
         st.caption(f":red[{port_error}]")
     elif local_policy:
-        st.caption(f":gray[policy → {policy} (local, no server)]")
+        st.caption(f":gray[policy → {policy} ({policy_local_note(policy)})]")
     elif auto_local is not None:
-        st.caption(f":gray[policy → {auto_local} (local, no server · task config)]")
+        st.caption(f":gray[policy → {auto_local} ({policy_local_note(auto_local)} · task config)]")
     elif auto_error is not None:
         st.caption(f":red[{auto_error}]")
     elif server_info is not None:

@@ -30,7 +30,9 @@ def encode(arrays: dict, metadata: dict) -> bytes:
         raise ToolError("tool payload is too large")
     payload[META_KEY] = np.asarray(json.dumps({**metadata, "version": 1}, allow_nan=False))
     buffer = BytesIO()
-    np.savez_compressed(buffer, **payload)
+    # Stored, not deflated: compressing a camera pair cost several hundred
+    # milliseconds a call, far more than sending it. decode() reads either.
+    np.savez(buffer, **payload)
     data = buffer.getvalue()
     if len(data) > MAX_BYTES:
         raise ToolError("tool payload is too large")

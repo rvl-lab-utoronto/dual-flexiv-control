@@ -21,4 +21,5 @@ code:
   tools:
     sam3_url: ""
     foundationstereo_url: ""
+    foundationstereo_fast_url: ""
     timeout_s: 60.0
