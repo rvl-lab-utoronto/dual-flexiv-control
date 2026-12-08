@@ -22,8 +22,8 @@ def eval_repo_id(task) -> str:
 class EvalFrameBuilder:
     """Build synchronized eval frames from canonical observations and actions.
 
-    ``action`` is the exact source policy waypoint with policy-thresholded binary
-    grippers. The raw full-chunk endpoint is retained separately for prediction
+    ``action`` is the exact source policy waypoint with continuous normalized
+    gripper commands. The raw full-chunk endpoint is retained separately for prediction
     inspection, while per-side controller vectors retain the packed source
     endpoint corresponding to the dataset row. Intermediate 200 Hz interpolation
     samples are live transport commands and are not additional dataset rows.
@@ -148,7 +148,6 @@ def evaluation_metadata(
     error: BaseException | None,
     success: bool | None = None,
     moved_to_home: bool = False,
-    gripper_closed_threshold: float = 0.65,
     command_frequency_hz: float = 100.0,
     stop_reason: str | None = None,
 ) -> dict:
@@ -194,7 +193,8 @@ def evaluation_metadata(
                 if policy_cfg.control.kind == "qpos" and policy_cfg.kind != "stream"
                 else None
             ),
-            "gripper_closed_threshold": float(gripper_closed_threshold),
+            "gripper_mode": "continuous",
+            "gripper_closed_threshold": None,
             "server": _json_value(server_metadata),
         },
         "rollout": {

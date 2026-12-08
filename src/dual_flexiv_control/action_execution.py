@@ -3,9 +3,9 @@
 Both sources produce the same DFC action vector: one primary controller field
 plus a gripper scalar per arm.  :class:`ActionExecutor` is the single downstream
 path from that vector to the arm mailboxes. It owns q-space interpolation,
-explicit gripper processing, controller packing, held fields, and dispatch.
-Skill replay preserves recorded gripper values; binary policies can opt into
-thresholding through the same executor.
+continuous gripper commands, controller packing, held fields, and dispatch.
+Skill replay and policy evaluation preserve fractional gripper values through
+the same executor.
 """
 
 from __future__ import annotations
@@ -70,9 +70,7 @@ class ActionExecutor:
 
     Continuous joint interpolation happens before :meth:`step`, using
     :func:`interpolate_qpos_action`. Grippers are deliberately not interpolated:
-    a ``None`` threshold preserves source values. With a numeric threshold,
-    values strictly above it close, while the boundary and everything below it
-    open.
+    source values are preserved, including fractional widths in [0, 1].
     """
 
     def __init__(
@@ -81,7 +79,6 @@ class ActionExecutor:
         layout,
         control_arms: dict,
         *,
-        gripper_closed_threshold: float | None = 0.65,
         gripper_sides=None,
         gripper_closed_lock_steps: int = 0,
         gripper_closed_lock_s: float = 0.0,
@@ -107,14 +104,6 @@ class ActionExecutor:
             for side, arm in self.control_arms.items()
             if arm.control.kind == "delta_qpos"
         }
-        self.gripper_closed_threshold = (
-            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
-        )
-        if self.gripper_closed_threshold is not None and not 0.0 <= self.gripper_closed_threshold <= 1.0:
-            raise ValueError(
-                "gripper_closed_threshold must be within [0, 1], got "
-                f"{self.gripper_closed_threshold}"
-            )
         self.gripper_sides = set(
             self.control_arms if gripper_sides is None else gripper_sides
         )
@@ -177,12 +166,6 @@ class ActionExecutor:
             delta_qpos_ready.add(side)
 
         executed = current.copy()
-        if self.gripper_closed_threshold is not None:
-            for side in self.layout.sides:
-                index = self.layout.gripper_index(side)
-                executed[index] = float(
-                    executed[index] > self.gripper_closed_threshold
-                )
         if self._gripper_locked():
             for side in self.layout.sides:
                 executed[self.layout.gripper_index(side)] = 1.0

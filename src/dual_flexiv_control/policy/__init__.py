@@ -33,6 +33,7 @@ from .client import WebsocketTransport
 from .client import build_policy
 from .client import probe_policy_metadata
 from .client import validate_rtc_server_metadata
+from .code import CodePolicy, CodePolicyError
 from .contract import policy_contract_from_metadata
 from .contract import validate_runtime_policy_contract
 from .loop import EvalLoop
@@ -49,6 +50,8 @@ from .rl import RLStep
 from .rl import RLStepBuilder
 
 __all__ = [
+    "CodePolicy",
+    "CodePolicyError",
     "AcmeHttpTransport",
     "AcmeEndpointAdapter",
     "DFCStateActionLayout",

@@ -607,6 +607,7 @@ def build_policy(
     *,
     home_q: dict | None = None,
     stream_session=None,
+    frequency_hz: float = 15.0,
 ) -> Policy:
     """The configured :class:`Policy` for an eval run.
 
@@ -622,6 +623,10 @@ def build_policy(
     """
     from .adapter import build_adapter  # noqa: PLC0415 - avoid import cycle at module load
 
+    if cfg.kind == "code":
+        from .code import build_code_policy
+
+        return build_code_policy(cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz)
     if cfg.kind == "stream":
         from .stream import build_stream_policy  # noqa: PLC0415
 
@@ -659,7 +664,7 @@ def build_policy(
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
         return RemotePolicy(build_adapter(cfg), transport, on_comm=on_comm)
     raise ValueError(
-        f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'stream')"
+        f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', 'code', or 'stream')"
     )
 
 

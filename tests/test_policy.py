@@ -723,6 +723,9 @@ def test_eval_loop_executes_source_actions_without_filtering():
                 np.vstack((np.zeros(layout.dim), np.full(layout.dim, 10.0))),
                 np.full((1, layout.dim), -10.0),
             ]
+            for row, value in zip([self.chunks[0][0], self.chunks[0][1], self.chunks[1][0]], [0.2, 0.65, 0.83]):
+                for side in layout.sides:
+                    row[layout.gripper_index(side)] = value
 
         def infer(self, observation):
             return self.chunks.pop(0)
@@ -751,19 +754,19 @@ def test_eval_loop_executes_source_actions_without_filtering():
     executed = np.stack([values[1] for values in recorded])
     gripper_indices = [layout.gripper_index(side) for side in layout.sides]
     primary_indices = [i for i in range(layout.dim) if i not in gripper_indices]
-    np.testing.assert_allclose(executed[0], 0.0)
+    np.testing.assert_allclose(executed[0, primary_indices], 0.0)
     np.testing.assert_allclose(executed[1, primary_indices], 10.0)
     np.testing.assert_allclose(executed[2, primary_indices], -10.0)
     np.testing.assert_allclose(
-        executed[:, gripper_indices], np.array([[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]])
+        executed[:, gripper_indices], np.array([[0.2, 0.2], [0.65, 0.65], [0.83, 0.83]])
     )
-    np.testing.assert_allclose(recorded[0][3], 10.0)  # raw first-chunk endpoint
-    np.testing.assert_allclose(recorded[2][3], -10.0)  # raw second-chunk endpoint
+    np.testing.assert_allclose(recorded[0][3][primary_indices], 10.0)  # raw first-chunk endpoint
+    np.testing.assert_allclose(recorded[2][3][primary_indices], -10.0)  # raw second-chunk endpoint
     assert [side for side, _command in brain.commands] == ["left"] * 3
     assert [side for side, _value in brain.gripper_commands] == ["left"] * 3
     np.testing.assert_allclose(
         [value for _side, value in brain.gripper_commands],
-        [0.0, 1.0, 0.0],
+        [0.2, 0.65, 0.83],
     )
     np.testing.assert_allclose(
         np.stack([command[:7] for _side, command in brain.commands]),
@@ -1274,9 +1277,6 @@ def test_eval_node_uses_task_home_without_reading_demo_dataset(tmp_path):
         cfg.task, cfg.runtime, cfg.policy, cfg.brain, cfg.recording,
         "run", cfg.arms, cfg.cameras, factr=cfg.factr,
     )
-    assert node.gripper_closed_threshold == pytest.approx(
-        cfg.skill.gripper_closed_threshold
-    )
     np.testing.assert_array_equal(
         node.initial_q["left"], cfg.task.collection.start_qpos["left"]
     )
@@ -1544,13 +1544,19 @@ def test_loop_executes_chunk_and_replans():
     cfg = _config()
     layout = _layout(cfg, ["left"])
     brain = _FakeBrain(cfg)
-    policy = _ScriptedPolicy(layout.dim, horizon=4)
+    class FractionalPolicy(_ScriptedPolicy):
+        def infer(self, obs):
+            rows = super().infer(obs)
+            rows[:, layout.gripper_index("left")] = 0.42
+            return rows
+
+    policy = FractionalPolicy(layout.dim, horizon=4)
     loop = _loop(cfg, brain, policy, layout, num_timesteps=6, replan_steps=2)
     loop.run(_StopAfter(100))
     assert loop.timesteps_done == 6
     assert policy.calls == 3          # 2 executed actions per inference
     assert len(brain.commands) == 6
-    assert brain.gripper_commands == [("left", 1.0)] * 6
+    assert brain.gripper_commands == [("left", 0.42)] * 6
     side, setpoint = brain.commands[0]
     assert side == "left"
     assert setpoint.shape == (14,)    # qpos: q_d(7) + dq_d(7)

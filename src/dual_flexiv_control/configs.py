@@ -1116,8 +1116,9 @@ class StreamPolicyCfg:
     """End the run (saving the episode) when the connected program has delivered
     no valid target for this long. ``0`` disables: the arm then simply holds."""
 
-    jump_guard: bool = True
-    """Reject a target further from the previous one than the eval velocity cap
+    jump_guard: bool = False
+    """Optional host-side jump rejection; off by default (Flexiv enforces limits).
+    When enabled, reject a target further from the previous one than the eval velocity cap
     (``task.eval.coeffs.max_joint_vel``) covers in the time between them."""
 
     jump_margin: float = 1.5
@@ -1138,6 +1139,54 @@ class StreamPolicyCfg:
             raise ValueError("policy.stream.jump_margin must be at least 1")
         if not self.jump_window_s > 0:
             raise ValueError("policy.stream.jump_window_s must be positive")
+
+
+@dataclass
+class PolicyToolsCfg:
+    """Perception service base URLs; empty disables calls, not policy startup."""
+
+    sam3_url: str = ""
+    foundationstereo_url: str = ""
+    foundationstereo_fast_url: str = ""
+    timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+            raise ValueError("policy.code.tools.timeout_s must be finite and positive")
+
+
+@dataclass
+class CodePolicyCfg:
+    """Code-as-policy settings (``policy.kind=code``).
+
+    A code policy is a Python program run locally in the eval process: its
+    ``run(robot)`` generator yields one canonical action row per eval tick, built
+    from the primitives in :mod:`dual_flexiv_control.policy.code`. No server is
+    involved, so ``host``/``port``/``adapter``/``transport`` are ignored.
+    """
+
+    program: str = "hold_home"
+    """A built-in program name (``policy/programs/<name>.py``) or a path to a
+    ``.py`` file defining ``run(robot)``."""
+
+    chunk_steps: int = 15
+    """Action rows returned per ``infer`` call (one row per eval tick); the
+    program sees a fresh observation at each chunk boundary."""
+
+    tools: PolicyToolsCfg = field(default_factory=PolicyToolsCfg)
+    """SAM3 and stereo service endpoints, independent of the policy server."""
+
+    kinematics_urdf: str = ""
+    """Empty uses the bundled Rizon4s URDF; otherwise an explicit model path."""
+
+    parameters_file: str = ""
+    """Optional JSON object passed to the program as robot.parameters."""
+
+    def __post_init__(self) -> None:
+        if not str(self.program).strip():
+            raise ValueError("policy.code.program must name a program")
+        if self.chunk_steps <= 0:
+            raise ValueError("policy.code.chunk_steps must be positive")
 
 
 @dataclass
@@ -1229,6 +1278,9 @@ class PolicyCfg:
     stream: StreamPolicyCfg = field(default_factory=StreamPolicyCfg)
     """Streaming-policy limits and timeouts (used only when ``kind == "stream"``)."""
 
+    code: CodePolicyCfg = field(default_factory=CodePolicyCfg)
+    """Local code-policy program and tool configuration."""
+
     # -- request mapping (ACME endpoint adapter) --------------------------------
     acme_image_keys: Dict[str, str] = field(
         default_factory=lambda: {
@@ -1290,15 +1342,6 @@ class SkillCfg:
 
     frequency_hz: Optional[float] = None
     """Replay rate override; ``None`` replays at the fps the skill was taught at."""
-
-    binarize_gripper: bool = False
-    """Opt into legacy binary skill replay. By default, replay preserves the
-    demo's recorded normalized gripper values, held between source frames."""
-
-    gripper_closed_threshold: float = 0.65
-    """Threshold used by policy eval and by explicitly enabled binary replay.
-    A command strictly above this value closes (1.0); other values open (0.0).
-    Ignored by skill replay when ``binarize_gripper`` is false."""
 
     start_tolerance: float = 0.02
     """[rad] L-inf gate: the replay holds the first target until every driven

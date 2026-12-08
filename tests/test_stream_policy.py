@@ -611,7 +611,7 @@ def test_program_disconnecting_ends_the_run_and_keeps_the_frames(rollout):
 
 
 def test_silent_program_ends_the_run_with_the_last_rejection_in_the_reason(rollout):
-    run = rollout.make(num_timesteps=10_000, silence_timeout_s=0.3)
+    run = rollout.make(num_timesteps=10_000, silence_timeout_s=0.3, jump_guard=True)
     run.start()
     with rollout.client.wait_for_episode(3.0) as episode:
         episode.command(q={"left": HOME, "right": HOME + 0.1})
@@ -661,7 +661,7 @@ def test_gripper_is_untouched_until_the_program_commands_it(rollout):
         episode.command(q={"left": HOME, "right": HOME + 0.1}, gripper={"left": 0.9})
         assert _wait(lambda: len(run.brain.gripper_commands) > 0)
         assert {side for side, _v in run.brain.gripper_commands} == {"left"}
-        assert run.brain.gripper_commands[-1] == ("left", 1.0)  # above the 0.65 threshold
+        assert run.brain.gripper_commands[-1] == ("left", 0.9)  # fractional target is preserved
     run.join()
 
 
@@ -726,7 +726,7 @@ def test_policy_stream_composes_as_a_serverless_qpos_policy():
             overrides=["rig=bimanual", "policy=stream", "runtime.phase=eval"],
         ))
     assert (cfg.policy.kind, cfg.policy.name, cfg.policy.control.kind) == ("stream", "stream", "qpos")
-    assert cfg.policy.stream.max_age_ms == 50.0 and cfg.policy.stream.jump_guard is True
+    assert cfg.policy.stream.max_age_ms == 50.0 and cfg.policy.stream.jump_guard is False
     assert policy_is_local("stream")  # the dashboard offers no host/port and probes nothing
     assert "start it first" in policy_local_note("stream")
     assert not policy_is_local("openpi") and not policy_is_local("does_not_exist")

@@ -1,0 +1,54 @@
+{
+  "side": "right",
+  "left_camera": "static_left",
+  "right_camera": "static_right",
+  "image_size": [
+    1280,
+    720
+  ],
+  "K": [
+    [
+      989.6666870117188,
+      0,
+      666.6864013671875
+    ],
+    [
+      0,
+      989.6666870117188,
+      343.57611083984375
+    ],
+    [
+      0,
+      0,
+      1
+    ]
+  ],
+  "baseline_m": 0.120038,
+  "T_base_camera": null,
+  "T_flange_tcp": null,
+  "table": null,
+  "gripper_max_open_m": 0.10000000149011612,
+  "approach_m": 0.1,
+  "lift_m": 0.12,
+  "grasp_inset_m": 0.01,
+  "table_clearance_m": 0.015,
+  "max_velocity": 0.4,
+  "max_acceleration": 0.8,
+  "calibration_sources": {
+    "intrinsics_tcp_gripper": "/home/flexiv/dual-flexiv-control/outputs/replug_camera_live/20261125T214034.960091Z/run.json",
+    "camera_serial": "39327923",
+    "robot_serial": "Rizon4s-062837",
+    "factory_baseline": "/usr/local/zed/settings/SN39327923.conf",
+    "historical_extrinsics_candidate_only": "/home/flexiv/dual-flexiv-control/outputs/camera_calibration_autoresearch/best_calibration.json"
+  },
+  "compression_m": 0.008,
+  "descent_max_velocity": 0.2,
+  "descent_max_acceleration": 0.4,
+  "lift_max_velocity": 0.3,
+  "lift_max_acceleration": 0.6,
+  "box_clearance_m": 0.04,
+  "placement_margin_m": 0.005,
+  "release_gap_m": 0.008,
+  "placement_height_tolerance_m": 0.02,
+  "release_seconds": 1.0
+}

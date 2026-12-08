@@ -1,0 +1,129 @@
+# dfc-agent
+
+An agent layer for dual-flexiv-control. You give a task in plain language; a
+model writes a `run(robot)` program for it, the program is checked offline, you
+start an eval run to execute it, and the model revises the program from what
+happened.
+
+It is a separate program. The control service does not import it and it never
+starts motion: a program reaches the arm only through the `stream` policy, in a
+run that a person starts.
+
+```
+task ──> model writes program_01.py
+            │
+            ▼
+        offline check ──fails──> model gets the failure, writes the next program
+            │ passes
+            ▼
+        waits for you to start a stream eval        <- the only step that moves the arm
+            │
+            ▼
+        run through dfc-policy-client
+            │
+            ▼
+        model gets the report + before/after frames ──> next program, or DONE
+```
+
+## Run it
+
+It needs an environment that can import `dual_flexiv_control` (for the program
+library: `policy/code.py`, `tools/`) and the `anthropic` package. One way that
+leaves the control service's environment untouched is a second environment with
+only `anthropic` in it, borrowing the rest:
+
+```bash
+uv venv --python 3.12 ~/dfc-agent/venv
+```
+
+```bash
+uv pip install --python ~/dfc-agent/venv/bin/python anthropic
+```
+
+```bash
+cd ~/dual-flexiv-control/.claude/worktrees/stream-policy
+export PYTHONPATH=$PWD/src:$PWD/clients/dfc_policy_client/src:$PWD/clients/dfc_agent/src:$(.venv/bin/python -c "import site; print(site.getsitepackages()[0])")
+```
+
+Credentials are read by the SDK: `ant auth login`, or `ANTHROPIC_API_KEY`.
+
+With the dashboard up:
+
+```bash
+~/dfc-agent/venv/bin/python -m dfc_agent.cli "Put the orange sponge in the front-right compartment" \
+    --rig right_wrist --sides right --task pick_orange_sponge_to_box \
+    --parameters runtime/calibrations/pick_orange_sponge_to_box.parameters.json \
+    --example pick_orange_sponge
+```
+
+It prints the path of each program it writes. When one passes the offline check
+it says so and waits. Read the program, then start an eval with the **stream**
+policy in the dashboard (or start it as a dry run first). After the run the
+model either writes the next program or ends with `DONE: success` /
+`DONE: failure`.
+
+`--task` names the task you will start the eval with (default `default`). An
+eval first moves the arm to that task's home pose (`collection.start_qpos`,
+unless `eval.move_to_home` is off), so every program starts there: the model is
+told so and the offline check starts from that pose. If the run turns out to
+have started somewhere else, the agent says so and uses what the service
+reported from then on.
+
+`--check-only` stops after the first program that passes the offline check and
+never waits for a run. `dfc-agent --help` lists the rest (model, effort, limits,
+camera streams, perception tool URLs).
+
+## What is saved
+
+Each session gets a directory under `~/dfc-agent/sessions/` (`--out`):
+
+| File | Contents |
+|---|---|
+| `task.txt`, `system_prompt.md`, `transcript.jsonl` | what the model was asked and what it said |
+| `scene.<camera>.jpg` | the scene when the session started |
+| `program_NN.py` | every program the model wrote, in order |
+| `program_NN.notes.md` | what the model wrote around the program for the operator (also printed before the run prompt) |
+| `program_NN.check.json` | its offline check: passed or the failure, rows, peak joint speed, `robot.results` |
+| `program_NN.run.json` | its run: error, rows sent, measured joints before/after, the service's accepted/rejected/late counts, `robot.results` |
+| `program_NN.run.before.<camera>.jpg`, `...after...` | camera frames around the run |
+| `final.py` | the last program that ran, if the model's verdict was success |
+| `outcome.json` | `success`, `failure`, `checked`, `gave_up` or `stopped`, with the reason |
+
+A saved program is an ordinary `run(robot)` program: it can be run again without
+the agent or a model through `examples/run_code_policy_stream.py`.
+
+## The offline check
+
+Before any run, the program is executed to completion with no robot. The arm
+starts at the task's home pose (or where it is, if the task has none) and is
+assumed to reach every target exactly; camera frames are the live ones from when
+the check starts and do not change; perception tools are really called. It fails
+if the program does not load, raises, leaves the joint limits of the arm model,
+moves a joint faster than `--max-joint-vel` (default 1.0 rad/s), or is still
+commanding after `--max-seconds`.
+
+It shows that a program is well formed and within limits. It does not show that
+the program does the task, and it does not check for collisions.
+
+## What it does not do
+
+- It does not check collisions. The service's own guards (jump guard, workspace
+  box, joint limits) still apply during a run.
+- It does not judge success itself: the verdict is the model's reading of the
+  frames and the report. The episode is recorded with no success label unless
+  the run failed.
+- There is no skill library yet. `--example` shows the model programs you pick;
+  nothing is carried from one session to the next automatically.
+- Objects are not reset between runs; only the arm goes back to home.
+
+## Tests
+
+```bash
+cd clients/dfc_agent && PYTHONPATH=$PWD/../../src:$PWD/../dfc_policy_client/src:$PWD/src \
+    ../../../../../.venv/bin/python -m pytest tests -q -p no:cacheprovider
+```
+
+`tests/test_agent.py` uses fakes for the session's streams and the eval run, and
+a scripted model. `tests/test_e2e_sim.py` (marked `slow`, about 10 s) starts the
+real control service in simulation and has the loop drive a run through the real
+stream policy and policy client.

@@ -1,0 +1,13 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Stack the foam blocks into a Jenga-style tower: two blocks per layer, each layer turned 90 degrees from the one below."
+collection:
+  repo_id: dfc/jenga_stack
+  num_episodes: 1
+eval:
+  # The program returns to its own starting pose between blocks to look.
+  move_to_home: false
+  # 10 min at 15 Hz: about 30 s of motion per block, plus perception.
+  num_timesteps: 9000
