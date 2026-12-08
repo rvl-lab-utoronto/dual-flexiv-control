@@ -1,0 +1,10 @@
+defaults:
+  - code
+  - _self_
+
+name: pick_orange_sponge_to_box
+kind: code
+code:
+  program: pick_orange_sponge_to_box
+  chunk_steps: 1
+  parameters_file: ""

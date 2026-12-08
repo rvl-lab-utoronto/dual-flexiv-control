@@ -19,6 +19,8 @@ so status rows are worded identically in both UIs.
 from __future__ import annotations
 
 import ast
+import datetime as dt
+import json
 import html
 import itertools
 import logging
@@ -31,12 +33,15 @@ import threading
 import time
 import types
 from dataclasses import dataclass
+from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from dual_flexiv_control import dashboard as _dashboard_pkg
 from dual_flexiv_control.dashboard import arms as _arms
 from dual_flexiv_control.dashboard import cameras as _cameras
+from dual_flexiv_control.dashboard import policy_pulls as _policy_pulls
 from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard import training as _training
@@ -45,6 +50,9 @@ from dual_flexiv_control.dashboard.arms import discover_arms
 from dual_flexiv_control.dashboard.arms import read_live_joint_positions
 from dual_flexiv_control.dashboard.arms import read_live_stream
 from dual_flexiv_control.dashboard.cameras import discover_camera_views
+from dual_flexiv_control.dashboard.evaluation import _PolicyEvalDatasetSummary
+from dual_flexiv_control.dashboard.evaluation import _eval_episode_policy_id
+from dual_flexiv_control.dashboard.evaluation import _mapping
 from dual_flexiv_control.dashboard.tasks import TaskInfo
 from dual_flexiv_control.dashboard.tasks import save_start_qpos
 from dual_flexiv_control.visualization import theme as _theme
@@ -55,8 +63,11 @@ APP_PATH = Path(_dashboard_pkg.__file__).resolve().parent / "app.py"
 #: Top-level names assigned in ``app.py`` that are plain values.
 CONSTANTS = frozenset({
     "_ARM_COLORS", "_ARM_COLOR_HEX", "VIEWER_HEIGHT_PX", "CONTROL_MODES", "CONTENT_VIEWS",
-    "STORAGE_KINDS", "CONTROL_ROW_COLUMNS", "TASK_ROW_COLUMNS", "LEADER_ROW_COLUMNS",
-    "_TASK_LEADER_ACTION_TTL_S", "EVAL_ROW_COLUMNS", "_PAGE_CSS", "_PLATFORM_RESTART_SCRIPT",
+    "STORAGE_KINDS", "DASHBOARD_COLUMNS", "CONTROL_ROW_COLUMNS", "TASK_ROW_COLUMNS", "LEADER_ROW_COLUMNS",
+    "_TASK_LEADER_ACTION_TTL_S", "EVAL_ROW_COLUMNS", "AUTO_POLICY", "EVAL_POLICY_TYPE_HELP", "_PAGE_CSS", "_PLATFORM_RESTART_SCRIPT",
+    "POLICY_JOB_LOG_MAX_HEIGHT_PX", "POLICY_JOB_LOG_MIN_HEIGHT_PX", "POLICY_JOB_LOG_LINE_HEIGHT_PX",
+    "_COMPAT_OPENPI_PROGRESS", "_COMPAT_OPENPI_REMAINING", "_COMPAT_OPENPI_RATE",
+    "_OPENPI_CHECKPOINT_EVENT", "_COSMOS_CHECKPOINT_EVENT",
 })
 #: Top-level functions in ``app.py`` that compute values (or end in ``st.markdown``).
 FUNCTIONS = frozenset({
@@ -68,9 +79,17 @@ FUNCTIONS = frozenset({
     "_restart_service_group", "_restart_platform_from_desktop", "_render_arm_row", "_render_leader_row", "_render_camera_row",
     "_storage_task_groups", "_storage_datasets_for_kind",
     "_comma_sweep_tokens", "_positive_int_sweep", "_training_sweep_configs", "_policy_job_state",
+    "_policy_job_dataset_summary", "_compatible_progress_value", "_compatible_remaining_seconds",
+    "_compatible_steps_per_second", "_policy_training_progress",
+    "_policy_average_steps_per_second", "_policy_steps_per_second", "_gradient_step_rate_text",
+    "_policy_eta_text", "_policy_job_progress_is_live", "_retained_policy_checkpoints",
+    "_policy_checkpoint_steps", "_compact_step", "_job_with_cluster_launch_metadata",
+    "_pull_policy_checkpoint", "_pulled_policy_checkpoint_step", "_policy_eval_totals_label",
+    "_policy_eval_annotation_sources", "_policy_learning_view_signature",
+    "_policy_eval_metadata_revision", "_render_policy_job_progress",
 })
 #: Top-level classes in ``app.py`` that only hold values.
-CLASSES = frozenset({"_StorageTaskGroup"})
+CLASSES = frozenset({"_StorageTaskGroup", "_CompatibleTrainingProgress"})
 
 
 class _Recorder:
@@ -135,7 +154,9 @@ def _load() -> types.ModuleType:
     module = types.ModuleType(f"{__name__}._app")
     module.__file__ = str(APP_PATH)
     module.__dict__.update(
-        st=_ST, dataclass=dataclass, itertools=itertools, _training=_training, TaskInfo=TaskInfo, _storage=_storage, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
+        st=_ST, dataclass=dataclass, dt=dt, json=json, replace=replace, _policy_pulls=_policy_pulls,
+        _PolicyEvalDatasetSummary=_PolicyEvalDatasetSummary, _eval_episode_policy_id=_eval_episode_policy_id,
+        _mapping=_mapping, itertools=itertools, _training=_training, TaskInfo=TaskInfo, _storage=_storage, math=math, time=time, os=os, html=html, re=re, Path=Path, subprocess=subprocess,
         log=logging.getLogger("dual_flexiv_control.dashboard.app"),
         _arms=_arms, _cameras=_cameras, _skills=_skills, _theme=_theme, _MODE_BG=_MODE_BG,
         discover_arms=discover_arms, discover_camera_views=discover_camera_views,
@@ -156,10 +177,13 @@ CONTROL_MODES: tuple[str, ...] = _app.CONTROL_MODES
 CONTENT_VIEWS: tuple[str, ...] = _app.CONTENT_VIEWS
 STORAGE_KINDS: tuple[str, ...] = _app.STORAGE_KINDS
 VIEWER_HEIGHT_PX: int = _app.VIEWER_HEIGHT_PX
+DASHBOARD_COLUMNS = _app.DASHBOARD_COLUMNS
 CONTROL_ROW_COLUMNS = _app.CONTROL_ROW_COLUMNS
 TASK_ROW_COLUMNS = _app.TASK_ROW_COLUMNS
 LEADER_ROW_COLUMNS = _app.LEADER_ROW_COLUMNS
 EVAL_ROW_COLUMNS = _app.EVAL_ROW_COLUMNS
+AUTO_POLICY: str = _app.AUTO_POLICY
+EVAL_POLICY_TYPE_HELP: str = _app.EVAL_POLICY_TYPE_HELP
 TASK_LEADER_ACTION_TTL_S: float = _app._TASK_LEADER_ACTION_TTL_S
 PAGE_CSS: str = _app._PAGE_CSS
 PLATFORM_RESTART_SCRIPT: Path = Path(
@@ -190,6 +214,22 @@ storage_datasets_for_kind = _app._storage_datasets_for_kind
 positive_int_sweep = _app._positive_int_sweep
 training_sweep_configs = _app._training_sweep_configs
 policy_job_state = _app._policy_job_state
+# ``app.py`` caches this per (path, size, mtime); decorators are dropped on load.
+_app._retained_policy_checkpoints = lru_cache(maxsize=256)(_app._retained_policy_checkpoints)
+POLICY_JOB_LOG_MAX_HEIGHT_PX: int = _app.POLICY_JOB_LOG_MAX_HEIGHT_PX
+POLICY_JOB_LOG_MIN_HEIGHT_PX: int = _app.POLICY_JOB_LOG_MIN_HEIGHT_PX
+POLICY_JOB_LOG_LINE_HEIGHT_PX: int = _app.POLICY_JOB_LOG_LINE_HEIGHT_PX
+policy_job_dataset_summary = _app._policy_job_dataset_summary
+policy_training_progress = _app._policy_training_progress
+policy_job_progress_is_live = _app._policy_job_progress_is_live
+policy_checkpoint_steps = _app._policy_checkpoint_steps
+job_with_cluster_launch_metadata = _app._job_with_cluster_launch_metadata
+pull_policy_checkpoint = _app._pull_policy_checkpoint
+pulled_policy_checkpoint_step = _app._pulled_policy_checkpoint_step
+policy_eval_totals_label = _app._policy_eval_totals_label
+policy_eval_annotation_sources = _app._policy_eval_annotation_sources
+policy_learning_view_signature = _app._policy_learning_view_signature
+policy_eval_metadata_revision = _app._policy_eval_metadata_revision
 
 
 def markdown_of(name: str, *args: Any, **kwargs: Any) -> str:

@@ -85,6 +85,31 @@ def episode_details(ds, episode, annotator: str) -> str:
     return details
 
 
+def open_annotator_dialog(page, service, scope_label: str, url: str, dismissed) -> None:
+    """The dialog around the official OopsieData annotator (``_render_oopsie_annotation_dialog``).
+
+    ``dismissed`` runs however the dialog goes away; it stops ``service``.
+    """
+    workspace = service.workspace
+    with page.root, ui.dialog() as dialog:
+        with stx.dialog("Annotate rollouts", "📝", dialog.close, large=True):
+            stx.caption(
+                f"Official OopsieData annotator · `{scope_label}` · "
+                f"{len(workspace.targets)} rollout(s) · annotator `{workspace.annotator}`"
+            )
+            stx.iframe(url, height=860)
+            if service.error:
+                stx.alert("warning", stx.safe(service.error), "⚠️")
+            stx.caption(
+                "The official Save annotation action writes native HDF5 attrs; DFC "
+                "mirrors those attrs into the dataset sidecar automatically. Source "
+                "rollout files stay read-only."
+            )
+            stx.button("Close annotator", on_click=lambda _e: dialog.close())
+    dialog.on("hide", lambda _e: dismissed())
+    dialog.open()
+
+
 class StoragePanel:
     """Selection and pending actions of one page's Storage tab."""
 
@@ -866,33 +891,13 @@ class StoragePanel:
             self.render()
             return
         self.annotator_service = service
-        workspace = service.workspace
-
-        def close() -> None:
-            dialog.close()
 
         def dismissed() -> None:
             # Persist final attrs and stop only the disposable annotation helper.
             self._close_annotator()
             self.refresh(reload=True)
 
-        with self.page.root, ui.dialog() as dialog:
-            with stx.dialog("Annotate rollouts", "📝", close, large=True):
-                stx.caption(
-                    f"Official OopsieData annotator · `{group.label}` · "
-                    f"{len(workspace.targets)} rollout(s) · annotator `{workspace.annotator}`"
-                )
-                stx.iframe(self._url(service.url), height=860)
-                if service.error:
-                    stx.alert("warning", stx.safe(service.error), "⚠️")
-                stx.caption(
-                    "The official Save annotation action writes native HDF5 attrs; DFC "
-                    "mirrors those attrs into the dataset sidecar automatically. Source "
-                    "rollout files stay read-only."
-                )
-                stx.button("Close annotator", on_click=lambda _e: close())
-        dialog.on("hide", lambda _e: dismissed())
-        dialog.open()
+        open_annotator_dialog(self.page, service, group.label, self._url(service.url), dismissed)
 
     # -- replay -----------------------------------------------------------------------
 

@@ -27,7 +27,7 @@ body.plot-fullscreen-active {
   z-index: 5;
   top: 0;
   display: grid;
-  grid-template-columns: auto minmax(180px, 1fr) 74px auto;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 12px;
   align-items: center;
   min-height: 48px;
@@ -42,82 +42,6 @@ body.plot-fullscreen-active {
   font-size: 11px;
   text-align: right;
   pointer-events: none;
-}
-
-.scrub-live-label {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  color: #d6deea;
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.scrub-live-input {
-  accent-color: #4ea1ff;
-}
-
-.scrub-slider {
-  min-width: 0;
-  padding: 0 8px 2px;
-  color: #ffffff;
-}
-
-.scrub-slider .dash-slider-range,
-.scrub-slider .dash-slider-root[data-disabled] .dash-slider-range,
-.scrub-slider .rc-slider-track {
-  background-color: #78c7ff !important;
-}
-
-.scrub-slider .dash-slider-track,
-.scrub-slider .rc-slider-rail {
-  background-color: #344258;
-}
-
-.scrub-slider .dash-slider-thumb,
-.scrub-slider .rc-slider-handle {
-  border-color: #4ea1ff;
-  background-color: #e9eef6;
-}
-
-.scrub-slider .dash-slider-mark,
-.scrub-slider .dash-slider-root[data-disabled] .dash-slider-mark,
-.scrub-slider .rc-slider-mark-text,
-.scrub-slider .rc-slider-mark-text-active,
-.scrub-slider .rc-slider-disabled .rc-slider-mark-text {
-  color: #ffffff !important;
-  font-size: 9px;
-}
-
-.scrub-slider .dash-slider-tooltip,
-.scrub-slider .dash-slider-tooltip *,
-.scrub-slider .rc-slider-tooltip-inner {
-  color: #ffffff !important;
-}
-
-.scrub-slider .dash-slider-root[data-disabled] {
-  opacity: 1;
-}
-
-.scrub-slider .dash-slider-root[data-disabled] .dash-slider-track,
-.scrub-slider .dash-slider-root[data-disabled] .dash-slider-thumb {
-  opacity: 0.65;
-}
-
-.scrub-slider .dash-range-slider-input {
-  color: #ffffff !important;
-  -webkit-text-fill-color: #ffffff !important;
-  background: #111722 !important;
-  border-color: #344258 !important;
-  opacity: 1 !important;
-}
-
-.scrub-time-label {
-  color: #ffffff;
-  font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  text-align: right;
-  white-space: nowrap;
 }
 
 .plot-tabs-parent {
@@ -327,7 +251,7 @@ body.plot-fullscreen-active {
    single plot column on genuinely narrow/mobile embeds. */
 @media (max-width: 600px) {
   .plot-toolbar {
-    grid-template-columns: auto minmax(100px, 1fr) 68px;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 6px;
     padding: 0 6px;
   }

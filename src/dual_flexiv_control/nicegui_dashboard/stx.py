@@ -16,12 +16,14 @@ knows about the robot.
 
 from __future__ import annotations
 
+import functools
 import html as _html
 import itertools
 import re
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from nicegui import ui
@@ -64,6 +66,15 @@ _EXPAND_SVG = (
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">'
     '<path d="M12 15.4 6.6 10 8 8.6l4 4 4-4 1.4 1.4z"></path></svg>'
 )
+_MATERIAL_SVG = {
+    "open_in_new": (
+        '<span class="stx-icon-material"><span data-testid="stIconMaterial" aria-hidden="true">'
+        '<svg viewBox="0 -960 960 960" width="16" height="16" fill="currentColor">'
+        '<path d="M200-120q-33 0-56.500-23.500T120-200v-560q0-33 23.500-56.500T200-840h280v80H200v560'
+        "h560v-280h80v280q0 33-23.500 56.500T760-120H200Zm188-212-56-56 372-372H560v-80h280v280h-80"
+        'v-144L388-332Z"></path></svg></span></span>'
+    ),
+}
 _HEADING_ACTIONS = (
     '<span data-testid="stHeaderActionElements" class="stx-hact"><a class="stx-hanchor">'
     '<svg width="16" height="16" viewBox="0 0 24 24"></svg></a></span>'
@@ -276,7 +287,8 @@ def columns(
                 size = f"calc({share}% - {gap_css})"
                 column = el(
                     "div",
-                    "stx-col stColumn" + (" stx-col-vcenter" if valign == "center" else ""),
+                    "stx-col stColumn"
+                    + {"center": " stx-col-vcenter", "bottom": " stx-col-vbottom"}.get(valign, ""),
                     testid="stColumn",
                 ).style(f"width:{size};flex:1 1 {size};")
                 with column:
@@ -408,10 +420,11 @@ class Button:
         self._text: str | None = None
 
     @staticmethod
-    def _label_html(label: str) -> str:
+    def _label_html(label: str, icon: str | None = None) -> str:
         return (
             '<span class="stx-btn-label" data-has-shortcut="false">'
-            '<div data-testid="stMarkdownContainer" class="stx-md-small">'
+            + (_MATERIAL_SVG[icon] if icon else "")
+            + '<div data-testid="stMarkdownContainer" class="stx-md-small">'
             f"<p>{inline_md(esc(label))}</p></div></span>"
         )
 
@@ -610,6 +623,13 @@ def multiselect(
                         menu.on("hide", lambda: root.classes(remove="stx-select-open"))
 
 
+# Streamlit's own minus / plus glyphs for the number input's step buttons.
+_STEP_SVG = (
+    '<svg viewBox="0 0 8 8" aria-hidden="true" focusable="false" fill="currentColor" '
+    'width="8" height="8"><path d="%s"></path></svg>'
+)
+
+
 def number_input(
     value: int,
     *,
@@ -617,7 +637,9 @@ def number_input(
     label: str,
     on_change: Callable[[int], Any],
     min_value: int = 0,
+    max_value: int | None = None,
     step: int = 1,
+    disabled: bool = False,
 ) -> None:
     """``st.number_input`` for whole numbers, with its −/+ step buttons."""
     state = {"value": int(value)}
@@ -627,6 +649,8 @@ def number_input(
             number = max(int(min_value), int(float(new)))
         except (TypeError, ValueError):
             number = state["value"]
+        if max_value is not None:
+            number = min(int(max_value), number)
         state["value"] = number
         field._props["value"] = number
         field.update()
@@ -642,11 +666,18 @@ def number_input(
                             "input", "stx-input", type="number", value=state["value"],
                             min=min_value, step=step, testid="stNumberInputField",
                         )
+                        if disabled:
+                            field._props["disabled"] = True
                 with el("div", "stx-number-steps"):
-                    minus = raw("−", "stx-number-step", tag="button", type="button",
-                                testid="stNumberInputStepDown")
-                    plus = raw("+", "stx-number-step", tag="button", type="button",
+                    minus = raw(_STEP_SVG % "M0 3v2h8V3H0z", "stx-number-step", tag="button",
+                                type="button", tabindex="-1", testid="stNumberInputStepDown")
+                    plus = raw(_STEP_SVG % "M3 0v3H0v2h3v3h2V5h3V3H5V0H3z", "stx-number-step",
+                               tag="button", type="button", tabindex="-1",
                                testid="stNumberInputStepUp")
+    if disabled:
+        minus._props["disabled"] = True
+        plus._props["disabled"] = True
+        return
     field.on(
         "change", lambda e: apply(e.args), js_handler="(event) => emit(event.target.value)"
     )
@@ -790,6 +821,11 @@ def text_input(
     return field
 
 
+#: A click on a label also clicks its first button (here the help icon), and that
+#: second click bubbles back to the label: count only the click on the label itself.
+_LABEL_CLICK_JS = "(event) => { if (!event.target.closest('button')) emit(); }"
+
+
 def checkbox(
     label: str,
     value: bool = False,
@@ -833,7 +869,7 @@ def checkbox(
             on_change(state["value"])
 
     if not disabled:
-        lab.on("click", toggle)
+        lab.on("click", toggle, js_handler=_LABEL_CLICK_JS)
 
 
 def radio(
@@ -1006,9 +1042,10 @@ def expander(
                     return el("div", "stx-vb", testid="stVerticalBlock")
 
 
-def popover(label: str) -> Element:
-    """``st.popover(label, width="content")`` inside a horizontal container."""
-    with el("div", "stx-lw stx-lw-content", testid="stLayoutWrapper"):
+def popover(label: str, *, key: str | None = None, stretch: bool = False) -> Element:
+    """``st.popover``: content width, or ``stretch`` for ``use_container_width``."""
+    wrapper_cls = "stx-lw" if stretch else "stx-lw stx-lw-content"
+    with el("div", f"{wrapper_cls} {_key_class(key)}".strip(), testid="stLayoutWrapper"):
         with el("div", "stx-w100", testid="stPopover"):
             with el("div"):
                 with el(
@@ -1022,7 +1059,8 @@ def popover(label: str) -> Element:
                         f'<div class="stx-pop-chev" aria-hidden="true">{_EXPAND_SVG}</div>',
                         "stx-pop-inner",
                     )
-                    with ui.menu().classes("stx-menu stx-popover"):
+                    menu_cls = "stx-menu stx-popover" + (" stx-popover-stretch" if stretch else "")
+                    with ui.menu().classes(menu_cls):
                         return el("div", "stx-vb", testid="stVerticalBlock")
 
 
@@ -1038,15 +1076,221 @@ def iframe(url: str, *, height: int | None = None) -> Element:
         return el("iframe", "stx-iframe", src=url, testid="stIFrame", allowfullscreen=True)
 
 
-def link_button(label: str, url: str, *, key: str | None = None, width: str = "stretch") -> None:
-    """``st.link_button``: a button-styled link that opens in a new tab."""
+def link_button(
+    label: str,
+    url: str,
+    *,
+    key: str | None = None,
+    width: str = "stretch",
+    disabled: bool = False,
+    help: str | None = None,  # noqa: A002 - mirrors st.link_button
+    icon: str | None = None,
+) -> None:
+    """``st.link_button``: a button-styled link that opens in a new tab.
+
+    ``icon`` names a Material symbol drawn before the label (``open_in_new``).
+    """
     with element_container(key, width=width):
         with el("div", "stx-w100", testid="stLinkButton"):
-            with el(
-                "a", "stx-btn stx-link-btn", kind="secondary", testid="stBaseLinkButton-secondary",
-                href=url, target="_blank", rel="noreferrer",
-            ):
-                raw(Button._label_html(label), "stx-btn-inner")
+            attrs = {} if disabled else {"href": url, "target": "_blank", "rel": "noreferrer"}
+            link = el(
+                "a", "stx-btn stx-link-btn" + (" stx-link-btn-disabled" if disabled else ""),
+                kind="secondary", testid="stBaseLinkButton-secondary", **attrs,
+            )
+            if disabled:
+                link._props["disabled"] = True
+                link._props["aria-disabled"] = "true"
+            with link:
+                raw(Button._label_html(label, icon), "stx-btn-inner")
+                tooltip(help)
+
+
+def toggle(
+    label: str,
+    value: bool = False,
+    *,
+    key: str | None = None,
+    on_change: Callable[[bool], Any] | None = None,
+    help: str | None = None,  # noqa: A002 - mirrors st.toggle
+) -> None:
+    """``st.toggle``: a checkbox drawn as a switch."""
+    state = {"value": bool(value)}
+    with element_container(key, width="content"):
+        root = el(
+            "div", "stx-checkbox stx-toggle" + (" stx-check-on" if value else ""),
+            testid="stCheckbox",
+        )
+        with root:
+            with el("label", data_baseweb="checkbox") as lab:
+                with el("div", "stx-toggle-track"):
+                    el("div", "stx-toggle-knob")
+                with el("div", "stx-check-label"):
+                    with el("div", "stx-check-label-inner", testid="stWidgetLabel"):
+                        raw(
+                            f"<p>{inline_md(esc(label))}</p>", "stx-md-small",
+                            testid="stMarkdownContainer",
+                        )
+                        if help:
+                            with el("span", "stx-help"):
+                                _help_icon(help)
+
+    def flip() -> None:
+        state["value"] = not state["value"]
+        root.classes(
+            add="stx-check-on" if state["value"] else "",
+            remove="" if state["value"] else "stx-check-on",
+        )
+        if on_change is not None:
+            on_change(state["value"])
+
+    lab.on("click", flip, js_handler=_LABEL_CLICK_JS)
+
+
+def download_button(label: str, path: Any, *, key: str | None = None) -> None:
+    """``st.download_button`` for a file on this machine (content width)."""
+    with element_container(key, width="content"):
+        with el("div", "stDownloadButton stx-w100", testid="stDownloadButton"):
+            with el("div", "stx-btn-wrap"):
+                btn = el(
+                    "button", "stx-btn", kind="secondary", testid="stBaseButton-secondary",
+                    type="button",
+                )
+                with btn:
+                    raw(Button._label_html(label), "stx-btn-inner")
+    btn.on("click", lambda _e: ui.download.file(path))
+
+
+# ``st.json`` is react-json-view with the monokai theme; these are its inline styles.
+_JSON_TEXT = "rgb(249, 248, 245)"
+_JSON_BRACE = f"display: inline-block; cursor: pointer; font-weight: bold; color: {_JSON_TEXT};"
+_JSON_ROW = "padding: 3px 5px 3px 20px; border-left: 1px solid rgb(73, 72, 62);"
+_JSON_TOGGLE = "this.closest('.object-key-val').classList.toggle('stx-json-collapsed')"
+_JSON_ICON = (
+    '<svg viewBox="0 0 15 15" fill="currentColor" style="vertical-align: top; '
+    'color: %s; height: 1em; width: 1em; padding-left: 2px;"><path d="%s"></path></svg>'
+)
+
+
+def _json_key(key: Any, *, container: bool) -> str:
+    quote = '<span style="vertical-align: top;">"</span>'
+    inline = "" if container else ' style="display: inline-block;"'
+    name = f"<span{inline}>{esc(str(key))}</span>"
+    label = (
+        f'display: inline-block; color: {_JSON_TEXT}; letter-spacing: 0.5px; '
+        "vertical-align: top; opacity: 0.85;"
+    )
+    colon = (
+        f'<span style="display: inline-block; margin: 0px 5px; color: {_JSON_TEXT}; '
+        'vertical-align: top;">:</span>'
+    )
+    if container:
+        return (
+            f'<span style="{label}"><span class="object-key">{quote}{name}{quote}</span>'
+            f"{colon}</span>"
+        )
+    return f'<span class="object-key" style="{label}">{quote}{name}{quote}</span>{colon}'
+
+
+def _json_scalar(value: Any) -> str:
+    import json as _json
+
+    if isinstance(value, str):
+        colour, body = "rgb(253, 151, 31)", (
+            '<span class="string-value" style="cursor: default; word-break: break-all;">'
+            f"{esc(_json.dumps(value, ensure_ascii=False))}</span>"
+        )
+    elif isinstance(value, bool):
+        colour, body = "rgb(174, 129, 255)", "true" if value else "false"
+    elif value is None:
+        colour, body = "rgb(244, 191, 117)", "NULL"
+    elif isinstance(value, int):
+        colour, body = "rgb(204, 102, 51)", str(value)
+    elif isinstance(value, float):
+        colour, body = "rgb(166, 226, 46)", esc(_json.dumps(value))
+    else:
+        return _json_scalar(str(value))
+    return (
+        '<div class="variable-value" style="display: inline-block; padding-right: 6px; '
+        f'position: relative;"><div style="display: inline-block; color: {colour};">{body}'
+        "</div></div>"
+    )
+
+
+def _json_node(key: Any, value: Any) -> str:
+    """One react-json-view row; ``key`` is None for the root."""
+    if not isinstance(value, (dict, list, tuple)):
+        return (
+            f'<div class="variable-row" style="{_JSON_ROW}"><span>'
+            f"{_json_key(key, container=False)}</span>{_json_scalar(value)}</div>"
+        )
+    is_map = isinstance(value, dict)
+    items = list(value.items()) if is_map else list(enumerate(value))
+    opening, closing = ("{", "}") if is_map else ("[", "]")
+    icons = (
+        '<span class="expanded-icon">'
+        + _JSON_ICON % ("rgb(102, 217, 239)", "M0 5l6 6 6-6z")
+        + '</span><span class="collapsed-icon">'
+        + _JSON_ICON % ("rgb(174, 129, 255)", "M0 14l6-6-6-6z")
+        + "</span>"
+    )
+    label = "<span></span>" if key is None else _json_key(key, container=True)
+    head = (
+        f'<span><span style="display: inline-block; cursor: pointer;" onclick="{_JSON_TOGGLE}">'
+        f'<div class="icon-container" style="display: inline-block; width: 17px;">{icons}</div>'
+        f'{label}<span style="{_JSON_BRACE}">{opening}</span></span></span>'
+    )
+    body = ""
+    if items:
+        rows = "".join(_json_node(name, item) for name, item in items)
+        body = (
+            '<div class="pushed-content object-container"><div class="object-content" '
+            f'style="margin-left: 6px;">{rows}</div></div>'
+            '<div class="node-ellipsis" style="display: inline-block; color: rgb(253, 151, 31); '
+            f'font-size: 18px; line-height: 10px; cursor: pointer;" onclick="{_JSON_TOGGLE}">'
+            "...</div>"
+        )
+    brace = (
+        f'<span class="brace-row"><span style="{_JSON_BRACE}" onclick="{_JSON_TOGGLE}">'
+        f"{closing}</span></span>"
+    )
+    classes = "object-key-val" if items else "object-key-val stx-json-collapsed"
+    style = "" if key is None else f' style="{_JSON_ROW}"'
+    return f'<div class="{classes}"{style}>{head}{body}{brace}</div>'
+
+
+def json_block(value: Any) -> None:
+    """``st.json(value, expanded=True)``: the collapsible tree, without its copy buttons."""
+    with element_container():
+        with el("div", "stJson", testid="stJson"):
+            raw(
+                '<div class="pretty-json-container object-container"><div class="object-content">'
+                f"{_json_node(None, value)}</div></div>",
+                "react-json-view stx-json",
+            )
+
+
+@functools.lru_cache(maxsize=1)
+def _plotly_template() -> dict:
+    """The Plotly template Streamlit's dark theme applies, read off a live Streamlit chart."""
+    import json as _json
+
+    path = Path(__file__).parent / "static" / "plotly_theme.json"
+    return _json.loads(path.read_text(encoding="utf-8"))
+
+
+def plotly_chart(figure: Any, *, key: str | None = None, mode_bar: bool = True) -> None:
+    """``st.plotly_chart(figure, use_container_width=True)`` at the figure's own height."""
+    spec = figure.to_plotly_json()
+    layout = spec.setdefault("layout", {})
+    height = int(layout.get("height") or 450)
+    # Streamlit swaps the figure's template for its own theme.
+    layout["template"] = _plotly_template()
+    spec["config"] = {"displayModeBar": bool(mode_bar), "responsive": True}
+    with element_container(key):
+        with el("div", "stPlotlyChart", testid="stPlotlyChart").style(
+            f"width:100%;height:{height}px"
+        ):
+            ui.plotly(spec).style("width:100%;height:100%")
 
 
 def text(value: str) -> None:
@@ -1063,14 +1307,3 @@ def toast(message: str, icon: str | None = None, *, long: bool = False) -> None:
         timeout=10000 if long else 4000,
         html=False,
     )
-
-
-def placeholder(title: str, detail: str = "") -> None:
-    """A clearly labelled stand-in for a panel that has not been ported yet."""
-    with element_container():
-        raw(
-            f"<p><strong>{esc(title)} — not ported yet.</strong></p>"
-            f"<p style='margin:0'>Use the Streamlit dashboard for this panel. {esc(detail)}</p>",
-            "stx-placeholder stx-md",
-            testid="dfcNotPorted",
-        )

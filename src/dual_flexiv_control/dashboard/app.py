@@ -78,7 +78,12 @@ from dual_flexiv_control.dashboard.cameras import get_frame
 from dual_flexiv_control.dashboard.cameras import read_camera_statuses
 from dual_flexiv_control.dashboard.editor import open_in_vscode
 from dual_flexiv_control.dashboard.policy_servers import PolicyServerInfo
+from dual_flexiv_control.dashboard.policy_servers import auto_policy_type
 from dual_flexiv_control.dashboard.policy_servers import inspect_policy_server
+from dual_flexiv_control.dashboard.policy_servers import auto_policy_problem
+from dual_flexiv_control.dashboard.policy_servers import eval_policy_endpoint
+from dual_flexiv_control.dashboard.policy_servers import camera_requirement
+from dual_flexiv_control.dashboard.policy_servers import camera_requirement_label
 from dual_flexiv_control.dashboard.policy_servers import policy_server_help
 from dual_flexiv_control.dashboard.policy_servers import policy_is_local
 from dual_flexiv_control.dashboard.ssh_hosts import policy_server_hosts
@@ -118,6 +123,8 @@ _ARM_COLOR_HEX = {
 VIEWER_HEIGHT_PX = 1400
 CONTROL_MODES = ("Run", "Calibrate")
 CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Logs")
+#: Page split: run controls, then the content workspace (jeju's proportions).
+DASHBOARD_COLUMNS = (30.25, 69.75)
 #: Storage's fast, single-selection episode filters, in display order.
 STORAGE_KINDS = ("Demo", "Skill", "Eval")
 #: Skill row uses the same six-column/6.3-unit grid as Task and Eval. Its final
@@ -135,6 +142,16 @@ _TASK_LEADER_ACTION_KEY = "_task_leader_next_action"
 _TASK_LEADER_ACTION_TTL_S = 5.0
 #: Eval uses the same label share, followed by policy, host, port, launch, reset.
 EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1, 1.1)
+# Eval "Policy type": ``auto`` asks the server (see policy/profiles.py).
+AUTO_POLICY = "auto"
+EVAL_POLICY_TYPE_HELP = (
+    "Policy profile for this eval run. 'auto' asks the policy server at the "
+    "chosen host and port what it is (robot, RTC, force conditioning, backend) "
+    "and uses the profile whose server_match fits; with no host and port, or "
+    "when nothing matches, it uses the task's policy config. Choose a type by "
+    "hand for servers that advertise nothing (e.g. acme's multipart HTTP) or "
+    "for policies that run locally. 'default' always uses the task's policy config."
+)
 #: Camera-view refresh cadence (live shm reads pace themselves; missing → error tile).
 CAMERA_REFRESH = "0.15s"
 #: Logs-view tail cadence while "Follow" is on (a running system logs a beat every ~2s).
@@ -286,16 +303,74 @@ _PAGE_CSS = """
     font-size: inherit !important;
     line-height: inherit !important;
 }
+/* Keep the run-control labels readable; selectors absorb narrower pane widths
+   (from the jeju dashboard). The label column is as wide as its text, never
+   wraps and is never overlapped; a row's dropdowns shrink first. */
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) {
+    column-gap: 0.35rem !important;
+    margin-block: 0 !important;
+    flex-wrap: nowrap !important;
+}
+.st-key-dashboard_left_column [data-testid="stMarkdownContainer"]:has(.dfc-inline-control-label),
+.st-key-dashboard_left_column [data-testid="stMarkdownContainer"]:has(.dfc-inline-control-label) > * {
+    margin: 0 !important;
+    padding: 0 !important;
+}
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:has(.dfc-inline-control-label) {
+    flex: 0 0 max-content !important;
+    width: auto !important;
+    min-width: max-content !important;
+}
+.st-key-dashboard_left_column [data-testid="stSelectbox"],
+.st-key-dashboard_left_column [data-baseweb="select"] {
+    min-width: 0;
+}
+/* Buttons in a labelled row take the room their text needs and the row's
+   dropdown takes what is left, but never less than 6.5rem: when a row runs out
+   of room its buttons give way (their text wraps) before the dropdown becomes
+   unreadable. Cells that hold nothing take no room. */
+/* Row buttons are compact and never wrap; the selectors absorb the slack. */
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:has([data-testid="stButton"]) {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: max-content !important;
+}
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:has([data-testid="stButton"]) button {
+    padding-inline: 0.4rem !important;
+    white-space: nowrap !important;
+}
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:has([data-testid="stButton"]) button * {
+    white-space: nowrap !important;
+    font-size: 0.8rem !important;
+}
+/* The task selector shares its row with four buttons: trim its padding so
+   the chosen task name stays readable. */
+.st-key-task_sel_optional [data-baseweb="select"] > div {
+    padding-left: 0.5rem !important;
+    padding-right: 0.25rem !important;
+}
+.st-key-task_sel_optional [data-baseweb="select"] > div > div:first-child {
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+}
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:has([data-testid="stSelectbox"]) {
+    flex: 1 1 0 !important;
+    min-width: 4.5rem !important;
+}
+.st-key-dashboard_left_column [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .dfc-inline-control-label) > [data-testid="stColumn"]:not(:has([data-testid="stElementContainer"])) {
+    display: none !important;
+}
 .dfc-inline-control-label {
+    white-space: nowrap !important;
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    height: 2.5rem;
+    height: auto;
+    font-size: 0.85rem !important;
     margin: 0 !important;
     padding: 0 !important;
     line-height: 1 !important;
-    white-space: nowrap !important;
-    transform: translateY(-9px);
+    transform: none;
 }
 .st-key-storage_selector_section {
     box-sizing: border-box;
@@ -853,7 +928,7 @@ def _plot_server() -> PlotlyDashService:
     # revision is stale; the robot session and Viser remain untouched.
     # Keep this literal in the Streamlit script: source reruns reload this file
     # while already-imported service modules remain cached in the parent.
-    expected_revision = 20
+    expected_revision = 23
     if getattr(service, "view_revision", 0) < expected_revision:
         stop_plot_service()
         service = start_plot_service()
@@ -1473,7 +1548,8 @@ def _render_policy_server_info(info: PolicyServerInfo) -> None:
     with st.container(key="policy_server_details"):
         st.caption(
             f"{dot} **{info.display_type} · {transport}** · `{info.endpoint}`"
-            f"{checkpoint}{state}",
+            f"{checkpoint}{camera_requirement_label(info)}{state}"
+            f"{' · picked automatically' if info.picked_from else ''}",
             help=policy_server_help(info),
             unsafe_allow_html=True,
         )
@@ -1746,15 +1822,12 @@ def _render_controls(
         unsafe_allow_html=True,
     )
     policy_choice = eval_cols[1].selectbox(
-        "Policy type", ["default", *discover_policies()], key="eval_policy_type",
+        "Policy type", [AUTO_POLICY, "default", *discover_policies()],
+        key="eval_policy_type",
         label_visibility="collapsed",
-        help=(
-            "Policy endpoint adapter for this eval run (overrides the policy "
-            "group, e.g. acme's multipart HTTP vs openpi's websocket). "
-            "'default' uses the task's policy config."
-        ),
+        help=EVAL_POLICY_TYPE_HELP,
     )
-    policy = None if policy_choice == "default" else policy_choice
+    policy = None if policy_choice in (AUTO_POLICY, "default") else policy_choice
     # Local policy types (e.g. code-as-policy) run in the eval process: no
     # server, so no host/port override and no server probe.
     local_policy = policy is not None and policy_is_local(policy)
@@ -1780,6 +1853,35 @@ def _render_controls(
         ),
     )
     port, port_error = (None, None) if local_policy else _parse_port(port_raw)
+    # "auto": ask the server what it is and use the profile that serves it.
+    # Blank host/port come from the task's policy config, so nothing has to be
+    # typed. A task whose configured policy runs locally has no server to ask
+    # and launches from its config, as with "default".
+    auto_info = None
+    auto_local = None
+    auto_error = None
+    if policy_choice == AUTO_POLICY and port_error is None:
+        try:
+            configured, auto_host, auto_port = eval_policy_endpoint(
+                _arms.compose_overrides(), None if task is None else task.name, host, port,
+            )
+        except Exception as exc:  # noqa: BLE001 - informational; keep the controls usable
+            auto_error = f"Could not resolve the task's policy endpoint: {exc}"
+        else:
+            if policy_is_local(configured):
+                auto_local = configured
+            else:
+                auto_info = _inspect_policy_server(AUTO_POLICY, auto_host, auto_port)
+                policy = auto_policy_type(auto_info)
+                auto_error = auto_policy_problem(auto_info)
+    # The server may name the cameras it needs. This rig's cameras are fixed by
+    # its config (nothing to assign), so the list is only checked against them.
+    server_info = auto_info
+    if server_info is None and policy is not None and host is not None and port is not None:
+        server_info = _inspect_policy_server(policy, host, port)
+    _required_cameras, camera_error = camera_requirement(
+        server_info, _cameras.rig_camera_ids()
+    )
     if eval_cols[4].button(
         "⇄ Eval" if switching else "▶ Eval",
         key="eval_launch",
@@ -1788,6 +1890,8 @@ def _render_controls(
             task is None
             or not (_eval_launchable(view) or switching)
             or port_error is not None
+            or auto_error is not None
+            or camera_error is not None
         ),
         help=(
             "Online policy rollout (needs the policy server reachable, unless "
@@ -1857,8 +1961,14 @@ def _render_controls(
         st.caption(f":red[{port_error}]")
     elif local_policy:
         st.caption(f":gray[policy → {policy} (local, no server)]")
-    elif policy is not None and host is not None and port is not None:
-        _render_policy_server_info(_inspect_policy_server(policy, host, port))
+    elif auto_local is not None:
+        st.caption(f":gray[policy → {auto_local} (local, no server · task config)]")
+    elif auto_error is not None:
+        st.caption(f":red[{auto_error}]")
+    elif server_info is not None:
+        if camera_error is not None:
+            st.caption(f":red[{camera_error}]")
+        _render_policy_server_info(server_info)
     elif policy is not None or host is not None or port is not None:
         st.caption(
             f":gray[policy → {policy or 'config type'} @ "
@@ -6998,7 +7108,7 @@ def main() -> None:
         st.error(compose_error, icon="🛠️")
 
     with st.container(key="dashboard_outer_columns", height="stretch"):
-        controls, panel = st.columns([1, 3], gap="large")
+        controls, panel = st.columns(DASHBOARD_COLUMNS, gap="large")
         with controls:
             with st.container(key="dashboard_left_column", height="stretch"):
                 _render_control_workspace(tasks, rig, registry)

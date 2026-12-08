@@ -31,6 +31,13 @@ DEFAULT_PORT = 8502
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+# Display rates of this front end. The viewers only read the newest ring values, so
+# these change how smooth the page looks, not what is recorded or controlled.
+DEFAULT_VIEWER_HZ = 30.0
+DEFAULT_PLOT_HZ = 10.0
+DEFAULT_CAMERA_FPS = 30.0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="dfc-dashboard-ng", description=__doc__.split("\n")[0])
     parser.add_argument("--rig", default=None, help="rig from conf/rig (or DFC_DASHBOARD_RIG)")
@@ -44,6 +51,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-pedal", action="store_true",
         help="do not open the foot pedal (it is grabbed exclusively; leave it to the "
         "other dashboard when two run on one host)",
+    )
+    parser.add_argument(
+        "--viewer-hz", type=float, default=DEFAULT_VIEWER_HZ,
+        help=f"3D viewer update rate (default {DEFAULT_VIEWER_HZ:g}; dfc-dashboard uses 3)",
+    )
+    parser.add_argument(
+        "--plot-hz", type=float, default=DEFAULT_PLOT_HZ,
+        help=f"live plot update rate (default {DEFAULT_PLOT_HZ:g}; dfc-dashboard uses 3)",
+    )
+    parser.add_argument(
+        "--camera-fps", type=float, default=DEFAULT_CAMERA_FPS,
+        help=f"camera stream frame rate, at most 30 (default {DEFAULT_CAMERA_FPS:g})",
+    )
+    parser.add_argument(
+        "--no-scene-cloud", action="store_true",
+        help="do not draw the calibrated stereo point cloud in the 3D viewer",
+    )
+    parser.add_argument(
+        "--scene-cloud-calibration", default=None, metavar="JSON",
+        help="calibration file for the scene point cloud (default: the newest "
+             "usable JSON under <runtime>/calibrations)",
     )
     return parser.parse_args(argv)
 
@@ -73,6 +101,10 @@ def apply_launch_env(args: argparse.Namespace) -> None:
     from dual_flexiv_control.dashboard.arms import EXTRA_OVERRIDES_ENV_VAR
 
     os.environ["DFC_SESSION_DETACHED"] = "1"
+    if args.no_scene_cloud:
+        os.environ["DFC_SCENE_CLOUD"] = "0"
+    if args.scene_cloud_calibration:
+        os.environ["DFC_SCENE_CLOUD_CALIBRATION"] = args.scene_cloud_calibration
     if args.rig:
         os.environ[RIG_ENV_VAR] = args.rig
     if args.sim:
@@ -121,8 +153,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     # Both visualization consumers are isolated processes; start them before the
     # first page asks for their URLs (what dfc-dashboard's prebind does).
-    start_viser()
-    start_plots()
+    start_viser(viewer_rate_hz=args.viewer_hz)
+    start_plots(plot_rate_hz=args.plot_hz)
 
     bus = SessionBus(_arms.active_rig(), sim)
     state: dict = {"pedal": None}
@@ -131,7 +163,7 @@ def main(argv: list[str] | None = None) -> None:
 
     @app.get("/_dfc/camera/stream")
     async def camera(request: Request, key: str, w: int = camera_stream.DEFAULT_MAX_WIDTH,
-                     fps: float = camera_stream.DEFAULT_FPS):
+                     fps: float = args.camera_fps):
         view = next((v for v in camera_views if v.key == key), None)
         if view is None:
             raise HTTPException(status_code=404, detail=f"unknown camera view {key!r}")

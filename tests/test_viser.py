@@ -510,7 +510,7 @@ def test_plot_section_asset_resizes_graphs_when_a_group_opens():
     assert "MutationObserver" in script
 
 
-def test_plot_view_has_a_live_following_time_scrubber():
+def test_plot_view_is_always_live_without_a_time_scrubber():
     from dual_flexiv_control.plotly_dash.view import PLOT_CARD_HEIGHT_PX
     from dual_flexiv_control.plotly_dash.view import PLOT_SPECS
     from dual_flexiv_control.plotly_dash.view import PlotStore
@@ -531,12 +531,10 @@ def test_plot_view_has_a_live_following_time_scrubber():
             visit(children)
 
     visit(app.layout)
-    assert components["scrub-live"].value == ["live"]
-    assert components["time-scrubber"].disabled is True
-    assert components["time-scrubber"].updatemode == "mouseup"
-    assert "drag_value" in components["time-scrubber"].available_properties
-    assert components["time-scrubber"].step == 0.001
-    assert components["scrub-time-label"].children == "0.000 s"
+    for removed in ("scrub-live", "time-scrubber", "scrub-time-label", "scrub-range"):
+        assert removed not in components
+    assert "export-plots" not in components
+    assert {"live-window", "live-window-sink", "plot-tick"} <= set(components)
 
     cards = []
     readouts = []
@@ -560,24 +558,6 @@ def test_plot_view_has_a_live_following_time_scrubber():
     assert all(readout.children == "waiting for samples" for readout in readouts)
 
 
-def test_plot_scrubber_text_is_white_in_every_slider_state():
-    from pathlib import Path
-
-    styles = (
-        Path(__file__).parents[1]
-        / "src/dual_flexiv_control/plotly_dash/assets/style.css"
-    ).read_text()
-
-    assert ".scrub-slider .dash-slider-mark" in styles
-    assert ".dash-slider-root[data-disabled] .dash-slider-mark" in styles
-    assert ".scrub-slider .dash-slider-tooltip" in styles
-    assert ".scrub-slider .dash-range-slider-input" in styles
-    assert "-webkit-text-fill-color: #ffffff !important;" in styles
-    assert ".scrub-time-label {\n  color: #ffffff;" in styles
-    assert ".dash-slider-root[data-disabled] .dash-slider-range" in styles
-    assert "background-color: #78c7ff !important;" in styles
-
-
 def test_plot_double_click_asset_supports_fullscreen_and_escape():
     from pathlib import Path
 
@@ -597,21 +577,19 @@ def test_plot_double_click_asset_supports_fullscreen_and_escape():
     assert "height: 100vh !important" in styles
 
 
-def test_plot_scrubber_asset_synchronizes_the_playhead_across_mounted_plots():
+def test_plot_live_window_asset_pins_every_mounted_plot_to_the_window():
     from pathlib import Path
 
     assets = (
         Path(__file__).parents[1]
         / "src/dual_flexiv_control/plotly_dash/assets"
     )
-    script = (assets / "scrubber.js").read_text()
+    assert not (assets / "scrubber.js").exists()
+    script = (assets / "live_window.js").read_text()
 
-    assert "window.dfcSetScrubTime" in script
-    assert "window.Plotly.relayout" in script
-    assert "scrub-playhead" in script
+    assert "window.dfcSetLiveWindow" in script
+    assert '"xaxis.range": [liveWindow.min, liveWindow.max]' in script
     assert "MutationObserver" in script
-    assert "sampleIndexAtOrBefore" in script
-    assert "Number(xValues[0]) > time" in script
     assert 'querySelector(".plot-current-value")' in script
     assert 'values.join("  ·  ")' in script
 
@@ -699,37 +677,41 @@ def test_plot_consumer_drains_every_fresh_ring_sample_once():
     assert last_seq == {"left/q": 16}
 
 
-def test_plot_store_exposes_the_retained_time_range_for_scrubbing():
+def test_plot_store_window_is_the_newest_thirty_seconds_of_any_series():
+    from dual_flexiv_control.plotly_dash.view import LIVE_WINDOW_S
     from dual_flexiv_control.plotly_dash.view import PlotStore
 
     store = PlotStore()
     store.attach("run")
+    assert store.snapshot()["window"] is None
     assert store.append("leader/left/q", np.arange(7), 1_000_000_000)
     assert store.append("leader/left/q", np.arange(7), 1_250_000_000)
     assert store.append("follower/left/q", np.arange(7), 1_500_000_000)
 
-    assert store.snapshot(keys={"leader/left/q"})["time_range"] == {
-        "min": 0.0,
-        "max": 0.25,
-    }
-    assert store.snapshot(keys={"follower/left/q"})["time_range"] == {
-        "min": 0.5,
-        "max": 0.5,
-    }
+    # One shared window for every plot, ending at the newest sample overall.
+    for keys in ({"leader/left/q"}, {"follower/left/q"}):
+        assert store.snapshot(keys=keys)["window"] == {
+            "min": 0.5 - LIVE_WINDOW_S,
+            "max": 0.5,
+        }
+
+    # A series that went quiet drops out of the snapshot once it is older
+    # than the window, even though nothing new was appended to it.
+    assert store.append("follower/left/q", np.arange(7), 41_000_000_000)
+    assert "leader/left/q" not in store.snapshot()["series"]
 
 
-def test_plot_store_streams_evicted_samples_to_disk_and_resumes(tmp_path):
-    from dual_flexiv_control.plotly_dash.view import HISTORY_LENGTH
+def test_plot_store_keeps_only_the_newest_thirty_seconds():
+    from dual_flexiv_control.plotly_dash.view import LIVE_WINDOW_S
     from dual_flexiv_control.plotly_dash.view import PlotStore
 
-    root = tmp_path / "plot-history"
     key = "leader/left/q"
     start_ns = 10_000_000_000
     period_ns = 50_000_000
-    sample_count = HISTORY_LENGTH + 5
+    sample_count = 1000  # 50 s at 20 Hz
 
-    store = PlotStore(root)
-    store.attach("run-with-history")
+    store = PlotStore()
+    store.attach("run-live-only")
     for index in range(sample_count):
         assert store.append(
             key,
@@ -738,37 +720,24 @@ def test_plot_store_streams_evicted_samples_to_disk_and_resumes(tmp_path):
         )
     store.flush()
 
-    # The live deque has evicted five samples, while the slider range and old
-    # history remain available from the archive.
-    live = store.snapshot(keys={key})
-    assert live["series"][key]["x"][0] == 5 * period_ns / 1e9
-    assert live["time_range"] == {
-        "min": 0.0,
-        "max": (sample_count - 1) * period_ns / 1e9,
-    }
-    old = store.history_snapshot(0.0, span_s=1.0, keys={key})
-    assert old["series"][key]["x"][0] == 0.0
-    np.testing.assert_array_equal(old["series"][key]["y"][0], np.zeros(7))
+    snapshot = store.snapshot(keys={key})
+    live = snapshot["series"][key]["x"]
+    newest = (sample_count - 1) * period_ns / 1e9
+    assert live[-1] == newest
+    assert live[0] >= newest - LIVE_WINDOW_S
+    assert live[0] - (newest - LIVE_WINDOW_S) < period_ns / 1e9
+    assert snapshot["window"] == {"min": newest - LIVE_WINDOW_S, "max": newest}
+    # Nothing older is kept anywhere: the dashboard's store has no disk archive.
+    assert store.history_root is None
     store.close()
 
-    assert len(list(root.glob("*.sqlite3"))) == 1
-    resumed = PlotStore(root)
-    resumed.attach("run-with-history")
-    recovered = resumed.history_snapshot(0.0, span_s=1.0, keys={key})
-    assert recovered["time_range"] == live["time_range"]
-    np.testing.assert_array_equal(recovered["series"][key]["y"][0], np.zeros(7))
 
-    # Both the elapsed-time origin and series version continue across a clean
-    # consumer restart for the same shared-memory run.
-    assert resumed.append(
-        key,
-        np.full(7, sample_count, dtype=float),
-        start_ns + sample_count * period_ns,
-    )
-    newest = resumed.snapshot(keys={key})["series"][key]
-    assert newest["version"] == sample_count + 1
-    assert newest["x"] == [sample_count * period_ns / 1e9]
-    resumed.close()
+def test_plot_consumer_keeps_no_disk_history():
+    import inspect
+
+    from dual_flexiv_control.plotly_dash import consumer
+
+    assert "plot-history" not in inspect.getsource(consumer)
 
 
 def test_plot_tab_switch_rebuilds_all_retained_follower_history():
@@ -782,8 +751,9 @@ def test_plot_tab_switch_rebuilds_all_retained_follower_history():
     store = PlotStore()
     store.attach("run")
     history_length = 8
+    period_ns = 100_000_000  # slower than the display rate, so nothing is thinned
     for index in range(history_length):
-        t_ns = 1_000_000_000 + index
+        t_ns = 1_000_000_000 + index * period_ns
         assert store.append("leader/left/q", np.full(7, index), t_ns)
         assert store.append("follower/left/q", np.full(7, index), t_ns)
 
@@ -809,7 +779,7 @@ def test_plot_tab_switch_rebuilds_all_retained_follower_history():
     # More follower samples arrive while its graph is unmounted on the Leader tab.
     for index in range(history_length, history_length + 4):
         assert store.append(
-            "follower/left/q", np.full(7, index), 1_000_000_000 + index
+            "follower/left/q", np.full(7, index), 1_000_000_000 + index * period_ns
         )
     leader_result = callback(1, "leader", cursor)
     cursor = leader_result[cursor_index]
@@ -832,9 +802,12 @@ def test_plot_tab_switch_rebuilds_all_retained_follower_history():
     np.testing.assert_array_equal(next_run_figure["data"][0]["y"], [99.0])
 
 
-def test_plot_pause_stops_live_extensions_and_scrubs_a_bounded_window():
+def test_plot_live_view_thins_to_the_display_rate_and_publishes_the_window():
     from dash import no_update
 
+    from dual_flexiv_control.plotly_dash.view import LIVE_DISPLAY_HZ
+    from dual_flexiv_control.plotly_dash.view import LIVE_MAX_POINTS
+    from dual_flexiv_control.plotly_dash.view import LIVE_WINDOW_S
     from dual_flexiv_control.plotly_dash.view import PLOT_SPECS
     from dual_flexiv_control.plotly_dash.view import TAB_EMPTY_MESSAGES
     from dual_flexiv_control.plotly_dash.view import PlotStore
@@ -842,44 +815,59 @@ def test_plot_pause_stops_live_extensions_and_scrubs_a_bounded_window():
 
     store = PlotStore()
     store.attach("run")
-    key = "leader/left/q"
-    for index in range(10):
-        assert store.append(
-            key,
-            np.full(7, index, dtype=float),
-            1_000_000_000 + index * 1_000_000_000,
-        )
+    key = "follower/left/q"
+    period_ns = 5_000_000  # a 200 Hz arm stream
+    seconds = 40
 
-    app = create_dash_app(store, 20.0)
+    def append_until(stop_s, start_index=0):
+        index = start_index
+        while index * period_ns < stop_s * 1_000_000_000:
+            assert store.append(key, np.full(7, float(index)), index * period_ns)
+            index += 1
+        return index
+
+    next_index = append_until(seconds)
+    app = create_dash_app(store, 3.0)
     callbacks = {
         entry["callback"].__wrapped__.__name__: entry["callback"].__wrapped__
         for entry in app.callback_map.values()
         if hasattr(entry.get("callback"), "__wrapped__")
     }
+    assert set(callbacks) == {"update_plots"}
     update = callbacks["update_plots"]
-    scrub = callbacks["scrub_plots"]
     output_count = len(PLOT_SPECS)
     cursor_index = 2 * output_count + len(TAB_EMPTY_MESSAGES)
     plot_index = next(index for index, spec in enumerate(PLOT_SPECS) if spec.key == key)
 
-    live_result = update(0, "leader", None)
-    cursor = live_result[cursor_index]
-    assert store.append(key, np.full(7, 10.0), 11_000_000_000)
+    first = update(0, "follower", None)
+    newest = (next_index - 1) * period_ns / 1e9
+    assert first[-1] == {"min": newest - LIVE_WINDOW_S, "max": newest}
+    figure = first[plot_index]
+    assert figure["layout"]["xaxis"]["range"] == [newest - LIVE_WINDOW_S, newest]
+    x_values = np.asarray(figure["data"][0]["x"])
+    # Only the last 30 s, one point per display bin rather than 200 Hz.
+    assert x_values[0] >= newest - LIVE_WINDOW_S
+    assert abs(len(x_values) - LIVE_WINDOW_S * LIVE_DISPLAY_HZ) <= 1
+    assert np.all(np.diff(np.floor(x_values * LIVE_DISPLAY_HZ)) == 1)
 
-    scrubbed = scrub(2.0, "leader", [], cursor)
-    figure = scrubbed[plot_index]
-    assert figure is not no_update
-    assert figure["layout"]["xaxis"]["range"] == [0.0, 10.0]
-    np.testing.assert_array_equal(figure["data"][0]["y"], np.arange(11))
-    assert scrubbed[-2] is no_update
-    assert scrubbed[-1] is True
+    # Increments continue the same bin grid without redrawing a drawn bin.
+    cursor = first[cursor_index]
+    next_index = append_until(seconds + 1, next_index)
+    second = update(1, "follower", cursor)
+    assert second[plot_index] is no_update
+    extension, traces, max_points = second[output_count + plot_index]
+    assert traces == list(range(7)) and max_points == LIVE_MAX_POINTS
+    extended = np.asarray(extension["x"][0])
+    assert abs(len(extended) - LIVE_DISPLAY_HZ) <= 1
+    assert np.floor(extended[0] * LIVE_DISPLAY_HZ) == np.floor(x_values[-1] * LIVE_DISPLAY_HZ) + 1
+    assert second[-1]["max"] == (next_index - 1) * period_ns / 1e9
 
-    assert store.append(key, np.full(7, 11.0), 12_000_000_000)
-    resumed_result = scrub(10.0, "leader", ["live"], cursor)
-    resumed = resumed_result[plot_index]
-    np.testing.assert_array_equal(resumed["data"][0]["y"], np.arange(12))
-    assert resumed_result[-2]["versions"][key] == 12
-    assert resumed_result[-1] is False
+    # A tick with samples only inside the bin already drawn sends nothing.
+    cursor = second[cursor_index]
+    assert store.append(key, np.zeros(7), (next_index - 1) * period_ns + 1_000_000)
+    third = update(2, "follower", cursor)
+    assert third[output_count + plot_index] is no_update
+    assert third[cursor_index]["versions"][key] == next_index + 1
 
 
 def test_one_factr_ring_feeds_leader_q_and_gripper_plots():
@@ -939,3 +927,134 @@ def test_policy_horizon_streams_feed_prediction_plots():
     np.testing.assert_array_equal(
         series["policy/left/raw_prediction"]["y"], np.arange(8)[None, :]
     )
+
+
+def _scene_cloud_calibration(tmp_path, **changes):
+    import json
+    from types import SimpleNamespace
+
+    data = {
+        "side": "right", "left_camera": "static_left", "right_camera": "static_right",
+        "image_size": [8, 6], "K": [[10.0, 0, 4.0], [0, 10.0, 3.0], [0, 0, 1]],
+        "baseline_m": 0.1,
+        "T_base_camera": [[1, 0, 0, 0.5], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        **changes,
+    }
+    path = tmp_path / "cal.parameters.json"
+    path.write_text(json.dumps(data))
+    cameras = {
+        "wrist_right": SimpleNamespace(views=["color", "depth"]),
+        "static": SimpleNamespace(views=["left", "right"]),
+    }
+    return path, cameras
+
+
+def test_scene_cloud_places_stereo_points_through_the_calibrated_arm_base(tmp_path):
+    from dual_flexiv_control.viser import scene_cloud
+    from dual_flexiv_control.visualization import geometry
+
+    path, cameras = _scene_cloud_calibration(tmp_path)
+    cal = scene_cloud.load_calibration(path, cameras)
+    assert cal.stream_names == ("cam/static/left", "cam/static/right")
+    # disparity 1 px -> depth fx * B / d = 1 m; zero disparity is dropped.
+    disparity = np.ones((6, 8), np.float32)
+    disparity[0, :] = 0.0
+    left = np.full((6, 8, 3), 7, np.uint8)
+    depth = scene_cloud.depth_from_disparity(cal, disparity)
+    assert np.isnan(depth[0]).all() and np.isnan(depth[:, 0]).all() and depth[3, 4] == 1.0
+    points, colors = scene_cloud.back_project(cal, left, depth, stride=1)
+    assert len(points) == len(colors) == 35  # row 0 has no depth; column 0 has no right match
+    centre = points[np.argmin(np.linalg.norm(
+        points - geometry.mount_world_point("right", (0.5, 0.0, 1.0)), axis=1
+    ))]
+    np.testing.assert_allclose(
+        centre, geometry.mount_world_point("right", (0.5, 0.0, 1.0)), atol=1e-5
+    )
+
+
+def test_scene_cloud_calibration_is_found_or_explained(tmp_path, monkeypatch):
+    from dual_flexiv_control.viser import scene_cloud
+
+    monkeypatch.delenv("DFC_SCENE_CLOUD_CALIBRATION", raising=False)
+    _path, cameras = _scene_cloud_calibration(tmp_path)
+    assert scene_cloud.find_calibration(str(tmp_path), cameras)[0] is None
+    folder = tmp_path / "calibrations"
+    folder.mkdir()
+    (tmp_path / "cal.parameters.json").rename(folder / "cal.parameters.json")
+    found, note = scene_cloud.find_calibration(str(tmp_path), cameras)
+    assert found is not None and "cal.parameters.json" in note
+    bad, _ = _scene_cloud_calibration(tmp_path, left_camera="overhead")
+    monkeypatch.setenv("DFC_SCENE_CLOUD_CALIBRATION", str(bad))
+    found, note = scene_cloud.find_calibration(str(tmp_path), cameras)
+    assert found is None and "overhead" in note
+
+
+def test_scene_depth_producer_publishes_depth_stamped_with_the_source_frames(tmp_path):
+    import threading
+    import time
+
+    from dual_flexiv_control.streams import StreamReader
+    from dual_flexiv_control.streams import StreamRegistry
+    from dual_flexiv_control.streams import StreamSpec
+    from dual_flexiv_control.streams import StreamWriter
+    from dual_flexiv_control.viser import scene_cloud
+
+    path, cameras = _scene_cloud_calibration(tmp_path)
+    cal = scene_cloud.load_calibration(path, cameras)
+    assert cal.depth_stream == "cam/static/depth"
+    run_id = f"scenedepth{int(time.time() * 1000) % 100000}"
+    registry = StreamRegistry(tmp_path, run_id)
+    writers = [
+        StreamWriter.create(
+            StreamSpec(name=name, dim=6 * 8 * 3, capacity=4, dtype="uint8",
+                       rate_hz=30.0, sample_shape=(6, 8, 3)),
+            run_id, registry,
+        )
+        for name in cal.stream_names
+    ]
+    calls = []
+
+    def disparity(url, tool, left, right):
+        calls.append(tool)
+        if left[0, 0, 0] == 9:
+            raise ConnectionRefusedError("refused")
+        return np.full(left.shape[:2], 2.0, np.float32)
+
+    producer = scene_cloud.SceneDepthProducer(
+        str(tmp_path), cal, rate_hz=200.0, disparity=disparity, tool="fake",
+    )
+    stop = threading.Event()
+    thread = threading.Thread(target=producer.run, args=(stop,), daemon=True)
+    reader = None
+    try:
+        frame = np.zeros(6 * 8 * 3, np.uint8)
+        for writer in writers:
+            writer.write(frame, 1234)
+        thread.start()
+        entry = registry.wait_for([cal.depth_stream], timeout_s=3.0)[cal.depth_stream]
+        assert entry.dtype == "float32" and tuple(entry.sample_shape) == (6, 8)
+        reader = StreamReader.attach(entry)
+        deadline = time.monotonic() + 3.0
+        while reader.latest().n == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sample = reader.latest()
+        assert sample.newest_t_ns == 1234  # the frames' time, not the time depth finished
+        depth = np.asarray(sample.newest).reshape(6, 8)
+        assert depth[3, 4] == np.float32(0.5) and np.isnan(depth[3, 0])
+        # A failing stereo server publishes nothing new and does not kill the producer.
+        for writer in writers:
+            writer.write(frame + 9, 5678)
+        deadline = time.monotonic() + 1.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        assert len(calls) == 2 and reader.latest().newest_t_ns == 1234 and thread.is_alive()
+    finally:
+        stop.set()
+        thread.join(timeout=3.0)
+        if reader is not None:
+            reader.close()
+        for writer in writers:
+            writer.close()
+            writer.unlink()
+    assert registry.get(cal.depth_stream) is None  # withdrawn on shutdown

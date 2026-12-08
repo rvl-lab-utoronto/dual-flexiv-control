@@ -75,7 +75,8 @@ class PlotlyDashConsumer(ProcessNode):
     def run(self, stop_event) -> None:
         http_server = None
         server_thread = None
-        store = PlotStore(Path(self.runtime_dir) / "plot-history")
+        # The view is live only (the newest 30 s, in RAM): no disk history is kept.
+        store = PlotStore()
         try:
             from werkzeug.serving import make_server
 

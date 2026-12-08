@@ -51,10 +51,32 @@ the screenshots (Streamlit left, NiceGUI right, half scale).
 | cameras tab | 1440x900 | 330 | 6 | 670.4 | 0 | 0 | 0 |
 | bimanual rig, viewing | 1920x1080 | 387 | 0 | 0 | 0 | 0 | 0 |
 | bimanual rig, viewing | 1440x900 | 387 | 0 | 0 | 0 | 0 | 0 |
-| calibrate (placeholder) | 1920x1080 | 185 | 148 | 1014.9 | 17 | 212 | 0 |
-| calibrate (placeholder) | 1440x900 | 185 | 148 | 1388 | 17 | 212 | 0 |
-| storage tab (placeholder) | 1920x1080 | 321 | 0 | 0 | 0 | 150 | 1 |
-| policy learning tab (placeholder) | 1920x1080 | 322 | 1 | 84 | 0 | 85 | 0 |
+| calibrate (`calibrate`) | 1920x1080 | 393 | 0 | 0 | 0 | 0 | 0 |
+| calibrate (`calibrate`) | 1440x900 | 393 | 0 | 0 | 0 | 0 | 0 |
+| calibrate, expanders open (`calibrate-expanded`) | 1920x1080 | 393 | 0 | 0 | 0 | 0 | 0 |
+| calibrate, expanders open (`calibrate-expanded`) | 1440x900 | 393 | 0 | 0 | 0 | 0 | 0 |
+| calibrate, other pose (`calibrate-pose`) | 1920x1080 | 393 | 0 | 0 | 0 | 0 | 0 |
+| calibrate, other pose (`calibrate-pose`) | 1440x900 | 393 | 0 | 0 | 0 | 0 | 0 |
+| storage tab (`storage`) | 1920x1080 | 494 | 0 | 0 | 0 | 0 | 0 |
+| storage tab (`storage`) | 1440x900 | 494 | 0 | 0 | 0 | 0 | 0 |
+| storage, rollouts selected (`storage-selected`) | 1920x1080 | 507 | 0 | 0 | 0 | 0 | 0 |
+| storage, rollouts selected (`storage-selected`) | 1440x900 | 507 | 0 | 0 | 0 | 0 | 0 |
+| storage, delete pending (`storage-delete-pending`) | 1920x1080 | 512 | 0 | 0 | 0 | 0 | 0 |
+| storage, delete pending (`storage-delete-pending`) | 1440x900 | 512 | 0 | 0 | 0 | 0 | 0 |
+| storage, empty recording (`storage-empty-recording`) | 1920x1080 | 380 | 0 | 0 | 0 | 0 | 0 |
+| storage, empty recording (`storage-empty-recording`) | 1440x900 | 380 | 0 | 0 | 0 | 0 | 0 |
+| storage, eval task (`storage-eval-task`) | 1920x1080 | 502 | 0 | 0 | 0 | 0 | 0 |
+| storage, eval task (`storage-eval-task`) | 1440x900 | 502 | 0 | 0 | 0 | 0 | 0 |
+| policy learning tab (`policy-learning`) | 1920x1080 | 702 | 0 | 0 | 0 | 0 | 0 |
+| policy learning tab (`policy-learning`) | 1440x900 | 702 | 0 | 0 | 0 | 0 | 0 |
+| policy learning, launcher form (dataset picked, two base models, registration open) (`policy-learning-form`) | 1920x1080 | 824 | 0 | 0 | 0 | 0 | 0 |
+| policy learning, launcher form (dataset picked, two base models, registration open) (`policy-learning-form`) | 1440x900 | 824 | 0 | 0 | 0 | 0 | 0 |
+| policy learning, chart open, delete pending, job artifacts open (`policy-learning-history`) | 1920x1080 | 723 | 0 | 0 | 0 | 0 | 0 |
+| policy learning, chart open, delete pending, job artifacts open (`policy-learning-history`) | 1440x900 | 723 | 0 | 0 | 0 | 0 | 0 |
+
+The outcome chart on the Policy Learning tab uses the Plotly theme read off the
+live Streamlit chart (`static/plotly_theme.json`); a 596 x 330 px crop of the
+chart is pixel-identical on both pages.
 
 Also compared by hand, outside the tables: the run-failure dialog (card
 position and size, header, error alert, caption, 520 px log box, Close button:
@@ -69,18 +91,28 @@ shadow and maximum width copied from Streamlit's).
   shows a broken 25.6 px image), while the NiceGUI MJPEG stream does load. Both
   images are `width: 100%; height: auto`, so a loaded Streamlit frame has the
   same box. This was not measured with a loaded Streamlit frame.
-- **Calibrate, Storage, Policy Learning.** Not ported. Each shows a labelled
-  "not ported yet. Use the Streamlit dashboard for this panel." box in the
-  panel's slot. In Calibrate mode the rest of the left column sits higher than
-  in Streamlit because the placeholder is shorter than the calibration panel.
+- **Policy Learning data.** The three Policy Learning states were measured against
+  synthetic job and policy records (`policy_fixture.py`, loaded through
+  `DFC_TRAIN_OUTPUT_ROOT`) and three sim eval rollouts tagged with the fixture
+  policy. Not measured: a running local policy server, a checkpoint download in
+  progress and a remote (cluster) job card.
+- **Policy Learning actions.** Launch, Resume, Register and the local server's
+  Launch / Stop were clicked on the NiceGUI page with the training backend's
+  submit calls replaced by stubs, once succeeding and once raising: each reached
+  the backend with the form's values and showed the same toast or error text as
+  the Streamlit code. They were not run against a real training host, and the
+  30 s remote job poll was not exercised.
+- **View config.** The popover (704 x 646 px) and its JSON tree (rows, colours,
+  collapse arrows) match Streamlit's by hand measurement. The tree has no
+  per-row copy button.
 - **History list.** It is kept per dashboard process (as in Streamlit), so two
   dashboards started at different times list different runs.
 - **Overlays.** Dropdown menus, tooltips, toasts and the dialog are Quasar
   overlays restyled to Streamlit's measured values, not baseweb. Select menus
   have no type-to-filter. Tooltip placement and toast styling were not measured
   against Streamlit.
-- **Icons.** The expander arrow is an inline SVG, not the Material Symbols
-  glyph.
+- **Icons.** The expander arrow and the "Open in W&B" icon are inline SVGs, not
+  Material Symbols glyphs.
 - **Not measured.** The `down` / `starting` session states, FACTR leader cards
   (the sim rigs have none), the skill row with real skills, and hover/focus
   states.

@@ -1,0 +1,58 @@
+"""Perception tools usable from ordinary Python and ``run(robot)`` programs.
+
+Importing this package never imports torch or loads model weights.
+"""
+
+from .perception import FoundationStereo, SAM3, SegmentationResult, StereoResult
+from .transport import ToolError, ToolUnavailable
+
+
+class ToolLibrary:
+    """Named callables, registered by the host and exposed to policy programs.
+
+    Add a tool with ``register(name, callable)`` before starting a policy. Tools
+    are available both as attributes and through ``call(name, ...)``.
+    """
+
+    def __init__(self):
+        self._tools = {}
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._tools)
+
+    def register(self, name: str, tool) -> None:
+        if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
+            raise ValueError("tool name must be a public Python identifier")
+        if name in self._tools or hasattr(type(self), name):
+            raise ValueError(f"tool name already used: {name}")
+        if not callable(tool):
+            raise TypeError("tool must be callable")
+        self._tools[name] = tool
+
+    def __getattr__(self, name):
+        try:
+            return self._tools[name]
+        except KeyError:
+            raise AttributeError(f"unknown tool {name!r}; available: {self.names}") from None
+
+    def call(self, name: str, *args, **kwargs):
+        if name not in self._tools:
+            raise ToolError(f"unknown tool {name!r}; available: {self.names}")
+        return self._tools[name](*args, **kwargs)
+
+
+def build_tools(cfg) -> ToolLibrary:
+    """Build lightweight clients; blank URLs fail only if that tool is called."""
+    library = ToolLibrary()
+    library.register("sam3", SAM3(cfg.sam3_url, timeout_s=cfg.timeout_s))
+    library.register(
+        "foundationstereo", FoundationStereo(cfg.foundationstereo_url, timeout_s=cfg.timeout_s)
+    )
+    return library
+
+
+__all__ = [
+    "ToolLibrary", "ToolError", "ToolUnavailable", "SAM3", "FoundationStereo",
+    "SegmentationResult", "StereoResult", "build_tools",
+]

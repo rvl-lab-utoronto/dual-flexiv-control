@@ -264,18 +264,15 @@ All three phases take that cadence from the shared `brain.rate_hz` setting.
 |---|---|---|---|
 | Collection teleop | Calibrated FACTR joints are blended only during the one-time start ramp, then sent directly. | Nearest-branch- and limit-resolved absolute `q_d` + zero `dq_d`, normally refreshed at 200 Hz | Latest effective follower `q_d` + continuous gripper, normally sampled at 15 Hz |
 | Collection/eval home bootstrap | The fixed start target is repeatedly posted or executed by guarded MoveJ. | Absolute `q_d`; no policy command is active yet | Not recorded during the pre-episode gate |
-| Eval `qpos` | Linear interpolation between adjacent policy `q_d` waypoints, normally from 15 Hz to 200 Hz | Interpolated absolute `q_d` + zero `dq_d` | Exact source policy `q_d` + thresholded binary gripper at 15 Hz |
-| Eval `delta_qpos` | Policy deltas are accumulated into absolute `q_d`; no EMA | Absolute `q_d` + zero `dq_d` at the policy rate | Exact policy delta + thresholded binary gripper |
+| Eval `qpos` | Linear interpolation between adjacent policy `q_d` waypoints, normally from 15 Hz to 200 Hz | Interpolated absolute `q_d` + zero `dq_d` | Exact source policy `q_d` + continuous gripper at 15 Hz |
+| Eval `delta_qpos` | Policy deltas are accumulated into absolute `q_d`; no EMA | Absolute `q_d` + zero `dq_d` at the policy rate | Exact policy delta + continuous gripper |
 | Skill or reset replay | Linear interpolation between adjacent taught `q_d` waypoints at 200 Hz | Interpolated absolute `q_d` through the shared `qpos` path | Exact taught `q_d` + recorded continuous gripper at the skill FPS |
 
-Skill replay preserves the demonstration's normalized gripper commands by
-default, holding each value until the next source frame. For example, `0.4`
-remains a partial-close target rather than becoming fully open. To explicitly
-restore legacy binary replay, set `skill.binarize_gripper=true`; it uses
-`skill.gripper_closed_threshold` (default `0.65`). Policy evaluation continues
-to use that binary threshold. Each new replay episode records its gripper mode
-and threshold in `meta/dfc.json`. Physical motion still depends on the current
-gripper's width mapping, velocity, force, rate limit, and deadband.
+Collection, policy evaluation (including streaming), and skill replay preserve
+normalized gripper commands continuously: 0 is fully open, 1 fully closed, and
+intermediate values request intermediate widths. Values are held between source
+frames. Gripper width mapping, velocity, force, rate limits, and deadband still
+apply. The legacy binarization options have been removed.
 
 Grippers are discrete: their source value is held across each interpolated joint
 segment and switches at the next source waypoint; `>0.65` is closed. Raw policy

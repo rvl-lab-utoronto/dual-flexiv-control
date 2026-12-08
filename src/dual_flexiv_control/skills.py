@@ -514,7 +514,6 @@ def skill_replay_metadata(
     recorded_frames: int,
     completed: bool,
     error: BaseException | None,
-    gripper_closed_threshold: float | None = None,
 ) -> dict:
     """One skill-replay episode annotation stored in the DFC sidecar."""
     return {
@@ -533,8 +532,8 @@ def skill_replay_metadata(
             "frequency_hz": float(frequency_hz),
             "command_frequency_hz": float(command_frequency_hz),
             "joint_interpolation": "linear",
-            "gripper_mode": "recorded" if gripper_closed_threshold is None else "binary",
-            "gripper_closed_threshold": gripper_closed_threshold,
+            "gripper_mode": "recorded",
+            "gripper_closed_threshold": None,
             "gripper_interpolation": "zero_order_hold",
             "source_frames": int(skill.frames),
             "recorded_frames": int(recorded_frames),
@@ -575,7 +574,6 @@ class SkillLoop:
         control_arms: dict[str, ArmCfg],
         frequency_hz: float | None = None,
         command_frequency_hz: float = DEFAULT_COMMAND_FREQUENCY_HZ,
-        gripper_closed_threshold: float | None = None,
         start_tolerance: float = 0.02,
         start_timeout_s: float = 60.0,
         start_settle_s: float = 0.5,
@@ -596,9 +594,6 @@ class SkillLoop:
         self.command_frequency_hz = float(command_frequency_hz)
         if self.command_frequency_hz <= 0.0:
             raise ValueError("command_frequency_hz must be positive")
-        self.gripper_closed_threshold = (
-            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
-        )
         self.start_tolerance = float(start_tolerance)
         self.start_timeout_s = float(start_timeout_s)
         self.start_settle_s = float(start_settle_s)
@@ -620,7 +615,6 @@ class SkillLoop:
             brain,
             self.layout,
             self.control_arms,
-            gripper_closed_threshold=self.gripper_closed_threshold,
             gripper_sides=self._gripper_sides,
         )
         self._last_processed_index = -1
@@ -732,9 +726,9 @@ class SkillLoop:
         log.info(
             "skill %r: start pose reached; replaying %d frames at %.1f fps "
             "(%.1fs, q-space commands at %.1f Hz, gripper=%s, "
-            "gripper_threshold=%s)",
+            "continuous width)",
             self.skill.name, n, self.fps, n / self.fps, self.command_frequency_hz,
-            sorted(self._gripper_sides) or "none", self.gripper_closed_threshold,
+            sorted(self._gripper_sides) or "none",
         )
         frame_period = 1.0 / self.fps
         post_period = 1.0 / post_hz
@@ -976,7 +970,6 @@ class SkillNode(ProcessNode):
         recording: RecordingCfg,
         task_name: str | None,
         skill: Skill,
-        gripper_closed_threshold: float | None = None,
         factr: FactrCfg | None = None,
     ) -> None:
         self.name = "skill"
@@ -998,9 +991,6 @@ class SkillNode(ProcessNode):
             configured_visualization_stream_names(arms, cameras, factr)
         )
         self.command_frequency_hz = float(brain_cfg.rate_hz)
-        self.gripper_closed_threshold = (
-            None if gripper_closed_threshold is None else float(gripper_closed_threshold)
-        )
         self.drive_sides = [
             side for side in skill.sides
             if side in arms and arms[side].control_enabled
@@ -1111,11 +1101,6 @@ class SkillNode(ProcessNode):
                     "command_frequency_hz",
                     getattr(self.brain_cfg, "rate_hz", DEFAULT_COMMAND_FREQUENCY_HZ),
                 ),
-                gripper_closed_threshold=getattr(
-                    self,
-                    "gripper_closed_threshold",
-                    None,
-                ),
                 start_tolerance=self.skill_cfg.start_tolerance,
                 start_timeout_s=self.skill_cfg.start_timeout_s,
                 start_settle_s=getattr(self.skill_cfg, "start_settle_s", 0.5),
@@ -1208,7 +1193,6 @@ class SkillNode(ProcessNode):
                                     and recording_error is None
                                 ),
                                 error=error or recording_error,
-                                gripper_closed_threshold=loop.gripper_closed_threshold,
                             )
                         )
                     else:

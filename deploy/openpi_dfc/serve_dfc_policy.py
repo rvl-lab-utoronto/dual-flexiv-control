@@ -301,6 +301,7 @@ def _policy(args: argparse.Namespace):
             force_window_frames=(force_contract.window_frames if force_contract else 0),
         ),
         policy_metadata={
+            "serving_backend": "openpi",
             "policy_artifact_schema": POLICY_ARTIFACT_SCHEMA,
             "policy_artifact_schema_version": POLICY_ARTIFACT_SCHEMA_VERSION,
             "policy_contract": canonical_dfc_policy_contract(

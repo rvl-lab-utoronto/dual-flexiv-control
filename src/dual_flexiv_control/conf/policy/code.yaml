@@ -18,3 +18,7 @@ kind: code
 code:
   program: hold_home
   chunk_steps: 15
+  tools:
+    sam3_url: ""
+    foundationstereo_url: ""
+    timeout_s: 60.0

@@ -22,3 +22,7 @@ rtc:
   queue_threshold: 30
   latency_margin_steps: 2
   latency_window: 10
+# What a server's handshake must say for the Eval launcher's `auto` to pick this profile.
+server_match:
+  robot: [dual_flexiv]
+  rtc: ["true"]

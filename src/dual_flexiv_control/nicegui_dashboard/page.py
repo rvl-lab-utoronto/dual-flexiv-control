@@ -28,6 +28,11 @@ from dual_flexiv_control.dashboard import factr_servers as _factr_srv
 from dual_flexiv_control.dashboard import skills as _skills
 from dual_flexiv_control.dashboard import storage as _storage
 from dual_flexiv_control.dashboard.editor import open_in_vscode
+from dual_flexiv_control.dashboard.policy_servers import auto_policy_problem
+from dual_flexiv_control.dashboard.policy_servers import auto_policy_type
+from dual_flexiv_control.dashboard.policy_servers import eval_policy_endpoint
+from dual_flexiv_control.dashboard.policy_servers import camera_requirement
+from dual_flexiv_control.dashboard.policy_servers import camera_requirement_label
 from dual_flexiv_control.dashboard.policy_servers import inspect_policy_server
 from dual_flexiv_control.dashboard.policy_servers import policy_is_local
 from dual_flexiv_control.dashboard.policy_servers import policy_server_help
@@ -121,7 +126,7 @@ class DashboardPage:
         self.mode = "Run"
         self.task_name: str | None = None
         self.skill_name: str | None = None
-        self.policy_choice = "default"
+        self.policy_choice = sp.AUTO_POLICY
         self.host_choice = "default"
         self.port_raw = ""
         self.ignore_gripper = False
@@ -275,7 +280,7 @@ class DashboardPage:
                 stx.alert("error", self.compose_error, "🛠️")
             self.slots.append(Slot(lambda: self.bus.ensure_error, self._build_ensure_error))
             with stx.container("dashboard_outer_columns", height="stretch"):
-                controls, panel = stx.columns([1, 3], gap="large")
+                controls, panel = stx.columns(sp.DASHBOARD_COLUMNS, gap="large")
                 with controls:
                     with stx.container("dashboard_left_column", height="stretch"):
                         self._build_left()
@@ -541,8 +546,14 @@ class DashboardPage:
                 return optimistic["action"]
         return live
 
+    def _chosen_policy(self) -> str | None:
+        """The policy type picked by hand; ``None`` for ``auto`` and ``default``."""
+        if self.policy_choice in (sp.AUTO_POLICY, "default"):
+            return None
+        return self.policy_choice
+
     def _port(self) -> tuple[int | None, str | None, bool]:
-        policy = None if self.policy_choice == "default" else self.policy_choice
+        policy = self._chosen_policy()
         local = policy is not None and policy_is_local(policy)
         port, error = (None, None) if local else sp.parse_port(self.port_raw)
         return port, error, local
@@ -673,21 +684,51 @@ class DashboardPage:
         # ---- Eval row
         with stx.container("eval_control_row"):
             cols = stx.columns(sp.EVAL_ROW_COLUMNS, gap="small", valign="center")
-        policy = None if self.policy_choice == "default" else self.policy_choice
+        policy = self._chosen_policy()
         port, port_error, local_policy = self._port()
         local_help = f"Unused: the '{policy}' policy runs locally, without a server."
         host = None if local_policy else self._hosts.get(self.host_choice)
+        auto = self.policy_choice == sp.AUTO_POLICY
+        # "auto" asks the server which profile serves it. Blank host/port come
+        # from the task's policy config, so nothing has to be typed.
+        auto_key = auto_local = auto_error = None
+        auto_pending = False
+        if auto and port_error is None:
+            try:
+                configured, auto_host, auto_port = eval_policy_endpoint(
+                    _arms.compose_overrides(), None if task is None else task.name, host, port,
+                )
+            except Exception as exc:  # noqa: BLE001 - informational; keep the controls usable
+                auto_error = f"Could not resolve the task's policy endpoint: {exc}"
+            else:
+                if policy_is_local(configured):
+                    auto_local = configured
+                else:
+                    auto_key = (sp.AUTO_POLICY, auto_host, auto_port)
+                    self._ensure_policy_probe(auto_key)
+                    if self.policy_info is None:
+                        auto_pending = True
+                    else:
+                        auto_error = auto_policy_problem(self.policy_info)
+        # The server may name the cameras it needs. This rig's cameras are fixed
+        # by its config (nothing to assign), so the list is only checked.
+        server_key = auto_key
+        if server_key is None and not auto and policy is not None and not local_policy \
+                and host is not None and port is not None and port_error is None:
+            server_key = (policy, host, port)
+        if server_key is not None:
+            self._ensure_policy_probe(server_key)
+        _required_cameras, camera_error = camera_requirement(
+            self.policy_info if server_key is not None else None, _cameras.rig_camera_ids(),
+        )
         with cols[0]:
             stx.markdown('<h4 class="dfc-inline-control-label">Eval</h4>')
         with cols[1]:
             stx.selectbox(
-                ["default", *self._policies], self.policy_choice, key="eval_policy_type",
+                [sp.AUTO_POLICY, "default", *self._policies], self.policy_choice,
+                key="eval_policy_type",
                 on_change=lambda v: self._set("policy_choice", v),
-                help=(
-                    "Policy endpoint adapter for this eval run (overrides the policy "
-                    "group, e.g. acme's multipart HTTP vs openpi's websocket). "
-                    "'default' uses the task's policy config."
-                ),
+                help=sp.EVAL_POLICY_TYPE_HELP,
             )
         with cols[2]:
             stx.selectbox(
@@ -713,12 +754,10 @@ class DashboardPage:
                 "⇄ Eval" if switching else "▶ Eval", key="eval_launch", kind="primary",
                 disabled=(
                     task is None or not (sp.eval_launchable(view) or switching)
-                    or port_error is not None
+                    or port_error is not None or auto_error is not None or auto_pending
+                    or camera_error is not None
                 ),
-                on_click=lambda _e: self._launch(
-                    "eval", switch=switching, policy=policy, host=host, port=port,
-                    ignore_policy_gripper=self.ignore_gripper,
-                ),
+                on_click=lambda _e: self._launch_eval(switching, policy, host, port, auto_key),
                 help=(
                     "Online policy rollout (needs the policy server reachable, unless "
                     "the policy type runs locally; FACTR leaders may be offline). If a "
@@ -771,8 +810,14 @@ class DashboardPage:
             stx.caption(f":red[{port_error}]")
         elif local_policy:
             stx.caption(f":gray[policy → {policy} (local, no server)]")
-        elif policy is not None and host is not None and port is not None:
-            self._build_policy_info(policy, host, port)
+        elif auto_local is not None:
+            stx.caption(f":gray[policy → {auto_local} (local, no server · task config)]")
+        elif auto_error is not None:
+            stx.caption(f":red[{auto_error}]")
+        elif server_key is not None:
+            if camera_error is not None:
+                stx.caption(f":red[{camera_error}]")
+            self._build_policy_info(*server_key)
         elif policy is not None or host is not None or port is not None:
             stx.caption(
                 f":gray[policy → {policy or 'config type'} @ "
@@ -823,6 +868,22 @@ class DashboardPage:
         await self.command(
             self.registry.launch, task, phase, self.rig.name,
             control_enabled=self.control_enabled(), switch=switch, **kwargs,
+        )
+
+    async def _launch_eval(
+        self, switching: bool, policy: str | None, host: str | None, port: int | None,
+        auto_key: tuple | None = None,
+    ) -> None:
+        """Start an eval; with ``auto``, use the profile the server's handshake picked."""
+        if auto_key is not None:
+            info = self.policy_info if self.policy_info_key == auto_key else None
+            policy = auto_policy_type(info)
+            if policy is None:
+                self.fail("The policy server has not been identified yet.")
+                return
+        await self._launch(
+            "eval", switch=switching, policy=policy, host=host, port=port,
+            ignore_policy_gripper=self.ignore_gripper,
         )
 
     async def _home_pose(self, saving: bool) -> None:
@@ -1050,11 +1111,13 @@ class DashboardPage:
         self.toast(f"Deleted skill `{name}`.", "🗑️")
         self.update()
 
-    def _build_policy_info(self, policy: str, host: str, port: int) -> None:
-        key = (policy, host, port)
+    def _ensure_policy_probe(self, key: tuple) -> None:
         if self.policy_info_key != key:
             self.policy_info_key, self.policy_info = key, None
             asyncio.get_running_loop().create_task(self._probe_policy(key))
+
+    def _build_policy_info(self, policy: str, host: str, port: int) -> None:
+        self._ensure_policy_probe((policy, host, port))
         info = self.policy_info
         if info is None:
             stx.caption(f":gray[policy → {policy} @ {host}:{port} · checking…]")
@@ -1070,7 +1133,8 @@ class DashboardPage:
         with stx.container("policy_server_details"):
             stx.caption(
                 f"{dot} **{info.display_type} · {transport}** · `{info.endpoint}`"
-                f"{checkpoint}{state}",
+                f"{checkpoint}{camera_requirement_label(info)}{state}"
+                f"{' · picked automatically' if info.picked_from else ''}",
                 help=policy_server_help(info), wide_help=True,
             )
 

@@ -23,3 +23,6 @@ cosmos:
   right_wrist_image: wrist_right
   proprio_dim: 14
   action_dim: 16
+# What a server's handshake must say for the Eval launcher's `auto` to pick this profile.
+server_match:
+  serving_backend: [cosmos]

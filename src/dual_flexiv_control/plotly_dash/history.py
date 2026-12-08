@@ -204,51 +204,6 @@ class PlotHistoryArchive:
     def available(self) -> set[str]:
         return set(self._bounds)
 
-    @staticmethod
-    def _decoded(blob: bytes, *, shape: tuple[int, ...]) -> np.ndarray:
-        return np.frombuffer(zlib.decompress(blob), dtype=np.float64).reshape(shape)
-
-    def window(
-        self,
-        key: str,
-        start: float,
-        end: float,
-        *,
-        max_points: int,
-    ) -> list[tuple[int, float, np.ndarray]]:
-        points: list[tuple[int, float, np.ndarray]] = []
-        rows = self._db.execute(
-            """
-            SELECT version_start, sample_count, dim, x_blob, y_blob
-            FROM chunks
-            WHERE series_key = ? AND t_end >= ? AND t_start <= ?
-            ORDER BY id
-            """,
-            (key, float(start), float(end)),
-        )
-        for version_start, count, dim, x_blob, y_blob in rows:
-            count, dim = int(count), int(dim)
-            x_values = self._decoded(x_blob, shape=(count,))
-            y_values = self._decoded(y_blob, shape=(count, dim))
-            selected = np.flatnonzero((x_values >= start) & (x_values <= end))
-            points.extend(
-                (
-                    int(version_start) + int(index),
-                    float(x_values[index]),
-                    y_values[index].copy(),
-                )
-                for index in selected
-            )
-        points.extend(
-            point for point in self._pending.get(key, ())
-            if start <= point[1] <= end
-        )
-        points.sort(key=lambda point: point[0])
-        if len(points) > max_points:
-            indices = np.linspace(0, len(points) - 1, max_points, dtype=np.int64)
-            points = [points[int(index)] for index in indices]
-        return points
-
     def close(self) -> None:
         try:
             self.flush()

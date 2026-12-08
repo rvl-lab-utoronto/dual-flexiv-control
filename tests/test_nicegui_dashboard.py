@@ -307,3 +307,460 @@ def test_viewer_urls_follow_the_browser_host():
     assert content.browser_url("http://127.0.0.1:9090", None) == "http://127.0.0.1:9090"
     assert content.with_query("http://h:1", "dfc_view=4") == "http://h:1?dfc_view=4"
     assert content.with_query("http://h:1/?a=1", "dfc_plot=19") == "http://h:1/?a=1&dfc_plot=19"
+
+
+# --- Policy Learning: the values under the tab ------------------------------------------
+
+
+def _learning():
+    from dual_flexiv_control.nicegui_dashboard import learning
+
+    return learning
+
+
+def _training_host():
+    from dual_flexiv_control.dashboard import training_hosts
+
+    return training_hosts.configured_training_hosts()[0]
+
+
+def _dataset(**kwargs):
+    from dual_flexiv_control.dashboard import training
+
+    fields = {
+        "repo_id": "dfc/replug",
+        "num_episodes": 12,
+        "num_frames": 3600,
+        "video_keys": tuple(f"observation.images.{c}" for c in training.TRAINING_CAMERAS),
+    }
+    return type("Dataset", (), {**fields, **kwargs})()
+
+
+def _plan(datasets=None, **overrides):
+    from dual_flexiv_control.dashboard import training
+
+    host = _training_host()
+    defaults = training.default_config(training.DEFAULT_BASE_POLICY, host.key)
+    policy = next(p for p in training.BASE_POLICIES if p.key == training.DEFAULT_BASE_POLICY)
+    form = {
+        "policy_labels": (policy.label,),
+        "output_labels": (training.OUTPUT_SPACE_LABELS[defaults.output_space],),
+        "mode_labels": (training.FINETUNE_MODE_LABELS[defaults.finetune_mode],),
+        "train_steps_raw": "20000",
+        "batch_sizes_raw": "8",
+        "gpu_types": (defaults.gpu_type,),
+        "gpu_devices_raw": "1",
+        "walltimes": (defaults.walltime,),
+        "camera_masks": {},
+        "proprio_masks": {},
+        "job_name": "replug",
+        "freeze_paligemma_backbone": False,
+        "wandb_enabled": True,
+    }
+    form.update(overrides)
+    return _learning().plan_sweep(tuple(datasets or (_dataset(),)), host, **form)
+
+
+def test_learning_module_loads_without_importing_streamlit():
+    code = (
+        "import sys\n"
+        "from dual_flexiv_control.nicegui_dashboard import learning\n"
+        "assert 'streamlit' not in sys.modules, 'streamlit was imported'\n"
+        "print(learning.launch_label(2))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "Launch 2 policy learning jobs"
+
+
+def test_sweep_field_marks_a_field_holding_several_values():
+    learning = _learning()
+    assert learning.sweep_count("8, 16,8") == 2
+    assert learning.sweep_count(("a", "b", "c")) == 3
+    assert learning.sweep_field("batch_size", "Batch size", "8") == (
+        "learning_sweep_field_batch_size_single", "Batch size",
+    )
+    assert learning.sweep_field("gpu_type::killarney", "GPU partition", ("a", "b")) == (
+        "learning_sweep_field_gpu_type_killarney_active", "GPU partition `×2`",
+    )
+
+
+def test_plan_sweep_of_one_job_is_launchable_under_its_prefix():
+    learning = _learning()
+    plan = _plan()
+    assert [config.job_name for config in plan.configs] == ["replug"]
+    assert plan.warnings == () and not plan.launch_disabled and not plan.job_name_missing
+    assert learning.launch_label(len(plan.configs)) == "Launch 1 policy learning job"
+    assert "over this dataset" in learning.launch_help(plan, 1, "Killarney")
+    assert "Compile all selected datasets" in learning.launch_help(plan, 2, "Killarney")
+    assert learning.generated_names_caption(plan.configs) == "Generated job name: `replug`"
+
+
+def test_plan_sweep_names_members_after_the_fields_that_vary():
+    plan = _plan(train_steps_raw="10000, 20000", batch_sizes_raw="8,16")
+    names = [config.job_name for config in plan.configs]
+    assert len(names) == 4 and len(set(names)) == 4
+    assert all(name.startswith("replug__steps-") and "__batch-" in name for name in names)
+    assert not plan.launch_disabled
+    caption = _learning().generated_names_caption(plan.configs, limit=3)
+    assert caption.startswith("Generated job names: ") and caption.endswith("… (+1)")
+
+
+def test_plan_sweep_blocks_the_launch_and_says_why():
+    learning = _learning()
+    missing_name = _plan(job_name="  ")
+    assert missing_name.job_name_missing and missing_name.launch_disabled
+    assert missing_name.configs == ()
+    assert learning.launch_help(missing_name, 1, "Killarney").startswith("Resolve")
+
+    indivisible = _plan(batch_sizes_raw="8", gpu_devices_raw="3")
+    assert indivisible.launch_disabled
+    assert indivisible.warnings == (
+        "Batch size must be divisible by GPU request: batch 8 / 3 GPUs.",
+    )
+
+    unparsable = _plan(train_steps_raw="many")
+    assert unparsable.launch_disabled and "whole numbers" in unparsable.warnings[0]
+
+    nothing_chosen = _plan(policy_labels=(), walltimes=())
+    assert nothing_chosen.launch_disabled
+    assert nothing_chosen.warnings == ("Choose at least one base model, walltime option.",)
+
+    empty_recording = _plan(datasets=(_dataset(num_episodes=0),))
+    assert empty_recording.launch_disabled and empty_recording.warnings == ()
+
+
+def test_plan_sweep_masks_cameras_missing_from_any_selected_dataset():
+    from dual_flexiv_control.dashboard import training
+
+    first, *rest = training.TRAINING_CAMERAS
+    partial = _dataset(repo_id="dfc/one_camera", video_keys=(f"observation.images.{first}",))
+    plan = _plan(datasets=(_dataset(), partial))
+    assert plan.available_cameras == frozenset({first})
+    assert plan.configs[0].masked_cameras == tuple(rest)
+    assert not plan.launch_disabled
+
+    all_masked = _plan(datasets=(_dataset(), partial), camera_masks={first: True})
+    assert all_masked.launch_disabled
+    assert all_masked.warnings == ("Leave at least one available training camera unmasked.",)
+
+
+def _job(tmp_path, state, *, log=None, command=("python", "train.py"), returncode=None):
+    from dual_flexiv_control.dashboard import training
+
+    log_path = tmp_path / f"{state}.log"
+    if log is not None:
+        log_path.write_text(log)
+    return training.PolicyTrainingJob(
+        job_id=f"job-{state}", repo_id="dfc/replug", policy_type=training.POLICY_TYPE,
+        policy_label=training.POLICY_LABEL, pid=0, output_dir=str(tmp_path / "output"),
+        log_path=str(log_path), command=tuple(command),
+        config=training.PolicyTrainingConfig(num_train_steps=20_000, job_name="replug"),
+        returncode=returncode, state=state, started_at="2026-12-01T09:00:00-05:00",
+        record_path=str(tmp_path / f"{state}.json"),
+    )
+
+
+_FAILED_LOG = (
+    "INFO Saving checkpoint at step 5000\n"
+    "Progress on: 7.50kit/20.0kit rate:2.1it/s remaining:1:49:39\n"
+)
+
+
+def test_job_card_of_a_failed_job_offers_resume_and_pull(tmp_path):
+    learning = _learning()
+    job = _job(tmp_path, "failed", log=_FAILED_LOG, returncode=1)
+    card = learning.job_card(job, None)
+    assert card.checkpoint_steps == (5000,) and card.download_target_step == 5000
+    assert card.pullable and not card.pulled_available and not card.pulled_is_current
+    resumable, help_text = learning.resume_control(job, card.checkpoint_steps)
+    assert resumable and "newest checkpoint" in help_text
+    assert learning.pull_label(None, card.pulled_is_current) == "Pull checkpoint"
+    markup, is_caption = learning.progress_markup(job, card)
+    assert not is_caption and markup.startswith('<div class="dfc-policy-progress"')
+    assert "Step ≈7,500 / 20,000" in markup and 'title="Checkpoint 5,000' in markup
+
+
+def test_job_card_without_a_log_waits_and_cannot_resume(tmp_path):
+    learning = _learning()
+    job = _job(tmp_path, "interrupted", command=())
+    card = learning.job_card(job, None)
+    assert card.checkpoint_steps == () and not card.pullable and not card.progress_is_live
+    assert learning.resume_control(job, card.checkpoint_steps) == (
+        False, "No retained checkpoint is available to resume from.",
+    )
+    markup, is_caption = learning.progress_markup(job, card)
+    assert is_caption and markup.startswith("Step unavailable / 20,000")
+    assert learning.artifact_paths(job).endswith(f"Record: `{job.record_path}`")
+
+
+def test_finished_and_running_jobs_show_no_resume_button(tmp_path):
+    learning = _learning()
+    done = _job(tmp_path, "succeeded", returncode=0)
+    assert learning.resume_control(done, ()) is None
+    card = learning.job_card(done, None)
+    assert card.pullable and card.download_target_step == 20_000
+    assert learning.resume_control(_job(tmp_path, "running"), (5000,)) is None
+
+
+def test_pull_label_follows_the_transfer():
+    learning = _learning()
+    status = lambda state, running: type("Pull", (), {"state": state, "running": running})()  # noqa: E731
+    assert learning.pull_label(status("running", True), False) == "Pulling checkpoint…"
+    assert learning.pull_label(status("succeeded", False), True) == "✓ Checkpoint pulled"
+    assert learning.pull_label(status("failed", False), False) == "Retry pull"
+    assert learning.pull_label(status("succeeded", False), False) == "Pull checkpoint"
+
+
+def test_log_preview_height_grows_with_its_lines_up_to_the_limit():
+    learning = _learning()
+    assert learning.log_height("one line") == sp.POLICY_JOB_LOG_MIN_HEIGHT_PX
+    assert learning.log_height("a\nb\nc") == (
+        sp.POLICY_JOB_LOG_MIN_HEIGHT_PX + 2 * sp.POLICY_JOB_LOG_LINE_HEIGHT_PX
+    )
+    assert learning.log_height("x\n" * 500) == sp.POLICY_JOB_LOG_MAX_HEIGHT_PX
+
+
+def test_bridge_keeps_the_policy_learning_layout_constants():
+    pytest.importorskip("streamlit")
+    from dual_flexiv_control.dashboard import app
+
+    assert sp.POLICY_JOB_LOG_MAX_HEIGHT_PX == app.POLICY_JOB_LOG_MAX_HEIGHT_PX
+    assert sp.POLICY_JOB_LOG_MIN_HEIGHT_PX == app.POLICY_JOB_LOG_MIN_HEIGHT_PX
+    assert sp.POLICY_JOB_LOG_LINE_HEIGHT_PX == app.POLICY_JOB_LOG_LINE_HEIGHT_PX
+
+
+def test_a_label_click_counts_once_despite_its_help_button():
+    from dual_flexiv_control.nicegui_dashboard import stx
+
+    # The browser re-dispatches a label click on the help button inside it.
+    assert "closest('button')" in stx._LABEL_CLICK_JS
+
+
+def _panel(monkeypatch, host_key="killarney"):
+    """A Policy Learning panel with no page under it: actions run, nothing is drawn."""
+    import asyncio
+
+    learning = _learning()
+    toasts: list[str] = []
+    host = type("Host", (), {"key": host_key, "label": host_key.title()})()
+    bus = type("Bus", (), {
+        "active_cluster_user": lambda self: "simuser",
+        "active_cluster_host": lambda self: host,
+    })()
+    page = type("Page", (), {
+        "bus": bus, "content": None, "toast": lambda self, message, icon=None: toasts.append(message),
+    })()
+
+    async def inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(learning.run, "io_bound", inline)
+    panel = learning.LearningPanel(page)
+    monkeypatch.setattr(panel, "reload_history", lambda: None)
+    return panel, host, toasts, asyncio.run
+
+
+def test_launch_submits_every_sweep_member_to_the_selected_host(monkeypatch):
+    learning = _learning()
+    panel, host, toasts, run_async = _panel(monkeypatch, host_key="borabora")
+    calls = []
+    monkeypatch.setattr(
+        learning._training, "launch",
+        lambda dataset, config, **kwargs: calls.append((dataset.repo_id, config.job_name, kwargs)),
+    )
+    plan = _plan(train_steps_raw="1000, 2000")
+    run_async(panel._launch((_dataset(),), plan.configs, host))
+    assert [(repo, name) for repo, name, _ in calls] == [
+        ("dfc/replug", "replug__steps-1000"), ("dfc/replug", "replug__steps-2000"),
+    ]
+    assert all(
+        kwargs == {"cluster_user": "simuser", "training_host": "borabora"}
+        for _, _, kwargs in calls
+    )
+    assert toasts[-1] == "Launched 2 policy learning jobs." and panel._notes == {}
+
+
+def test_launch_on_the_default_cluster_and_a_partly_failed_sweep(monkeypatch):
+    learning = _learning()
+    panel, host, toasts, run_async = _panel(monkeypatch)
+    seen = []
+
+    def launch(dataset, config, **kwargs):
+        seen.append(kwargs)
+        if config.job_name.endswith("2000"):
+            raise RuntimeError("no <socket>")
+
+    monkeypatch.setattr(learning._training, "launch", launch)
+    plan = _plan(train_steps_raw="1000, 2000")
+    run_async(panel._launch((_dataset(),), plan.configs, host))
+    # Killarney is the backend's default: no explicit host, as the Streamlit app passes it.
+    assert seen == [{"cluster_user": "simuser"}] * 2
+    kind, text, _icon = panel._notes["launch"]
+    assert kind == "error"
+    assert text == (
+        "Launched 1 of 2 policy learning jobs. "
+        "Failed: replug__steps-2000: no &lt;socket>"
+    )
+
+
+def test_launch_compiles_several_datasets_into_one_snapshot(monkeypatch):
+    learning = _learning()
+    panel, host, toasts, run_async = _panel(monkeypatch)
+    compiled = _dataset(repo_id="dfc/compiled", num_episodes=20)
+    monkeypatch.setattr(
+        learning._training_dataset, "compile_training_datasets", lambda datasets: compiled
+    )
+    launched = []
+    monkeypatch.setattr(
+        learning._training, "launch",
+        lambda dataset, config, **kwargs: launched.append(dataset.repo_id),
+    )
+    datasets = (_dataset(), _dataset(repo_id="dfc/second"))
+    run_async(panel._launch(datasets, _plan(datasets=datasets).configs, host))
+    assert launched == ["dfc/compiled"]
+    assert toasts[-1] == "Launched 1 policy learning job on the compiled 20-episode dataset."
+
+
+def test_json_tree_escapes_and_marks_empty_containers_collapsed():
+    from dual_flexiv_control.nicegui_dashboard import stx
+
+    html = stx._json_node(None, {"name": "<b>x</b>", "steps": 3, "on": True, "cams": [], "sub": {"k": 1.5}})
+    assert "<b>x</b>" not in html and "&lt;b&gt;x&lt;/b&gt;" in html
+    assert html.count('class="variable-row"') == 4  # name, steps, on, sub.k
+    assert html.count('class="object-key-val stx-json-collapsed"') == 1  # the empty list
+    assert ">true<" in html and ">3<" in html and ">1.5<" in html
+    # An empty list has no rows to hide, so no ellipsis either.
+    assert html.count('class="node-ellipsis"') == 2  # root and "sub"
+
+
+def test_plotly_theme_is_streamlits_dark_theme():
+    from dual_flexiv_control.nicegui_dashboard import stx
+
+    theme = stx._plotly_template()
+    assert theme["data"] == {}
+    assert theme["layout"]["margin"] == {"pad": 8, "r": 0, "l": 0}
+    assert theme["layout"]["xaxis"]["showgrid"] is False
+    assert theme["layout"]["legend"]["font"]["color"] == "#fafafa"
+
+
+def test_auto_policy_type_picks_the_profile_the_handshake_calls_for(monkeypatch):
+    from dual_flexiv_control.dashboard import policy_servers
+
+    base = {"robot": "dual_flexiv", "policy_contract": {"control_kind": "qpos"}}
+    handshakes = {
+        8000: base,
+        8001: {**base, "rtc": {"enabled": True, "protocol_version": 1}},
+        8002: {**base, "force_conditioning": "vae_adaln"},
+        8003: {"robot": "franka"},
+    }
+
+    def websocket(host, port, timeout_s):
+        if port not in handshakes:
+            raise ConnectionRefusedError("refused")
+        return handshakes[port]
+
+    def http(endpoint, timeout_s):
+        if endpoint.endswith(":8777"):
+            return {"server": {"serving_backend": "cosmos"}}
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(policy_servers, "_probe_websocket", websocket)
+    monkeypatch.setattr(policy_servers, "_probe_http", http)
+    picked = {
+        port: policy_servers.auto_policy_type(
+            policy_servers.inspect_policy_server("auto", "localhost", port)
+        )
+        for port in (8000, 8001, 8002, 8003, 8777, 9999)
+    }
+    assert picked == {
+        8000: "openpi", 8001: "openpi_rtc", 8002: "openpi_force_adaln",
+        8003: None, 8777: "cosmos", 9999: None,
+    }
+    unmatched = policy_servers.inspect_policy_server("auto", "localhost", 8003)
+    assert unmatched.reachable and not unmatched.compatible
+    assert "by hand in the Eval row" in unmatched.error
+    assert policy_servers.auto_policy_problem(unmatched) == unmatched.error
+    down = policy_servers.inspect_policy_server("auto", "localhost", 9999)
+    assert not down.reachable and down.policy_type == "auto"
+    assert "ws://localhost:9999` is not reachable" in policy_servers.auto_policy_problem(down)
+    cosmos = policy_servers.inspect_policy_server("auto", "localhost", 8777)
+    assert cosmos.transport == "cosmos_http" and cosmos.picked_from
+    assert "picked from the server" in policy_servers.policy_server_help(cosmos)
+    assert policy_servers.auto_policy_problem(cosmos) is None
+
+
+def test_auto_policy_asks_the_tasks_configured_server_when_nothing_is_typed():
+    from dual_flexiv_control.dashboard import policy_servers
+
+    policy_servers._endpoint_cache.clear()
+    configured = policy_servers.eval_policy_endpoint(["runtime.sim=true"], None, None, None)
+    assert configured == ("openpi", "localhost", 8000)
+    typed = policy_servers.eval_policy_endpoint(["runtime.sim=true"], None, "10.0.0.7", 8123)
+    assert typed == ("openpi", "10.0.0.7", 8123)
+
+
+def test_every_profile_with_server_match_composes():
+    from dual_flexiv_control.policy.profiles import profile_server_matches
+    from dual_flexiv_control.session import compose_config
+
+    matches = profile_server_matches()
+    assert set(matches) == {"openpi", "openpi_rtc", "openpi_force_adaln", "cosmos"}
+    for name, block in matches.items():
+        cfg = compose_config([f"policy={name}", "runtime.sim=true"])
+        assert {key: tuple(values) for key, values in cfg.policy.server_match.items()} == block
+
+
+
+def test_policy_server_camera_requirement_is_checked_against_the_rig():
+    from dual_flexiv_control.dashboard.policy_servers import PolicyServerInfo
+    from dual_flexiv_control.dashboard.policy_servers import camera_requirement
+    from dual_flexiv_control.dashboard.policy_servers import camera_requirement_label
+    from dual_flexiv_control.policy.cameras import camera_contract_metadata
+    from dual_flexiv_control.policy.cameras import rig_camera_ids
+
+    rig = rig_camera_ids({
+        "wrist_left": {"views": ["color", "depth"]},
+        "static": {"views": ["left", "right"]},
+    })
+    assert rig == ("wrist_left", "static_left", "static_right")
+
+    def info(metadata, reachable=True):
+        return PolicyServerInfo(
+            policy_type="openpi", adapter="openpi", transport="websocket",
+            endpoint="ws://h:1", reachable=reachable, metadata=metadata,
+        )
+
+    # This repo's servers list camera_keys; jeju-style servers send a contract.
+    ours = info({"camera_keys": ["static_left", "wrist_left"]})
+    assert camera_requirement(ours, rig) == (("static_left", "wrist_left"), None)
+    assert camera_requirement_label(ours) == " · cameras `static_left`, `wrist_left`"
+    contract = info({"camera_contract": camera_contract_metadata(["static_left", "wrist_right"])})
+    required, problem = camera_requirement(contract, rig)
+    assert required == ("static_left", "wrist_right")
+    assert "`wrist_right`" in problem and "does not have" in problem
+    assert camera_requirement(info({}), rig) == (None, None)
+    assert camera_requirement(info({"camera_keys": ["wrist_right"]}, reachable=False), rig) == (None, None)
+    broken = info({"camera_contract": {"schema": "other"}})
+    assert camera_requirement(broken, rig)[1].startswith("Invalid policy camera contract")
+    assert camera_requirement_label(broken) == ""
+    assert camera_requirement_label(info({"camera_contract": camera_contract_metadata([])})) == " · no cameras"
+
+
+def test_openpi_adapter_sends_canonical_cameras_only_for_a_camera_contract():
+    import numpy as np
+
+    from dual_flexiv_control.policy.adapter import build_adapter
+    from dual_flexiv_control.policy.cameras import camera_contract_metadata
+    from dual_flexiv_control.session import compose_config
+
+    cfg = compose_config(["policy=openpi", "runtime.sim=true"])
+    adapter = build_adapter(cfg.policy)
+    adapter.configure_server_metadata({"camera_keys": ["static_left"]})
+    assert adapter._camera_contract is None  # wire keys stay with the profile YAML
+    adapter.configure_server_metadata(
+        {"camera_contract": camera_contract_metadata(["static_left"])}
+    )
+    assert adapter._camera_contract.required_camera_ids == ("static_left",)

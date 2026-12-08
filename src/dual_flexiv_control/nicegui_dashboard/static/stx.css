@@ -11,12 +11,9 @@
 @font-face { font-family: "Source Code Pro"; font-weight: 100 900; font-style: normal;
   src: url("/_dfc/static/fonts/SourceCodeVF-Upright.woff2") format("woff2"); }
 
-:root {
-  --text-color: rgb(250, 250, 250);
-  --primary-color: rgb(255, 75, 75);
-  --background-color: rgb(14, 17, 23);
-  --secondary-background-color: rgb(38, 39, 48);
-}
+/* Streamlit 1.58 defines no --text-color / --primary-color / --background-color /
+   --secondary-background-color, so the page CSS rules that read them fall back there.
+   They stay undefined here for the same result (the policy progress bar relies on it). */
 html { font-size: 16px !important; }
 html body {
   margin: 0; font-family: "Source Sans", sans-serif; font-size: 16px; font-weight: 400;
@@ -83,6 +80,7 @@ html body {
 .stx-hb-end { justify-content: end; }
 @media (max-width: 640px) { .stx-col { min-width: calc(100% - 1.5rem); } }
 .stx-col-vcenter { margin-top: auto; margin-bottom: auto; }
+.stx-col-vbottom { margin-top: auto; }
 .stx-ec { width: 100%; height: auto; max-width: 100%; min-width: 1rem; position: relative;
   overflow: visible; }
 .stx-ec-left { text-align: left; }
@@ -186,6 +184,8 @@ html body {
 .stx-select-caret { width: 2px; min-width: 2px; height: 19.6px; }
 .stx-select-placeholder { position: absolute; top: 9.2px; left: 8px; right: -8px; bottom: 9.2px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgba(250, 250, 250, 0.6); }
+/* The task selector's value box has no padding (see _PAGE_CSS). */
+.st-key-task_sel_optional .stx-select-placeholder { left: 0; right: 0; }
 .stx-select-arrow { display: flex; position: relative; flex: 0 0 auto; align-items: center; padding-right: 8px; }
 .stx-select-chevron svg { width: 20px; height: 20px; fill: rgb(250, 250, 250); display: block; }
 .stx-select-clear { cursor: pointer; }
@@ -282,8 +282,10 @@ html body {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stx-menu .stx-option:hover .stx-option-text, .stx-menu .stx-option-selected .stx-option-text {
   background: rgba(172, 177, 195, 0.15); }
-.stx-menu.stx-popover { padding: calc(1rem + 1px); max-height: none !important; min-width: 20rem;
+.stx-menu.stx-popover { padding: calc(1.5rem - 1px); max-height: 70vh !important; min-width: 20rem;
+  max-width: min(44rem, calc(100vw - 2rem)) !important; overflow: auto;
   background: rgb(14, 17, 23); border: 1px solid rgba(250, 250, 250, 0.2); }
+.stx-menu.stx-popover.stx-popover-stretch { min-width: 10rem; }
 .q-tooltip.stx-tooltip { background: rgb(38, 39, 48); color: rgb(250, 250, 250); font-size: 0.875rem;
   font-family: "Source Sans", sans-serif; line-height: 1.6; padding: 6px 12px; border-radius: 0.5rem;
   max-width: min(672px, calc(100vw - 1rem)); box-shadow: rgba(0, 0, 0, 0.16) 0 1px 4px; white-space: normal; }
@@ -312,8 +314,6 @@ html body {
   align-items: center; justify-content: center; padding: 0; background: transparent;
   border: 1px solid transparent; color: inherit; cursor: pointer; }
 .stx-dialog-close:hover { color: rgb(255, 75, 75); }
-.stx-placeholder { border: 1px dashed rgba(250, 250, 250, 0.35); border-radius: 0.5rem; padding: 1rem;
-  color: rgba(250, 250, 250, 0.75); background: rgba(250, 250, 250, 0.03); }
 
 /* --- Storage / Policy Learning additions ------------------------------------ */
 /* Streamlit drops a checkbox that sits directly in a column to the input baseline. */
@@ -321,6 +321,7 @@ html body {
 .stx-check-collapsed .stx-check-label-inner { display: none; }
 .stx-check-disabled label { cursor: not-allowed; }
 .stx-check-disabled .stx-check-box { opacity: 0.4; }
+.stx-check-disabled .stx-check-label-inner > .stx-md-small { color: rgba(250, 250, 250, 0.4); }
 .stx-seg[disabled] { cursor: not-allowed; color: rgba(250, 250, 250, 0.4); }
 .stx-seg[disabled]:hover { background-color: transparent; }
 .stx-iframe-fixed { display: block; }
@@ -351,6 +352,34 @@ a.stx-link-btn:hover { text-decoration: none; }
 .stx-number input { -moz-appearance: textfield; }
 .stx-number-steps { display: flex; flex: 0 0 auto; }
 .stx-number-step { width: 2rem; height: 100%; border: none; background: transparent; cursor: pointer;
-  color: rgb(250, 250, 250); font-size: 1rem; line-height: 1; }
+  color: rgb(250, 250, 250); font-size: 1rem; line-height: 1; padding: 1px 6px;
+  display: flex; align-items: center; justify-content: center; }
 .stx-number-step:hover { background-color: rgb(255, 75, 75); }
 .stx-subheader { width: 100%; margin-bottom: -1rem; }
+
+/* --- Policy Learning: toggle, disabled link, json ------------------------------- */
+.stx-toggle label { display: flex; align-items: flex-start; cursor: pointer; }
+.stx-toggle-track { display: flex; align-items: center; box-sizing: border-box; flex: 0 0 auto;
+  width: 2rem; height: 1rem; margin: 4px 0 0; padding: 0 2px; border-radius: 9999px;
+  background-color: rgba(250, 250, 250, 0.2); transition: background-color 150ms; }
+.stx-toggle-knob { width: 0.75rem; height: 0.75rem; border-radius: 50%;
+  background-color: rgb(250, 250, 250); transition: transform 150ms; }
+.stx-toggle.stx-check-on .stx-toggle-track { background-color: rgb(255, 75, 75); }
+.stx-toggle.stx-check-on .stx-toggle-knob { transform: translateX(1rem); }
+.stx-vb-col > .stx-ec > .stx-checkbox.stx-toggle { margin-top: 0; }
+.stx-icon-material { display: flex; align-items: center; flex: 0 0 auto; width: 1rem; height: 1rem; }
+.stx-icon-material > span { display: flex; width: 1rem; height: 1rem; }
+a.stx-link-btn-disabled { cursor: not-allowed; pointer-events: auto;
+  color: rgba(250, 250, 250, 0.4); border-color: rgba(250, 250, 250, 0.2); }
+.stx-number input:disabled { cursor: not-allowed; color: rgba(250, 250, 250, 0.4); }
+.stx-number-step:disabled { cursor: not-allowed; color: rgba(250, 250, 250, 0.4);
+  background: transparent; }
+.stJson { overflow: auto; }
+.stx-json { font-family: "Source Code Pro", monospace; cursor: default; position: relative;
+  background-color: rgb(14, 17, 23); font-size: 0.875rem; font-weight: 400; white-space: pre-wrap; }
+.stx-json .collapsed-icon, .stx-json .node-ellipsis { display: none !important; }
+.stx-json .stx-json-collapsed > span .collapsed-icon { display: inline !important; }
+.stx-json .stx-json-collapsed > span .expanded-icon,
+.stx-json .stx-json-collapsed > .pushed-content { display: none; }
+.stx-json .stx-json-collapsed > .node-ellipsis { display: inline-block !important; }
+.stx-json .object-key-val:not(.stx-json-collapsed) > .brace-row > span { padding-left: 3px; }

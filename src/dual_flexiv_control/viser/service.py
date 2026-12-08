@@ -17,6 +17,9 @@ from .consumer import DEFAULT_VIEWER_RATE_HZ
 from .consumer import ViserConsumerHandle
 from .consumer import start_consumer
 from .consumer import stop_consumer
+from .scene_cloud import find_calibration
+from .scene_cloud import start_producer
+from .scene_cloud import stop_producer
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9090
@@ -111,12 +114,25 @@ def start_service(
             runtime_dir or os.environ.get("DFC_RUNTIME_DIR") or cfg.runtime.runtime_dir
         )
         stream_names = schema.scene_stream_names(camera_names=tuple(cameras))
+        # Calibrated stereo scene cloud: on whenever a calibration is found,
+        # unless DFC_SCENE_CLOUD=0.
+        scene_cloud, scene_cloud_note = None, ""
+        if os.environ.get("DFC_SCENE_CLOUD", "1").strip() not in ("0", "false", "off"):
+            scene_cloud, scene_cloud_note = find_calibration(runtime_dir, cfg.cameras)
+            if scene_cloud is not None:
+                stream_names = [
+                    *stream_names, scene_cloud.left_stream, scene_cloud.depth_stream,
+                ]
+                # The depth stream has its own producer process: it runs
+                # whether or not anyone has the viewer open.
+                start_producer(runtime_dir, scene_cloud)
         env_host, env_port = endpoint_from_env()
         host, port = host or env_host, int(port or env_port)
         consumer = start_consumer(
             runtime_dir, stream_names, host, port, viewer_rate_hz,
             cameras=cameras, factr_urdfs=factr_urdfs,
             factr_max_age_s=float(cfg.factr.max_age_s),
+            scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
         )
         _SERVICE = ViserService(
             host, port, runtime_dir, stream_names, consumer, viewer_rate_hz
@@ -137,6 +153,7 @@ def service_if_started() -> ViserService | None:
 def stop_service() -> None:
     global _SERVICE
     with _LOCK:
+        stop_producer()
         stop_consumer()
         _SERVICE = None
 

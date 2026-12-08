@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,10 +17,17 @@ from ..interfaces.factr.interface import TELEMETRY_VECTOR_FIELDS
 from ..visualization import schema
 from .history import PlotHistoryArchive
 
-HISTORY_LENGTH = 1024
+#: The live view always shows exactly this much of the newest data.
+LIVE_WINDOW_S = 30.0
+#: Live plots draw at most one point per series per 1/LIVE_DISPLAY_HZ seconds.
+LIVE_DISPLAY_HZ = 30.0
+#: Browser-side cap per trace: the window plus two seconds of slack.
+LIVE_MAX_POINTS = int((LIVE_WINDOW_S + 2.0) * LIVE_DISPLAY_HZ)
+#: Safety cap on retained RAM samples per series (30 s of a 2 kHz stream).
+LIVE_RETAINED_MAX = 65536
 # Increment when a live Dash process must be rebuilt rather than merely picking
 # up an asset file.  The dashboard uses this to roll only the plot consumer.
-PLOT_VIEW_REVISION = 22
+PLOT_VIEW_REVISION = 23
 PLOT_HEIGHT_PX = 189
 PLOT_VALUE_HEIGHT_PX = 28
 PLOT_CARD_HEIGHT_PX = PLOT_HEIGHT_PX + PLOT_VALUE_HEIGHT_PX
@@ -289,7 +297,7 @@ SPECS_BY_STREAM: dict[str, tuple[PlotSpec, ...]] = {
 @dataclass
 class _Series:
     points: deque[tuple[int, float, np.ndarray]] = field(
-        default_factory=lambda: deque(maxlen=HISTORY_LENGTH)
+        default_factory=lambda: deque(maxlen=LIVE_RETAINED_MAX)
     )
     version: int = 0
 
@@ -299,11 +307,19 @@ class _Series:
         self.version += 1
         point = (self.version, float(timestamp), value.copy())
         self.points.append(point)
+        # RAM only serves the live window; older samples live on disk.
+        oldest = point[1] - LIVE_WINDOW_S
+        while self.points[0][1] < oldest:
+            self.points.popleft()
         return point
 
 
 class PlotStore:
-    """Thread-safe bridge from polling to live RAM and chunked disk history."""
+    """Thread-safe bridge from polling to the live RAM window.
+
+    ``history_root`` additionally archives every sample to disk; the dashboard's
+    plot consumer leaves it off, so nothing older than the window is kept.
+    """
 
     def __init__(self, history_root: str | Path | None = None) -> None:
         self._lock = threading.RLock()
@@ -313,6 +329,11 @@ class PlotStore:
         self._epoch = 0
         self._run_id: str | None = None
         self._origin_t_ns: int | None = None
+        self._latest: float | None = None
+
+    @property
+    def history_root(self) -> Path | None:
+        return self._history_root
 
     def attach(self, run_id: str) -> None:
         with self._lock:
@@ -330,6 +351,7 @@ class PlotStore:
         self._epoch += 1
         self._run_id = run_id
         self._origin_t_ns = None
+        self._latest = None
         self._series = {spec.key: _Series() for spec in PLOT_SPECS}
         if run_id is not None and self._history_root is not None:
             try:
@@ -369,6 +391,7 @@ class PlotStore:
                 )
             timestamp = (int(t_ns) - self._origin_t_ns) / 1e9
             point = self._series[key].append(timestamp, vector)
+            self._latest = timestamp if self._latest is None else max(self._latest, timestamp)
             if self._archive is not None:
                 self._archive.append(key, *point)
         return True
@@ -386,93 +409,23 @@ class PlotStore:
         with self._lock:
             self._close_archive()
 
-    def _metadata(self, requested_keys: set[str] | None) -> tuple[list[str], dict | None]:
+    def _available(self) -> list[str]:
         available = {
             key for key, buffer in self._series.items()
             if buffer.points
         }
         if self._archive is not None:
             available.update(self._archive.available())
-            time_range = self._archive.bounds(requested_keys)
-        else:
-            time_starts = []
-            time_ends = []
-            for key, buffer in self._series.items():
-                if requested_keys is not None and key not in requested_keys:
-                    continue
-                if buffer.points:
-                    time_starts.append(buffer.points[0][1])
-                    time_ends.append(buffer.points[-1][1])
-            time_range = (
-                {"min": min(time_starts), "max": max(time_ends)}
-                if time_starts else None
-            )
-        return sorted(available), time_range
+        return sorted(available)
 
-    def history_snapshot(
-        self,
-        center: float,
-        *,
-        span_s: float,
-        keys: set[str],
-        max_samples: int = HISTORY_LENGTH,
-    ) -> dict:
-        """Load a bounded browser window around ``center`` from disk history."""
-        with self._lock:
-            available, time_range = self._metadata(keys)
-            if time_range is None:
-                return {
-                    "epoch": self._epoch,
-                    "run_id": self._run_id,
-                    "available": available,
-                    "time_range": None,
-                    "window": None,
-                    "series": {},
-                }
-            lower, upper = float(time_range["min"]), float(time_range["max"])
-            span_s = max(0.001, float(span_s))
-            start, end = float(center) - span_s / 2.0, float(center) + span_s / 2.0
-            if start < lower:
-                end += lower - start
-                start = lower
-            if end > upper:
-                start -= end - upper
-                end = upper
-            start = max(lower, start)
-            end = min(upper, max(start, end))
-            series = {}
-            for key in keys:
-                if self._archive is not None:
-                    try:
-                        points = self._archive.window(
-                            key, start, end, max_points=max_samples
-                        )
-                    except (OSError, sqlite3.Error):
-                        log.exception("could not read Plotly history for %s", key)
-                        points = []
-                else:
-                    points = [
-                        point for point in self._series[key].points
-                        if start <= point[1] <= end
-                    ]
-                if not points:
-                    continue
-                series[key] = {
-                    "version": points[-1][0],
-                    "x": [point[1] for point in points],
-                    "y": np.stack([point[2] for point in points]),
-                }
-            return {
-                "epoch": self._epoch,
-                "run_id": self._run_id,
-                "available": available,
-                "time_range": time_range,
-                "window": {"min": start, "max": end},
-                "series": series,
-            }
+    def _window(self) -> dict | None:
+        """The live x range: the newest ``LIVE_WINDOW_S`` of any series."""
+        if self._latest is None:
+            return None
+        return {"min": self._latest - LIVE_WINDOW_S, "max": self._latest}
 
     def live_snapshot(self, *, keys: set[str]) -> dict:
-        """Return the contiguous full-rate suffix retained for live plotting."""
+        """Return every retained sample (the newest ``LIVE_WINDOW_S``)."""
         return self.snapshot(keys=keys)
 
     def snapshot(
@@ -484,12 +437,17 @@ class PlotStore:
         cursors = cursors or {}
         requested_keys = None if keys is None else set(keys)
         with self._lock:
+            window = self._window()
             series = {}
             for key, buffer in self._series.items():
                 if requested_keys is not None and key not in requested_keys:
                     continue
                 cursor = int(cursors.get(key, 0))
-                fresh = [point for point in buffer.points if point[0] > cursor]
+                fresh = [
+                    point for point in buffer.points
+                    if point[0] > cursor
+                    and (window is None or point[1] >= window["min"])
+                ]
                 if not fresh:
                     continue
                 series[key] = {
@@ -497,14 +455,34 @@ class PlotStore:
                     "x": [point[1] for point in fresh],
                     "y": np.stack([point[2] for point in fresh]),
                 }
-            available, time_range = self._metadata(requested_keys)
             return {
                 "epoch": self._epoch,
                 "run_id": self._run_id,
-                "available": available,
-                "time_range": time_range,
+                "available": self._available(),
+                "window": window,
                 "series": series,
             }
+
+
+def thin_for_display(
+    series: dict, last_sent: float | None
+) -> tuple[list[float], np.ndarray, float | None]:
+    """Keep the first sample of each 1/LIVE_DISPLAY_HZ bin not yet drawn.
+
+    Bins are absolute, so successive increments continue the same grid and a
+    bin already drawn by an earlier tick is never drawn twice.
+    """
+    x_values = np.asarray(series["x"], dtype=np.float64)
+    bins = np.floor(x_values * LIVE_DISPLAY_HZ)
+    previous = np.concatenate((
+        [-np.inf if last_sent is None else np.floor(last_sent * LIVE_DISPLAY_HZ)],
+        np.maximum.accumulate(bins)[:-1],
+    ))
+    keep = bins > previous
+    if not keep.any():
+        return [], series["y"][:0], last_sent
+    kept = x_values[keep]
+    return kept.tolist(), series["y"][keep], float(kept[-1])
 
 
 def empty_figure(spec: PlotSpec) -> dict:
@@ -514,8 +492,8 @@ def empty_figure(spec: PlotSpec) -> dict:
             {
                 # One page owns 56 small plots. SVG line traces avoid exhausting
                 # the browser's limited WebGL contexts; incremental extension
-                # keeps their contiguous 1024-point windows inexpensive while
-                # the UI publishes every pending stream sample at 3 Hz.
+                # of a 30 s window thinned to LIVE_DISPLAY_HZ keeps them cheap
+                # at the 3 Hz UI rate.
                 "type": "scatter",
                 "mode": "lines",
                 "name": label,
@@ -535,19 +513,6 @@ def empty_figure(spec: PlotSpec) -> dict:
             "height": PLOT_HEIGHT_PX,
             "hovermode": "x unified",
             "uirevision": spec.key,
-            "shapes": [{
-                "name": "scrub-playhead",
-                "type": "line",
-                "xref": "x",
-                "yref": "paper",
-                "x0": 0.0,
-                "x1": 0.0,
-                "y0": 0.0,
-                "y1": 1.0,
-                "line": {"color": "#f4d35e", "width": 1.5},
-                "layer": "above",
-                "visible": False,
-            }],
             "legend": {
                 "orientation": "h", "yanchor": "bottom", "y": 1.01,
                 "xanchor": "right", "x": 1.0, "font": {"size": 10},
@@ -564,7 +529,7 @@ def history_figure(
     *,
     x_range: tuple[float, float] | None = None,
 ) -> dict:
-    """Build a newly mounted graph from its complete retained history."""
+    """Build a newly mounted graph from its retained live window."""
     figure = empty_figure(spec)
     if x_range is not None:
         figure["layout"]["xaxis"]["range"] = [float(x_range[0]), float(x_range[1])]
@@ -687,33 +652,10 @@ def create_dash_app(store: PlotStore, rate_hz: float):
     interval_ms = max(1, round(1000.0 / float(rate_hz)))
     app.layout = html.Div([
         dcc.Store(id="plot-cursors", storage_type="memory"),
-        dcc.Store(id="scrub-range", storage_type="memory"),
+        dcc.Store(id="live-window", storage_type="memory"),
+        dcc.Store(id="live-window-sink", storage_type="memory"),
         dcc.Interval(id="plot-tick", interval=interval_ms, n_intervals=0),
         html.Div([
-            dcc.Checklist(
-                id="scrub-live",
-                options=[{"label": "Follow live", "value": "live"}],
-                value=["live"],
-                inline=True,
-                className="scrub-live",
-                inputClassName="scrub-live-input",
-                labelClassName="scrub-live-label",
-            ),
-            html.Div(
-                dcc.Slider(
-                    id="time-scrubber",
-                    min=0.0,
-                    max=1.0,
-                    step=0.001,
-                    value=0.0,
-                    marks={0.0: "0.00s", 1.0: "1.00s"},
-                    disabled=True,
-                    updatemode="mouseup",
-                    tooltip={"placement": "bottom", "always_visible": False},
-                ),
-                className="scrub-slider",
-            ),
-            html.Output("0.000 s", id="scrub-time-label", className="scrub-time-label"),
             html.Div(
                 "waiting for streams", id="stream-status", className="stream-status"
             ),
@@ -747,14 +689,14 @@ def create_dash_app(store: PlotStore, rate_hz: float):
         *(Output(f"{tab}-empty-state", "className") for tab in TAB_EMPTY_MESSAGES),
         Output("plot-cursors", "data"),
         Output("stream-status", "children"),
-        Output("scrub-range", "data"),
+        Output("live-window", "data"),
         Input("plot-tick", "n_intervals"),
         State("plot-tabs", "value"),
         State("plot-cursors", "data"),
     )
     def update_plots(_tick, active_tab, cursor_state):
         initial_load = cursor_state is None
-        cursor_state = cursor_state or {"epoch": None, "versions": {}}
+        cursor_state = cursor_state or {"epoch": None, "versions": {}, "sent": {}}
         if active_tab not in TAB_EMPTY_MESSAGES:
             active_tab = "leader"
         active_specs = tuple(spec for spec in PLOT_SPECS if spec.tab == active_tab)
@@ -779,7 +721,8 @@ def create_dash_app(store: PlotStore, rate_hz: float):
             snapshot = store.live_snapshot(keys=active_keys)
         rebuild_active = rebuild_active or epoch_changed
         status = (
-            f"stream {snapshot['run_id']} · UI {rate_hz:g} Hz · full-rate data · disk history"
+            f"stream {snapshot['run_id']} · live, last {LIVE_WINDOW_S:g} s · "
+            f"UI {rate_hz:g} Hz"
             if snapshot["run_id"] else f"waiting for streams · UI {rate_hz:g} Hz"
         )
         status += " · double-click plot to expand"
@@ -791,25 +734,36 @@ def create_dash_app(store: PlotStore, rate_hz: float):
             for tab in TAB_EMPTY_MESSAGES
         ]
 
+        window = snapshot["window"]
+        x_range = None if window is None else (window["min"], window["max"])
+
         if rebuild_active:
             # A selected Tab's graphs are freshly mounted, so replace their base
-            # figures with the retained history instead of sending an increment.
+            # figures with the retained window instead of sending an increment.
             # A run change also clears the inactive figure props before their next
             # full rebuild.
             figures = [
                 empty_figure(spec) if epoch_changed and not initial_load else no_update
                 for spec in PLOT_SPECS
             ]
-            versions = (
-                {} if epoch_changed else dict(cursor_state.get("versions") or {})
-            )
+            keep_cursors = not epoch_changed
+            versions = dict(cursor_state.get("versions") or {}) if keep_cursors else {}
+            sent = dict(cursor_state.get("sent") or {}) if keep_cursors else {}
             for spec in active_specs:
                 fresh = snapshot["series"].get(spec.key)
-                figures[PLOT_SPECS.index(spec)] = history_figure(spec, fresh)
                 if fresh is None:
+                    figures[PLOT_SPECS.index(spec)] = history_figure(
+                        spec, None, x_range=x_range
+                    )
                     versions.pop(spec.key, None)
-                else:
-                    versions[spec.key] = fresh["version"]
+                    sent.pop(spec.key, None)
+                    continue
+                x_values, matrix, last = thin_for_display(fresh, None)
+                figures[PLOT_SPECS.index(spec)] = history_figure(
+                    spec, {"x": x_values, "y": matrix}, x_range=x_range
+                )
+                versions[spec.key] = fresh["version"]
+                sent[spec.key] = last
             return [
                 *figures,
                 *([no_update] * len(PLOT_SPECS)),
@@ -818,29 +772,35 @@ def create_dash_app(store: PlotStore, rate_hz: float):
                     "epoch": snapshot["epoch"],
                     "active_tab": active_tab,
                     "versions": versions,
+                    "sent": sent,
                 },
                 status,
-                snapshot["time_range"],
+                window,
             ]
 
         versions = dict(cursor_state.get("versions") or {})
+        sent = dict(cursor_state.get("sent") or {})
         extensions = []
         for spec in PLOT_SPECS:
             fresh = snapshot["series"].get(spec.key)
             if fresh is None:
                 extensions.append(no_update)
                 continue
-            matrix = fresh["y"]
-            x_values = fresh["x"]
+            versions[spec.key] = fresh["version"]
+            x_values, matrix, sent[spec.key] = thin_for_display(
+                fresh, sent.get(spec.key)
+            )
+            if not x_values:
+                extensions.append(no_update)
+                continue
             extensions.append([
                 {
                     "x": [x_values for _ in range(spec.dim)],
                     "y": [matrix[:, i].tolist() for i in range(spec.dim)],
                 },
                 list(range(spec.dim)),
-                HISTORY_LENGTH,
+                LIVE_MAX_POINTS,
             ])
-            versions[spec.key] = fresh["version"]
         return [
             *([no_update] * len(PLOT_SPECS)),
             *extensions,
@@ -849,142 +809,25 @@ def create_dash_app(store: PlotStore, rate_hz: float):
                 "epoch": snapshot["epoch"],
                 "active_tab": active_tab,
                 "versions": versions,
+                "sent": sent,
             },
             status,
-            snapshot["time_range"],
+            window,
         ]
 
-    scrub_figure_outputs = [
-        Output(spec.graph_id, "figure", allow_duplicate=True)
-        for spec in PLOT_SPECS
-    ]
-
-    @app.callback(
-        *scrub_figure_outputs,
-        Output("plot-cursors", "data", allow_duplicate=True),
-        Output("plot-tick", "disabled"),
-        Input("time-scrubber", "value"),
-        Input("plot-tabs", "value"),
-        Input("scrub-live", "value"),
-        State("plot-cursors", "data"),
-        prevent_initial_call=True,
-    )
-    def scrub_plots(selected_time, active_tab, live_values, cursor_state):
-        if active_tab not in TAB_EMPTY_MESSAGES:
-            active_tab = "leader"
-        active_specs = tuple(spec for spec in PLOT_SPECS if spec.tab == active_tab)
-        active_keys = {spec.key for spec in active_specs}
-        follow_live = "live" in (live_values or [])
-
-        if follow_live:
-            snapshot = store.live_snapshot(keys=active_keys)
-            figures = [no_update] * len(PLOT_SPECS)
-            versions = (
-                {}
-                if not cursor_state or cursor_state.get("epoch") != snapshot["epoch"]
-                else dict(cursor_state.get("versions") or {})
-            )
-            for spec in active_specs:
-                fresh = snapshot["series"].get(spec.key)
-                figures[PLOT_SPECS.index(spec)] = history_figure(spec, fresh)
-                if fresh is None:
-                    versions.pop(spec.key, None)
-                else:
-                    versions[spec.key] = fresh["version"]
-            return [
-                *figures,
-                {
-                    "epoch": snapshot["epoch"],
-                    "active_tab": active_tab,
-                    "versions": versions,
-                },
-                False,
-            ]
-
-        try:
-            center = float(selected_time)
-        except (TypeError, ValueError):
-            return [*([no_update] * len(PLOT_SPECS)), no_update, True]
-        if not np.isfinite(center):
-            return [*([no_update] * len(PLOT_SPECS)), no_update, True]
-
-        snapshot = store.history_snapshot(
-            center,
-            span_s=HISTORY_LENGTH / rate_hz,
-            keys=active_keys,
-        )
-        window = snapshot["window"]
-        x_range = None if window is None else (window["min"], window["max"])
-        figures = [no_update] * len(PLOT_SPECS)
-        for spec in active_specs:
-            figures[PLOT_SPECS.index(spec)] = history_figure(
-                spec,
-                snapshot["series"].get(spec.key),
-                x_range=x_range,
-            )
-        return [*figures, no_update, True]
-
-    @app.callback(
-        Output("time-scrubber", "min"),
-        Output("time-scrubber", "max"),
-        Output("time-scrubber", "marks"),
-        Output("time-scrubber", "value"),
-        Output("time-scrubber", "disabled"),
-        Input("scrub-range", "data"),
-        Input("scrub-live", "value"),
-        State("time-scrubber", "value"),
-    )
-    def update_scrubber(time_range, live_values, current_value):
-        if not time_range:
-            return 0.0, 1.0, {0.0: "0.00s", 1.0: "1.00s"}, 0.0, True
-
-        lower = float(time_range["min"])
-        latest = float(time_range["max"])
-        # Dash's slider needs a non-zero domain while the first sample is the
-        # only retained point.  The playhead still sits on that exact sample.
-        slider_max = max(latest, lower + 0.001)
-        midpoint = (lower + slider_max) / 2.0
-        marks = {
-            lower: f"{lower:.2f}s",
-            midpoint: f"{midpoint:.2f}s",
-            slider_max: f"{slider_max:.2f}s",
-        }
-        follow_live = "live" in (live_values or [])
-        if follow_live or current_value is None:
-            value = latest
-        else:
-            value = min(slider_max, max(lower, float(current_value)))
-        return lower, slider_max, marks, value, follow_live
-
+    # extendData cannot move an axis, so the browser pins every mounted plot
+    # to the newest window after each update (assets/live_window.js).
     app.clientside_callback(
         """
-        function(value, dragValue, _activeTab, liveValues) {
-            const followLive = (liveValues || []).includes("live");
-            const triggered = (
-                (window.dash_clientside.callback_context.triggered || [])[0] || {}
-            ).prop_id || "";
-            const dragged = Number(dragValue);
-            const useDrag = (
-                !followLive
-                && triggered.endsWith(".drag_value")
-                && Number.isFinite(dragged)
-            );
-            const time = Number(useDrag ? dragValue : value);
-            if (!Number.isFinite(time)) return "—";
-            const showPlayhead = !followLive;
-            window.requestAnimationFrame(() => {
-                if (typeof window.dfcSetScrubTime === "function") {
-                    window.dfcSetScrubTime(time, showPlayhead);
-                }
-            });
-            return `${time.toFixed(3)} s`;
+        function(liveWindow) {
+            if (typeof window.dfcSetLiveWindow === "function") {
+                window.dfcSetLiveWindow(liveWindow);
+            }
+            return window.dash_clientside.no_update;
         }
         """,
-        Output("scrub-time-label", "children"),
-        Input("time-scrubber", "value"),
-        Input("time-scrubber", "drag_value"),
-        Input("plot-tabs", "value"),
-        Input("scrub-live", "value"),
+        Output("live-window-sink", "data"),
+        Input("live-window", "data"),
     )
 
     return app

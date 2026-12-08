@@ -638,6 +638,7 @@ def build_policy(
     if cfg.kind == "remote":
         from .contract import policy_contract_from_metadata  # noqa: PLC0415
         from .contract import validate_runtime_policy_contract  # noqa: PLC0415
+        from .cameras import required_cameras_from_metadata  # noqa: PLC0415
 
         transport = _build_transport(cfg, stop_event)
         try:
@@ -655,10 +656,28 @@ def build_policy(
             else:
                 validate_runtime_policy_contract(contract, cfg.control, layout)
             validate_rtc_server_metadata(cfg, metadata)
+            # The rig's cameras are fixed by its config: a server that names
+            # the cameras it needs is checked against them before any motion.
+            required_cameras = required_cameras_from_metadata(metadata)
+            if required_cameras is not None:
+                prefix = "observation.images."
+                available = {
+                    key[len(prefix):]
+                    for key in observer.image_keys
+                    if key.startswith(prefix)
+                }
+                missing = sorted(set(required_cameras) - available)
+                if missing:
+                    raise ValueError(
+                        "policy requires camera(s) absent from the Eval "
+                        f"observation: {missing}; available: {sorted(available)}"
+                    )
+            adapter = build_adapter(cfg)
+            adapter.configure_server_metadata(metadata)
         except Exception as exc:
             transport.close()
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
-        return RemotePolicy(build_adapter(cfg), transport, on_comm=on_comm)
+        return RemotePolicy(adapter, transport, on_comm=on_comm)
     raise ValueError(f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'code')")
 
 

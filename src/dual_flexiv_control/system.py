@@ -163,10 +163,6 @@ def build_consumer(
             config.recording,
             task_name or source_task or None,
             skill,
-            gripper_closed_threshold=(
-                config.skill.gripper_closed_threshold
-                if config.skill.binarize_gripper else None
-            ),
             factr=config.factr,
         )
     if config.runtime.phase == "home_pose":
@@ -208,9 +204,6 @@ def build_consumer(
         run_id,
         config.arms,
         config.cameras,
-        gripper_closed_threshold=getattr(
-            config.skill, "gripper_closed_threshold", 0.65
-        ),
         factr=config.factr,
     )
 

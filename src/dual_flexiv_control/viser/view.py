@@ -25,6 +25,7 @@ class ViserLiveView:
         self._events = deque(maxlen=64)
         self._phase_key = None
         self._background_color = None
+        self.scene_cloud_status = ""
 
         server.gui.configure_theme(
             control_layout="fixed", control_width="small", dark_mode=True,
@@ -57,6 +58,7 @@ class ViserLiveView:
         self.scene.update_factr({})
         self.scene.clear_targets()
         self.scene.update_depth(None, None)
+        self.scene.update_scene_cloud(None, None)
 
     def update_session(self, state: dict | None) -> None:
         state = state or {}
@@ -77,7 +79,9 @@ class ViserLiveView:
         self._status.content = (
             f"**Mode:** `{phase}`" + (f" · **{task}**" if task else "") + "  \n"
             f"**Stream run:** `{self.attached_run or 'waiting'}`  \n"
-            f"**Health:** {health}{pending_text}\n\n"
+            f"**Health:** {health}{pending_text}"
+            + (f"  \n**Scene cloud:** {self.scene_cloud_status}" if self.scene_cloud_status else "")
+            + "\n\n"
             f"Newest-value polling at **{self.rate_hz:g} Hz**. This viewer is lossy "
             "and non-authoritative; producer rings retain native-rate history."
         )

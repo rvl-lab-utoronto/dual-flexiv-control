@@ -322,6 +322,7 @@ class RobotScene:
         self._traces = {}
         self._tips = {}
         self._depth = None
+        self._scene_cloud = None
         self._frustums = {}
 
         server.scene.set_up_direction("+z")
@@ -522,3 +523,18 @@ class RobotScene:
             self._depth.points = points
             self._depth.colors = colors
             self._depth.visible = True
+
+    def update_scene_cloud(self, points: np.ndarray | None, colors: np.ndarray | None) -> None:
+        """Calibrated stereo cloud of the workspace, already in world coordinates."""
+        if points is None or colors is None or not len(points):
+            if self._scene_cloud is not None:
+                self._scene_cloud.visible = False
+            return
+        if self._scene_cloud is None:
+            self._scene_cloud = self.server.scene.add_point_cloud(
+                "/scene/cloud", points, colors, point_size=0.003, precision="float32",
+            )
+        else:
+            self._scene_cloud.points = points
+            self._scene_cloud.colors = colors
+            self._scene_cloud.visible = True

@@ -6,6 +6,9 @@ import abc
 
 import numpy as np
 
+from .cameras import CameraContract
+from .cameras import camera_contract_from_metadata
+from .cameras import canonical_camera_key
 from .client import PolicyError
 
 _IMAGE_PREFIX = "observation.images."
@@ -40,6 +43,9 @@ class PolicyEndpointAdapter(abc.ABC):
     def __init__(self, cfg) -> None:
         self.cfg = cfg
 
+    def configure_server_metadata(self, metadata: object) -> None:
+        """Adopt what the server advertised in its handshake (default: nothing)."""
+
     @abc.abstractmethod
     def encode_request(self, observation: dict) -> dict:
         """Encode one canonical DFC observation for the endpoint."""
@@ -56,6 +62,13 @@ class OpenPIEndpointAdapter(PolicyEndpointAdapter):
     def __init__(self, cfg) -> None:
         super().__init__(cfg)
         self._last_dfc_state: np.ndarray | None = None
+        self._camera_contract: CameraContract | None = None
+
+    def configure_server_metadata(self, metadata: object) -> None:
+        try:
+            self._camera_contract = camera_contract_from_metadata(metadata)
+        except ValueError as exc:
+            raise PolicyError(f"invalid server observation metadata: {exc}") from exc
 
     @staticmethod
     def _indices(values, size: int, label: str) -> list[int]:
@@ -144,7 +157,26 @@ class OpenPIEndpointAdapter(PolicyEndpointAdapter):
                 raise PolicyError(f"OpenPI request leaves state indices unmapped: {missing}")
 
         payload: dict = {state_cfg.key: state}
-        if request.images:
+        if self._camera_contract is not None:
+            # A server that advertises the canonical camera contract consumes
+            # the rig's own camera IDs and translates them itself; the profile
+            # YAML's image mapping is deliberately ignored.
+            for camera_id in self._camera_contract.required_camera_ids:
+                canonical = _IMAGE_PREFIX + camera_id
+                if canonical not in observation:
+                    available = sorted(
+                        key[len(_IMAGE_PREFIX):]
+                        for key in observation
+                        if key.startswith(_IMAGE_PREFIX)
+                    )
+                    raise PolicyError(
+                        f"policy requires canonical camera {camera_id!r}, absent "
+                        f"from observation (available: {available})"
+                    )
+                payload[canonical_camera_key(camera_id)] = self._image(
+                    observation[canonical], "hwc", camera_id
+                )
+        elif request.images:
             images = {}
             for image_cfg in request.images:
                 canonical = _IMAGE_PREFIX + image_cfg.source

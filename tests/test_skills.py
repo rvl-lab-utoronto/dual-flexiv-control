@@ -413,25 +413,24 @@ def test_skill_loop_preserves_recorded_gripper_values_in_commands_and_recording(
     assert brain.gripper_commands[-1] == ("left", 0.2)
 
 
-def test_skill_loop_binarizes_gripper_strictly_above_threshold():
+def test_skill_loop_preserves_values_around_former_threshold():
     skill = _skill(frames=2, fps=15.0)
     skill.gripper["left"] = np.array([0.65, 0.650001])
     brain = FakeBrain({"left": skill.q["left"][0].copy()})
     loop = SkillLoop(
         brain, skill, {"left": _qpos_arm()},
-        gripper_closed_threshold=0.65,
     )
 
     loop._post(0)
     loop._post(1)
 
-    assert brain.gripper_commands == [("left", 0.0), ("left", 1.0)]
+    assert brain.gripper_commands == [("left", 0.65), ("left", 0.650001)]
 
 
-def test_binary_repeat_and_eval_dispatch_identically_through_shared_executor():
-    """Explicit binary replay and eval retain the same threshold semantics."""
+def test_continuous_repeat_and_eval_dispatch_identically_through_shared_executor():
+    """Replay and eval dispatch the same fractional widths without thresholding."""
     skill = _skill(frames=3, fps=15.0)
-    skill.gripper["left"] = np.array([0.0, 1.0, 1.0])
+    skill.gripper["left"] = np.array([0.2, 0.65, 0.83])
     arm = _qpos_arm()
 
     repeat_brain = FakeBrain({"left": skill.q["left"][0].copy()})
@@ -439,7 +438,6 @@ def test_binary_repeat_and_eval_dispatch_identically_through_shared_executor():
         repeat_brain,
         skill,
         {"left": arm},
-        gripper_closed_threshold=0.65,
     )
     raw_actions = np.stack([repeat._action(index) for index in range(skill.frames)])
     for index in range(skill.frames):
@@ -468,7 +466,6 @@ def test_binary_repeat_and_eval_dispatch_identically_through_shared_executor():
         repeat.layout,
         {"left": arm},
         num_timesteps=skill.frames,
-        gripper_closed_threshold=0.65,
         horizon_arms={},
     )
     for _ in range(skill.frames):
@@ -483,7 +480,7 @@ def test_binary_repeat_and_eval_dispatch_identically_through_shared_executor():
         np.stack([command for _, command in eval_brain.commands]),
     )
     assert repeat_brain.gripper_commands == eval_brain.gripper_commands
-    assert [value for _, value in eval_brain.gripper_commands] == [0.0, 1.0, 1.0]
+    assert [value for _, value in eval_brain.gripper_commands] == [0.2, 0.65, 0.83]
 
 
 def test_skill_loop_rejects_invalid_action_processing_settings():
@@ -492,10 +489,6 @@ def test_skill_loop_rejects_invalid_action_processing_settings():
     with pytest.raises(ValueError, match="command_frequency_hz"):
         SkillLoop(brain, skill, {"left": _qpos_arm()}, command_frequency_hz=0.0)
 
-    with pytest.raises(ValueError, match="gripper_closed_threshold"):
-        SkillLoop(
-            brain, skill, {"left": _qpos_arm()}, gripper_closed_threshold=1.1
-        )
 
 
 def test_skill_loop_holds_first_target_until_converged():
@@ -710,7 +703,7 @@ def test_right_wrist_skill_replay_uses_separate_dataset(tmp_path, task, name):
     assert wrist.recording_repo_id == f"dfc/{task}_skill_{name}_right_wrist"
     assert wrist.recording_repo_id != original.recording_repo_id
     assert wrist.skill.sides == ["left", "right"]
-    assert list(wrist.cameras) == ["wrist_right"]
+    assert list(wrist.cameras) == ["wrist_right", "static"]
 
 
 def test_skill_phase_coeffs_and_consumer(tmp_path):
@@ -733,8 +726,6 @@ def test_skill_phase_coeffs_and_consumer(tmp_path):
     assert consumer.command_frequency_hz == pytest.approx(
         config.brain.rate_hz
     )
-    assert config.skill.binarize_gripper is False
-    assert consumer.gripper_closed_threshold is None
     assert consumer.task is config.task
     assert consumer.recording is config.recording
     assert consumer.cameras is config.cameras
@@ -745,22 +736,17 @@ def test_skill_phase_coeffs_and_consumer(tmp_path):
         in consumer.live_visualization_stream_names
     )
     assert "cam/static/depth" not in consumer.live_visualization_stream_names
-    assert config.skill.gripper_closed_threshold == pytest.approx(0.65)
     # Only the taught side that is control-enabled with a qpos kind is driven.
     assert consumer.drive_sides == ["left"]
 
 
-def test_skill_binary_replay_is_explicitly_opt_in(tmp_path):
-    from dual_flexiv_control.system import build_consumer
+@pytest.mark.parametrize("override", ["skill.binarize_gripper=true", "skill.gripper_closed_threshold=0.7"])
+def test_removed_binary_gripper_options_are_rejected(override):
+    from hydra.errors import ConfigCompositionException
 
-    skills.save_skill(_skill(), tmp_path)
-    config = _compose([
-        "rig=bimanual", "runtime.phase=skill", f"skill.root={tmp_path}",
-        "skill.name=demo", "skill.binarize_gripper=true",
-        "skill.gripper_closed_threshold=0.7",
-    ])
-    consumer = build_consumer(config, "rid")
-    assert consumer.gripper_closed_threshold == pytest.approx(0.7)
+    with pytest.raises(ConfigCompositionException):
+        _compose(["rig=bimanual", override])
+
 
 
 def test_skill_config_validates_replay_timing_settings():

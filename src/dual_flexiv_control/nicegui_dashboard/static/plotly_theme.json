@@ -1,0 +1,344 @@
+{
+ "data": {},
+ "layout": {
+  "coloraxis": {
+   "colorscale": [
+    [
+     0,
+     "#004280"
+    ],
+    [
+     0.1111111111111111,
+     "#0054a3"
+    ],
+    [
+     0.2222222222222222,
+     "#0068c9"
+    ],
+    [
+     0.3333333333333333,
+     "#1c83e1"
+    ],
+    [
+     0.4444444444444444,
+     "#3d9df3"
+    ],
+    [
+     0.5555555555555556,
+     "#60b4ff"
+    ],
+    [
+     0.6666666666666666,
+     "#83c9ff"
+    ],
+    [
+     0.7777777777777778,
+     "#a6dcff"
+    ],
+    [
+     0.8888888888888888,
+     "#c7ebff"
+    ],
+    [
+     1,
+     "#e4f5ff"
+    ]
+   ],
+   "colorbar": {
+    "thickness": 16,
+    "xpad": 24,
+    "ticklabelposition": "outside",
+    "outlinecolor": "transparent",
+    "outlinewidth": 8,
+    "len": 0.75,
+    "y": 0.5745,
+    "title": {
+     "font": {
+      "color": "#e6eaf1",
+      "size": 14
+     }
+    },
+    "tickfont": {
+     "color": "#e6eaf1",
+     "size": 12
+    }
+   }
+  },
+  "colorscale": {
+   "diverging": [
+    [
+     0,
+     "#7d353b"
+    ],
+    [
+     0.1111111111111111,
+     "#bd4043"
+    ],
+    [
+     0.2222222222222222,
+     "#ff4b4b"
+    ],
+    [
+     0.3333333333333333,
+     "#ff8c8c"
+    ],
+    [
+     0.4444444444444444,
+     "#ffc7c7"
+    ],
+    [
+     0.5555555555555556,
+     "#a6dcff"
+    ],
+    [
+     0.6666666666666666,
+     "#60b4ff"
+    ],
+    [
+     0.7777777777777778,
+     "#1c83e1"
+    ],
+    [
+     0.8888888888888888,
+     "#0054a3"
+    ],
+    [
+     1,
+     "#004280"
+    ]
+   ],
+   "sequential": [
+    [
+     0,
+     "#004280"
+    ],
+    [
+     0.1111111111111111,
+     "#0054a3"
+    ],
+    [
+     0.2222222222222222,
+     "#0068c9"
+    ],
+    [
+     0.3333333333333333,
+     "#1c83e1"
+    ],
+    [
+     0.4444444444444444,
+     "#3d9df3"
+    ],
+    [
+     0.5555555555555556,
+     "#60b4ff"
+    ],
+    [
+     0.6666666666666666,
+     "#83c9ff"
+    ],
+    [
+     0.7777777777777778,
+     "#a6dcff"
+    ],
+    [
+     0.8888888888888888,
+     "#c7ebff"
+    ],
+    [
+     1,
+     "#e4f5ff"
+    ]
+   ],
+   "sequentialminus": [
+    [
+     0,
+     "#004280"
+    ],
+    [
+     0.1111111111111111,
+     "#0054a3"
+    ],
+    [
+     0.2222222222222222,
+     "#0068c9"
+    ],
+    [
+     0.3333333333333333,
+     "#1c83e1"
+    ],
+    [
+     0.4444444444444444,
+     "#3d9df3"
+    ],
+    [
+     0.5555555555555556,
+     "#60b4ff"
+    ],
+    [
+     0.6666666666666666,
+     "#83c9ff"
+    ],
+    [
+     0.7777777777777778,
+     "#a6dcff"
+    ],
+    [
+     0.8888888888888888,
+     "#c7ebff"
+    ],
+    [
+     1,
+     "#e4f5ff"
+    ]
+   ]
+  },
+  "colorway": [
+   "#83c9ff",
+   "#0068c9",
+   "#ffabab",
+   "#ff2b2b",
+   "#7defa1",
+   "#29b09d",
+   "#ffd16a",
+   "#ff8700",
+   "#6d3fc0",
+   "#d5dae5"
+  ],
+  "font": {
+   "color": "#e6eaf1",
+   "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+   "size": 12,
+   "weight": 400
+  },
+  "title": {
+   "color": "#fafafa",
+   "subtitleColor": "#fafafa",
+   "font": {
+    "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+    "size": 16,
+    "color": "#fafafa"
+   },
+   "pad": {
+    "l": 4
+   },
+   "xanchor": "left",
+   "x": 0
+  },
+  "legend": {
+   "title": {
+    "font": {
+     "size": 12,
+     "color": "#e6eaf1"
+    },
+    "side": "top"
+   },
+   "valign": "top",
+   "bordercolor": "transparent",
+   "borderwidth": 0,
+   "font": {
+    "size": 12,
+    "color": "#fafafa"
+   }
+  },
+  "paper_bgcolor": "#0e1117",
+  "plot_bgcolor": "#0e1117",
+  "yaxis": {
+   "ticklabelposition": "outside",
+   "zerolinecolor": "#31333F",
+   "title": {
+    "font": {
+     "color": "#e6eaf1",
+     "size": 14
+    },
+    "standoff": 24
+   },
+   "tickcolor": "#31333F",
+   "tickfont": {
+    "color": "#e6eaf1",
+    "size": 12
+   },
+   "gridcolor": "#31333F",
+   "minor": {
+    "gridcolor": "#31333F"
+   },
+   "automargin": true
+  },
+  "xaxis": {
+   "zerolinecolor": "#31333F",
+   "gridcolor": "#31333F",
+   "showgrid": false,
+   "tickfont": {
+    "color": "#e6eaf1",
+    "size": 12
+   },
+   "tickcolor": "#31333F",
+   "title": {
+    "font": {
+     "color": "#e6eaf1",
+     "size": 14
+    },
+    "standoff": 20
+   },
+   "minor": {
+    "gridcolor": "#31333F"
+   },
+   "zeroline": false,
+   "automargin": true,
+   "rangeselector": {
+    "bgcolor": "#0e1117",
+    "bordercolor": "#31333F",
+    "borderwidth": 1,
+    "x": 0
+   }
+  },
+  "margin": {
+   "pad": 8,
+   "r": 0,
+   "l": 0
+  },
+  "hoverlabel": {
+   "bgcolor": "#0e1117",
+   "bordercolor": "rgba(250, 250, 250, 0.2)",
+   "font": {
+    "color": "#e6eaf1",
+    "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+    "size": 12
+   }
+  },
+  "ternary": {
+   "gridcolor": "#e6eaf1",
+   "bgcolor": "#0e1117",
+   "title": {
+    "font": {
+     "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+     "size": 14
+    }
+   },
+   "color": "#e6eaf1",
+   "aaxis": {
+    "gridcolor": "#e6eaf1",
+    "linecolor": "#e6eaf1",
+    "tickfont": {
+     "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+     "size": 12
+    }
+   },
+   "baxis": {
+    "linecolor": "#e6eaf1",
+    "gridcolor": "#e6eaf1",
+    "tickfont": {
+     "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+     "size": 12
+    }
+   },
+   "caxis": {
+    "linecolor": "#e6eaf1",
+    "gridcolor": "#e6eaf1",
+    "tickfont": {
+     "family": "\"Source Sans\", sans-serif, \"Source Sans\", sans-serif",
+     "size": 12
+    }
+   }
+  }
+ }
+}

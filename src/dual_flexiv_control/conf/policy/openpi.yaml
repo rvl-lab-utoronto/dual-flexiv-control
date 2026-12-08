@@ -23,3 +23,7 @@ port: 8000
 # Ride through brief transport resets, but surface persistent server tracebacks
 # (for example a policy/data schema mismatch) instead of holding forever.
 max_consecutive_errors: 3
+# What a server's handshake must say for the Eval launcher's `auto` to pick this profile.
+server_match:
+  robot: [dual_flexiv]
+  rtc: ["false"]

@@ -14,7 +14,8 @@ action executor, interpolation, recording, visualization, and every arm-side
 guardrail — is unchanged. Nothing the program does reaches the robot except
 through those rows.
 
-Programs see only :class:`Robot` (plus ``np`` and ``math``) and run with a
+Programs see :class:`Robot`, its camera snapshots and tool library (plus ``np``,
+``cv2`` and ``math``), and run with a
 restricted set of builtins (no ``import``, ``open``, ``eval``…). That keeps
 programs to the primitive API; it is a guard against mistakes, not a security
 sandbox for untrusted code.
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import builtins
 import inspect
+import json
 import logging
 import math
 import re
@@ -52,6 +54,17 @@ _SAFE_BUILTINS = {
         "StopIteration", "TypeError", "ValueError", "ZeroDivisionError",
     )
 }
+
+
+def _numpy_internal_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """NumPy ndarray reductions lazily import this helper using caller builtins.
+
+    Keep ordinary program imports disabled while allowing .all()/.any()/etc.
+    This namespace, including np/cv2, remains an API guard, not a security sandbox.
+    """
+    if level or name not in {"numpy._core._methods", "numpy.core._methods"}:
+        raise ImportError("imports are unavailable in code policies; use the supplied APIs")
+    return builtins.__import__(name, globals, locals, fromlist, level)
 
 
 class CodePolicyError(RuntimeError):
@@ -119,10 +132,18 @@ def code_policy_name(cfg) -> str:
 
 def compile_program(source: str, filename: str = "<code policy>"):
     """Execute program source in a restricted namespace; return its ``run``."""
+    try:
+        import cv2
+    except ImportError as exc:
+        raise CodePolicyError(
+            "code policies require OpenCV; install opencv-python-headless "
+            "in the session daemon's Python environment (included in .[policy])"
+        ) from exc
     namespace = {
-        "__builtins__": dict(_SAFE_BUILTINS),
+        "__builtins__": {**_SAFE_BUILTINS, "__import__": _numpy_internal_import},
         "__name__": "dfc_code_policy",
         "np": np,
+        "cv2": cv2,
         "math": math,
     }
     try:
@@ -160,6 +181,9 @@ class Robot:
         q_slices: dict[str, slice],
         home_q: dict[str, np.ndarray],
         frequency_hz: float,
+        *,
+        tools=None,
+        kinematics_urdf="",
     ) -> None:
         self._layout = layout
         self._q_slices = dict(q_slices)
@@ -167,6 +191,13 @@ class Robot:
                       for side, q in home_q.items()}
         self._state: np.ndarray | None = None
         self._task = ""
+        self._images: dict[str, np.ndarray] = {}
+        self.tools = tools
+        self._kinematics_urdf = kinematics_urdf
+        self._kinematics = None
+        self._planning = None
+        self.parameters: dict = {}
+        self.results: dict = {}
         #: Driven sides, in canonical action order.
         self.sides: tuple[str, ...] = tuple(layout.sides)
         #: Seconds per action row (one eval tick).
@@ -174,9 +205,54 @@ class Robot:
 
     # -- state -----------------------------------------------------------------
 
+    @property
+    def kinematics(self):
+        """Local base-frame FK, Jacobian and bounded IK; no hardware access."""
+        if self._kinematics is None:
+            from ..tools.kinematics import ArmKinematics, DEFAULT_URDF, RobotKinematics
+
+            model = ArmKinematics(self._kinematics_urdf or DEFAULT_URDF)
+            if any(self._layout.action_dof(side) != model.dof for side in self.sides):
+                raise CodePolicyError("kinematics model DOF does not match the driven arms")
+            self._kinematics = RobotKinematics(self, model)
+        return self._kinematics
+
+    @property
+    def planning(self):
+        """Offline joint-space planning against an explicit collision scene."""
+        if self._planning is None:
+            from ..tools.planning import RobotPlanning
+
+            self._planning = RobotPlanning(self.kinematics)
+        return self._planning
+
     def _observe(self, obs: dict) -> None:
         self._state = np.asarray(obs["observation.state"], dtype=np.float64).ravel()
         self._task = str(obs.get("task", ""))
+        prefix = "observation.images."
+        self._images = {
+            key[len(prefix):]: np.asarray(value).copy()
+            for key, value in obs.items() if key.startswith(prefix)
+        }
+
+    @property
+    def cameras(self) -> tuple[str, ...]:
+        """Available RGB view names in the current observation."""
+        return tuple(self._images)
+
+    def camera(self, name: str) -> np.ndarray:
+        """Copy of a uint8 RGB image from this inference chunk's observation.
+
+        Names are canonical feature suffixes (e.g. ``static_left``). This does
+        not capture a new frame; images refresh together with joint state.
+        """
+        try:
+            return self._images[name].copy()
+        except KeyError:
+            raise CodePolicyError(
+                f"camera {name!r} unavailable; available: {self.cameras}. "
+                "Enable the camera/view and recording.video in the eval configuration."
+            ) from None
 
     @property
     def task(self) -> str:
@@ -265,6 +341,7 @@ class CodePolicy:
         self._run = run
         self.robot = robot
         self.chunk_steps = max(1, int(chunk_steps))
+        self.robot.chunk_steps = self.chunk_steps
         self.name = name
         self._program: Iterator | None = None
         self._last_row: np.ndarray | None = None
@@ -356,7 +433,25 @@ def build_code_policy(
         home[side] = target
     path = resolve_program(cfg.code.program)
     run = compile_program(path.read_text(), str(path))
-    robot = Robot(layout, q_slices, home, frequency_hz)
+    from ..tools import build_tools
+
+    robot = Robot(layout, q_slices, home, frequency_hz, tools=build_tools(cfg.code.tools),
+                  kinematics_urdf=cfg.code.kinematics_urdf)
+    if cfg.code.parameters_file:
+        try:
+            parameters = json.loads(Path(cfg.code.parameters_file).expanduser().read_text())
+            if not isinstance(parameters, dict):
+                raise ValueError("parameters must be a JSON object")
+        except (OSError, ValueError) as exc:
+            raise CodePolicyError(f"cannot load policy parameters: {exc}") from exc
+        robot.parameters = parameters
+    # Lazy wrappers keep optional model/planning dependencies out of motion-only
+    # policies and expose the same APIs through the generic tool registry.
+    robot.tools.register("fk", lambda *a, **kw: robot.kinematics.fk(*a, **kw))
+    robot.tools.register("ik", lambda *a, **kw: robot.kinematics.ik(*a, **kw))
+    robot.tools.register("jacobian", lambda *a, **kw: robot.kinematics.jacobian(*a, **kw))
+    robot.tools.register("plan_joint", lambda *a, **kw: robot.planning.joint_path(*a, **kw))
+    robot.tools.register("plan_cartesian", lambda *a, **kw: robot.planning.cartesian_path(*a, **kw))
     log.info("code policy: program %s (%d rows per chunk)", path, cfg.code.chunk_steps)
     return CodePolicy(
         run, robot, chunk_steps=cfg.code.chunk_steps, name=program_name(cfg.code.program)

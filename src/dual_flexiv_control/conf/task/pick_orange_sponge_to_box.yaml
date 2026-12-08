@@ -1,0 +1,11 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Pick up the orange sponge and place it in the front-right compartment of the box."
+collection:
+  repo_id: dfc/pick_orange_sponge_to_box
+  num_episodes: 1
+eval:
+  move_to_home: false
+  num_timesteps: 5400

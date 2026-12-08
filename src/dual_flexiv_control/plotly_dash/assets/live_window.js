@@ -1,30 +1,15 @@
 (() => {
   "use strict";
 
+  // Every mounted plot shows the same newest window (seconds since the run's
+  // first sample).  Dash's extendData cannot move an axis, so the server
+  // publishes the window each tick and this script pins every plot to it and
+  // refreshes the newest-value readout below each plot.
   const PLOT_SELECTOR = ".js-plotly-plot";
-  const PLAYHEAD_NAME = "scrub-playhead";
-  const PLAYHEAD_COLOR = "#f4d35e";
-  let scrubTime = 0.0;
-  let playheadVisible = false;
+  let liveWindow = null;
   let applyPending = false;
 
-  function playhead(time) {
-    return {
-      name: PLAYHEAD_NAME,
-      type: "line",
-      xref: "x",
-      yref: "paper",
-      x0: time,
-      x1: time,
-      y0: 0,
-      y1: 1,
-      line: {color: PLAYHEAD_COLOR, width: 1.5},
-      layer: "above",
-      visible: playheadVisible,
-    };
-  }
-
-  function sampleIndexAtOrBefore(xValues, time) {
+  function lastValueIndex(xValues, time) {
     if (!xValues || xValues.length === 0) return -1;
     if (Number(xValues[0]) > time) return -1;
     let low = 0;
@@ -51,43 +36,30 @@
   function updateCurrentValue(plot) {
     const card = plot.closest(".plot-card");
     const readout = card && card.querySelector(".plot-current-value");
-    if (!readout) return;
+    if (!readout || !liveWindow) return;
     const values = [];
     for (const trace of Array.from(plot.data || [])) {
-      const index = sampleIndexAtOrBefore(trace.x, scrubTime);
+      const index = lastValueIndex(trace.x, liveWindow.max);
       if (index < 0 || !trace.y || index >= trace.y.length) continue;
       values.push(`${trace.name || "value"} ${formatValue(trace.y[index])}`);
     }
     const text = values.length
-      ? `t ${scrubTime.toFixed(3)}s  ·  ${values.join("  ·  ")}`
+      ? `t ${Number(liveWindow.max).toFixed(3)}s  ·  ${values.join("  ·  ")}`
       : "waiting for samples";
     if (readout.textContent !== text) readout.textContent = text;
     readout.title = text;
   }
 
   function applyToPlot(plot) {
-    if (!plot || !window.Plotly || !plot.layout) return;
+    if (!plot || !window.Plotly || !plot.layout || !liveWindow) return;
     updateCurrentValue(plot);
-    const shapes = Array.from(plot.layout.shapes || []);
-    const index = shapes.findIndex((shape) => shape.name === PLAYHEAD_NAME);
-    const current = index >= 0 ? shapes[index] : null;
-    if (!playheadVisible && current && current.visible === false) return;
+    const range = (plot.layout.xaxis || {}).range || [];
     if (
-      current
-      && Number(current.x0) === scrubTime
-      && Number(current.x1) === scrubTime
-      && Boolean(current.visible) === playheadVisible
+      Number(range[0]) === liveWindow.min
+      && Number(range[1]) === liveWindow.max
     ) return;
-
-    if (index < 0) {
-      shapes.push(playhead(scrubTime));
-      window.Plotly.relayout(plot, {shapes});
-      return;
-    }
     window.Plotly.relayout(plot, {
-      [`shapes[${index}].x0`]: scrubTime,
-      [`shapes[${index}].x1`]: scrubTime,
-      [`shapes[${index}].visible`]: playheadVisible,
+      "xaxis.range": [liveWindow.min, liveWindow.max],
     });
   }
 
@@ -104,18 +76,15 @@
     });
   }
 
-  // The Dash clientside callback owns the selected time. Newly mounted tab
-  // contents receive that same time through the observer below.
-  window.dfcSetScrubTime = (time, visible = true) => {
-    const numeric = Number(time);
-    if (!Number.isFinite(numeric)) return;
-    const nextVisible = Boolean(visible);
-    if (numeric === scrubTime && nextVisible === playheadVisible) return;
-    scrubTime = numeric;
-    playheadVisible = nextVisible;
+  window.dfcSetLiveWindow = (next) => {
+    const min = Number(next && next.min);
+    const max = Number(next && next.max);
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return;
+    liveWindow = {min, max};
     scheduleApply();
   };
 
+  // Newly mounted tab contents pick up the current window too.
   const observer = new MutationObserver(scheduleApply);
   function start() {
     applyToAllPlots();

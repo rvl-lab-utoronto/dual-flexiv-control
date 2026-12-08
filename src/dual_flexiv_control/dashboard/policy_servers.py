@@ -10,6 +10,7 @@ authority on whether an eval may start.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -20,6 +21,9 @@ from urllib.request import urlopen
 from omegaconf import OmegaConf
 
 from dual_flexiv_control.dashboard.tasks import POLICY_GROUP_DIR
+from dual_flexiv_control.policy.cameras import required_cameras_from_metadata
+from dual_flexiv_control.policy.profiles import AUTO
+from dual_flexiv_control.policy.profiles import infer_policy_profile
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,8 @@ class PolicyServerInfo:
     metadata: dict
     compatible: bool = True
     error: str | None = None
+    picked_from: str | None = None
+    """Set when the type was picked from the handshake (``auto``): the facts used."""
 
     @property
     def display_type(self) -> str:
@@ -41,12 +47,64 @@ class PolicyServerInfo:
         return {
             "openpi": "OpenPI",
             "openpi_rtc": "OpenPI RTC",
+            "auto": "Auto (task config)",
         }.get(self.policy_type.lower(), self.policy_type.upper())
 
     @property
     def checkpoint(self) -> str | None:
         """Best checkpoint/model identifier advertised by the server."""
         return _find_checkpoint(self.metadata)
+
+    @property
+    def required_camera_ids(self) -> tuple[str, ...] | None:
+        """Rig cameras this endpoint says it needs, in its order.
+
+        ``None`` means the server advertised nothing; an empty tuple is an
+        explicit camera-free policy. Raises ``ValueError`` on a malformed
+        ``camera_contract``.
+        """
+        if not self.reachable:
+            return None
+        return required_cameras_from_metadata(self.metadata)
+
+
+def camera_requirement(
+    info: PolicyServerInfo | None, rig_cameras: tuple[str, ...],
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """``(cameras the server needs, why this rig cannot serve them or None)``.
+
+    The rig's cameras are fixed by its config, so there is nothing to assign:
+    the server's list is only checked against what the rig publishes.
+    """
+    if info is None:
+        return None, None
+    try:
+        required = info.required_camera_ids
+    except ValueError as exc:
+        return None, f"Invalid policy camera contract: {exc}"
+    if required is None:
+        return None, None
+    missing = [camera for camera in required if camera not in rig_cameras]
+    if not missing:
+        return required, None
+    return required, (
+        f"The policy server needs camera(s) {', '.join(f'`{c}`' for c in missing)} "
+        f"that this rig does not have (rig cameras: "
+        f"{', '.join(f'`{c}`' for c in rig_cameras) or 'none'})."
+    )
+
+
+def camera_requirement_label(info: PolicyServerInfo) -> str:
+    """Caption suffix naming the cameras the server needs (empty if unstated)."""
+    try:
+        required = info.required_camera_ids
+    except ValueError:
+        return ""
+    if required is None:
+        return ""
+    if not required:
+        return " · no cameras"
+    return " · cameras " + ", ".join(f"`{camera}`" for camera in required)
 
 
 def inspect_policy_server(
@@ -57,7 +115,13 @@ def inspect_policy_server(
     timeout_s: float = 1.5,
     policy_dir: Path = POLICY_GROUP_DIR,
 ) -> PolicyServerInfo:
-    """Probe a fully specified policy server and collect its handshake metadata."""
+    """Probe a fully specified policy server and collect its handshake metadata.
+
+    With ``policy_type="auto"`` the server is asked first and the profile is
+    picked from what it advertises (see :mod:`dual_flexiv_control.policy.profiles`).
+    """
+    if policy_type == AUTO:
+        return _inspect_auto(host, port, timeout_s, policy_dir)
     adapter, transport = _policy_protocol(policy_type, policy_dir)
     scheme = "http" if transport in ("http", "cosmos_http") else "ws"
     endpoint = f"{scheme}://{host}:{port}"
@@ -91,6 +155,116 @@ def inspect_policy_server(
     )
 
 
+def _inspect_auto(host: str, port: int, timeout_s: float, policy_dir: Path) -> PolicyServerInfo:
+    """Ask the server what it is, then pick the profile that serves it."""
+    metadata, transport, errors = None, "websocket", []
+    for transport, probe in (
+        ("websocket", lambda: _probe_websocket(host, port, timeout_s)),
+        ("http", lambda: _probe_http(f"http://{host}:{port}", timeout_s)),
+    ):
+        try:
+            metadata = probe()
+            break
+        except Exception as exc:  # noqa: BLE001 - inspection must never break the dashboard
+            errors.append(_short_error(exc))
+    scheme = "http" if transport == "http" else "ws"
+    endpoint = f"{scheme}://{host}:{port}"
+    if metadata is None:
+        return PolicyServerInfo(
+            policy_type=AUTO, adapter="unknown", transport="websocket",
+            endpoint=f"ws://{host}:{port}", reachable=False, metadata={}, error=errors[0],
+        )
+    choice = infer_policy_profile(metadata, policy_dir)
+    if choice.profile is None:
+        return PolicyServerInfo(
+            policy_type=AUTO, adapter="unknown", transport=transport, endpoint=endpoint,
+            reachable=True, metadata=metadata, compatible=False,
+            error=f"No policy profile could be picked: {choice.reason}. "
+            "Choose a policy type by hand in the Eval row.",
+        )
+    adapter, profile_transport = _policy_protocol(choice.profile, policy_dir)
+    compatibility_error = _compatibility_error(choice.profile, metadata)
+    return PolicyServerInfo(
+        policy_type=choice.profile, adapter=adapter, transport=profile_transport,
+        endpoint=endpoint, reachable=True, metadata=metadata,
+        compatible=compatibility_error is None, error=compatibility_error,
+        picked_from=choice.reason,
+    )
+
+
+def auto_policy_type(info: PolicyServerInfo | None) -> str | None:
+    """The profile an ``auto`` inspection settled on, or ``None`` (task config)."""
+    if info is None or info.picked_from is None:
+        return None
+    return info.policy_type
+
+
+def auto_policy_problem(info: PolicyServerInfo) -> str | None:
+    """Why an ``auto`` inspection could not settle on a profile, or ``None``."""
+    if info.picked_from is not None:
+        return None
+    if not info.reachable:
+        return (
+            f"Could not pick a policy profile automatically: the policy server at "
+            f"`{info.endpoint}` is not reachable. Start it, or choose a policy type "
+            "by hand in the Eval row."
+        )
+    return info.error
+
+
+def resolve_policy_endpoint(
+    overrides: list[str],
+    policy: str | None,
+    host: str | None,
+    port: int | None,
+) -> tuple[str, str, int]:
+    """Resolve launcher defaults using the same Hydra config as Eval."""
+    if policy is not None and host is not None and port is not None:
+        return policy, host, port
+    from hydra import compose, initialize_config_module
+    from hydra.core.global_hydra import GlobalHydra
+    from dual_flexiv_control.configs import register_configs
+
+    overrides = list(overrides)
+    if policy is not None:
+        overrides.append(f"policy={policy}")
+    if host is not None:
+        overrides.append(f"policy.host={host}")
+    if port is not None:
+        overrides.append(f"policy.port={port}")
+    register_configs()
+    GlobalHydra.instance().clear()
+    with initialize_config_module(version_base=None, config_module="dual_flexiv_control.conf"):
+        cfg = compose(config_name="config", overrides=overrides, return_hydra_config=True)
+    return str(cfg.hydra.runtime.choices.policy), str(cfg.policy.host), int(cfg.policy.port)
+
+
+_ENDPOINT_TTL_S = 15.0
+_endpoint_cache: dict[tuple, tuple[float, tuple[str, str, int]]] = {}
+
+
+def eval_policy_endpoint(
+    overrides: list[str], task: str | None, host: str | None, port: int | None,
+) -> tuple[str, str, int]:
+    """Where the next Eval of ``task`` connects: ``(config policy, host, port)``.
+
+    Blank host/port come from the task's policy config, so ``auto`` can ask the
+    server without anything typed in the Eval row. Briefly cached: both
+    dashboards call this on every refresh.
+    """
+    overrides = [*overrides, "runtime.phase=eval"]
+    if task is not None:
+        overrides.append(f"task={task}")
+    key = (tuple(overrides), host, port)
+    hit = _endpoint_cache.get(key)
+    now = time.monotonic()
+    if hit is not None and now - hit[0] < _ENDPOINT_TTL_S:
+        return hit[1]
+    endpoint = resolve_policy_endpoint(overrides, None, host, port)
+    _endpoint_cache[key] = (now, endpoint)
+    return endpoint
+
+
 def policy_server_help(info: PolicyServerInfo) -> str:
     """Markdown shown by Streamlit's hover-help affordance."""
     state = (
@@ -105,12 +279,19 @@ def policy_server_help(info: PolicyServerInfo) -> str:
         "",
         f"- Status: **{state}**",
         f"- Type: **{info.display_type}**",
+        *(
+            [f"- Profile: `{info.policy_type}`, picked from the server ({info.picked_from})"]
+            if info.picked_from else []
+        ),
         f"- Adapter: `{info.adapter}`",
         f"- Transport: `{info.transport}`",
         f"- Address: `{info.endpoint}`",
     ]
     if info.checkpoint:
         lines.append(f"- Checkpoint/model: `{info.checkpoint}`")
+    cameras = camera_requirement_label(info)
+    if cameras:
+        lines.append(f"- Cameras needed: {cameras.split(' · ', 1)[1].removeprefix('cameras ')}")
     if info.error:
         label = (
             "Compatibility check failed"

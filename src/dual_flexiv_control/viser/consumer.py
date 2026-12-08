@@ -27,6 +27,7 @@ from ..visualization import geometry
 from ..visualization import schema
 from .client import HIDDEN_PANEL_LABEL
 from .client import create_live_server
+from .scene_cloud import back_project
 from .view import ViserLiveView
 
 log = logging.getLogger(__name__)
@@ -69,8 +70,12 @@ class ViserConsumer(ProcessNode):
         cameras: dict | None = None,
         factr_urdfs: dict | None = None,
         factr_max_age_s: float = FACTR_MAX_AGE_S,
+        scene_cloud=None,
+        scene_cloud_note: str = "",
     ) -> None:
         self.name = "viser-consumer"
+        self.scene_cloud, self.scene_cloud_note = scene_cloud, scene_cloud_note
+        self._cloud_t_ns = None
         self.runtime_dir = os.path.abspath(runtime_dir)
         self.stream_names = list(stream_names)
         self.host, self.port = host, int(port)
@@ -103,6 +108,7 @@ class ViserConsumer(ProcessNode):
             self.ready_event.set()
             raise
         self.ready_event.set()
+        view.scene_cloud_status = self.scene_cloud_note
 
         readers: dict[str, StreamReader] = {}
         attached_run = None
@@ -215,6 +221,36 @@ class ViserConsumer(ProcessNode):
         else:
             view.scene.clear_targets()
         self._render_depth(view, newest)
+        self._render_scene_cloud(view, newest)
+
+    def _render_scene_cloud(self, view, newest) -> None:
+        """Draw the calibrated stereo camera's depth stream as a world-frame cloud."""
+        calibration = getattr(self, "scene_cloud", None)
+        if calibration is None:
+            return
+        left = newest.get(calibration.left_stream)
+        depth = newest.get(calibration.depth_stream)
+        if left is None or depth is None:
+            self._cloud_t_ns = None
+            view.scene.update_scene_cloud(None, None)
+            missing = "camera frames" if left is None else f"`{calibration.depth_stream}`"
+            view.scene_cloud_status = f"waiting for {missing} · {self.scene_cloud_note}"
+            return
+        if depth[1] == self._cloud_t_ns:
+            return
+        self._cloud_t_ns = depth[1]
+        try:
+            points, colors = back_project(
+                calibration,
+                reshape_stream_frame(left[0], left[2]).astype(np.uint8, copy=False),
+                reshape_stream_frame(depth[0], depth[2]),
+            )
+        except (TypeError, ValueError) as exc:
+            view.scene.update_scene_cloud(None, None)
+            view.scene_cloud_status = f"unusable depth frame: {exc}"
+            return
+        view.scene.update_scene_cloud(points, colors)
+        view.scene_cloud_status = f"{len(points):,} points · {self.scene_cloud_note}"
 
     def _render_depth(self, view, newest) -> None:
         for name, cam in self.cameras.items():
@@ -394,6 +430,8 @@ def start_consumer(
     cameras: dict | None = None,
     factr_urdfs: dict | None = None,
     factr_max_age_s: float = FACTR_MAX_AGE_S,
+    scene_cloud=None,
+    scene_cloud_note: str = "",
 ) -> ViserConsumerHandle:
     """Start or reuse the singleton isolated Viser consumer/server process."""
     global _HANDLE
@@ -412,6 +450,7 @@ def start_consumer(
             ready_event, startup_queue, rate_hz=rate_hz,
             cameras=cameras, factr_urdfs=factr_urdfs,
             factr_max_age_s=factr_max_age_s,
+            scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
         )
         process = ctx.Process(target=_run_isolated, args=(node, stop_event), name=node.name)
         process.daemon = True

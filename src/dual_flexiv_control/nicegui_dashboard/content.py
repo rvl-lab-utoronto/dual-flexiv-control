@@ -13,6 +13,7 @@ from dual_flexiv_control.dashboard import logs as _logs
 
 from . import stx
 from . import streamlit_port as sp
+from .learning import LearningPanel
 from .storage import StoragePanel
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ class ContentPane:
         self.log_timer = None
         self.host_header: str | None = None
         self.storage = StoragePanel(page)
+        self.learning = LearningPanel(page)
 
     def build(self) -> None:
         try:
@@ -98,6 +100,10 @@ class ContentPane:
             self._rescan_logs()
         if name == "Storage" and not fresh:
             self.storage.on_show()
+        if name == "Policy Learning" and not fresh:
+            self.learning.on_show()
+        # Its progress, pull and server refresh runs only while it is on screen.
+        self.learning.set_visible(name == "Policy Learning")
         if self.log_timer is not None:
             self.log_timer.active = name == "Logs" and self.log_follow
 
@@ -106,6 +112,8 @@ class ContentPane:
             self.camera_slot.update()
         if self.view_name == "Storage":
             self.storage.on_snapshot()
+        if self.view_name == "Policy Learning":
+            self.learning.on_snapshot()
 
     # -- Viewer ------------------------------------------------------------------
 
@@ -205,11 +213,7 @@ class ContentPane:
         self.storage.build()
 
     def _build_learning(self) -> None:
-        stx.placeholder(
-            "Policy Learning",
-            "Training launches, sweeps, job progress, checkpoint pulls and policy "
-            "servers still live there.",
-        )
+        self.learning.build()
 
     # -- Logs ------------------------------------------------------------------------
 

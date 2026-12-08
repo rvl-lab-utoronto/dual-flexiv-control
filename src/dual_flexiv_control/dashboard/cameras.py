@@ -63,6 +63,14 @@ def discover_camera_views() -> list[CameraView]:
         return list(_VIEWS)
 
 
+def rig_camera_ids() -> tuple[str, ...]:
+    """This rig's policy-facing camera IDs (``observation.images.<id>``)."""
+    from dual_flexiv_control.policy.cameras import rig_camera_ids as ids
+
+    discover_camera_views()
+    return ids(_CAMS or {})
+
+
 def camera_cfg(name: str):
     """The composed :class:`~dual_flexiv_control.configs.CameraCfg` for one camera."""
     discover_camera_views()  # populates _CAMS on first compose

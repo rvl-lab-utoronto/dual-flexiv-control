@@ -20,3 +20,8 @@ openpi:
     wrench_history_hz: 15.0
     wrench_history_key: observation/force_history
     wrench_history_valid_key: observation/force_history_valid
+# What a server's handshake must say for the Eval launcher's `auto` to pick this profile.
+server_match:
+  robot: [dual_flexiv]
+  rtc: ["false"]
+  force_conditioning: [vae_adaln, raw_adaln]

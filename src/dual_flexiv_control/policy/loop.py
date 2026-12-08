@@ -215,7 +215,6 @@ class EvalLoop:
         num_timesteps: int = 1,
         replan_steps: int = 0,
         command_frequency_hz: float = DEFAULT_COMMAND_FREQUENCY_HZ,
-        gripper_closed_threshold: float = 0.65,
         initial_q: dict[str, np.ndarray] | None = None,
         initial_pose_tolerance: float = 0.05,
         initial_pose_timeout_s: float = 60.0,
@@ -256,7 +255,6 @@ class EvalLoop:
         self.command_frequency_hz = float(command_frequency_hz)
         if self.command_frequency_hz <= 0.0:
             raise ValueError("command_frequency_hz must be positive")
-        self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.initial_q = {
             side: np.asarray(q, dtype=np.float64).ravel().copy()
             for side, q in (initial_q or {}).items()
@@ -349,7 +347,6 @@ class EvalLoop:
             brain,
             layout,
             control_arms,
-            gripper_closed_threshold=self.gripper_closed_threshold,
             gripper_sides=gripper_sides,
             gripper_closed_lock_steps=gripper_closed_lock_steps,
         )
@@ -401,10 +398,9 @@ class EvalLoop:
         rate.reset()
         log.info(
             "eval rollout: %d timesteps at %.1f Hz; control sides=%s; "
-            "replan_steps=%s; direct source-rate commands; gripper_threshold=%.3f",
+            "replan_steps=%s; direct source-rate commands; gripper=continuous",
             self.num_timesteps, self.frequency_hz, list(self.control_arms),
             self.replan_steps or "full chunk",
-            self.gripper_closed_threshold,
         )
         while (
             not stop_event.is_set()
@@ -677,13 +673,12 @@ class EvalLoop:
         """Execute policy waypoints at source rate and qpos commands at 200 Hz."""
         log.info(
             "eval rollout: %d timesteps at %.1f Hz; q-space commands at %.1f Hz; "
-            "control sides=%s; replan_steps=%s; gripper_threshold=%.3f",
+            "control sides=%s; replan_steps=%s; gripper=continuous",
             self.num_timesteps,
             self.frequency_hz,
             self.command_frequency_hz,
             list(self.control_arms),
             self.replan_steps or "full chunk",
-            self.gripper_closed_threshold,
         )
         source_period = 1.0 / self.frequency_hz
         command_period = 1.0 / self.command_frequency_hz
@@ -1064,7 +1059,6 @@ class EvalNode(ProcessNode):
         run_id: str,
         arms: dict[str, ArmCfg],
         cameras: dict[str, CameraCfg],
-        gripper_closed_threshold: float = 0.65,
         factr: FactrCfg | None = None,
     ) -> None:
         self.name = "eval"
@@ -1080,7 +1074,6 @@ class EvalNode(ProcessNode):
         self.live_visualization_stream_names = _configured_visualization_stream_names(
             arms, cameras, factr
         )
-        self.gripper_closed_threshold = float(gripper_closed_threshold)
         self.initial_q: dict[str, np.ndarray] = {}
         self._eval_result = None
         control_sides = [side for side, arm in arms.items() if arm.control_enabled]
@@ -1435,9 +1428,6 @@ class EvalNode(ProcessNode):
                 num_timesteps=self.task.eval.num_timesteps,
                 replan_steps=self.policy_cfg.replan_steps,
                 command_frequency_hz=self.brain_cfg.rate_hz,
-                gripper_closed_threshold=getattr(
-                    self, "gripper_closed_threshold", 0.65
-                ),
                 initial_q=self.initial_q,
                 initial_pose_tolerance=self.task.eval.home_tolerance,
                 initial_pose_timeout_s=self.task.eval.home_timeout_s,
@@ -1494,9 +1484,6 @@ class EvalNode(ProcessNode):
                             error=error,
                             success=self._selected_success(),
                             moved_to_home=bool(self.initial_q),
-                            gripper_closed_threshold=(
-                                getattr(self, "gripper_closed_threshold", 0.65)
-                            ),
                             command_frequency_hz=self.brain_cfg.rate_hz,
                             stop_reason=(
                                 loop.stop_reason if loop is not None else None

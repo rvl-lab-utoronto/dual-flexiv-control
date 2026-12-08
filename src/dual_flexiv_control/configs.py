@@ -1096,6 +1096,19 @@ class RTCCfg:
 
 
 @dataclass
+class PolicyToolsCfg:
+    """Perception service base URLs; empty disables calls, not policy startup."""
+
+    sam3_url: str = ""
+    foundationstereo_url: str = ""
+    timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+            raise ValueError("policy.code.tools.timeout_s must be finite and positive")
+
+
+@dataclass
 class CodePolicyCfg:
     """Code-as-policy settings (``policy.kind=code``).
 
@@ -1112,6 +1125,15 @@ class CodePolicyCfg:
     chunk_steps: int = 15
     """Action rows returned per ``infer`` call (one row per eval tick); the
     program sees a fresh observation at each chunk boundary."""
+
+    tools: PolicyToolsCfg = field(default_factory=PolicyToolsCfg)
+    """SAM3/FoundationStereo endpoints, independent of the policy server."""
+
+    kinematics_urdf: str = ""
+    """Empty uses the bundled Rizon4s URDF; otherwise an explicit model path."""
+
+    parameters_file: str = ""
+    """Optional JSON object passed to the program as robot.parameters."""
 
     def __post_init__(self) -> None:
         if not str(self.program).strip():
@@ -1156,6 +1178,12 @@ class PolicyCfg:
     preventing a restarted or replaced server from silently dropping the contract
     between the launch probe and the actual eval connection.
     """
+
+    server_match: Dict[str, List[str]] = field(default_factory=dict)
+    """Handshake facts this profile serves, for the Eval launcher's ``auto``
+    policy type (see :mod:`dual_flexiv_control.policy.profiles`). Every listed
+    key must equal one of its values in the server's handshake; the most
+    specific matching profile wins."""
 
     adapter: str = "openpi"
     """Registered request/response endpoint adapter (see ``policy/adapter.py``)."""
@@ -1269,15 +1297,6 @@ class SkillCfg:
 
     frequency_hz: Optional[float] = None
     """Replay rate override; ``None`` replays at the fps the skill was taught at."""
-
-    binarize_gripper: bool = False
-    """Opt into legacy binary skill replay. By default, replay preserves the
-    demo's recorded normalized gripper values, held between source frames."""
-
-    gripper_closed_threshold: float = 0.65
-    """Threshold used by policy eval and by explicitly enabled binary replay.
-    A command strictly above this value closes (1.0); other values open (0.0).
-    Ignored by skill replay when ``binarize_gripper`` is false."""
 
     start_tolerance: float = 0.02
     """[rad] L-inf gate: the replay holds the first target until every driven
