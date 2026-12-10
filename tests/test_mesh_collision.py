@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -111,3 +113,33 @@ def test_the_left_wrist_mount_is_the_right_one_turned_half_a_turn():
         np.testing.assert_allclose(left, right @ np.diag([-1.0, -1.0, 1.0]), atol=1e-12)
     np.testing.assert_allclose(geometry.wrist_camera_turn("right"), np.eye(4))
     assert geometry.wrist_camera_urdf("left").name == "wrist_camera_left.urdf"
+
+
+def test_every_hull_contains_the_real_surface_of_its_part():
+    """The arm and gripper hulls hold the VISUAL shells, not only Flexiv's simplified collision
+    meshes, which the real surface pokes up to 9 mm out of (found 2026-12-10)."""
+    import importlib.util
+    import json
+
+    from scipy.spatial import ConvexHull
+
+    from dual_flexiv_control.visualization import geometry
+
+    spec = importlib.util.spec_from_file_location(
+        "build_collision_hulls", Path(__file__).parents[1] / "scripts" / "build_collision_hulls.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    bodies = json.loads((geometry.ASSETS / "collision_hulls.json").read_text())["bodies"]
+    worst = {}
+    for prefix, urdf in (("", build.URDF_DIR / "Rizon4s.urdf"), ("gn01/", build.URDF_DIR / "grav_gn01.urdf")):
+        for link, entry in build.urdf_bodies(urdf).items():
+            if not entry["visual"]:
+                continue
+            assert prefix + link in bodies, f"{prefix + link} has a visual mesh but no hull"
+            points = np.vstack([m.vertices for m, _ in entry["visual"]])
+            out = np.full(len(points), np.inf)
+            for hull in bodies[prefix + link]["hulls"]:
+                eq = ConvexHull(np.asarray(hull["vertices"])).equations
+                out = np.minimum(out, (points @ eq[:, :3].T + eq[:, 3]).max(axis=1))
+            worst[prefix + link] = float(out.max())
+    assert max(worst.values()) < 1e-4, {k: round(v * 1e3, 1) for k, v in worst.items() if v >= 1e-4}
