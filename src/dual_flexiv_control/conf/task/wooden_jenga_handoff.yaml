@@ -1,0 +1,15 @@
+defaults:
+  - wooden_jenga_right
+  - _self_
+
+language_instruction: "With the left arm, feel the blocks on the tower's left face and push the loosest one out toward the right arm; with the right arm, draw it out and lay it on top."
+collection:
+  repo_id: dfc/wooden_jenga_handoff
+  # Right: the side view of the tower's right face (wrist camera on it), as wooden_jenga_right.
+  # Left: its home pose, out of the right arm's way. Its gripper does not work and stays closed.
+  start_qpos:
+    left: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+    right: [0.6747961, -0.34336057, -0.33904409, 1.92398345, 0.09854607, 0.63566744, -1.07569933]
+eval:
+  # 8 min at 15 Hz: the sweep is about 1.5 min, the take and placing about 2.
+  num_timesteps: 7200

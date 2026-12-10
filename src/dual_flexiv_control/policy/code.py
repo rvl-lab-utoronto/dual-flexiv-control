@@ -530,6 +530,88 @@ class Robot:
         row = self.action({side: self.q(side) for side in self.sides}, gripper)
         yield from self._repeat(row, seconds)
 
+    # -- several arms ------------------------------------------------------------
+
+    def base_pose(self, side: str) -> np.ndarray:
+        """4x4 pose of ``side``'s arm base in the rig's mount frame (x right, y forward, z up).
+
+        Each arm's kinematics, planning and calibration data are in its own base
+        frame; ``inv(base_pose(a)) @ base_pose(b)`` maps poses in ``b``'s base
+        frame into ``a``'s.
+        """
+        from ..tools import rig_model
+
+        if side not in self._q_slices:
+            raise CodePolicyError(f"unknown side {side!r}; driven sides: {list(self.sides)}")
+        try:
+            return rig_model.base_in_mount(side)
+        except rig_model.RigModelError as exc:
+            raise CodePolicyError(str(exc)) from None
+
+    def arm(self, side: str, hold: dict | None = None, gripper: dict | None = None) -> "ArmView":
+        """This robot as if only ``side`` were driven, for one-arm skills in a several-arm program.
+
+        The view's rows command ``side`` as the skill asks and every other driven
+        arm at ``hold[other]`` (default: where it is measured now). ``gripper``
+        pins gripper values per side (``{side: 0..1}``) whatever the skill asks
+        for, e.g. a gripper that must stay closed; other arms' grippers are
+        otherwise open (0). Everything else (``q``, ``wrench``, ``kinematics``,
+        cameras, streams, ``results`` ...) is this robot's.
+        """
+        return ArmView(self, side, hold=hold, gripper=gripper)
+
+
+class ArmView:
+    """``Robot.arm(side, ...)``: a robot whose only driven side is ``side``."""
+
+    def __init__(self, robot: Robot, side: str, *, hold=None, gripper=None) -> None:
+        if side not in robot.sides:
+            raise CodePolicyError(f"unknown side {side!r}; driven sides: {list(robot.sides)}")
+        others = [other for other in robot.sides if other != side]
+        hold = dict(hold or {})
+        unknown = sorted(set(hold) - set(others)) + sorted(set(gripper or {}) - set(robot.sides))
+        if unknown:
+            raise CodePolicyError(f"arm view of {side!r}: no other driven side {unknown}")
+        self._robot = robot
+        self._held = {}
+        for other in others:
+            q = np.asarray(hold[other] if other in hold else robot.q(other), dtype=np.float64).ravel()
+            if q.shape != robot.q(other).shape or not np.isfinite(q).all():
+                raise CodePolicyError(f"arm view of {side!r}: bad hold pose for {other!r}")
+            self._held[other] = q.copy()
+        self._pinned = {name: float(value) for name, value in (gripper or {}).items()}
+        if not all(0.0 <= value <= 1.0 for value in self._pinned.values()):
+            raise CodePolicyError("gripper values are 0 (open) to 1 (closed)")
+        self.side = side
+        self.sides: tuple[str, ...] = (side,)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._robot, name)
+
+    def held(self, side: str) -> np.ndarray:
+        """Where the view holds ``side`` (an arm other than its own)."""
+        return self._held[side].copy()
+
+    def action(self, q: dict, gripper=0.0) -> np.ndarray:
+        """One row: ``q[side]`` for this view's arm, every other arm held where the view holds it."""
+        if self.side not in q:
+            raise CodePolicyError(f"action has no joint targets for {[self.side]}")
+        asked = float(gripper.get(self.side, 0.0)) if isinstance(gripper, dict) else float(gripper)
+        grippers = {other: 0.0 for other in self._held}
+        grippers[self.side] = asked
+        grippers.update(self._pinned)
+        return self._robot.action({self.side: q[self.side], **self._held}, grippers)
+
+    def hold_home(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
+        """This arm to its home pose, the others held."""
+        yield from self._robot._repeat(self.action({self.side: self.home(self.side)}, gripper), seconds)
+
+    def hold(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
+        """This arm where it is measured now, the others held."""
+        yield from self._robot._repeat(self.action({self.side: self.q(self.side)}, gripper), seconds)
+
 
 # --------------------------------------------------------------------------- #
 # The Policy adapter
