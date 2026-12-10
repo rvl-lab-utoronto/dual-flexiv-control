@@ -1,11 +1,15 @@
 """Offline single-arm joint planning against explicitly supplied scene geometry.
 
+Detours around obstacles come from OMPL (RRT-Connect, then OMPL's path
+simplification); continuous trajectories are timed by TOPP-RA.
+
 Collision checking uses URDF convex meshes in a private Bullet DIRECT client.
 It never connects to RDK, camera streams, or the control channel.
 """
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import logging
 import math
 import time
 
@@ -232,6 +236,62 @@ class CollisionWorld:
         self.close()
 
 
+_OMPL_SEEDED = False
+
+
+def _ompl_ready(seed=0):
+    """Quiet OMPL's logging and seed its generator, once per process (before it draws)."""
+    global _OMPL_SEEDED
+    if not _OMPL_SEEDED:
+        from ompl import util as ou
+
+        ou.setLogLevel(ou.LogLevel.LOG_ERROR)
+        ou.RNG.setSeed(int(seed) + 1)
+        _OMPL_SEEDED = True
+
+
+class _PathAdapter:
+    """A scipy piecewise polynomial on [0, 1] as a TOPP-RA geometric path."""
+
+    def __init__(self, curve):
+        self.curve = curve
+
+    def __call__(self, positions, order=0):
+        return self.curve(positions, nu=order) if order else self.curve(positions)
+
+    @property
+    def dof(self):
+        return self.curve.c.shape[-1]
+
+    @property
+    def path_interval(self):
+        return np.array([0.0, 1.0])
+
+    @property
+    def waypoints(self):
+        return None
+
+
+def _toppra_rows(path, velocity, acceleration, dt, *, gridpoints):
+    """Fixed-dt joint rows along ``path``, fastest within the limits, at rest at both ends (TOPP-RA)."""
+    import toppra.algorithm
+    import toppra.constraint
+
+    # toppra logs every solve at INFO; its setup_logging() would add a handler per call.
+    logging.getLogger("toppra").setLevel(logging.WARNING)
+    constraints = [toppra.constraint.JointVelocityConstraint(np.column_stack([-velocity, velocity])),
+                   toppra.constraint.JointAccelerationConstraint(np.column_stack([-acceleration, acceleration]))]
+    solver = toppra.algorithm.TOPPRA(constraints, path, gridpoints=gridpoints, parametrizer="ParametrizeConstAccel")
+    trajectory = solver.compute_trajectory(0.0, 0.0)
+    if trajectory is None:
+        raise PlanningError("TOPP-RA found no timing within the velocity and acceleration limits")
+    duration = float(trajectory.duration)
+    steps = max(1, math.ceil(duration / dt))
+    if steps + 1 > 1_000_000:
+        raise PlanningError("trajectory would exceed one million samples")
+    return np.asarray(trajectory(np.minimum(np.arange(steps + 1) * dt, duration)), dtype=float)
+
+
 @dataclass(frozen=True)
 class JointPlan:
     waypoints: np.ndarray
@@ -246,32 +306,38 @@ class JointPlan:
         With external collision handling, interpolate the entire path with
         continuous joint velocity and rest only at endpoints. Collision-checked
         paths retain their exact polyline and stops at corners: smoothing them
-        would change the geometry that was checked. No commands are sent here.
+        would change the geometry that was checked. Every piece is timed by
+        TOPP-RA: as fast as the joint velocity and acceleration limits allow,
+        with piecewise-constant acceleration. No commands are sent here.
         """
         dt = _positive(dt, "dt")
         if self.coverage.get("self_collision") is False:
             return self._sample_continuous(dt)
-        rows = [self.waypoints[0].copy()]
+        from scipy.interpolate import CubicSpline
+
+        rows = [self.waypoints[0][None].copy()]
+        count = 1
         for start, goal in zip(self.waypoints[:-1], self.waypoints[1:]):
-            delta = goal - start
-            duration = max(float(np.max(1.875 * np.abs(delta) / self.velocity_limits)),
-                           float(np.max(np.sqrt((10 / np.sqrt(3)) * np.abs(delta) / self.acceleration_limits))))
-            steps = max(1, math.ceil(duration / dt))
-            if len(rows) + steps > 1_000_000:
+            if not np.any(goal != start):
+                continue
+            # Two knots with natural ends: exactly the straight segment that was checked.
+            line = CubicSpline([0.0, 1.0], np.stack([start, goal]), bc_type="natural", axis=0)
+            segment = _toppra_rows(_PathAdapter(line), self.velocity_limits, self.acceleration_limits, dt,
+                                   gridpoints=np.linspace(0.0, 1.0, 101))[1:]
+            segment[-1] = goal
+            count += len(segment)
+            if count > 1_000_000:
                 raise PlanningError("trajectory would exceed one million samples")
-            u = np.arange(1, steps + 1) / steps
-            blend = 10 * u**3 - 15 * u**4 + 6 * u**5
-            rows.extend(start + blend[:, None] * delta)
-        return np.asarray(rows)
+            rows.append(segment)
+        return np.concatenate(rows)
 
 
     def _sample_continuous(self, dt):
-        """Shape-preserving joint interpolation plus one global quintic clock.
+        """Shape-preserving joint interpolation, timed by TOPP-RA.
 
         PCHIP is C1 and stays within each joint's waypoint range, preserving
-        joint limits. Its acceleration can change at knots, but velocity never
-        resets there. A global duration bound accounts for both path curvature
-        and clock acceleration, including extrema between output samples.
+        joint limits. TOPP-RA gives the fastest clock along it within the
+        joint velocity and acceleration limits, at rest at both ends.
         """
         from scipy.interpolate import PchipInterpolator
 
@@ -282,36 +348,20 @@ class JointPlan:
         arc = np.r_[0., np.cumsum(np.max(np.abs(np.diff(points, axis=0)), axis=1))]
         arc /= arc[-1]
         curve = PchipInterpolator(arc, points, axis=0)
-        # On each interval q(x)=a*x³+b*x²+c*x+d, with local x in [0,h].
-        # |q'| extrema occur at endpoints or q''=0; |q''| at endpoints.
-        a, b, c, _ = curve.c
-        h = np.diff(arc)[:, None]
-        critical = np.divide(-b, 3*a, out=np.zeros_like(a), where=a != 0)
-        critical = np.clip(critical, 0, h)
-        path_velocity = np.max(np.stack([
-            np.abs(c), np.abs(3*a*h*h + 2*b*h + c),
-            np.abs(3*a*critical**2 + 2*b*critical + c),
-        ]), axis=(0, 1))
-        path_acceleration = np.max(np.maximum(np.abs(2*b), np.abs(6*a*h + 2*b)), axis=0)
-        # For s(u)=10u³-15u⁴+6u⁵: max s'=1.875, max |s''|=10/sqrt(3).
-        duration = max(
-            float(np.max(1.875 * path_velocity / self.velocity_limits)),
-            float(np.max(np.sqrt((1.875**2 * path_acceleration
-                                  + (10 / np.sqrt(3)) * path_velocity)
-                                 / self.acceleration_limits))),
-        )
-        steps = max(1, math.ceil(duration / dt))
-        if steps + 1 > 1_000_000:
-            raise PlanningError("trajectory would exceed one million samples")
-        u = np.arange(steps + 1) / steps
-        parameter = np.clip(10*u**3 - 15*u**4 + 6*u**5, 0, 1)
-        rows = curve(parameter)
+        rows = _toppra_rows(_PathAdapter(curve), self.velocity_limits, self.acceleration_limits, dt,
+                            gridpoints=np.unique(np.r_[np.linspace(0.0, 1.0, 101), arc]))
         rows[0], rows[-1] = points[0], points[-1]
         return rows
 
 
 class JointPlanner:
-    """Direct joint interpolation, then bounded bidirectional RRT-Connect."""
+    """Direct joint interpolation, then OMPL RRT-Connect plus path simplification.
+
+    ``timeout_s`` bounds the whole call. ``max_iterations`` is still validated
+    but OMPL is bounded by time, not iterations. ``seed`` seeds OMPL's random
+    generator once per process (OMPL allows no per-call seed), so a process
+    plans the same sequence of problems the same way.
+    """
 
     def __init__(self, model):
         self.model = model
@@ -336,7 +386,6 @@ class JointPlanner:
             return JointPlan(np.asarray([start, goal]), velocity, acceleration,
                              resolution, {"self_collision": False, "static_bodies": 0,
                                           "tool_boxes": 0, "clearance_m": None})
-        rng = np.random.default_rng(seed)
         with CollisionWorld(self.model, obstacles=obstacles, other_arms=other_arms,
                             tool_boxes=tool_boxes, clearance_m=clearance_m) as world:
             deadline = time.monotonic() + timeout
@@ -362,37 +411,81 @@ class JointPlanner:
             if not allow_detour:
                 raise world.collision_error("direct joint segment is in collision")
 
-            def extend(tree, target):
-                index = int(np.argmin([np.linalg.norm(q - target) for q, _ in tree]))
-                current = tree[index][0]
-                distance = float(np.max(np.abs(target - current)))
-                candidate = target.copy() if distance <= step else current + (target - current) * step / distance
-                if not edge(current, candidate):
-                    return None, False
-                tree.append((candidate, index))
-                return len(tree) - 1, distance <= step
+            return result(self._detour(start, goal, world, deadline, resolution, step, seed))
 
-            def trace(tree, index):
-                path = []
-                while index is not None:
-                    q, index = tree[index]
-                    path.append(q)
-                return path[::-1]
+    def _detour(self, start, goal, world, deadline, resolution, step, seed):
+        """A collision-free joint path around obstacles: OMPL RRT-Connect, then OMPL vertex reduction.
 
-            a, b, a_is_start = [(start, None)], [(goal, None)], True
-            for iteration in range(max_iterations):
-                target = b[0][0] if iteration % 5 == 0 else rng.uniform(self.model.lower, self.model.upper)
-                index_a, _ = extend(a, target)
-                if index_a is not None:
-                    while True:
-                        index_b, reached = extend(b, a[index_a][0])
-                        if index_b is None:
-                            break
-                        if reached:
-                            pa, pb = trace(a, index_a), trace(b, index_b)
-                            return result(pa + pb[::-1][1:] if a_is_start else pb + pa[::-1][1:])
-                a, b, a_is_start = b, a, not a_is_start
-            raise PlanningError("no collision-free joint path found within iteration budget")
+        OMPL checks every segment it keeps, tree edges and shortcuts alike, exactly
+        as ``plan`` checks the direct one: states ``resolution`` rad apart in the
+        largest joint change. Search and vertex reduction share ``deadline``.
+        """
+        from ompl import base as ob, geometric as og
+
+        _ompl_ready(seed)
+        dof = self.model.dof
+        space = ob.RealVectorStateSpace(dof)
+        bounds = ob.RealVectorBounds(dof)
+        for i in range(dof):
+            bounds.setLow(i, float(self.model.lower[i]))
+            bounds.setHigh(i, float(self.model.upper[i]))
+        space.setBounds(bounds)
+        setup = og.SimpleSetup(space)
+        info = setup.getSpaceInformation()
+        failure = []
+
+        def joints(state):
+            return np.fromiter((state[i] for i in range(dof)), dtype=float, count=dof)
+
+        def ok(q):
+            # Exceptions must not cross into OMPL's C++: keep the first, report it after.
+            if failure or time.monotonic() > deadline:
+                return False
+            try:
+                return world.valid(q)
+            except Exception as exc:
+                failure.append(exc)
+                return False
+
+        def segment(a, b):
+            count = max(1, math.ceil(float(np.max(np.abs(b - a))) / resolution))
+            return all(ok(a + (b - a) * i / count) for i in range(1, count + 1))
+
+        class Segments(ob.MotionValidator):
+            def checkMotion(self, a, b, *_):
+                return segment(joints(a), joints(b))
+
+        setup.setStateValidityChecker(lambda state: ok(joints(state)))
+        validator = Segments(info)
+        info.setMotionValidator(validator)
+        planner = og.RRTConnect(info)
+        # OMPL's range is Euclidean in joint space: step * sqrt(dof) lets a tree step move
+        # every joint by up to `step`, as one step of the previous planner could.
+        planner.setRange(step * math.sqrt(dof))
+        setup.setPlanner(planner)
+        a, b = space.allocState(), space.allocState()
+        for i in range(dof):
+            a[i], b[i] = float(start[i]), float(goal[i])
+        setup.setStartAndGoalStates(a, b)
+        remaining = deadline - time.monotonic()
+        solved = remaining > 0 and bool(setup.solve(remaining)) and setup.haveExactSolutionPath()
+        if failure:
+            raise failure[0]
+        if not solved:
+            if time.monotonic() > deadline:
+                raise PlanningError("joint planning timed out")
+            raise PlanningError("no collision-free joint path found within the time budget")
+        if deadline > time.monotonic():
+            # Vertex reduction only: OMPL's full simplify() spent ~10x the search's checks for
+            # a few % shorter paths (measured on random detour problems). Fewer corners also
+            # mean fewer stops, since checked paths come to rest at each one.
+            setup.getPathSimplifier().reduceVertices(setup.getSolutionPath())
+        if failure:
+            raise failure[0]
+        path = setup.getSolutionPath()
+        waypoints = [joints(path.getState(k)) for k in range(path.getStateCount())]
+        waypoints[0], waypoints[-1] = start.copy(), goal.copy()
+        return waypoints
 
     def cartesian(self, start, target, *, obstacles, tool=None, other_arms=(), tool_boxes=(),
                   translation_step_m=0.005, rotation_step_rad=0.05, resolution_rad=0.025,

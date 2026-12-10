@@ -26,6 +26,10 @@ dependencies = [
     "cmeel-tinyxml2==10.0.0",
     "pin-pink==4.4.0",
     "qpsolvers[daqp]==4.13.0",
+    # Joint planning (tools/planning.py): OMPL RRT-Connect for detours,
+    # TOPP-RA for time-optimal timing within joint velocity/acceleration limits.
+    "ompl==2.0.3",
+    "toppra==0.6.11",
 ]
 
 [project.optional-dependencies]
