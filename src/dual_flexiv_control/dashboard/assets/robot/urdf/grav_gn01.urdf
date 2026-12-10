@@ -5,8 +5,21 @@
   Flexiv's own model: the macro flexiv_GN01 of flexiv_description
   (flexivrobotics/flexiv_description, jazzy b37bb31, urdf/common/grav_macro.xacro)
   expanded with an empty prefix, mesh paths pointed at ../meshes/GRAV/gn01/ and
-  the material references dropped; nothing else is changed. Meshes are theirs,
-  in millimetres (scale 0.001).
+  the material references dropped. Meshes are theirs, in millimetres (scale
+  0.001). Our changes, for this rig:
+
+  * gripper_base_joint turns the gripper 180 degrees about the flange axis:
+    that is how it is mounted on both arms (2026-12-10), with its cable port on
+    the flange's -y side. Flexiv's macro mounts it unturned.
+  * Two rigid cable stubs, the stiff cable ends plugged into the ports, as
+    plain cylinders (meshes/GRAV/gn01/cable/cable_stub.stl, 24 mm across,
+    reaching 60 mm out from the port face; the user's measure is "a couple of
+    inches"). gripper_cable_stub sits in the GN01's own port (at the port
+    boss of base.stl). flange_cable_stub is on the arm's side of the flange,
+    in the arm's flange frame: the arm meshes have no port, so its place
+    (above the gripper port, 25 mm up link 7) is our estimate.
+    The cable beyond the stubs is not modelled. The wrist camera cable is not
+    modelled either.
 
   One number drives it: finger_width_joint is the gap between the finger pads
   in metres (0 closed .. 0.100 open). Every knuckle mimics it, so the two bars
@@ -339,10 +352,49 @@
       </inertial>
     </link>
 
-    <!-- Connect the gripper to the robot flange link -->
+    <!-- Connect the gripper to the robot flange link: turned 180 degrees, as mounted on this rig -->
     <joint name="gripper_base_joint" type="fixed">
-      <origin rpy="0 0 0" xyz="0 0 0" />
+      <origin rpy="0 0 3.141592653589793" xyz="0 0 0" />
       <parent link="flange" />
       <child link="grav_base_link" />
+    </joint>
+
+    <!-- Rigid cable stubs (ours, see the header). Each stub's z axis runs out of its port. -->
+    <link name="gripper_cable_stub">
+      <visual>
+        <geometry>
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+        </geometry>
+      </visual>
+      <collision>
+        <geometry>
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+        </geometry>
+      </collision>
+    </link>
+    <!-- port boss of base.stl: face at y = 42 mm, centre 23 mm up the base, pointing +y -->
+    <joint name="gripper_cable_stub_joint" type="fixed">
+      <origin rpy="-1.5707963267948966 0 0" xyz="0 0.042 0.023" />
+      <parent link="grav_base_link" />
+      <child link="gripper_cable_stub" />
+    </joint>
+
+    <link name="flange_cable_stub">
+      <visual>
+        <geometry>
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+        </geometry>
+      </visual>
+      <collision>
+        <geometry>
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+        </geometry>
+      </collision>
+    </link>
+    <!-- estimated: link 7's surface (radius 50 mm) on the flange's -y side, 25 mm above the flange face -->
+    <joint name="flange_cable_stub_joint" type="fixed">
+      <origin rpy="1.5707963267948966 0 0" xyz="0 -0.049 -0.025" />
+      <parent link="flange" />
+      <child link="flange_cable_stub" />
     </joint>
 </robot>

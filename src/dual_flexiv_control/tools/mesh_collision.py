@@ -145,15 +145,18 @@ def tool_parts(library: dict, tool: Tool, side: str = "right") -> list[tuple[str
         tree = geometry.driven_tree()
         widths = _ENVELOPE_WIDTHS if tool.gripper_width_m is None else [float(tool.gripper_width_m)]
         poses = [geometry.driven_poses(tree, geometry.gripper_driver_value(tree, w)) for w in widths]
-        parts.append(("gripper", _vertices(library["gn01/grav_base_link"])))  # at the flange
+        # The base as the URDF mounts it (turned 180 degrees on this rig), not assumed unturned.
+        base = poses[0]["grav_base_link"]
+        parts.append(("gripper", [_apply(base, v) for v in _vertices(library["gn01/grav_base_link"])]))
         for name, body in library.items():
             if not name.startswith("gn01/") or name == "gn01/grav_base_link":
                 continue
             link = name.split("/", 1)[1]
+            # The rigid cable stubs ("gripper cable stub", "flange cable stub") keep their own names.
+            label = link.replace("_", " ") if link.endswith("cable_stub") else f"gripper {link.replace('_', ' ')}"
             # One hull over every sampled pose covers the sweep between samples
             # to within the arc's sagitta (< 0.1 mm at these steps).
-            parts.append((f"gripper {link.replace('_', ' ')}",
-                          [np.concatenate([_apply(p[link], v) for p in poses]) for v in _vertices(body)]))
+            parts.append((label, [np.concatenate([_apply(p[link], v) for p in poses]) for v in _vertices(body)]))
     if tool.wrist_camera:
         turn = geometry.wrist_camera_turn(side)
         parts.append(("wrist camera bracket", [_apply(turn, v) for v in _vertices(library["wrist_mount"])]))

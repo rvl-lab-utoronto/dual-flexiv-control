@@ -115,6 +115,34 @@ def test_the_left_wrist_mount_is_the_right_one_turned_half_a_turn():
     assert geometry.wrist_camera_urdf("left").name == "wrist_camera_left.urdf"
 
 
+def test_the_gripper_is_turned_half_a_turn_with_its_cable_stubs_on_the_port_side():
+    """The GN01 is mounted turned 180 degrees (2026-12-10): its cable port, and the rigid cable
+    stubs in it and in the flange, are on the flange's -y side, reaching ~60 mm out."""
+    library = mc.load_library()
+    parts = dict(mc.tool_parts(library, mc.Tool(gripper_width_m=0.05)))
+    base = np.concatenate(mc._vertices(library["gn01/grav_base_link"]))
+    np.testing.assert_allclose(np.concatenate(parts["gripper"]), base @ np.diag([-1.0, -1.0, 1.0]), atol=1e-12)
+    for name in ("gripper cable stub", "flange cable stub"):
+        stub = np.concatenate(parts[name])
+        assert stub[:, 1].max() < -0.025, name              # wholly on the -y side
+        assert stub[:, 1].min() < -0.10, name               # out past the gripper/link 7 surface
+        assert np.abs(stub[:, 0]).max() <= 0.0125, name
+    assert np.concatenate(parts["gripper cable stub"])[:, 2].min() > 0.0      # below the flange face
+    assert np.concatenate(parts["flange cable stub"])[:, 2].max() < 0.0       # on link 7
+
+
+def test_a_cable_stub_is_checked_against_the_rest_of_the_arm(arm):
+    """Wrist folded back so link 5 meets the flange stub (found by a sweep of joints 6 and 7): not
+    clear, and the stub is named; with the gripper and its stubs left off, the same pose is clear."""
+    q = HOME.copy()
+    q[5], q[6] = np.deg2rad(203), np.deg2rad(-142)
+    with_stubs = mc.RigCollision(arm, tools={"right": mc.Tool(gripper_width_m=0.05)}, sides=("right",))
+    assert not with_stubs.check({"right": q})
+    assert "right.flange cable stub" in with_stubs.last_collision_details["bodies"]
+    bare = mc.RigCollision(arm, tools={"right": mc.Tool(gripper=False)}, sides=("right",))
+    assert bare.check({"right": q})
+
+
 def test_every_hull_contains_the_real_surface_of_its_part():
     """The arm and gripper hulls hold the VISUAL shells, not only Flexiv's simplified collision
     meshes, which the real surface pokes up to 9 mm out of (found 2026-12-10)."""

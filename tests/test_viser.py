@@ -358,15 +358,17 @@ def test_the_follower_gripper_is_drawn_at_its_measured_width(monkeypatch):
     tree = geometry.driven_tree()
     def gap(value):
         poses = geometry.driven_poses(tree, value)
-        return poses["right_finger_tcp"][1, 3] - poses["left_finger_tcp"][1, 3]
+        # A distance: the gripper is mounted turned half a turn, so the pads' y order is not fixed.
+        return float(np.linalg.norm(poses["right_finger_tcp"][:3, 3] - poses["left_finger_tcp"][:3, 3]))
     assert abs(gap(0.05) - 0.05) > 0.003
     for width in (0.0, 0.016, 0.05, 0.08, 0.1):
         assert abs(gap(geometry.gripper_driver_value(tree, width)) - width) < 2e-4
     assert abs(gap(geometry.gripper_driver_value(tree, 0.3)) - 0.1) < 2e-4      # clamped
     # The fingers stay parallel: only the bars turn.
     poses = geometry.driven_poses(tree, 0.03)
-    np.testing.assert_allclose(poses["left_finger_tip"][:3, :3], np.eye(3), atol=1e-9)
-    assert not np.allclose(poses["left_outer_bar"][:3, :3], np.eye(3))
+    base = poses["grav_base_link"][:3, :3]                     # the gripper as mounted (turned)
+    np.testing.assert_allclose(poses["left_finger_tip"][:3, :3], base, atol=1e-9)
+    assert not np.allclose(poses["left_outer_bar"][:3, :3], base)
 
     fake_scene = FakeScene()
     chain = (geometry.Link("flange", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),)
