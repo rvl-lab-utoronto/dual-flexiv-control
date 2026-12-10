@@ -1,10 +1,22 @@
-"""Offline Rizon kinematics in the arm's base frame, independent of the UI/RDK."""
+"""Offline Rizon kinematics in the arm's base frame, independent of the UI/RDK.
+
+The URDF chain is parsed here for its joints, limits and links; forward
+kinematics and Jacobians come from Pinocchio built from the same URDF
+(``ArmKinematics.pin_model``), and IK is pink's differential IK on that model.
+"""
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
+import threading
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import pinocchio
+from pink import Configuration, solve_ik
+from pink.exceptions import PinkError
+from pink.limits import ConfigurationLimit
+from pink.tasks import FrameTask
 
 from .transport import ToolError
 
@@ -22,16 +34,25 @@ def vector(value, n, name):
     return array.copy()
 
 
+_BOTTOM_ROW = np.array([0.0, 0.0, 0.0, 1.0])
+_IDENTITY3 = np.eye(3)
+
+
 def transform(value, name="pose"):
     matrix = np.asarray(value, dtype=float)
     if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
         raise KinematicsError(f"{name} must be a finite 4x4 rigid transform")
     rotation = matrix[:3, :3]
-    if (not np.allclose(matrix[3], [0, 0, 0, 1], atol=1e-8, rtol=0)
-            or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6, rtol=0)
-            or not np.isclose(np.linalg.det(rotation), 1, atol=1e-6, rtol=0)):
+    # The same tests as np.allclose/np.isclose with rtol=0 (values are finite), without their overhead.
+    if (np.abs(matrix[3] - _BOTTOM_ROW).max() > 1e-8
+            or np.abs(rotation.T @ rotation - _IDENTITY3).max() > 1e-6
+            or abs(np.linalg.det(rotation) - 1.0) > 1e-6):
         raise KinematicsError(f"{name} must contain a proper rotation and homogeneous bottom row")
     return matrix.copy()
+
+
+def _skew(v):
+    return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
 
 
 def _origin(element):
@@ -118,6 +139,80 @@ class ArmKinematics:
         if self.dof == 0:
             raise KinematicsError("chain has no movable joints")
         self.lower, self.upper, self.velocity = map(np.asarray, (lower, upper, velocity))
+        self._build_pinocchio()
+
+    def _build_pinocchio(self):
+        model = pinocchio.buildModelFromUrdf(str(self.urdf))
+        others = [model.getJointId(name) for name in model.names[1:] if name not in self.names]
+        if others:
+            model = pinocchio.buildReducedModel(model, others, pinocchio.neutral(model))
+        if tuple(model.names[1:]) != self.names or model.nq != self.dof or model.nv != self.dof:
+            raise KinematicsError(f"Pinocchio's joints {tuple(model.names[1:])} differ from the URDF chain {self.names}")
+        self.pin_model = model
+        self._frames = {}
+        for link in (self.base_link, *(joint.child for joint in self.joints)):
+            frame = model.getFrameId(link, pinocchio.FrameType.BODY)
+            if frame >= model.nframes:
+                raise KinematicsError(f"Pinocchio has no frame for link {link!r}")
+            self._frames[link] = frame
+        self._tip = self._frames[self.tip_link]
+        self._local = threading.local()
+        self._tools = {}
+        data = self._data()
+        pinocchio.framesForwardKinematics(model, data, pinocchio.neutral(model))
+        base = data.oMf[self._frames[self.base_link]].homogeneous
+        # The model frame is the URDF root; poses are reported in base_link.
+        self._base_inverse = None if np.allclose(base, np.eye(4), atol=1e-12) else np.linalg.inv(base)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for name in ("pin_model", "_frames", "_tip", "_local", "_base_inverse", "_tools"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._build_pinocchio()
+
+    def _data(self):
+        """Pinocchio workspace, one per thread (``pinocchio.Data`` is not shareable)."""
+        data = getattr(self._local, "data", None)
+        if data is None:
+            data = self._local.data = self.pin_model.createData()
+        return data
+
+    def _ik_state(self):
+        """Per-thread pink IK: its own model copy (joint bounds change per call), data, limit and task."""
+        state = getattr(self._local, "ik", None)
+        if state is None:
+            model = self.pin_model.copy()
+            state = self._local.ik = (model, model.createData(), ConfigurationLimit(model),
+                                      FrameTask(self.tip_link, position_cost=1.0, orientation_cost=0.25))
+        return state
+
+    def _tool(self, tool):
+        """Validated flange-to-TCP transform; tools already checked are looked up, not rechecked."""
+        if tool is None:
+            return None
+        array = np.asarray(tool, dtype=float)
+        key = array.tobytes() if array.shape == (4, 4) else None
+        checked = self._tools.get(key)
+        if checked is None:
+            checked = transform(array, "flange-to-TCP")
+            checked.setflags(write=False)
+            if key is not None and len(self._tools) < 64:
+                self._tools[key] = checked
+        return checked
+
+    def frame_id(self, link):
+        """Pinocchio frame id of a link of this chain (``pin_model`` BODY frame)."""
+        try:
+            return self._frames[link]
+        except KeyError:
+            raise KinematicsError(f"{link!r} is not a link of this chain") from None
+
+    def _in_base(self, pose):
+        return pose if self._base_inverse is None else self._base_inverse @ pose
 
     def validate_q(self, q, *, bounded=False):
         q = vector(q, self.dof, "q")
@@ -125,68 +220,51 @@ class ArmKinematics:
             raise KinematicsError("q exceeds the URDF joint limits")
         return q
 
-    def _frames_axes(self, q):
-        from scipy.spatial.transform import Rotation
-
-        q = self.validate_q(q)
-        pose, index = np.eye(4), 0
-        frames, axes = {self.base_link: pose.copy()}, []
-        for joint in self.joints:
-            pose = pose @ joint.origin
-            if joint.axis is not None:
-                axes.append((pose[:3, 3].copy(), pose[:3, :3] @ joint.axis))
-                motion = np.eye(4)
-                motion[:3, :3] = Rotation.from_rotvec(joint.axis * q[index]).as_matrix()
-                pose = pose @ motion
-                index += 1
-            frames[joint.child] = pose.copy()
-        return frames, axes
-
     def link_poses(self, q):
-        return self._frames_axes(q)[0]
+        q = self.validate_q(q)
+        data = self._data()
+        pinocchio.framesForwardKinematics(self.pin_model, data, q)
+        return {link: self._in_base(data.oMf[frame].homogeneous) for link, frame in self._frames.items()}
 
     def fk(self, q, *, tool=None):
-        pose = self.link_poses(q)[self.tip_link]
-        return pose if tool is None else pose @ transform(tool, "flange-to-TCP")
+        q = self.validate_q(q)
+        data = self._data()
+        pinocchio.forwardKinematics(self.pin_model, data, q)
+        pose = self._in_base(pinocchio.updateFramePlacement(self.pin_model, data, self._tip).homogeneous)
+        return pose if tool is None else pose @ self._tool(tool)
+
+    def _tcp_jacobian(self, q, tool):
+        """TCP pose and its 6x7 Jacobian [linear; angular] in the base frame (prevalidated inputs)."""
+        data = self._data()
+        pinocchio.computeJointJacobians(self.pin_model, data, q)
+        flange = self._in_base(pinocchio.updateFramePlacement(self.pin_model, data, self._tip).homogeneous)
+        jacobian = pinocchio.getFrameJacobian(self.pin_model, data, self._tip, pinocchio.LOCAL_WORLD_ALIGNED)
+        if self._base_inverse is not None:
+            rotation = self._base_inverse[:3, :3]
+            jacobian = np.vstack([rotation @ jacobian[:3], rotation @ jacobian[3:]])
+        pose = flange @ tool
+        # v_tcp = v_flange + w x r, r from the flange origin to the TCP.
+        jacobian[:3] -= _skew(pose[:3, 3] - flange[:3, 3]) @ jacobian[3:]
+        return pose, jacobian
 
     def jacobian(self, q, *, tool=None):
-        frames, axes = self._frames_axes(q)
-        pose = frames[self.tip_link]
-        if tool is not None:
-            pose = pose @ transform(tool, "flange-to-TCP")
-        return np.column_stack([
-            np.r_[np.cross(axis, pose[:3, 3] - origin), axis] for origin, axis in axes
-        ])
-
-    def _ik_error_jacobian(self, q, target, tool):
-        """Pose residual and its analytic derivative (all inputs prevalidated)."""
-        from scipy.spatial.transform import Rotation
-
-        frames, axes = self._frames_axes(q)
-        pose = frames[self.tip_link] @ tool
-        translation = target[:3, 3] - pose[:3, 3]
-        rotation = Rotation.from_matrix(target[:3, :3] @ pose[:3, :3].T).as_rotvec()
-        origins, directions = (np.asarray(part) for part in zip(*axes))
-        linear = np.cross(directions, pose[:3, 3] - origins).T
-        x, y, z = rotation
-        skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-        theta = np.linalg.norm(rotation)
-        coefficient = (1 / 12 + theta**2 / 720 if theta < 1e-4 else
-                       (1 - 0.5 * theta / np.tan(0.5 * theta)) / theta**2)
-        # E = R_target R_current.T; a world-frame angular perturbation acts
-        # on E from the right, with the negative sign.
-        inverse_right = np.eye(3) + 0.5 * skew + coefficient * (skew @ skew)
-        jacobian = np.vstack([-linear, -0.25 * inverse_right @ directions.T])
-        return translation, rotation, jacobian
+        q = self.validate_q(q)
+        return self._tcp_jacobian(q, np.eye(4) if tool is None else self._tool(tool))[1]
 
     def ik(self, target, seed, *, tool=None, max_joint_delta=0.75,
            position_tolerance_m=1e-4, orientation_tolerance_rad=1e-3, max_evaluations=300):
-        from scipy.optimize import least_squares
-        from scipy.spatial.transform import Rotation
+        """Joint angles reaching TCP ``target`` from ``seed``, inside the joint bounds.
 
+        pink's differential IK (a small QP per step, joint bounds as hard
+        constraints) from the seed, one step per evaluation, until the TCP is
+        within a tenth of both tolerances. Bounds are the joint limits and,
+        with ``max_joint_delta``, that distance from the seed. It gives up when
+        the error stops falling (a bound or the reach is in the way) or after
+        ``max_evaluations`` steps.
+        """
         target = transform(target, "IK target")
         seed = self.validate_q(seed, bounded=True)
-        tool = np.eye(4) if tool is None else transform(tool, "flange-to-TCP")
+        tool = np.eye(4) if tool is None else self._tool(tool)
         values = [position_tolerance_m, orientation_tolerance_rad]
         if max_joint_delta is not None:
             values.append(max_joint_delta)
@@ -194,52 +272,45 @@ class ArmKinematics:
             raise KinematicsError("IK distance and tolerances must be finite and positive")
         if not isinstance(max_evaluations, int) or max_evaluations <= 0:
             raise KinematicsError("max_evaluations must be a positive integer")
-        lower = self.lower if max_joint_delta is None else np.maximum(self.lower, seed - max_joint_delta)
-        upper = self.upper if max_joint_delta is None else np.minimum(self.upper, seed + max_joint_delta)
+        model, data, limit, task = self._ik_state()
+        model.lowerPositionLimit = self.lower if max_joint_delta is None else np.maximum(self.lower, seed - max_joint_delta)
+        model.upperPositionLimit = self.upper if max_joint_delta is None else np.minimum(self.upper, seed + max_joint_delta)
+        flange_target = target @ np.linalg.inv(tool)
+        if self._base_inverse is not None:
+            flange_target = np.linalg.inv(self._base_inverse) @ flange_target
+        task.set_target(pinocchio.SE3(flange_target))
+        configuration = Configuration(model, data, seed, copy_data=False)
 
-        # A seven-joint arm has a redundant degree of freedom. Minimizing a
-        # six-dimensional residual to machine precision can wander along that
-        # nullspace for hundreds of evaluations after the requested pose is
-        # already reached. Accept any bounded iterate satisfying BOTH explicit
-        # task tolerances; collision checking remains the planner's next step.
-        class Reached(Exception):
-            def __init__(self, result):
-                self.result = result
+        def errors():
+            pose = self._in_base(data.oMf[self._tip].homogeneous) @ tool
+            return (float(np.linalg.norm(target[:3, 3] - pose[:3, 3])),
+                    float(np.linalg.norm(pinocchio.log3(target[:3, :3] @ pose[:3, :3].T))))
 
+        position, orientation = errors()
+        best = (seed, position, orientation)
+        history = [position + 0.25 * orientation]
         evaluations = 0
-        cached_q, cached = None, None
-
-        def evaluate(q):
-            nonlocal cached_q, cached, evaluations
-            if cached_q is None or not np.array_equal(q, cached_q):
-                evaluations += 1
-                cached_q = q.copy()
-                cached = self._ik_error_jacobian(q, target, tool)
-            return cached
-
-        def residual(q):
-            translation, rotation, _ = evaluate(q)
-            position, orientation = float(np.linalg.norm(translation)), float(np.linalg.norm(rotation))
-            # Leave tenfold accuracy headroom for sequential Cartesian steps.
-            if position <= 0.1 * position_tolerance_m and orientation <= 0.1 * orientation_tolerance_rad:
-                raise Reached(IKResult(q.copy(), position, orientation, evaluations))
-            return np.r_[translation, 0.25 * rotation]
-
-        def jacobian(q):
-            return evaluate(q)[2]
-
-        try:
-            solution = least_squares(residual, seed, jac=jacobian, tr_solver="lsmr",
-                                     bounds=(lower, upper), max_nfev=max_evaluations,
-                                     ftol=1e-10, xtol=1e-10, gtol=1e-10)
-        except Reached as reached:
-            return reached.result
-        position, orientation = (float(np.linalg.norm(v)) for v in evaluate(solution.x)[:2])
+        while (position > 0.1 * position_tolerance_m or orientation > 0.1 * orientation_tolerance_rad) \
+                and evaluations < max_evaluations:
+            try:
+                velocity = solve_ik(configuration, [task], 1.0, solver="daqp", limits=[limit])
+            except PinkError:
+                break
+            configuration.integrate_inplace(velocity, 1.0)
+            evaluations += 1
+            position, orientation = errors()
+            if position + 0.25 * orientation < best[1] + 0.25 * best[2]:
+                best = (configuration.q.copy(), position, orientation)
+            history.append(position + 0.25 * orientation)
+            # The error fell less than 1 % over the last 10 steps: a bound or the reach is in the way.
+            if len(history) > 10 and history[-1] > 0.99 * history[-11]:
+                break
+        q, position, orientation = best
         if position > position_tolerance_m or orientation > orientation_tolerance_rad:
             raise KinematicsError(
                 f"IK did not reach target within joint/seed bounds: {position:.6g} m, {orientation:.6g} rad"
             )
-        return IKResult(solution.x.copy(), position, orientation, evaluations)
+        return IKResult(np.asarray(q, dtype=float).copy(), position, orientation, evaluations)
 
 
 class RobotKinematics:

@@ -17,6 +17,15 @@ dependencies = [
     "omegaconf>=2.3",
     "PyYAML>=6.0",
     "websockets>=13.0",
+    # Arm kinematics (tools/kinematics.py): Pinocchio for FK and Jacobians,
+    # pink (QP differential IK, daqp backend) for IK. pin 3.7 is the newest
+    # that works with numpy < 2.3; its two C++ libraries are pinned because
+    # pin's own metadata leaves them open and pip picks ones it can't load.
+    "pin==3.7.0",
+    "cmeel-urdfdom==4.0.1",
+    "cmeel-tinyxml2==10.0.0",
+    "pin-pink==4.4.0",
+    "qpsolvers[daqp]==4.13.0",
 ]
 
 [project.optional-dependencies]
