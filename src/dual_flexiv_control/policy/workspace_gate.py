@@ -116,23 +116,9 @@ class WorkspaceGate:
                     if np.any(lower >= upper):
                         raise ValueError(f"controller and URDF joint limits do not overlap for {side}")
                 self._limits[side] = (lower, upper)
-            side = scene["side"]                       # the frame the calibration is written in
-            to_mount = rig_model.base_in_mount(side)
-            boxes = [("table", to_mount @ np.asarray(pose), size) for pose, size in scene["table"]]
-            pedestal = [b for b in rig_model.mount_boxes() if b[1] == "pedestal"]
-            top = max(p[2, 3] + np.abs(p[2, :3]) @ s / 2 for _, _, p, s in pedestal)
-            boxes += [(name, pose, size) for name, _part, pose, size
-                      in rig_model.camera_boxes(side, scene["T_base_camera"], top)
-                      if name == "static_camera_stand"]           # its bracket: in no CAD
-            grippers = set(self.rig_sides if gripper_sides is None else gripper_sides)
-            tools = {s: mesh_collision.Tool(gripper=s in grippers,
-                                            wrist_camera=s in scene["wrist_camera_sides"])
-                     for s in self.rig_sides}
-            self.rig = mesh_collision.RigCollision(
-                model, tools=tools, static_camera=(side, scene["T_base_camera"]), boxes=boxes,
-                clearance_m=self.clearance_m, sides=self.rig_sides,
-                # The static camera's calibrated pose is known to a few centimetres.
-                static_margins={"static camera": rig_model.CAMERA_PAD_M})
+            self.rig = mesh_collision.rig_for_scene(
+                model, scene, sides=self.rig_sides, clearance_m=self.clearance_m,
+                gripper_sides=gripper_sides)
             self.model = model
             if reason := self.source_error():
                 raise WorkspaceGateError(reason)

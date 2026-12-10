@@ -13,11 +13,11 @@ import test_jenga_round as jr
 from dual_flexiv_control.policy.code import PROGRAMS_DIR
 from dual_flexiv_control.policy.code import load_skill_library
 from dual_flexiv_control.policy_streams import PolicyStreamError
-from test_jenga_round import FIRST, SECOND, THIRD, HOME_Q, Tower, layout, no_mount  # noqa: F401
+from test_jenga_round import FIRST, SECOND, HOME_Q, Tower, layout, no_mount  # noqa: F401
 from test_jenga_stack_policy import CALIBRATION
 
 SOURCE = (PROGRAMS_DIR / "wooden_jenga.py").read_text()
-REACHABLE = (FIRST, SECOND, THIRD)
+REACHABLE = (FIRST, SECOND)
 
 
 def key(entry):
@@ -78,7 +78,7 @@ def play(layout, world, *, streams=None, **kwargs):  # noqa: F811
 
 
 def test_every_reachable_block_is_felt_before_the_loosest_is_taken(layout):  # noqa: F811
-    world = tower({FIRST: 0.9, SECOND: 0.3, THIRD: 0.6})
+    world = tower({FIRST: 0.9, SECOND: 0.3})
     moved_at_first_grip = {}
     original = world.step
 
@@ -92,25 +92,24 @@ def test_every_reachable_block_is_felt_before_the_loosest_is_taken(layout):  # n
     assert error is None, error
     assert report["status"] == "removed" and key(report["block"]) == SECOND
     assert [key(entry) for entry in felt(report)] == list(REACHABLE)
-    assert [key(entry) for entry in report["ranking"]] == [SECOND, THIRD, FIRST]
-    for entry, friction in zip(felt(report), (0.9, 0.3, 0.6)):
+    assert [key(entry) for entry in report["ranking"]] == [SECOND, FIRST]
+    for entry, friction in zip(felt(report), (0.9, 0.3)):
         assert entry["contact"] and not entry["tight"]
         assert entry["slide_force_n"] == pytest.approx(friction, abs=0.05)
         assert entry["pushed_m"] == pytest.approx(0.005, abs=0.001)
         assert abs(entry["contact_offset_m"]) < 0.003
         assert entry["after_test"]["tower_ok"]
-    # Nothing was gripped until all three had been tested.
+    # Nothing was gripped until both had been tested.
     assert moved_at_first_grip[FIRST] == pytest.approx(0.005, abs=0.001)
-    assert moved_at_first_grip[THIRD] == pytest.approx(0.005, abs=0.001)
     assert moved_at_first_grip[SECOND] == pytest.approx(0.03, abs=0.003)
     taken = felt(report)[1]
     assert taken["push"]["pushed_m"] == pytest.approx(0.025, abs=0.003)
     assert taken["after_push"]["block_in_place"] is False
     assert taken["pull"]["pulled_out"] and taken["after_pull"]["tower_ok"]
-    # The other two stay where their test left them; the rest never moved.
+    # The other one stays where its test left it; the rest never moved.
     for block in world.blocks:
         where = (block["layer"], block["slot"])
-        if where in (FIRST, THIRD):
+        if where == FIRST:
             assert world.moved(block) == pytest.approx(0.005, abs=0.001)
         elif where != SECOND:
             assert world.moved(block) < 1e-6
@@ -120,12 +119,12 @@ def test_every_reachable_block_is_felt_before_the_loosest_is_taken(layout):  # n
 
 
 def test_tight_blocks_are_never_candidates_for_removal(layout):  # noqa: F811
-    world = tower({THIRD: 0.5}, tight={FIRST, SECOND})
+    world = tower({SECOND: 0.5}, tight={FIRST})
     report, rows, error, q = play(layout, world)
     assert error is None, error
-    assert report["status"] == "removed" and key(report["block"]) == THIRD
-    assert [key(entry) for entry in report["ranking"]] == [THIRD]
-    for entry in felt(report)[:2]:
+    assert report["status"] == "removed" and key(report["block"]) == SECOND
+    assert [key(entry) for entry in report["ranking"]] == [SECOND]
+    for entry in felt(report)[:1]:
         assert entry["tight"] and entry["slide_force_n"] is None and entry["pushed_m"] == 0.0
         assert "pull" not in entry and "push" not in entry
     # The test stopped close to the limit: far from moving the tower.
@@ -142,7 +141,7 @@ def test_with_no_loose_block_nothing_is_taken(layout):  # noqa: F811
 
 
 def test_depth_streams_measure_the_tower_and_watch_each_push(layout):  # noqa: F811
-    world = tower({FIRST: 0.9, SECOND: 0.3, THIRD: 0.6})
+    world = tower({FIRST: 0.9, SECOND: 0.3})
     streams = Streams(world)
     world.tools._tools.pop("foundationstereo_fast")  # the streams are the only depth
     report, rows, error, q = play(layout, world, streams=streams)
@@ -153,7 +152,7 @@ def test_depth_streams_measure_the_tower_and_watch_each_push(layout):  # noqa: F
         assert entry["seen"]["moved_m"] == pytest.approx(0.005, abs=0.001)
         assert entry["seen"]["area_px"] == 256 and entry["seen"]["elsewhere_px"] == 0
     assert felt(report)[1]["push"]["seen"]["moved_m"] == pytest.approx(0.025, abs=0.003)
-    assert streams.wrist_reads == 2 * (3 + 1)  # before and after each test and the push
+    assert streams.wrist_reads == 2 * (2 + 1)  # before and after each test and the push
 
 
 def test_a_stale_static_depth_frame_stops_the_round_before_it_moves(layout):  # noqa: F811
@@ -266,7 +265,8 @@ def test_poke_only_does_not_plan_the_far_side_grasp(layout, monkeypatch):
     monkeypatch.setitem(namespace, "_go", approach_only)
     options = dict(motion=skills.jenga_motion(jr.PARAMETERS, gripper=True),
                    slow_motion=skills.jenga_motion(jr.PARAMETERS, 0.15, 0.4))
-    args = (robot, "right", measured, dict(zip(("layer", "slot"), FIRST)),
+    # (5, 1): its first poke approach is clear, so the only move planned is the poke's.
+    args = (robot, "right", measured, dict(zip(("layer", "slot"), SECOND)),
             np.asarray(CALIBRATION["T_flange_tcp"]), CALIBRATION["gripper_max_open_m"])
     plan = skills.jenga_plan(*args, poke_only=True, **options)
     assert "grip" not in plan and len(calls) == 1

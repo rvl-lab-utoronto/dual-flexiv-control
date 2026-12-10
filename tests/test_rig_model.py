@@ -10,6 +10,7 @@ from dual_flexiv_control.tools import rig_model
 from dual_flexiv_control.tools.kinematics import DEFAULT_URDF, ArmKinematics
 from dual_flexiv_control.tools.planning import CollisionWorld, PlanningError, RobotPlanning
 from dual_flexiv_control.visualization import geometry
+from test_jenga_stack_policy import CALIBRATION
 
 HOME = np.array([0.0, 0.0, 0.0, np.pi / 2, 0.0, 0.0, 0.0])
 
@@ -20,7 +21,7 @@ def model():
 
 
 def planning(model, q=HOME):
-    robot = SimpleNamespace(sides=["right"], results={}, q=lambda side: np.asarray(q))
+    robot = SimpleNamespace(sides=["right"], results={}, q=lambda side: np.asarray(q), parameters=CALIBRATION)
     return RobotPlanning(SimpleNamespace(model=model, robot=robot, _q=lambda side, start: q if start is None else start))
 
 
@@ -89,21 +90,22 @@ def test_an_obstacle_ignores_only_the_links_it_names(model):
 def test_every_checked_plan_includes_the_mount_whatever_the_program_passes(model, monkeypatch):
     seen = {}
 
-    def plan(start, goal, *, obstacles, **kwargs):
-        seen["names"] = [box.get("name") for box in obstacles]
+    def plan(start, goal, *, obstacles, scene, check_collisions=True, **kwargs):
+        seen["obstacles"] = obstacles
+        seen["static"] = scene(obstacles=obstacles).coverage["static"] if check_collisions else None
         return "plan"
 
     facade = planning(model)
     monkeypatch.setattr(facade.planner, "plan", plan)
     monkeypatch.setattr(facade.planner, "cartesian", plan)
     assert facade.joint_path("right", HOME, obstacles=[]) == "plan"
-    assert "static_camera" in seen["names"] and any(str(n).startswith("pedestal:") for n in seen["names"])
-    table = {"pose": np.eye(4).tolist(), "size": [1, 1, 0.1]}
-    facade.cartesian_path("right", np.eye(4), obstacles=[table])
-    assert seen["names"][0] is None and "static_camera" in seen["names"]
+    assert {"pedestal", "static camera", "table"} <= set(seen["static"])
+    slab = {"pose": np.eye(4).tolist(), "size": [1, 1, 0.1], "name": "slab"}
+    facade.cartesian_path("right", np.eye(4), obstacles=[slab])
+    assert seen["obstacles"] == [slab] and {"slab", "pedestal", "static camera"} <= set(seen["static"])
     # Only a plan that checks no collisions at all goes without it.
     facade.joint_path("right", HOME, obstacles=[], check_collisions=False)
-    assert seen["names"] == []
+    assert seen["static"] is None
 
 
 def test_a_plan_into_the_static_camera_is_refused(model):
@@ -111,16 +113,16 @@ def test_a_plan_into_the_static_camera_is_refused(model):
     # A joint goal with a link in the camera, found by sampling.
     rng = np.random.default_rng(3)
     goal = None
-    with CollisionWorld(model, obstacles=rig_model.mount_obstacles("right")) as world:
-        for _ in range(5000):
-            q = rng.uniform(model.lower, model.upper)
-            if not world.valid(q) and "static_camera" in world.last_collision:
-                goal = q
-                break
+    world = facade._world("right", obstacles=[])          # the scene every plan of the facade uses
+    for _ in range(5000):
+        q = rng.uniform(model.lower, model.upper)
+        if not world.valid(q) and "static camera" in world.last_collision:
+            goal = q
+            break
     assert goal is not None
-    with pytest.raises(PlanningError, match="static_camera"):
+    with pytest.raises(PlanningError, match="static camera"):
         facade.joint_path("right", goal, obstacles=[], start=HOME, allow_detour=False)
-    assert "static_camera" in facade.kinematics.robot.results["planning_failure"]["error"]
+    assert "static camera" in facade.kinematics.robot.results["planning_failure"]["error"]
 
 
 def test_camera_urdfs_hang_their_meshes_from_the_calibrated_frames():

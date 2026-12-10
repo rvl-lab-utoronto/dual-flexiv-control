@@ -193,6 +193,7 @@ class RigCollision:
     objects as ``(name, pose in the mount frame, size)``: the table, the camera
     bracket. ``static_margins``: extra clearance by static object name (the
     static camera's calibrated pose is known only to a few centimetres).
+    ``pedestal=False`` leaves the pedestal out (a simulated world without one).
 
     Task objects a program names per call (a tower, a box to place into) go in
     with :meth:`set_boxes`: up to ``task_box_slots`` boxes per arm, held in a
@@ -202,7 +203,7 @@ class RigCollision:
 
     def __init__(self, arm, *, tools: dict, static_camera=None, boxes=(), clearance_m=0.005,
                  static_margins=None, hulls_path: str | Path = HULLS, sides=("left", "right"),
-                 task_box_slots: int = 16):
+                 task_box_slots: int = 16, pedestal: bool = True):
         import pinocchio as pin
 
         from . import rig_model
@@ -270,7 +271,7 @@ class RigCollision:
             for name, verts in tool_parts(library, tools.get(side, Tool(gripper=False)), side):
                 for k, v in enumerate(verts):
                     add(f"{side}.{name}#{k}", side, arm.tip_link, np.eye(4), v)
-        for k, v in enumerate(_vertices(library["pedestal"])):
+        for k, v in enumerate(_vertices(library["pedestal"]) if pedestal else ()):
             add(f"pedestal#{k}", None, None, np.eye(4), v, "pedestal")
         if static_camera is not None:
             side, optical = static_camera
@@ -606,3 +607,40 @@ class ArmCollisionWorld:
 
     def close(self):
         pass
+
+
+# --------------------------------------------------------------------------- the rig from its calibration
+
+def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=None,
+                  mount: bool = True, task_box_slots: int = 16) -> RigCollision:
+    """The rig's collision scene from its calibration: the one builder for every user
+    (the control service's workspace gate, and programs' planning).
+
+    ``scene``: ``{"side": the frame the calibration is written in, "table": [(pose,
+    size)], "T_base_camera": the static camera's optical pose, "wrist_camera_sides":
+    [side]}``, as ``workspace_gate.load_scene`` gives it. ``gripper_sides``: arms
+    carrying the GN01 (default: all of ``sides``). ``mount=False`` leaves out the
+    pedestal, the static camera and its bracket: for a simulated world that has
+    none of them.
+    """
+    from . import rig_model
+
+    side = scene["side"]
+    to_mount = rig_model.base_in_mount(side)
+    boxes = [("table", to_mount @ np.asarray(pose, dtype=float), size) for pose, size in scene["table"]]
+    static_camera = None
+    if mount:
+        pedestal = [b for b in rig_model.mount_boxes() if b[1] == "pedestal"]
+        top = max(p[2, 3] + np.abs(p[2, :3]) @ s / 2 for _, _, p, s in pedestal)
+        boxes += [(name, pose, size) for name, _part, pose, size
+                  in rig_model.camera_boxes(side, scene["T_base_camera"], top)
+                  if name == "static_camera_stand"]           # its bracket: in no CAD
+        static_camera = (side, scene["T_base_camera"])
+    grippers = set(sides if gripper_sides is None else gripper_sides)
+    wrist = set(scene.get("wrist_camera_sides") or ())
+    tools = {s: Tool(gripper=s in grippers, wrist_camera=s in wrist) for s in sides}
+    return RigCollision(
+        arm, tools=tools, static_camera=static_camera, boxes=boxes, clearance_m=clearance_m,
+        sides=tuple(sides), task_box_slots=task_box_slots, pedestal=mount,
+        # The static camera's calibrated pose is known to a few centimetres.
+        static_margins={"static camera": rig_model.CAMERA_PAD_M})

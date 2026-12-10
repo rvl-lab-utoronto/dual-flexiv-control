@@ -44,11 +44,11 @@ def no_mount(request, monkeypatch):
     ``test_the_mount_rules_out_the_tower_where_the_camera_sees_it``), so the
     tests of the round's mechanics leave the mount out.
     """
-    from dual_flexiv_control.tools import rig_model
+    from dual_flexiv_control.tools.planning import RobotPlanning
 
     if request.node.name.startswith("test_the_mount_rules_out"):
         return
-    monkeypatch.setattr(rig_model, "mount_obstacles", lambda side: [])
+    monkeypatch.setattr(RobotPlanning, "mount", False)
 
 
 class Tower(World):
@@ -413,9 +413,11 @@ def tried(report):
     return [attempt for attempt in report["attempts"] if "skipped" not in attempt]
 
 
-# With the arm's links checked against each other, these are the blocks of the
-# simulated tower the arm can reach, in the order the round tries them.
-FIRST, SECOND, THIRD = (5, 1), (3, 0), (3, 1)
+# With the arm, its gripper and wrist camera checked as their meshes against
+# each other and the table, these are the blocks of the simulated tower the arm
+# can reach, in the order the round tries them. Gripping a layer-3 block's far
+# end would put the wrist (link5) on the table.
+FIRST, SECOND = (5, 0), (5, 1)
 
 
 def test_a_loose_block_is_pushed_gripped_drawn_out_and_set_down(layout):
@@ -443,18 +445,17 @@ def test_a_loose_block_is_pushed_gripped_drawn_out_and_set_down(layout):
 
 
 def test_tight_blocks_are_felt_and_left_where_they_are(layout):
-    world = Tower(tight={FIRST, SECOND})
+    world = Tower(tight={FIRST})
     report, rows, error, q = rollout(layout, world)
     assert error is None, error
-    assert report["status"] == "removed" and report["block"] == dict(zip(("layer", "slot"), THIRD))
-    first, second, third = tried(report)
-    for attempt in (first, second):
-        assert not attempt["loose"] and attempt["peak_force_n"] > 1.5 and attempt["pushed_m"] == 0.0
-        assert attempt["after_push"]["block_in_place"] is True and "pull" not in attempt
-    assert third["loose"] and third["pull"]["pulled_out"]
+    assert report["status"] == "removed" and report["block"] == dict(zip(("layer", "slot"), SECOND))
+    first, second = tried(report)
+    assert not first["loose"] and first["peak_force_n"] > 1.5 and first["pushed_m"] == 0.0
+    assert first["after_push"]["block_in_place"] is True and "pull" not in first
+    assert second["loose"] and second["pull"]["pulled_out"]
     # The push stopped within a few newtons of the limit: far from moving the tower.
     assert world.peak_force < 3.0 and not world.toppled and world.collided is None
-    assert others_untouched(world, world.block(*THIRD))
+    assert others_untouched(world, world.block(*SECOND))
 
 
 def test_with_no_loose_block_nothing_is_taken(layout):
@@ -463,7 +464,7 @@ def test_with_no_loose_block_nothing_is_taken(layout):
     report, rows, error, q = rollout(layout, world, options={"max_attempts": 3})
     assert error is None, error
     assert report["status"] == "no_loose_block"
-    assert [(a["layer"], a["slot"]) for a in tried(report)] == [FIRST, SECOND, THIRD]
+    assert [(a["layer"], a["slot"]) for a in tried(report)] == [FIRST, SECOND]
     assert all(not a["loose"] and a["pushed_m"] == 0.0 for a in tried(report))
     assert others_untouched(world, None) and not world.toppled and world.collided is None
     assert np.allclose(q, HOME_Q, atol=1e-6)
@@ -519,34 +520,21 @@ def test_a_tower_seen_to_move_stops_the_round(layout):
     assert report["status"] == "checking" and "pull" not in tried(report)[0]
 
 
-def test_a_tower_inside_a_keep_out_volume_is_an_error_not_a_quiet_pass(skills, layout, monkeypatch):
-    """No block can be reached without entering the rig's obstacle volume: nothing moves."""
-    world = Tower()
-    pose = np.array(PARAMETERS["table"]["pose"], float)
-    pose[:3, 3] = world.top + world.basis @ CENTER + world.normal * 0.3
-    monkeypatch.setitem(PARAMETERS, "obstacles", [{"pose": pose.tolist(), "size": [0.6, 0.6, 0.6]}])
-    report, rows, error, q = rollout(layout, world)
-    assert "none of the 6 candidate blocks can be reached" in error and "keep-out" in error
-    assert rows == 0 and not tried(report)
-    kept = skills.jenga_motion(PARAMETERS)
-    assert len(kept["obstacles"]) == 2 and kept["check_collisions"] and "tool_boxes" not in kept
-
-
-def test_keep_out_only_shapes_what_the_skill_plans(skills, monkeypatch):
-    """The skill proposes; it does not refuse a setting. What the arm may do is
-    the control service's workspace gate (tests/test_workspace_gate.py)."""
+def test_there_are_no_keep_out_volumes(skills, monkeypatch):
+    """The calibration's ``obstacles`` are not planned around: the planner checks the
+    rig's real bodies, gripper and wrist camera included (tools/mesh_collision), the
+    same scene the workspace gate checks. ``tool_boxes`` go along with
+    ``gripper=True`` only for a planner from before the mesh scene."""
     pose = np.array(PARAMETERS["table"]["pose"], float)
     monkeypatch.setitem(PARAMETERS, "obstacles", [{"pose": pose.tolist(), "size": [0.6, 0.8, 1.0]}])
     monkeypatch.setitem(PARAMETERS, "tool_boxes", [{"pose": np.eye(4).tolist(), "size": [0.1, 0.1, 0.1]}])
-    assert len(skills.jenga_motion(PARAMETERS, keep_out=False)["obstacles"]) == 1   # the table only
+    for kwargs in ({}, {"keep_out": False}, {"keep_out": 0.15}, {"gripper": True}):
+        motion = skills.jenga_motion(PARAMETERS, **kwargs)
+        assert [box["name"] for box in motion["obstacles"]] == ["table"]
+        assert ("tool_boxes" in motion) == bool(kwargs.get("gripper")) and motion["check_collisions"]
     with pytest.raises(ValueError, match="0 to 0.5 m"):
         skills.jenga_motion(PARAMETERS, keep_out=2.0)
-    reach = skills.jenga_motion(PARAMETERS, keep_out=0.15)
-    assert reach["obstacles"][0]["size"] == pytest.approx([0.3, 0.5, 0.7])       # 15 cm in on every face
-    assert len(skills.jenga_motion(PARAMETERS, keep_out=0.3)["obstacles"]) == 1   # nothing left of it
     assert skills.jenga_motion(PARAMETERS)["max_velocity"] == 0.25
-    # The long moves carry the gripper and wrist-camera boxes; moves at the tower do not.
-    assert len(skills.jenga_motion(PARAMETERS, gripper=True)["tool_boxes"]) == 1
 
 
 def test_long_moves_keep_the_fingertips_slow(layout):

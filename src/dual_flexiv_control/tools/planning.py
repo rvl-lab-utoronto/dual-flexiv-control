@@ -1,16 +1,23 @@
-"""Offline single-arm joint planning against explicitly supplied scene geometry.
+"""Offline single-arm joint planning against the rig's collision scene.
 
-Detours around obstacles come from OMPL (RRT-Connect, then OMPL's path
-simplification); continuous trajectories are timed by TOPP-RA.
+Detours around obstacles come from OMPL (RRT-Connect, then OMPL vertex
+reduction); trajectories are timed by TOPP-RA.
 
-Collision checking uses URDF convex meshes in a private Bullet DIRECT client.
-It never connects to RDK, camera streams, or the control channel.
+``RobotPlanning`` (what programs use) checks against the rig's mesh scene
+(``tools/mesh_collision``), built once from the program's calibration: both
+arms, the gripper and wrist camera, the pedestal, the static camera and the
+table, with the program's own obstacles as task boxes. ``JointPlanner`` alone
+falls back to ``CollisionWorld``: URDF convex meshes and boxes in a private
+Bullet DIRECT client. Nothing here connects to RDK, cameras or the control channel.
 """
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
+from functools import partial
+import json
 import logging
 import math
+import os
 import time
 
 import numpy as np
@@ -24,6 +31,10 @@ class PlanningError(ToolError):
         super().__init__(message)
         self.details = details
 
+
+
+def _collision_error(world, message):
+    return PlanningError(f"{message}: {world.last_collision}", details=world.last_collision_details)
 
 
 def _positive(value, name):
@@ -216,8 +227,7 @@ class CollisionWorld:
         return True
 
     def collision_error(self, message):
-        return PlanningError(f"{message}: {self.last_collision}",
-                             details=self.last_collision_details)
+        return _collision_error(self, message)
 
     @property
     def coverage(self):
@@ -369,7 +379,13 @@ class JointPlanner:
     def plan(self, start, goal, *, obstacles, other_arms=(), tool_boxes=(), clearance_m=0.005,
              resolution_rad=0.025, step_rad=0.2, timeout_s=5.0, max_iterations=2000,
              max_velocity=0.3, max_acceleration=0.5, seed=0, allow_detour=True,
-             check_collisions=True):
+             check_collisions=True, scene=None):
+        """A checked joint path from ``start`` to ``goal``: the direct segment, else an OMPL detour.
+
+        ``scene``: makes the collision world, called with ``obstacles``,
+        ``other_arms``, ``tool_boxes`` and ``clearance_m``; default
+        ``CollisionWorld`` (``RobotPlanning`` passes the rig's mesh scene).
+        """
         start, goal = (self.model.validate_q(q, bounded=True) for q in (start, goal))
         resolution = _positive(resolution_rad, "resolution_rad")
         step = _positive(step_rad, "step_rad")
@@ -386,8 +402,9 @@ class JointPlanner:
             return JointPlan(np.asarray([start, goal]), velocity, acceleration,
                              resolution, {"self_collision": False, "static_bodies": 0,
                                           "tool_boxes": 0, "clearance_m": None})
-        with CollisionWorld(self.model, obstacles=obstacles, other_arms=other_arms,
-                            tool_boxes=tool_boxes, clearance_m=clearance_m) as world:
+        make = scene or partial(CollisionWorld, self.model)
+        with closing(make(obstacles=obstacles, other_arms=other_arms, tool_boxes=tool_boxes,
+                          clearance_m=clearance_m)) as world:
             deadline = time.monotonic() + timeout
 
             def valid(q):
@@ -401,7 +418,7 @@ class JointPlanner:
 
             for name, q in (("start", start), ("goal", goal)):
                 if not valid(q):
-                    raise world.collision_error(f"{name} configuration is in collision")
+                    raise _collision_error(world, f"{name} configuration is in collision")
 
             def result(path):
                 return JointPlan(np.asarray(path), velocity.copy(), acceleration.copy(), resolution, world.coverage)
@@ -409,7 +426,7 @@ class JointPlanner:
             if edge(start, goal):
                 return result([start, goal])
             if not allow_detour:
-                raise world.collision_error("direct joint segment is in collision")
+                raise _collision_error(world, "direct joint segment is in collision")
 
             return result(self._detour(start, goal, world, deadline, resolution, step, seed))
 
@@ -490,11 +507,12 @@ class JointPlanner:
     def cartesian(self, start, target, *, obstacles, tool=None, other_arms=(), tool_boxes=(),
                   translation_step_m=0.005, rotation_step_rad=0.05, resolution_rad=0.025,
                   clearance_m=0.005, timeout_s=10.0, max_velocity=0.2, max_acceleration=0.4,
-                  check_collisions=True):
+                  check_collisions=True, scene=None):
         """Interpolated TCP waypoints, sequential IK and checked joint segments.
 
         No RRT detour is allowed during this move. Cartesian straightness is
-        approximated at the requested waypoint resolution.
+        approximated at the requested waypoint resolution. ``scene``: as in
+        :meth:`plan`.
         """
         from scipy.spatial.transform import Rotation
 
@@ -514,13 +532,14 @@ class JointPlanner:
         if not isinstance(check_collisions, bool):
             raise PlanningError("check_collisions must be a boolean")
         path = [start]
-        context = (CollisionWorld(self.model, obstacles=obstacles, other_arms=other_arms,
-                                  tool_boxes=tool_boxes, clearance_m=clearance_m)
+        make = scene or partial(CollisionWorld, self.model)
+        context = (closing(make(obstacles=obstacles, other_arms=other_arms, tool_boxes=tool_boxes,
+                                clearance_m=clearance_m))
                    if check_collisions else nullcontext(None))
         with context as world:
             deadline = time.monotonic() + timeout
             if world is not None and not world.valid(start):
-                raise world.collision_error("start configuration is in collision")
+                raise _collision_error(world, "start configuration is in collision")
             for fraction in np.arange(1, steps + 1) / steps:
                 if time.monotonic() > deadline:
                     raise PlanningError("Cartesian planning timed out")
@@ -534,7 +553,7 @@ class JointPlanner:
                         if time.monotonic() > deadline:
                             raise PlanningError("Cartesian planning timed out")
                         if not world.valid(path[-1] + u * (q - path[-1])):
-                            raise world.collision_error("Cartesian path is in collision")
+                            raise _collision_error(world, "Cartesian path is in collision")
                 path.append(q)
             coverage = (world.coverage if world is not None else
                         {"self_collision": False, "static_bodies": 0,
@@ -543,33 +562,121 @@ class JointPlanner:
 
 
 class RobotPlanning:
+    """Planning for the arms a program drives, against the rig's mesh collision scene.
+
+    The scene (``mesh_collision.rig_for_scene``, the builder the control
+    service's workspace gate uses too) comes from the rig calibration file the
+    gate is built from, ``robot.workspace_file`` (the skill server sets it from
+    the rig config). Only a robot without one (a simulation, a test) uses the
+    calibration copy in ``robot.parameters`` (``side``, ``T_base_camera``,
+    ``table``, ``wrist_cameras``). It is built once per calibration, set of
+    arms and clearance, and kept. Each call then only places
+
+    * the program's ``obstacles`` (a tower, a box) as task boxes: at most 16,
+      ``{"pose", "size", "name"?, "ignore_links"?}`` in the arm's base frame;
+    * the other arm at its measured joint positions, when the robot drives it
+      (else at ``other_arms[0]["q"]`` if a program gives one, else it is left out).
+
+    The mount, the static camera and the table are always in it: no argument
+    leaves them out. ``tool_boxes`` are not used: the gripper and the wrist
+    camera are their meshes. Set ``mount`` to False only for a simulated world
+    that has no pedestal or static camera.
+    """
+
+    mount = True
+
     def __init__(self, kinematics):
         self.kinematics = kinematics
         self.planner = JointPlanner(kinematics.model)
+        self._rigs = {}
+        self._loaded = None          # (path, file revision, scene): read again only when the file changes
 
     def joint_path(self, side, goal, *, obstacles, start=None, **kwargs):
         return self._call(self.planner.plan, self.kinematics._q(side, start), goal,
-                          obstacles=self._with_mount(side, obstacles, kwargs), **kwargs)
+                          obstacles=obstacles, scene=partial(self._world, side), **kwargs)
 
     def cartesian_path(self, side, target, *, obstacles, start=None, **kwargs):
         return self._call(self.planner.cartesian, self.kinematics._q(side, start), target,
-                          obstacles=self._with_mount(side, obstacles, kwargs), **kwargs)
+                          obstacles=obstacles, scene=partial(self._world, side), **kwargs)
+
+    def _world(self, side, *, obstacles, other_arms=(), tool_boxes=(), clearance_m=0.005):
+        """``side``'s view of the rig scene, with this call's task boxes and the other arm placed."""
+        from .mesh_collision import ArmCollisionWorld, MeshCollisionError
+
+        clearance = _positive(clearance_m, "clearance_m")
+        robot = self.kinematics.robot
+        others = {}
+        for other in self._other_sides(side):
+            if other in tuple(getattr(robot, "sides", ())):
+                others[other] = np.asarray(robot.q(other), dtype=float)
+        if other_arms:
+            missing = [s for s in self._other_sides(side) if s not in others]
+            if len(other_arms) != 1 or len(missing) > 1:
+                raise PlanningError("other_arms: at most one, for the rig's other arm")
+            if missing:
+                others[missing[0]] = self.kinematics.model.validate_q(other_arms[0]["q"], bounded=True)
+        try:
+            rig = self._rig(side, tuple(sorted(others)), clearance)
+            for other, q in others.items():
+                rig.set_q(other, q)
+            return ArmCollisionWorld(rig, side, boxes=[dict(box) for box in obstacles], clearance_m=clearance)
+        except MeshCollisionError as exc:
+            raise PlanningError(f"collision scene: {exc}") from exc
 
     @staticmethod
-    def _with_mount(side, obstacles, kwargs):
-        """``obstacles`` plus the rig's mount and static camera (``rig_model``).
+    def _other_sides(side):
+        from .rig_model import geometry
 
-        Always, for every collision-checked plan: the mount is part of the rig,
-        not of a program's scene, and no argument leaves it out.
-        """
-        if kwargs.get("check_collisions", True) is False:
-            return obstacles
-        from .rig_model import RigModelError, mount_obstacles
+        if side not in geometry.MOUNTS:
+            raise PlanningError(f"no mount for arm {side!r}")
+        return [s for s in geometry.MOUNTS if s != side]
 
+    def _rig(self, side, others, clearance):
+        from .mesh_collision import rig_for_scene
+
+        scene = self._scene()
+        key = (side, others, clearance, bool(self.mount), scene["source"])
+        rig = self._rigs.get(key)
+        if rig is None:
+            rig = self._rigs[key] = rig_for_scene(self.kinematics.model, scene, sides=(side, *others),
+                                                  clearance_m=clearance, mount=bool(self.mount))
+        return rig
+
+    def _scene(self):
+        """The rig calibration as ``rig_for_scene`` takes it, with ``source`` identifying it."""
+        robot = self.kinematics.robot
+        path = getattr(robot, "workspace_file", None)
+        if path:
+            from ..policy.workspace_gate import WorkspaceGateError, load_scene
+            from ..workspace_scene import revision
+
+            try:
+                version = revision(os.stat(path))
+            except OSError as exc:
+                raise PlanningError(f"rig calibration {path} is unusable: {exc}") from exc
+            if self._loaded is None or self._loaded[:2] != (path, version):
+                try:
+                    scene = load_scene(path)
+                except WorkspaceGateError as exc:
+                    raise PlanningError(str(exc)) from exc
+                self._loaded = (path, scene["revision"],
+                                {**scene, "source": ("file", str(scene["path"]), scene["sha256"])})
+            return self._loaded[2]
+        from ..workspace_scene import parse_boxes
+
+        parameters = getattr(robot, "parameters", None) or {}
         try:
-            return [*obstacles, *mount_obstacles(side)]
-        except RigModelError as exc:
-            raise PlanningError(str(exc)) from exc
+            boxes = parse_boxes(parameters)
+            camera = transform(parameters["T_base_camera"], "T_base_camera")
+        except (KeyError, TypeError, ValueError, KinematicsError) as exc:
+            raise PlanningError("collision-checked planning needs the rig calibration: robot.workspace_file, "
+                                f"or side, T_base_camera and table in the program's parameters: {exc}") from exc
+        wrist = sorted(str(name)[len("wrist_"):] for name in (parameters.get("wrist_cameras") or {})
+                       if str(name).startswith("wrist_"))
+        source = json.dumps([boxes["side"], [(p.tolist(), s.tolist()) for p, s in boxes["table"]],
+                             camera.tolist(), wrist])
+        return {"side": boxes["side"], "table": boxes["table"], "T_base_camera": camera,
+                "wrist_camera_sides": wrist, "source": ("parameters", source)}
 
     def _call(self, method, *args, **kwargs):
         try:

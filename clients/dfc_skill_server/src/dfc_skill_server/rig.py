@@ -32,7 +32,7 @@ def camera_key(stream: str) -> str:
 class Rig:
     def __init__(self, layout, *, cameras=(), rate_hz: float = 100.0, parameters=None,
                  tools=None, max_joint_vel: float = 1.0, kinematics_urdf: str = "",
-                 home: dict | None = None, skills=None):
+                 home: dict | None = None, skills=None, workspace_file: str | None = None):
         from dual_flexiv_control.policy.code import SkillLibrary, load_skill_library
         from dual_flexiv_control.tools import ToolLibrary
 
@@ -44,6 +44,9 @@ class Rig:
         self.tools = tools if tools is not None else ToolLibrary()
         self.max_joint_vel = float(max_joint_vel)
         self.kinematics_urdf = kinematics_urdf
+        # The rig calibration the control service's workspace gate is built from;
+        # programs plan against the same collision scene (``robot.planning``).
+        self.workspace_file = workspace_file
         # One library for the whole session, so a skill accepted meanwhile does not
         # change what later checks and runs mean. A path, a SkillLibrary, or None
         # for the cijntje-skills checkout (SKILLS_DIR).
@@ -76,6 +79,7 @@ class Rig:
         """
         from dual_flexiv_control.layout import DFCStateActionLayout
         from dual_flexiv_control.session import compose_config
+        from dual_flexiv_control.system import workspace_file
         from dual_flexiv_control.tools import build_tools
 
         cfg = compose_config([f"rig={rig}"] + ([f"task={task}"] if task else []))
@@ -90,6 +94,7 @@ class Rig:
             configured = cfg.task.collection.start_qpos or {}
             kwargs.setdefault("home", {side: configured[side] for side in sides
                                         if configured.get(side) is not None})
+        kwargs.setdefault("workspace_file", workspace_file(cfg))
         return cls(layout, tools=tools, **kwargs)
 
     # -- what a program runs against ---------------------------------------------
@@ -106,6 +111,7 @@ class Rig:
             self.layout, self.q_slices, home or {}, self.rate_hz, tools=self.tools, kinematics_urdf=self.kinematics_urdf,
         )
         robot.parameters = copy.deepcopy(self.parameters)
+        robot.workspace_file = self.workspace_file
         robot._policy_streams = policy_streams
         return robot
 
