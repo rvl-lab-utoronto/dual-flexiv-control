@@ -513,7 +513,6 @@ def test_detached_daemon_survives_ui_loss_and_stops_the_orphaned_run(tmp_path):
 
 
 def test_manager_stays_on_stdin_unless_detached_is_opted_into(monkeypatch):
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard import session as dsession
 
     monkeypatch.delenv("DFC_SESSION_DETACHED", raising=False)
@@ -532,7 +531,6 @@ def test_restarted_dashboard_adopts_the_running_detached_daemon(tmp_path, monkey
     """A dashboard restart must not tear the rig session down: the old manager
     exits leaving the daemon up, the new one adopts it (same pid, same run id)
     instead of spawning a second, and can still shut it down."""
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard.session import SessionManager
 
     monkeypatch.chdir(tmp_path)
@@ -593,7 +591,6 @@ def _cgroup(pid: int) -> str:
 
 
 def test_scope_command_wraps_the_daemon_without_changing_it(monkeypatch, tmp_path):
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard import session as dsession
 
     monkeypatch.setattr(dsession, "_systemd_run", lambda: "/usr/bin/systemd-run")
@@ -615,7 +612,6 @@ def test_scope_command_wraps_the_daemon_without_changing_it(monkeypatch, tmp_pat
 
 
 def test_scope_is_skipped_when_disabled_or_unavailable(monkeypatch):
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard import session as dsession
 
     monkeypatch.setattr(dsession, "_scope_available", lambda: True)
@@ -656,7 +652,6 @@ def test_stopping_the_dashboards_unit_leaves_the_scoped_daemon_running(tmp_path,
     with KillMode=control-group, so stopping it kills everything in its cgroup.
     A scoped daemon is not in that cgroup, survives, and is adopted by the next
     dashboard."""
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard import session as dsession
 
     if not dsession._scope_available():

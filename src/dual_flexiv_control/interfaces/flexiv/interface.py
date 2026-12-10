@@ -86,6 +86,9 @@ STATUS_DIM = 5
 #: telemetry/control loop rate: the RDK status calls are unnecessary at 200 Hz and
 #: this keeps them off the hot control path's per-tick budget.
 STATUS_RATE_HZ = 10.0
+#: How long the idle node waits before trying again to enable a gripper it could
+#: not read (the attempt blocks the telemetry tick while it is delivered).
+GRIPPER_ATTACH_RETRY_S = 30.0
 #: Static live-RDK limit vector ``[q_min..., q_max...]``. Collection consumes it
 #: to resolve the nearest continuous branch and clip its episode-start ramp.
 JOINT_LIMITS_SIGNAL = "joint_limits"
@@ -166,6 +169,12 @@ class FlexivInterface(StreamProducerNode):
     consume the brain's control channels and actuate (see :meth:`_run_control`).
     """
 
+    #: Next idle attempt to enable the gripper for reading (see
+    #: :meth:`_attach_gripper_reader`). A class default, because the session
+    #: daemon builds the node and a respawned process only unpickles it: a
+    #: daemon started before this field existed must still give a working node.
+    _gripper_attach_next_ns: int = 0
+
     def __init__(
         self,
         side: str,
@@ -235,6 +244,26 @@ class FlexivInterface(StreamProducerNode):
                 )
             )
         return specs
+
+    def _attach_gripper_reader(self, now_ns: int) -> None:
+        """While idle, enable the gripper so its measured width can be read.
+
+        Without this the width is unknown from the moment the node starts until
+        a run or an operator gripper command sets the gripper up, and the 3D
+        view has nothing to draw the fingers from. Read-only: the gripper is
+        enabled as a device and never commanded or homed here, and the arm is
+        not made operational. ``Enable`` blocks, so a failure (gripper off,
+        robot not ready) is retried only every ``GRIPPER_ATTACH_RETRY_S``.
+        """
+        if (self._source is None or not self.arm.gripper.enabled or not self.arm.gripper.name
+                or self._source.gripper_ready or now_ns < self._gripper_attach_next_ns):
+            return
+        self._gripper_attach_next_ns = now_ns + int(GRIPPER_ATTACH_RETRY_S * 1e9)
+        try:
+            if self._source.setup_gripper(self.arm.gripper, read_only=True):
+                log.info("[%s] gripper enabled for reading while idle", self.name)
+        except Exception:  # noqa: BLE001 - gripper monitoring must not stop telemetry
+            log.debug("[%s] idle gripper attach failed", self.name, exc_info=True)
 
     def _gripper_state_signal(self, now_ns: int) -> np.ndarray | None:
         """Read measured gripper state at display rate without risking arm control."""
@@ -335,6 +364,7 @@ class FlexivInterface(StreamProducerNode):
         now_ns = time.monotonic_ns()
         out[f"{self.side}/{STATUS_SIGNAL}"] = self._status_signal(now_ns)
         out[joint_limits_stream_name(self.side)] = self._source.joint_limits()
+        self._attach_gripper_reader(now_ns)
         gripper = self._gripper_state_signal(now_ns)
         if gripper is not None:
             out[f"{self.side}/{GRIPPER_STATE_SIGNAL}"] = gripper
@@ -418,6 +448,9 @@ class FlexivInterface(StreamProducerNode):
                 rate = RateLimiter(self.arm.rate_hz)
                 rate.reset()
                 continue
+            # Idle only: a control session sets the gripper up itself, and its
+            # loop must never block on a retry.
+            self._attach_gripper_reader(time.monotonic_ns())
             self._write_telemetry(time.monotonic_ns())
             rate.sleep()
 

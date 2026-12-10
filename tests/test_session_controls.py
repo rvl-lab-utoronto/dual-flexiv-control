@@ -1,6 +1,5 @@
 """Session lifecycle controls without hardware or subprocesses."""
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -62,54 +61,6 @@ def test_failed_explicit_restart_does_not_auto_launch_on_refresh(monkeypatch):
     assert not manager.ensure("right_wrist", False)
 
 
-def test_session_restart_clears_config_caches_before_spawning(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    events = []
-    for name in ("_arms", "_cameras", "_storage", "_skills", "_calibration"):
-        monkeypatch.setattr(getattr(app, name), "reset", lambda name=name: events.append(name))
-    monkeypatch.setattr(app._arms, "active_rig", lambda: "right_wrist")
-    monkeypatch.setattr(app._arms, "runtime_is_sim", lambda: False)
-    registry = SimpleNamespace(
-        session_view=lambda: SessionView(state="viewing"),
-        restart_session=lambda *args: events.append(args) or True,
-    )
-    assert app._restart_session_services(registry)
-    assert events == ["_arms", "_cameras", "_storage", "_skills", "_calibration",
-                      ("right_wrist", False)]
-
-
-@pytest.mark.parametrize("state,pending,stop_disabled,restart_disabled", [
-    ("viewing", None, False, False),
-    ("down", None, True, False),
-    ("collection", None, True, True),
-    ("saving", None, True, True),
-    ("viewing", {"phase": "collection"}, True, True),
-])
-def test_session_buttons_expose_stop_restart_and_gate_busy_runs(
-    monkeypatch, state, pending, stop_disabled, restart_disabled,
-):
-    from dual_flexiv_control.dashboard import app
-
-    buttons = {}
-
-    def button(label, **kwargs):
-        buttons[kwargs["key"]] = kwargs["disabled"]
-        return False
-
-    monkeypatch.setattr(app.st, "container", lambda **kwargs: nullcontext())
-    monkeypatch.setattr(app.st, "markdown", lambda *args, **kwargs: None)
-    monkeypatch.setattr(app.st, "caption", lambda *args, **kwargs: None)
-    monkeypatch.setattr(app.st, "columns", lambda *args: [SimpleNamespace(button=button)] * 2)
-    registry = SimpleNamespace(
-        session_view=lambda: SessionView(state=state, pending=pending),
-        stop_session=lambda: True, restart_session=lambda *args: True,
-    )
-    app._render_session_service_controls(registry)
-    assert buttons == {"stop_session_services": stop_disabled,
-                       "restart_session_services": restart_disabled}
-
-
 def test_registry_restart_resets_outcome_counter_and_stop_clears_pedal(monkeypatch):
     from dual_flexiv_control.dashboard import runner
 
@@ -123,22 +74,3 @@ def test_registry_restart_resets_outcome_counter_and_stop_clears_pedal(monkeypat
     assert registry._pedal_collection is None
     assert registry.restart_session("right_wrist", False)
     assert registry._seen_seq == 0
-
-
-def test_old_cached_registry_requests_dashboard_reload_without_touching_hardware(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    buttons = []
-    messages = []
-    monkeypatch.setattr(app.st, "container", lambda **kwargs: nullcontext())
-    monkeypatch.setattr(app.st, "markdown", lambda *args, **kwargs: None)
-    monkeypatch.setattr(app.st, "caption", lambda *args, **kwargs: None)
-    monkeypatch.setattr(app.st, "info", messages.append)
-    monkeypatch.setattr(app.st, "columns", lambda *args: [SimpleNamespace(
-        button=lambda label, **kwargs: buttons.append(kwargs) or False,
-    )] * 2)
-    app._render_session_service_controls(SimpleNamespace(
-        session_view=lambda: SessionView(state="viewing"),
-    ))
-    assert all(button["disabled"] for button in buttons)
-    assert messages == ["Restart the dashboard once to load these new session controls."]

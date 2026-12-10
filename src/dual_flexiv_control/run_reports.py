@@ -20,6 +20,12 @@ from .streams.registry import sanitize
 #: The eval episode a rollout consumer committed: where it lives and its index.
 SAVED_EPISODE = "eval_saved_episode"
 
+#: How an eval rollout ended, as its consumer saw it: ``failure`` (why it failed,
+#: e.g. the error a skill ended with; None when it did not), ``skill`` (the skill
+#: a skill run launched, else None) and ``stop_reason``. A failed rollout still
+#: exits cleanly, so the session cannot tell it from its exit code.
+EVAL_END = "eval_end"
+
 
 def arm_fault_report(side: str) -> str:
     """Report name for the reason arm ``side`` last left control on its own."""

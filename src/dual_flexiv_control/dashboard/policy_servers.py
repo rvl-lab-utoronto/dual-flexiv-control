@@ -24,6 +24,8 @@ from dual_flexiv_control.dashboard.tasks import POLICY_GROUP_DIR
 from dual_flexiv_control.policy.cameras import required_cameras_from_metadata
 from dual_flexiv_control.policy.profiles import AUTO
 from dual_flexiv_control.policy.profiles import infer_policy_profile
+from dual_flexiv_control.policy.profiles import probe_http as _probe_http
+from dual_flexiv_control.policy.profiles import probe_websocket as _probe_websocket
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class PolicyServerInfo:
         return {
             "openpi": "OpenPI",
             "openpi_rtc": "OpenPI RTC",
+            "skills": "Skill server",
             "auto": "Auto (task config)",
         }.get(self.policy_type.lower(), self.policy_type.upper())
 
@@ -180,7 +183,7 @@ def _inspect_auto(host: str, port: int, timeout_s: float, policy_dir: Path) -> P
             policy_type=AUTO, adapter="unknown", transport=transport, endpoint=endpoint,
             reachable=True, metadata=metadata, compatible=False,
             error=f"No policy profile could be picked: {choice.reason}. "
-            "Choose a policy type by hand in the Eval row.",
+            "Choose a policy type by hand in the Run row.",
         )
     adapter, profile_transport = _policy_protocol(choice.profile, policy_dir)
     compatibility_error = _compatibility_error(choice.profile, metadata)
@@ -207,7 +210,7 @@ def auto_policy_problem(info: PolicyServerInfo) -> str | None:
         return (
             f"Could not pick a policy profile automatically: the policy server at "
             f"`{info.endpoint}` is not reachable. Start it, or choose a policy type "
-            "by hand in the Eval row."
+            "by hand in the Run row."
         )
     return info.error
 
@@ -249,7 +252,7 @@ def eval_policy_endpoint(
     """Where the next Eval of ``task`` connects: ``(config policy, host, port)``.
 
     Blank host/port come from the task's policy config, so ``auto`` can ask the
-    server without anything typed in the Eval row. Briefly cached: both
+    server without anything typed in the Run row. Briefly cached: both
     dashboards call this on every refresh.
     """
     overrides = [*overrides, "runtime.phase=eval"]
@@ -266,7 +269,7 @@ def eval_policy_endpoint(
 
 
 def policy_server_help(info: PolicyServerInfo) -> str:
-    """Markdown shown by Streamlit's hover-help affordance."""
+    """Markdown shown in the hover help of the policy server row."""
     state = (
         "unreachable"
         if not info.reachable
@@ -311,6 +314,12 @@ def policy_server_help(info: PolicyServerInfo) -> str:
 
 def _compatibility_error(policy_type: str, metadata: dict) -> str | None:
     """Explain endpoint/profile mismatches visible from startup metadata."""
+    if str(policy_type).lower() == "skills":
+        backend = metadata.get("serving_backend") if isinstance(metadata, dict) else None
+        if backend != "dfc-skill-server":
+            return ("Endpoint is not a skill server (start it: "
+                    "clients/dfc_skill_server/serve.sh start).")
+        return None
     if str(policy_type).lower() != "openpi_rtc":
         return None
     rtc = metadata.get("rtc") if isinstance(metadata, dict) else None
@@ -333,16 +342,26 @@ def _compatibility_error(policy_type: str, metadata: dict) -> str | None:
 
 
 def policy_is_local(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> bool:
-    """Whether a selectable policy type runs without a server (``kind != remote``).
+    """Whether a selectable policy type runs without a server.
 
-    Local kinds (e.g. ``stream``) ignore ``policy.host``/``policy.port``, so the
-    eval launcher neither offers those overrides nor probes a server for them.
-    Unknown types are treated as remote (the launcher's previous behaviour).
+    Local kinds (``stream``, ``hold``) ignore ``policy.host``/``policy.port``, so
+    the eval launcher neither offers those overrides nor probes a server for
+    them. ``remote`` and ``skills`` (the skill server) are servers. Unknown
+    types are treated as remote (the launcher's previous behaviour).
     """
+    return policy_kind(policy_type, policy_dir) not in ("remote", "skills")
+
+
+def policy_kind(policy_type: str | None, policy_dir: Path = POLICY_GROUP_DIR) -> str:
+    """A selectable policy type's ``kind`` (``remote`` when unknown)."""
+    if not policy_type:
+        return "remote"
+    from dual_flexiv_control.dashboard.tasks import policy_file_kind
+
     path = policy_dir / f"{policy_type}.yaml"
     if not path.is_file():
-        return False
-    return str(OmegaConf.load(path).get("kind", "remote")) != "remote"
+        return "remote"
+    return policy_file_kind(path)
 
 
 def policy_local_note(policy_type: str, policy_dir: Path = POLICY_GROUP_DIR) -> str:
@@ -368,56 +387,6 @@ def _policy_protocol(policy_type: str, policy_dir: Path) -> tuple[str, str]:
         raise ValueError(f"unknown policy type {policy_type!r}")
     cfg = OmegaConf.load(path)
     return str(cfg.get("adapter", "openpi")), str(cfg.get("transport", "websocket"))
-
-
-def _probe_websocket(host: str, port: int, timeout_s: float) -> dict:
-    """Read the initial metadata frame from an OpenPI-compatible server."""
-    from dual_flexiv_control.policy.client import WebsocketTransport
-
-    transport = WebsocketTransport(
-        host,
-        port,
-        connect_timeout_s=0.0,  # one inspection attempt; never enter the eval retry loop
-        infer_timeout_s=timeout_s,
-    )
-    try:
-        metadata = transport.server_metadata
-        return metadata if isinstance(metadata, dict) else {"metadata": metadata}
-    finally:
-        transport.close()
-
-
-def _probe_http(endpoint: str, timeout_s: float) -> dict:
-    """Read ACME's root description and best-effort ``/conventions`` contract."""
-    metadata: dict = {}
-    root = _get_json(endpoint + "/", timeout_s, required=True)
-    if root:
-        metadata["server"] = root
-    conventions = _get_json(endpoint + "/conventions", timeout_s, required=False)
-    if conventions:
-        metadata["conventions"] = conventions
-    return metadata
-
-
-def _get_json(url: str, timeout_s: float, *, required: bool) -> object | None:
-    request = Request(url, headers={"Accept": "application/json"})
-    try:
-        with urlopen(request, timeout=timeout_s) as response:  # noqa: S310 - operator-entered host
-            body = response.read()
-    except HTTPError:
-        if not required:
-            return None
-        raise
-    except URLError:
-        raise
-    if not body:
-        return None
-    try:
-        return json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        # A successful root response is enough to establish reachability even
-        # when an older ACME server returns plain text.
-        return None
 
 
 def _find_checkpoint(value: object) -> str | None:

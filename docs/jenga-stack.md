@@ -1,7 +1,7 @@
 # Jenga-style stack of the foam blocks
 
 `jenga_stack` is a `run(robot)` program for the right arm. It finds the loose
-foam blocks (orange, green, blue) with SAM3, measures them with FoundationStereo
+foam blocks (orange, green, blue) with SAM3, measures them with Fast-FoundationStereo
 and stacks them at a fixed spot on the table: two blocks per layer, side by side
 with a finger-wide gap, each layer turned 90 degrees from the one below. Longer
 blocks go lower. A block left over, or one whose thickness matches no partner,
@@ -31,13 +31,11 @@ The next layer is built on the measured height of the one below, not the planned
 - A leaning block is passed over unless `block_thickness_m` is set; it is then
   grasped by its sloping face and set down level.
 - Nothing is on the stack site (`stack_center_table`, within about 12 cm).
-- The arm starts off to the side of the stack site: its gripper at least 27 cm
-  from `stack_center_table`, measured across the table. It returns there to
-  look after every block. The 2026-12-07 demos start with the gripper 15 cm
-  above the middle of the table the cameras see, which is over any stack site
-  in view, so a run started from that pose is refused. The arm is not moved
-  for you: jog it aside, or give the task a start pose and let the evaluation
-  home to it.
+- The arm returns to where it started to look after every block. Where it waits
+  is not checked against the stack site (that rule was removed on 2026-12-08):
+  if the gripper hides the site from the cameras, the run stops at the
+  site-visibility check, and the stack's height is only measured where the
+  cameras can see past the gripper.
 - The gripper may be in the picture. Its points are left out of the depth, and a
   block it partly hides is passed over.
 
@@ -53,7 +51,7 @@ python examples/run_code_policy_stream.py /home/flexiv/dual-flexiv-control/runti
 ```
 
 `--preflight` reads the live cameras, plans the first block and sends nothing.
-Omit it and start the evaluation to run. The SAM3 and FoundationStereo services
+Omit it and start the evaluation to run. The SAM3 and Fast-FoundationStereo services
 must be up; they run on this machine, see [perception-servers.md](perception-servers.md).
 
 `runtime/calibrations/jenga_stack.parameters.json` is the sponge calibration plus

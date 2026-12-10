@@ -258,3 +258,111 @@ with Streams.open(sys.argv[1]) as s:
                 proc.wait(timeout=30.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# Reading the rig's stereo depth stream from a policy program
+# ---------------------------------------------------------------------------
+
+
+def _depth_rig(produced, *, shape=(6, 8)):
+    """A tiny static camera, its depth stream and the right arm's joints."""
+    h, w = shape
+    left = produced("cam/static/left", h * w * 3, capacity=8, dtype="uint8", sample_shape=[h, w, 3])
+    depth = produced("cam/static/depth", h * w, capacity=4, dtype="float32", sample_shape=[h, w])
+    q = produced("right/q", 7, capacity=256)
+    return left, depth, q
+
+
+def test_resting_depth_shot_pairs_depth_with_its_own_left_frame(produced):
+    from dual_flexiv_control.scene_depth import resting_depth_shot
+
+    left, depth, q = _depth_rig(produced)
+    now = time.monotonic_ns()
+    stamps = [now - int(ms * 1e6) for ms in (400, 300, 200, 100)]
+    q.append(np.zeros(7), stamps[0] - 1_000_000)
+    for i, t in enumerate(stamps):
+        left.append(np.full(6 * 8 * 3, i, np.uint8), t)
+        q.append(np.full(7, 1e-4 * i), t)
+    plane = np.full((6, 8), 0.7, np.float32)
+    plane[0, 0] = np.nan
+    depth.append(plane.ravel(), stamps[1])  # the producer lags: depth of the 2nd capture
+
+    with Streams(produced.streams_dir) as streams:
+        shot = resting_depth_shot(streams, ["right"])
+        assert shot is not None and shot.t_ns == stamps[1]
+        assert shot.left.shape == (6, 8, 3) and np.all(shot.left == 1)  # not the newest frame
+        assert shot.depth_m.shape == (6, 8) and not shot.valid[0, 0] and shot.valid[1:].all()
+
+
+def test_resting_depth_shot_is_withheld_when_it_would_mislead(produced):
+    from dual_flexiv_control.scene_depth import resting_depth_shot
+
+    left, depth, q = _depth_rig(produced)
+    with Streams(produced.streams_dir) as streams:
+        assert resting_depth_shot(streams, ["right"]) is None  # nothing published yet
+        assert resting_depth_shot(streams, ["left"]) is None   # no such arm: no stream
+
+        now = time.monotonic_ns()
+        t = now - 200_000_000
+        q.append(np.zeros(7), t - 1_000_000)
+        left.append(np.zeros(6 * 8 * 3, np.uint8), t)
+        depth.append(np.ones(6 * 8, np.float32), t)
+        q.append(np.zeros(7), now)
+        assert resting_depth_shot(streams, ["right"]) is not None
+        assert resting_depth_shot(streams, ["right"], max_age_s=0.1) is None  # too old
+
+        q.append(np.full(7, 0.02), time.monotonic_ns())  # the arm moved after the capture
+        assert resting_depth_shot(streams, ["right"]) is None
+        q.append(np.full(7, 0.02), time.monotonic_ns())  # ...and it counts while the move is in history
+        assert resting_depth_shot(streams, ["right"]) is None
+
+
+def test_resting_depth_shot_needs_the_left_frame_and_joint_history(produced):
+    from dual_flexiv_control.scene_depth import resting_depth_shot
+
+    left, depth, q = _depth_rig(produced)
+    now = time.monotonic_ns()
+    t = now - 300_000_000
+    depth.append(np.ones(6 * 8, np.float32), t)
+    with Streams(produced.streams_dir) as streams:
+        q.append(np.zeros(7), now)  # joint history starts after the capture
+        left.append(np.zeros(6 * 8 * 3, np.uint8), t)
+        assert resting_depth_shot(streams, ["right"]) is None
+
+
+def test_robot_scene_depth_is_lazy_and_a_second_look_is_of_a_later_moment(produced):
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.layout import DFCStateActionLayout
+    from dual_flexiv_control.policy.code import Robot
+    from dual_flexiv_control.session import compose_config
+
+    cfg = compose_config(["rig=right_wrist"])
+    layout = DFCStateActionLayout.from_arms(cfg.arms, ["q"], ["right"])
+    robot = Robot(layout, {"right": layout.state_slice("right", "q")}, {}, 100.0)
+    asked = []
+
+    def source_at(t_ns):
+        def source():
+            asked.append(t_ns)
+            return SimpleNamespace(t_ns=t_ns, left=None, depth_m=None, valid=None)
+        return source
+
+    state = np.zeros(layout.state_dim if hasattr(layout, "state_dim") else 8, np.float32)
+    robot._observe({"observation.state": state})
+    assert robot.scene_depth() is None  # a runner that offers no depth
+
+    robot = Robot(layout, {"right": layout.state_slice("right", "q")}, {}, 100.0)
+    before = time.monotonic_ns() - 300_000_000
+    robot._observe({"observation.state": state, "scene_depth": source_at(before)})
+    assert not asked  # not read until the program asks
+    first = robot.scene_depth()
+    assert first is not None and robot.scene_depth() is first and asked == [before]
+
+    # The next observation is offered the very same frame: it predates the look
+    # just made, so the program must take a fresh one instead.
+    robot._observe({"observation.state": state, "scene_depth": source_at(before)})
+    assert robot.scene_depth() is None
+    robot._observe({"observation.state": state, "scene_depth": source_at(time.monotonic_ns() + 1)})
+    assert robot.scene_depth() is not None

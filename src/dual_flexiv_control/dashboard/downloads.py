@@ -1,9 +1,8 @@
-"""Stream large dashboard downloads without buffering them in Streamlit.
+"""Stream large dashboard downloads without buffering them in the page process.
 
 Episode downloads contain Parquet data plus several finalized MP4 files and can
-be hundreds of megabytes. ``st.download_button`` retains its payload in the
-Streamlit process while the user is connected, so this process-local HTTP server
-builds ``.tar.gz`` episode archives directly onto the response stream.
+be hundreds of megabytes, so this process-local HTTP server builds ``.tar.gz``
+episode archives directly onto the response stream.
 
 The server is intentionally read-only:
 
@@ -169,8 +168,8 @@ class DownloadServer:
                 log.debug("download server: " + fmt, *args)
 
         # Bind all interfaces so browsers using the dashboard over LAN/Tailscale
-        # can reach this port. URLs still use loopback and app._browser_url rewrites
-        # that host to the one serving Streamlit.
+        # can reach this port. URLs still use loopback and content.browser_url rewrites
+        # that host to the one serving the page.
         self._httpd = _DownloadHTTPServer(("0.0.0.0", self.port), Handler)
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
@@ -222,7 +221,7 @@ class DownloadServer:
         """Publish a streamed tar.gz assembled from exact files and byte payloads.
 
         Mapping keys are POSIX paths inside the archive. Registration validates
-        all paths up front and is stable across Streamlit reruns while the source
+        all paths up front and is stable across page redraws while the source
         file identities and generated content remain unchanged.
         """
         safe_name = _safe_filename(filename)

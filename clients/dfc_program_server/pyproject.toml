@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dfc-program-server"
+version = "0.1.0"
+description = "The DFC program server: a catalog of run(robot) programs and skill entries, run as a streaming policy when a person starts an eval."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "dfc-policy-client",
+    "numpy>=1.24",
+    "opencv-python-headless",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+dfc-program-server = "dfc_program_server.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: starts a simulated control session"]

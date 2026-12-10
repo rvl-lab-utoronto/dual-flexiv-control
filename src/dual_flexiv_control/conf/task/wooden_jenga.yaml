@@ -1,0 +1,15 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Play one round of Jenga with the wooden tower: feel which block is loosest and take it out without knocking the tower over."
+collection:
+  repo_id: dfc/wooden_jenga
+  num_episodes: 1
+  # Where the arm waits and looks from: out of the static cameras' view of the
+  # tower (the default task's home). The eval moves here before the program starts.
+  start_qpos:
+    right: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+eval:
+  # 15 min at 15 Hz: about 30 s to feel each block (up to six), 70 s to draw one out.
+  num_timesteps: 13500

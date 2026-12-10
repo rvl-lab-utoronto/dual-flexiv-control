@@ -26,6 +26,7 @@ class ViserLiveView:
         self._phase_key = None
         self._background_color = None
         self.scene_cloud_status = ""
+        self.wrist_cloud_status = ""
 
         server.gui.configure_theme(
             control_layout="fixed", control_width="small", dark_mode=True,
@@ -34,6 +35,7 @@ class ViserLiveView:
         server.gui.set_panel_label(HIDDEN_PANEL_LABEL)
         with server.gui.add_folder("Session", expand_by_default=False, order=-1.0):
             self._status = server.gui.add_markdown("")
+            self._geometry_status = server.gui.add_markdown("")
             self._event_log = server.gui.add_markdown("")
             self._background_marker = server.gui.add_markdown("")
         self.add_event("Viser 3D stream consumer started; waiting for producers")
@@ -81,6 +83,9 @@ class ViserLiveView:
             f"**Stream run:** `{self.attached_run or 'waiting'}`  \n"
             f"**Health:** {health}{pending_text}"
             + (f"  \n**Scene cloud:** {self.scene_cloud_status}" if self.scene_cloud_status else "")
+            + (f"  \n**Wrist cloud:** {self.wrist_cloud_status}" if self.wrist_cloud_status else "")
+            + (f"  \n**Gripper width:** {self.scene.gripper_summary()}"
+               if self.scene.gripper_summary() else "")
             + "\n\n"
             f"Newest-value polling at **{self.rate_hz:g} Hz**. This viewer is lossy "
             "and non-authoritative; producer rings retain native-rate history."
@@ -88,9 +93,24 @@ class ViserLiveView:
         if phase not in ("collection", "eval", "skill", "saving"):
             self.scene.clear_targets()
 
+    def follow_geometry(self, path: str) -> None:
+        """Follow the collision geometry selected by the rig."""
+        if self.scene.geometry.follow(path):
+            self.add_event(f"scene geometry: {self.scene.geometry.summary()}")
+        if self.scene.rig_bodies.follow(path):
+            self.add_event(f"rig bodies: {self.scene.rig_bodies.summary()}")
+        self._geometry_status.content = (
+            f"**Rig collision geometry:** {self.scene.geometry.summary()}  \n`{path}`  \n"
+            f"**Rig:** {self.scene.rig_bodies.summary()}"
+        )
+
     def apply_command(self, command: dict) -> None:
         kind = command.get("kind")
-        if kind == "event":
+        if kind == "layers":
+            # {"kind": "layers", "show": {<name from layers.LAYERS>: bool, ...}}
+            for name, visible in dict(command.get("show") or {}).items():
+                self.scene.set_layer(str(name), bool(visible))
+        elif kind == "event":
             self.add_event(str(command.get("message", "")))
         elif kind == "show_calibration":
             self.scene.show_calibration(str(command["side"]), command["q"])

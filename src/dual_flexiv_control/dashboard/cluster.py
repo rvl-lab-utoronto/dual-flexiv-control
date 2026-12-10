@@ -3,8 +3,8 @@
 The cluster requires interactive authentication, including 2FA.  A dashboard
 button therefore opens one local terminal for the login ceremony; successful
 authentication backgrounds an OpenSSH ``ControlMaster`` that owns a Unix socket.
-Dashboard reruns and future cluster commands reuse that socket without prompting
-again.  No passwords, tokens, or SSH private keys pass through Streamlit.
+The dashboard and future cluster commands reuse that socket without prompting
+again.  No passwords, tokens, or SSH private keys pass through the dashboard.
 """
 
 from __future__ import annotations

@@ -26,7 +26,7 @@ dataset's **stored column names**, so replay reflects exactly what was recorded
 Replay owns a **dedicated gRPC data server and web viewer**. The live dashboard
 remains on Viser/Plotly, so replay is the only Rerun surface started by the normal
 dashboard and is loaded lazily on the first ▶ click. The web host binds once for
-the Streamlit process (Rerun cannot stop/rebind it), while the replaceable gRPC
+the dashboard process (Rerun cannot stop/rebind it), while the replaceable gRPC
 store is disconnected and re-served for each episode.
 """
 
@@ -34,8 +34,11 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -48,11 +51,57 @@ from ..visualization import schema as visualization_schema
 from . import robot_view
 from .robot_view import _POSE_TIMELINE  # shared timeline so arms + images + plots scrub together
 from .storage import _hub_offline
-from .viewer import _await_port
-from .viewer import _port_listening
-from .viewer import serve_grpc_checked
 
 log = logging.getLogger(__name__)
+
+
+#: How long to wait for a torn-down gRPC listener to release its port, and for a
+#: freshly-served one to come up. Both are milliseconds in practice; the margin
+#: covers a loaded machine.
+_PORT_WAIT_S = 5.0
+
+
+def _port_listening(port: int) -> bool:
+    """True if something on this host accepts TCP connections on ``port``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.25)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _await_port(port: int, *, listening: bool, timeout_s: float = _PORT_WAIT_S) -> bool:
+    """Poll until ``port`` is (not) accepting connections; False on timeout."""
+    deadline = time.monotonic() + timeout_s
+    while _port_listening(port) != listening:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def serve_grpc_checked(serve: Callable[[], str], grpc_port: int, what: str) -> str:
+    """Run a ``serve_grpc`` call and confirm a listener actually came up.
+
+    ``serve_grpc`` binds in a background thread and **returns a URI regardless**:
+    a bind failure (``Address already in use``) only kills that thread with a log
+    line, leaving a handle whose port nobody serves — a silently-black viewer.
+    The bind loses exactly when it races ``rerun_shutdown``, which releases the
+    previous listener *asynchronously*; *Reset services* re-serves immediately
+    after tearing down, so it lost that race routinely. So: wait for the previous
+    listener to clear, serve, then require the new one to answer — raising on
+    either timeout so the failure surfaces in the UI instead of as a dead iframe.
+    """
+    if not _await_port(grpc_port, listening=False):
+        raise RuntimeError(
+            f"port {grpc_port} is still in use, so the {what} gRPC server cannot "
+            "bind — is another dashboard running? Stop it and press Reset services."
+        )
+    uri = serve()
+    if not _await_port(grpc_port, listening=True):
+        raise RuntimeError(
+            f"the {what} gRPC server did not come up on port {grpc_port} — its "
+            "server thread died (see the dashboard log). Press Reset services to retry."
+        )
+    return uri
 
 REPLAY_APP_ID = "dual-flexiv-replay"
 DEFAULT_REPLAY_WEB_PORT = 9093
@@ -430,7 +479,7 @@ def log_episode(ds_info, episode_index: int | None = None) -> int:
             log.exception("replay: recording disconnect failed")
         gp = _SERVER_PORT
         # A native listener can outlive its RecordingStream handle after an
-        # interrupted Streamlit rerun.  Restart Rerun itself and carry on with
+        # interrupted page callback.  Restart Rerun itself and carry on with
         # the requested episode instead of asking the operator to reset services.
         _restart_rerun_if_grpc_port_busy(gp)
         _GEN += 1
@@ -721,7 +770,7 @@ def _restart_rerun_if_grpc_port_busy(port: int) -> None:
     """Release a leaked in-process replay listener by restarting Rerun.
 
     ``RecordingStream.disconnect()`` normally releases its served gRPC port, but
-    an interrupted Streamlit rerun can lose the Python handle while the native
+    an interrupted page callback can lose the Python handle while the native
     Rerun runtime keeps listening. Killing the port owner with ``fuser`` would
     kill this dashboard process too. Shut down only Rerun's in-process runtime;
     the caller creates and serves a fresh recording immediately afterward.
@@ -758,7 +807,7 @@ def start_replay_viewer(
         wp = web_port or web_port_from_env()
         if _WEB_VIEWER_PORT is None and _port_listening(wp):
             _kill_web_port_owner(wp)
-        # Recover a listener leaked by an interrupted Streamlit source rerun.
+        # Recover a listener leaked by an interrupted page callback.
         # This stops only the native Rerun runtime, never the dashboard process.
         _restart_rerun_if_grpc_port_busy(gp)
         _SERVER_PORT = gp

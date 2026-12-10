@@ -183,6 +183,14 @@ class Streams:
         """The newest sample of ``name`` (``.n`` is 0 before the first one)."""
         return self._reader(name).last(1)
 
+    def timestamps(self, name: str, k: int) -> np.ndarray:
+        """Timestamps [ns] of up to the newest ``k`` samples of ``name``, oldest -> newest.
+
+        No payload is copied, so this is the way to look for a particular capture
+        in a camera stream before reading it.
+        """
+        return self._reader(name).timestamps(k)
+
     def rate_hz(self, name: str, window: int = 50) -> float | None:
         """The rate ``name`` is actually being produced at, from its newest samples."""
         t_ns = self._entry(name)[1].timestamps(window)

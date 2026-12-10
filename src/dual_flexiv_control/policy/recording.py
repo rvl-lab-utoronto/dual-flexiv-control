@@ -150,8 +150,15 @@ def evaluation_metadata(
     moved_to_home: bool = False,
     command_frequency_hz: float = 100.0,
     stop_reason: str | None = None,
+    failure: str | None = None,
 ) -> dict:
-    """One episode annotation with an explicit extension point for SR metrics."""
+    """One episode annotation with an explicit extension point for SR metrics.
+
+    ``failure`` marks the episode of a failed rollout (e.g. a skill that ended
+    with an error): ``rollout.failed`` and ``rollout.failure`` say so and why.
+    Such an episode is kept for the record, but is not a trial of the task, so
+    nothing labels its outcome unless a person does (``success`` stays None).
+    """
     server_metadata = getattr(policy, "server_metadata", {}) if policy is not None else {}
     rtc_cfg = getattr(policy_cfg, "rtc", None)
     return {
@@ -190,7 +197,7 @@ def evaluation_metadata(
             "joint_interpolation": (
                 # A streaming program's targets are followed as sent (latest wins).
                 "linear"
-                if policy_cfg.control.kind == "qpos" and policy_cfg.kind != "stream"
+                if policy_cfg.control.kind == "qpos" and policy_cfg.kind not in ("stream", "skills")
                 else None
             ),
             "gripper_mode": "continuous",
@@ -213,6 +220,8 @@ def evaluation_metadata(
             },
             "completed": bool(completed),
             "stop_reason": stop_reason,
+            "failed": bool(failure),
+            "failure": failure or None,
             "ignore_policy_gripper": bool(
                 getattr(task.eval, "ignore_policy_gripper", False)
             ),

@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 import yaml
@@ -15,11 +16,13 @@ from ..visualization import schema
 from .client import VISER_VIEW_REVISION
 from .consumer import DEFAULT_VIEWER_RATE_HZ
 from .consumer import ViserConsumerHandle
+from . import wrist_cloud
 from .consumer import start_consumer
+from .layers import LAYERS
+from .layers import WRENCH_STREAM
+from .layers import defaults as layer_defaults
 from .consumer import stop_consumer
-from .scene_cloud import find_calibration
-from .scene_cloud import start_producer
-from .scene_cloud import stop_producer
+from ..scene_depth import calibration_path, configured_calibration
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9090
@@ -72,6 +75,8 @@ class ViserService:
     consumer: ViserConsumerHandle
     viewer_rate_hz: float = DEFAULT_VIEWER_RATE_HZ
     view_revision: int = VISER_VIEW_REVISION
+    # What the viewer is drawing, kept here so a reloaded page shows the same switches.
+    layers: dict = field(default_factory=layer_defaults)
 
     @property
     def web_url(self) -> str:
@@ -90,6 +95,13 @@ class ViserService:
 
     def show_calibration_target(self, side: str, q) -> None:
         self.send({"kind": "show_calibration", "side": side, "q": list(q)})
+
+    def set_layer(self, name: str, visible: bool) -> None:
+        """Show or hide one layer of the 3D view, for everyone looking at it."""
+        if name not in LAYERS:
+            raise ValueError(f"unknown viewer layer {name!r}")
+        self.layers[name] = bool(visible)
+        self.send({"kind": "layers", "show": {name: bool(visible)}})
 
     def clear_calibration_targets(self) -> None:
         self.send({"kind": "clear_calibration"})
@@ -114,18 +126,21 @@ def start_service(
             runtime_dir or os.environ.get("DFC_RUNTIME_DIR") or cfg.runtime.runtime_dir
         )
         stream_names = schema.scene_stream_names(camera_names=tuple(cameras))
-        # Calibrated stereo scene cloud: on whenever a calibration is found,
-        # unless DFC_SCENE_CLOUD=0.
-        scene_cloud, scene_cloud_note = None, ""
-        if os.environ.get("DFC_SCENE_CLOUD", "1").strip() not in ("0", "false", "off"):
-            scene_cloud, scene_cloud_note = find_calibration(runtime_dir, cfg.cameras)
-            if scene_cloud is not None:
-                stream_names = [
-                    *stream_names, scene_cloud.left_stream, scene_cloud.depth_stream,
-                ]
-                # The depth stream has its own producer process: it runs
-                # whether or not anyone has the viewer open.
-                start_producer(runtime_dir, scene_cloud)
+        # The session publishes the calibrated camera's depth (scene_depth in
+        # the rig config); the viewer only reads it and draws the points.
+        scene_cloud, scene_cloud_note = configured_calibration(
+            cfg.scene_depth, runtime_dir, cfg.cameras
+        )
+        if scene_cloud is not None:
+            stream_names = [
+                *stream_names, scene_cloud.left_stream, scene_cloud.depth_stream,
+            ]
+        # Wrist RGB-D cameras: their colour and depth streams, drawn on the arm.
+        wrist = wrist_cloud.wrist_cameras(cfg.cameras)
+        stream_names = [*stream_names, *wrist_cloud.stream_names(wrist)]
+        # External TCP wrench in each arm's base frame, drawn as arrows at the
+        # TCP. Listed here, not in the scene schema, so it is not also recorded.
+        stream_names = [*stream_names, *(f"{side}/{WRENCH_STREAM}" for side in schema.SIDES)]
         env_host, env_port = endpoint_from_env()
         host, port = host or env_host, int(port or env_port)
         consumer = start_consumer(
@@ -133,6 +148,7 @@ def start_service(
             cameras=cameras, factr_urdfs=factr_urdfs,
             factr_max_age_s=float(cfg.factr.max_age_s),
             scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
+            scene_geometry_file=str(calibration_path(cfg.scene_depth, runtime_dir) or ""), wrist_cameras=wrist,
         )
         _SERVICE = ViserService(
             host, port, runtime_dir, stream_names, consumer, viewer_rate_hz
@@ -153,7 +169,6 @@ def service_if_started() -> ViserService | None:
 def stop_service() -> None:
     global _SERVICE
     with _LOCK:
-        stop_producer()
         stop_consumer()
         _SERVICE = None
 

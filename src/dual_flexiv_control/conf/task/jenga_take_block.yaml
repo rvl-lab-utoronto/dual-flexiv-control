@@ -1,0 +1,15 @@
+defaults:
+  - base_task
+  - _self_
+
+language_instruction: "Play one round of Jenga: find a loose block in the tower and take it out without knocking the tower over."
+collection:
+  repo_id: dfc/jenga_take_block
+  num_episodes: 1
+  # Where the arm waits and looks from: out of the static cameras' view of the
+  # tower (the default task's home). The eval moves here before the program starts.
+  start_qpos:
+    right: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+eval:
+  # 10 min at 15 Hz: about 50 s per block probed, 70 s to draw one out.
+  num_timesteps: 9000

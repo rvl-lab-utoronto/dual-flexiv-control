@@ -29,9 +29,8 @@ the floor, and its top near the expected standing height.
 
 ## Configuration and execution
 
-Select `policy=pick_orange_sponge_to_box task=pick_orange_sponge_to_box`, with
-`policy.code.parameters_file` pointing to the calibrated JSON. For streaming,
-select `policy=stream task=pick_orange_sponge_to_box` and use the dedicated runner:
+Select `policy=stream task=pick_orange_sponge_to_box` and use the dedicated runner,
+with the calibrated parameters JSON:
 
 ```bash
 python examples/run_sponge_to_box_stream.py /home/flexiv/dual-flexiv-control/runtime \

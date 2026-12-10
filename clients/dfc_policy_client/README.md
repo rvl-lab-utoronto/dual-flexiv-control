@@ -78,7 +78,9 @@ Inside a run:
 | `episode.image(name)` | Newest camera frame in its real shape. |
 | `episode.command(q={side: [...]}, gripper={side: 0..1})` | Send one absolute joint target per arm. Returns `False` once the run is over. |
 | `episode.home(side)` | The task's home joint configuration. |
+| `episode.task_name`, `episode.task`, `episode.info["policy"]` | The task's config name (`task=<name>`; empty from an older service), its dataset repo id, and the eval's policy. |
 | `episode.done(success=True)` | Finish the episode; the service ends the run and saves it. |
+| `episode.done(error="...")` | Finish because the program failed (it raised, or refused to go on). The service reports the run as failed with that reason, not as a normal finish. |
 | `episode.active`, `episode.end_reason` | Whether the run is live, and why it ended. |
 | `episode.rejected`, `episode.late`, `episode.status` | Targets the service refused or received too late, and its last reason. |
 

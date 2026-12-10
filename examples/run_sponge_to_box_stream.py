@@ -13,7 +13,9 @@ from pathlib import Path
 import numpy as np
 from dfc_policy_client import PolicyClient
 from dfc_policy_client.streams import Streams
+from dual_flexiv_control.configs import PolicyToolsCfg
 from dual_flexiv_control.layout import DFCStateActionLayout
+from dual_flexiv_control.scene_depth import resting_depth_shot
 from dual_flexiv_control.policy.code import CodePolicy, Robot, compile_program, resolve_program
 from dual_flexiv_control.session import compose_config
 from dual_flexiv_control.tools import build_tools
@@ -36,18 +38,19 @@ def observation(streams, side):
         times.append(int(samples.t_ns[-1]))
     if abs(times[0] - times[1]) > 50_000_000:
         raise RuntimeError("stereo frames differ by more than 50 ms")
+    # The rig's own stereo depth, read only if the program asks for it and only
+    # handed over when its frame shows the arm where it stands now.
+    out["scene_depth"] = lambda: resting_depth_shot(streams, [side])
     return out
 
 
 def make_policy(args):
-    cfg = compose_config(["rig=right_wrist", "policy=pick_orange_sponge_to_box", "task=pick_orange_sponge_to_box"])
-    cfg.policy.code.tools.sam3_url = args.sam3_url
-    cfg.policy.code.tools.foundationstereo_url = args.stereo_url
-    cfg.policy.code.tools.foundationstereo_fast_url = args.stereo_fast_url
-    cfg.policy.code.tools.timeout_s = 120
+    cfg = compose_config(["rig=right_wrist", "policy=stream", "task=pick_orange_sponge_to_box"])
+    tools = PolicyToolsCfg(sam3_url=args.sam3_url, foundationstereo_url=args.stereo_url,
+                           foundationstereo_fast_url=args.stereo_fast_url, timeout_s=120)
     layout = DFCStateActionLayout.from_arms(cfg.arms, ["q"], ["right"])
     robot = Robot(layout, {"right": layout.state_slice("right", "q")}, {}, COMMAND_RATE_HZ,
-                  tools=build_tools(cfg.policy.code.tools))
+                  tools=build_tools(tools))
     robot.parameters = json.loads(Path(args.parameters).read_text())
     path = resolve_program(args.program)
     return CodePolicy(compile_program(path.read_text(), str(path)), robot, chunk_steps=1, name=args.program)

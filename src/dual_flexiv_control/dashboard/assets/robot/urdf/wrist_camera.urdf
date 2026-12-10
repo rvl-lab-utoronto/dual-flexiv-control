@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<!--
+  The wrist camera and its mount, fixed to an arm's flange.
+
+  Root link `flange` is the Rizon 4s flange frame. Both meshes are already
+  expressed in it (metres): they are the bodies of
+  replug_20261111/rizon_mount/mount_in_flange.stl, the mount CAD placed on the
+  flange, split into the bracket (two bodies) and the camera body. The
+  camera's optical frame is not here: it is the calibration file's
+  `wrist_cameras.<name>.T_flange_camera`.
+-->
+<robot name="wrist_camera">
+  <link name="flange"/>
+  <link name="wrist_camera_mount">
+    <visual name="wrist_mount">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="../meshes/cameras/wrist_mount.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="wrist_camera_mount_joint" type="fixed">
+    <parent link="flange"/>
+    <child link="wrist_camera_mount"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="wrist_camera">
+    <visual name="wrist_camera">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="../meshes/cameras/wrist_camera.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="wrist_camera_joint" type="fixed">
+    <parent link="wrist_camera_mount"/>
+    <child link="wrist_camera"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+</robot>

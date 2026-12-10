@@ -167,6 +167,14 @@ class StreamProducerNode(ProcessNode):
     def close_source(self) -> None:
         """Disconnect the data source. Override if needed."""
 
+    def stamp_ns(self) -> int:
+        """Timestamp for the sample set :meth:`poll` just returned.
+
+        The default is "now". A producer that derives its samples from another
+        stream overrides this to pass that stream's timestamp through.
+        """
+        return time.monotonic_ns()
+
     # -- run loop -------------------------------------------------------------
 
     def run(self, stop_event) -> None:
@@ -184,7 +192,7 @@ class StreamProducerNode(ProcessNode):
             while not stop_event.is_set():
                 sample = self.poll()
                 if sample:
-                    t_ns = time.monotonic_ns()  # one coherent stamp per tick
+                    t_ns = self.stamp_ns()  # one coherent stamp per tick
                     for stream_name, vec in sample.items():
                         self._writers[stream_name].write(vec, t_ns)
                 rate.sleep()

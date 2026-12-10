@@ -446,6 +446,96 @@ def test_flexiv_source_missing_configured_tool_fails_closed():
     handle.params.assert_not_called()
 
 
+def test_a_read_only_gripper_setup_commands_nothing_and_owes_the_homing():
+    """Idle reading enables the gripper and reads it; init_on_start homing waits for a real setup."""
+    pytest.importorskip("flexivrdk")
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import flexivrdk
+
+    from dual_flexiv_control.configs import GripperCfg
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    params = SimpleNamespace(min_width=0.0, max_width=0.1, min_vel=0.02, max_vel=0.15,
+                             min_force=5.0, max_force=40.0, name="G")
+    handle = MagicMock()
+    handle.params.return_value = params
+    handle.states.return_value = SimpleNamespace(width=0.042, force=1.5, is_moving=False)
+    cfg = GripperCfg(enabled=True, name="G", init_on_start=True)
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    with patch.object(flexivrdk, "Gripper", return_value=handle):
+        assert src.setup_gripper(cfg, read_only=True) is True
+        handle.Enable.assert_called_once_with("G")
+        handle.Init.assert_not_called()
+        handle.Move.assert_not_called()
+        np.testing.assert_allclose(src.read_gripper_state(), [0.042, 1.5, 0.0])
+        assert src.setup_gripper(cfg, read_only=True) is True      # still nothing commanded
+        handle.Init.assert_not_called()
+        assert src.setup_gripper(cfg) is True                      # the run's setup homes once
+        assert src.setup_gripper(cfg) is True
+    handle.Init.assert_called_once()
+    handle.Enable.assert_called_once_with("G")
+
+    # A gripper that cannot be enabled yet is not an error, and leaves nothing half set up.
+    failing = MagicMock()
+    failing.Enable.side_effect = RuntimeError("robot not ready")
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    with patch.object(flexivrdk, "Gripper", return_value=failing):
+        assert src.setup_gripper(GripperCfg(enabled=True, name="G"), read_only=True) is False
+    assert src.gripper_ready is False and src.read_gripper_state() is None
+
+
+def test_the_idle_arm_node_reads_the_gripper_and_retries_slowly_when_it_cannot():
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.configs import GripperCfg
+    from dual_flexiv_control.interfaces.flexiv import interface
+
+    class Source:
+        def __init__(self, works):
+            self.works, self.gripper_ready, self.calls = works, False, []
+
+        def setup_gripper(self, cfg, *, home=False, read_only=False):
+            self.calls.append({"home": home, "read_only": read_only})
+            self.gripper_ready = self.works
+            return self.works
+
+        def read_gripper_state(self):
+            return np.array([0.03, 0.0, 0.0]) if self.gripper_ready else None
+
+    def node(works, cfg=GripperCfg(enabled=True, name="G")):
+        made = object.__new__(interface.FlexivInterface)
+        made.name, made.arm = "flexiv:right", SimpleNamespace(gripper=cfg)
+        made._source = Source(works)
+        made._gripper_state_next_ns = 0      # a node built by an older daemon has no attach field
+        return made
+
+    second = int(1e9)
+    working = node(True)
+    working._attach_gripper_reader(1 * second)
+    assert working._source.calls == [{"home": False, "read_only": True}]
+    np.testing.assert_allclose(working._gripper_state_signal(1 * second), [0.03, 0.0, 0.0])
+    working._attach_gripper_reader(2 * second)                     # ready: never asked again
+    assert len(working._source.calls) == 1
+
+    failing = node(False)
+    failing._attach_gripper_reader(1 * second)
+    failing._attach_gripper_reader(2 * second)                     # too soon to try again
+    assert len(failing._source.calls) == 1
+    assert failing._gripper_state_signal(2 * second) is None
+    failing._attach_gripper_reader(int((1 + interface.GRIPPER_ATTACH_RETRY_S) * second))
+    assert len(failing._source.calls) == 2
+
+    # A rig without a gripper is never asked.
+    for cfg in (GripperCfg(enabled=False, name="G"), GripperCfg(enabled=True, name="")):
+        absent = node(True, cfg)
+        absent._attach_gripper_reader(1 * second)
+        assert absent._source.calls == []
+
+
 def test_flexiv_source_setup_gripper_degrades_on_bad_name():
     """A wrong/unconfigured gripper name must NOT crash the arm: Enable raising leaves
     the gripper off (returns False, no handle, send_gripper a no-op)."""

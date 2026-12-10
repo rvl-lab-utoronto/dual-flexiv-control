@@ -623,11 +623,7 @@ def build_policy(
     """
     from .adapter import build_adapter  # noqa: PLC0415 - avoid import cycle at module load
 
-    if cfg.kind == "code":
-        from .code import build_code_policy
-
-        return build_code_policy(cfg, layout, observer, home_q=home_q, frequency_hz=frequency_hz)
-    if cfg.kind == "stream":
+    if cfg.kind in ("stream", "skills"):
         from .stream import build_stream_policy  # noqa: PLC0415
 
         return build_stream_policy(cfg, layout, session=stream_session, home_q=home_q)
@@ -683,7 +679,7 @@ def build_policy(
             raise PolicyUnavailable(f"unsafe policy contract: {exc}") from exc
         return RemotePolicy(adapter, transport, on_comm=on_comm)
     raise ValueError(
-        f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', 'code', or 'stream')"
+        f"unknown policy.kind {cfg.kind!r} (expected 'remote', 'hold', or 'stream')"
     )
 
 

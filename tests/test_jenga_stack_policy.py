@@ -82,7 +82,7 @@ class World:
         self._ids = self._depth = self._rgb = None
         self.tools = ToolLibrary()
         self.tools.register("sam3", self.sam3)
-        self.tools.register("foundationstereo", self.stereo)
+        self.tools.register("foundationstereo_fast", self.stereo)
 
     # -- geometry ----------------------------------------------------------------
 
@@ -262,8 +262,27 @@ def program():
     return compile_program(path.read_text(), str(path))
 
 
-def rollout(layout, program, world, *, parameters=None, max_rows=30000, start_q=WATCH_Q):
-    """Run the program to its end against the world. Returns (results, rows, error)."""
+def rollout(layout, program, world, *, parameters=None, max_rows=30000, start_q=WATCH_Q,
+            depth_stream=False):
+    """Run the program to its end against the world. Returns (results, rows, error).
+
+    ``depth_stream`` offers each observation the rig's stereo depth stream, as
+    the stream runners do; ``world.shots`` counts the frames the program took.
+    """
+    import time
+
+    from dual_flexiv_control.scene_depth import SceneDepthShot
+
+    world.shots = 0
+
+    def shot():
+        result = world.stereo(None, None, focal_length_px=float(np.array(CALIBRATION["K"])[0, 0]),
+                              baseline_m=float(CALIBRATION["baseline_m"]))
+        world.looks -= 1  # that was the rig's producer, not a call by the program
+        world.shots += 1
+        return SceneDepthShot(left=world.images()[0], depth_m=result.depth_m,
+                              valid=result.valid & np.isfinite(result.depth_m), t_ns=time.monotonic_ns())
+
     robot = Robot(layout, {"right": layout.state_slice("right", "q")}, {}, RATE_HZ, tools=world.tools)
     robot.parameters = {**CALIBRATION, **(parameters or {})}
     policy = CodePolicy(program, robot, chunk_steps=1, name="jenga_stack")
@@ -273,9 +292,12 @@ def rollout(layout, program, world, *, parameters=None, max_rows=30000, start_q=
     while rows < max_rows:
         left, right = world.images()
         try:
-            row = policy.infer({"observation.state": q.astype(np.float32),
-                                "observation.images.static_left": left,
-                                "observation.images.static_right": right})[0]
+            obs = {"observation.state": q.astype(np.float32),
+                   "observation.images.static_left": left,
+                   "observation.images.static_right": right}
+            if depth_stream:
+                obs["scene_depth"] = shot
+            row = policy.infer(obs)[0]
         except CodePolicyError as exc:
             error = str(exc)
             break
@@ -329,6 +351,23 @@ def test_four_blocks_become_two_crossed_layers(layout, program):
     assert world.looks == 8 and rows > 2000
     # The gripper was in the picture every time and was not taken for something on the table.
     assert world.arm_pixels > 2000
+
+
+def test_the_stack_is_built_from_the_rigs_depth_stream_when_it_is_offered(layout, program):
+    """With the depth stream on offer the program makes no stereo call of its
+    own, and builds the same stack; switched off by parameter, it goes back to
+    calling the stereo tool."""
+    world = World(FOUR)
+    result, _, error = rollout(layout, program, world, depth_stream=True)
+    assert error is None and result["status"] == "stacked", (error, result)
+    assert result["placed"] == 4 and result["layers"] == 2
+    assert world.shots > 0 and world.looks == 0
+
+    world = World(FOUR)
+    result, _, error = rollout(layout, program, world, depth_stream=True,
+                               parameters={"use_depth_stream": False})
+    assert error is None and result["placed"] == 4
+    assert world.shots == 0 and world.looks > 0
 
 
 def test_a_block_that_slips_out_of_the_gripper_stops_the_stack(layout, program):
@@ -394,10 +433,11 @@ def test_it_refuses_before_moving(layout, program, blocks, parameters, text):
     assert rows == 0 and error is not None and text in error, (rows, error, result)
 
 
-def test_it_refuses_when_the_arm_waits_over_the_stack_site(layout, program):
-    # From where the demonstrations start, the cameras see the gripper above the site.
+def test_an_arm_waiting_over_the_stack_site_is_judged_by_what_the_cameras_see(layout, program):
+    # No geometric rule about where the arm waits: from where the demonstrations
+    # start, the run either goes ahead or stops on what the cameras cannot see.
     result, rows, error = rollout(layout, program, World(FOUR), start_q=DEMO_START_Q)
-    assert rows == 0 and error is not None and "the arm is waiting over the stack site" in error, error
+    assert error is None or "the arm is waiting over the stack site" not in error, error
 
 
 def test_a_block_partly_hidden_behind_the_arm_is_passed_over(layout, program):

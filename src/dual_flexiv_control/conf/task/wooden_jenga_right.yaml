@@ -1,0 +1,10 @@
+defaults:
+  - wooden_jenga
+  - _self_
+
+language_instruction: "Approach the Jenga tower from the side nearest the right arm, test reachable blocks, and push the loosest block partway out."
+collection:
+  repo_id: dfc/wooden_jenga_right
+  # Observation pose with a calibrated side view of the tower.
+  start_qpos:
+    right: [0.6747961, -0.34336057, -0.33904409, 1.92398345, 0.09854607, 0.63566744, -1.07569933]

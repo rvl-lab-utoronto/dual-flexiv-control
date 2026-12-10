@@ -18,10 +18,4 @@ defaults:
 # silence_timeout_s; the episode recorded so far is saved in every case.
 name: stream
 kind: stream
-stream:
-  ready_timeout_s: 60.0
-  max_age_ms: 50.0
-  silence_timeout_s: 2.0
-  jump_guard: false
-  jump_margin: 1.5
-  jump_window_s: 0.2
+# StreamPolicyCfg supplies the gateway defaults.

@@ -82,6 +82,7 @@ from ..process import ProcessNode
 from ..process import RateLimiter
 from ..recording import EpisodeRecorder
 from ..recording import configured_visualization_stream_names
+from ..run_reports import EVAL_END
 from ..run_reports import SAVED_EPISODE
 from ..run_reports import write_report
 from ..streams.registry import AttachAborted
@@ -404,13 +405,13 @@ class EvalLoop:
         return True
 
     def run(self, stop_event) -> None:
-        if not self._move_to_initial_pose(stop_event):
-            return
         if getattr(self.policy, "streaming", False):
             # An external program pushes targets; nothing here calls infer().
             from .stream import run_stream_rollout  # noqa: PLC0415
 
             run_stream_rollout(self, stop_event)
+            return
+        if not self._move_to_initial_pose(stop_event):
             return
         if getattr(self.rtc_cfg, "enabled", False):
             self._run_rtc(stop_event)
@@ -1097,7 +1098,13 @@ class EvalNode(ProcessNode):
         arms: dict[str, ArmCfg],
         cameras: dict[str, CameraCfg],
         factr: FactrCfg | None = None,
+        workspace_file: str | None = None,
+        task_name: str | None = None,
     ) -> None:
+        #: The rig's calibration file, for a stream run's workspace gate.
+        self.workspace_file = workspace_file
+        #: The task's config name (``task=<name>``), told to a stream program.
+        self.task_name = task_name
         self.name = "eval"
         self.task = task
         self.runtime = runtime
@@ -1174,11 +1181,41 @@ class EvalNode(ProcessNode):
         except Exception:  # noqa: BLE001 - the episode itself is already safe
             log.exception("could not report the saved eval episode to the session")
 
+    def _report_rollout_end(self, policy, loop) -> None:
+        """Tell the session how the rollout ended (it reads this once we exit).
+
+        A rollout that failed without raising, e.g. a skill that ended with an
+        error, exits cleanly, so the session would report it as finished.
+        """
+        skill = getattr(policy, "skill_name", None) if policy is not None else None
+        stop_reason = getattr(loop, "stop_reason", None) if loop is not None else None
+        payload = {
+            "failure": self._rollout_failure(policy),
+            "skill": skill if isinstance(skill, str) and skill else None,
+            "stop_reason": stop_reason if isinstance(stop_reason, str) else None,
+        }
+        try:
+            write_report(self.runtime.runtime_dir, self.run_id, EVAL_END, payload)
+        except Exception:  # noqa: BLE001 - the episode must still be saved
+            log.exception("could not report how the eval rollout ended to the session")
+
+    @staticmethod
+    def _rollout_failure(policy) -> str | None:
+        """Why the rollout failed (see :attr:`.stream.StreamPolicy.failure`), else None."""
+        failure = getattr(policy, "failure", None) if policy is not None else None
+        return failure if isinstance(failure, str) and failure else None
+
     def _episode_success(self, policy) -> bool | None:
-        """The operator's outcome, else the one a streaming program reported."""
+        """The operator's outcome, else the one a streaming program reported.
+
+        A failed rollout's episode is not a trial of the task: only the
+        operator labels it.
+        """
         selected = self._selected_success()
         if selected is not None:
             return selected
+        if self._rollout_failure(policy) is not None:
+            return None
         return getattr(policy, "reported_success", None)
 
     def _selected_success(self) -> bool | None:
@@ -1244,9 +1281,14 @@ class EvalNode(ProcessNode):
             if getattr(self.arms[side], "eval_eef_min", None) is not None
         }
         eef_bound_streams = [f"{side}/eef" for side in eef_bounds]
+        limit_streams = []
+        if self.policy_cfg.kind in ("stream", "skills") and not self.runtime.sim:
+            from ..interfaces.flexiv import joint_limits_stream_name
+
+            limit_streams = [joint_limits_stream_name(side) for side in control_sides]
         subscribe = list(dict.fromkeys([
             *observer.stream_names, *hold_streams, *viz_streams, *action_streams,
-            *eef_bound_streams, *self.live_visualization_stream_names,
+            *eef_bound_streams, *limit_streams, *self.live_visualization_stream_names,
         ]))
 
         registry = StreamRegistry(self.runtime.runtime_dir, self.run_id)
@@ -1420,8 +1462,16 @@ class EvalNode(ProcessNode):
                     runtime_dir=str(self.runtime.runtime_dir),
                     run_id=self.run_id,
                     task=str(self.task.collection.repo_id or ""),
+                    task_name=str(getattr(self, "task_name", None) or ""),  # a daemon started before this field existed
                     instruction=str(self.task.language_instruction or ""),
                     max_joint_vel=float(self.task.eval.coeffs.max_joint_vel),
+                    workspace_file=self.workspace_file,
+                    simulated=self.runtime.sim,
+                    mounted_tool_sides=tuple(
+                        side for side in control_sides if self.arms[side].tool_name
+                        or self.arms[side].gripper.enabled
+                        or any(cam.placement == f"wrist_{side}" for cam in self.cameras.values())
+                    ),
                 ),
             )
             eval_cfg = replace(self.task.eval, repo_id=eval_repo_id(self.task))
@@ -1516,6 +1566,7 @@ class EvalNode(ProcessNode):
                     policy.close()
                 except Exception:  # noqa: BLE001 - teardown must reach the recorder
                     log.exception("error closing the policy client")
+            self._report_rollout_end(policy, loop)
             recording_error = None
             if recorder is not None:
                 try:
@@ -1540,6 +1591,7 @@ class EvalNode(ProcessNode):
                             stop_reason=(
                                 loop.stop_reason if loop is not None else None
                             ),
+                            failure=self._rollout_failure(policy),
                         )
                         recorder.save_episode(episode_metadata)
                         self._report_saved_episode(recorder)

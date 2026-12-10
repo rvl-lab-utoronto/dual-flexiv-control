@@ -160,6 +160,8 @@ class FlexivSource:
         #: Gripper handle + cached mapping, set up lazily by :meth:`setup_gripper`
         #: when a control session actually carries a gripper channel.
         self._gripper = None
+        #: ``init_on_start`` homing skipped by a read-only setup, still to be done.
+        self._gripper_init_owed = False
         self._gripper_open_w: float = 0.0     # width [m] at normalized 0 (fully open)
         self._gripper_closed_w: float = 0.0   # width [m] at normalized 1 (fully closed)
         self._gripper_vel: float = 0.0        # Move velocity [m/s] (clamped to params)
@@ -564,8 +566,14 @@ class FlexivSource:
     def gripper_ready(self) -> bool:
         return self._gripper is not None
 
-    def setup_gripper(self, cfg, *, home: bool = False) -> bool:
+    def setup_gripper(self, cfg, *, home: bool = False, read_only: bool = False) -> bool:
         """Enable the gripper, optionally home it, and cache the width mapping.
+
+        ``read_only=True`` is the idle node asking only to read the measured
+        width: the gripper is enabled as a device and its parameters read, and
+        nothing is commanded: no ``Init`` even with ``cfg.init_on_start`` (that
+        homing is owed, and done by the next ordinary setup), and a failure is
+        reported quietly so the caller can try again later.
 
         Idempotent unless ``home=True``: a second ordinary setup is a no-op, while
         an explicit home request always calls ``Init`` on the existing handle. A
@@ -577,14 +585,17 @@ class FlexivSource:
         import flexivrdk
 
         if self._gripper is not None:
-            if home:
+            owed = self._gripper_init_owed and not read_only
+            if home or owed:
                 try:
                     log.info(
-                        "%s: explicitly initializing (homing) gripper %r",
+                        "%s: %s initializing (homing) gripper %r",
                         self.serial,
+                        "explicitly" if home else "now (init_on_start)",
                         cfg.name,
                     )
                     self._gripper.Init()
+                    self._gripper_init_owed = False
                     self._gripper_last_val = None
                     self._gripper_last_send_ns = 0
                 except Exception as exc:  # noqa: BLE001 - gripper failure is non-critical
@@ -605,11 +616,14 @@ class FlexivSource:
             gripper = flexivrdk.Gripper(self._robot)
             log.info("%s: enabling gripper %r", self.serial, cfg.name)
             gripper.Enable(cfg.name)
-            if home or cfg.init_on_start:
+            if home or (cfg.init_on_start and not read_only):
                 log.info("%s: initializing (homing) gripper %r", self.serial, cfg.name)
                 gripper.Init()
             params = gripper.params()
         except Exception as exc:  # noqa: BLE001 - a bad gripper must not stop the arm
+            if read_only:
+                log.info("%s: gripper %r cannot be read yet (%s)", self.serial, cfg.name, exc)
+                return False
             log.error(
                 "%s: gripper %r setup failed (%s); not actuating the gripper. Check "
                 "gripper.name matches the device configured in Flexiv Elements Studio.",
@@ -631,6 +645,7 @@ class FlexivSource:
         self._gripper_deadband = float(cfg.deadband)
         self._gripper_last_val = None
         self._gripper_last_send_ns = 0
+        self._gripper_init_owed = bool(cfg.init_on_start and read_only and not home)
         self._gripper = gripper
         log.info(
             "%s: gripper ready (open=%.4f m, closed=%.4f m, vel=%.3f m/s, force=%.1f N)",
@@ -903,13 +918,16 @@ class FakeFlexivSource:
     def gripper_ready(self) -> bool:
         return self._gripper_ready
 
-    def setup_gripper(self, cfg, *, home: bool = False) -> bool:
+    def setup_gripper(self, cfg, *, home: bool = False, read_only: bool = False) -> bool:
         """Mark the sim gripper ready when enabled + named (no hardware motion)."""
         if not cfg.enabled or not cfg.name:
             return False
         if self._gripper_ready:
-            if home:
+            owed = getattr(self, "_gripper_init_owed", False) and not read_only
+            if home or owed:
                 self.gripper_home_count += 1
+                self._gripper_init_owed = False
+            if home:
                 self.last_gripper = None
             return True
         self._gripper_open_w = float(cfg.open_width) if cfg.open_width is not None else 0.1
@@ -918,7 +936,8 @@ class FakeFlexivSource:
         )
         self._gripper_width = self._gripper_open_w
         self._gripper_ready = True
-        if home or cfg.init_on_start:
+        self._gripper_init_owed = bool(cfg.init_on_start and read_only and not home)
+        if home or (cfg.init_on_start and not read_only):
             self.gripper_home_count += 1
         return True
 

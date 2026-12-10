@@ -81,6 +81,8 @@ class Episode:
         self.sides: list[str] = [str(s) for s in hello["sides"]]
         """The arms this program commands."""
         self.task: str = str(hello.get("task") or "")
+        #: The task's config name (``task=<name>``); empty from an older service.
+        self.task_name: str = str(hello.get("task_name") or "")
         self.instruction: str = str(hello.get("instruction") or "")
         self.dry_run: bool = bool(hello.get("dry_run", False))
         """True when targets are validated and recorded but never actuated."""
@@ -226,17 +228,23 @@ class Episode:
         message["t_ns"] = time.monotonic_ns()
         return self._send(message)
 
-    def done(self, success: bool | None = None, note: str = "", timeout_s: float = 10.0) -> str | None:
+    def done(self, success: bool | None = None, note: str = "", timeout_s: float = 10.0,
+             *, error: str | None = None) -> str | None:
         """Tell the service this episode is finished; returns the end reason.
 
         The service ends the run and saves the recording. ``success`` (optional)
-        is recorded as the episode's outcome.
+        is recorded as the episode's outcome. ``error`` says the program failed
+        (it raised, or refused to go on): the service then reports the run as
+        failed with that reason, not as a normal finish.
         """
-        self._send({
+        message = {
             "type": protocol.DONE,
             "success": None if success is None else bool(success),
             "note": str(note),
-        })
+        }
+        if error:
+            message["error"] = str(error)
+        self._send(message)
         self._ended.wait(timeout_s)
         return self.end_reason
 
@@ -322,18 +330,22 @@ class PolicyClient:
         *,
         socket: str | None = None,
         name: str | None = None,
+        program: dict | None = None,
         retry_s: float = 0.5,
         shm_dir: str = SHM_DIR,
     ) -> None:
         """``runtime_dir`` is the control service's runtime directory (default:
         ``$DFC_RUNTIME_DIR`` or ``./runtime``); ``socket`` overrides the socket
         path derived from it. ``name`` identifies this program in the service's
-        logs and recordings."""
+        logs and recordings. ``program`` (optional, plain JSON values) says what
+        this program runs, e.g. ``{"entry": ..., "source_sha": ..., "arguments": ...}``;
+        the service records it with the episode."""
         if runtime_dir is None:
             runtime_dir = os.environ.get("DFC_RUNTIME_DIR", "runtime")
         self.runtime_dir = os.path.abspath(os.path.expanduser(str(runtime_dir)))
         self.socket = socket or protocol.socket_path(self.runtime_dir)
         self.name = name or os.path.basename(sys.argv[0] or "") or "policy"
+        self.program = dict(program) if program else None
         self.retry_s = float(retry_s)
         self._shm_dir = shm_dir
 
@@ -392,6 +404,7 @@ class PolicyClient:
             ws.send(protocol.encode({
                 "type": protocol.HELLO, "protocol": protocol.PROTOCOL_VERSION,
                 "name": self.name, "pid": os.getpid(),
+                **({"program": self.program} if self.program else {}),
             }))
             message = protocol.decode(ws.recv(timeout=_HELLO_TIMEOUT_S))
             if message["type"] == protocol.END:

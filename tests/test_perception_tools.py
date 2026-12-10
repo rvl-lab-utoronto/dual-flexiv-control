@@ -2,11 +2,12 @@
 
 from io import BytesIO
 import threading
+import time
 
 import numpy as np
 import pytest
 
-from dual_flexiv_control.session import compose_config
+from dual_flexiv_control.configs import PolicyToolsCfg
 from dual_flexiv_control.tools import ToolError, ToolUnavailable, build_tools
 from dual_flexiv_control.tools.perception import FastFoundationStereo, FoundationStereo
 from dual_flexiv_control.tools.server import make_server
@@ -73,11 +74,11 @@ def test_each_stereo_tool_only_talks_to_its_own_server(served):
 
 
 def test_policy_programs_get_all_three_tools_and_a_clear_message_for_an_unset_one():
-    cfg = compose_config(["policy=code"]).policy.code.tools
+    cfg = PolicyToolsCfg()
     assert cfg.foundationstereo_fast_url == ""
     tools = build_tools(cfg)
     assert tools.names == ("sam3", "foundationstereo", "foundationstereo_fast")
-    with pytest.raises(ToolUnavailable, match="policy.code.tools.foundationstereo_fast_url"):
+    with pytest.raises(ToolUnavailable, match="foundationstereo_fast_url"):
         tools.foundationstereo_fast(*pair())
 
 
@@ -110,10 +111,18 @@ def test_a_second_call_while_the_model_is_working_is_turned_away(served):
         assert started.wait(10)
         with pytest.raises(ToolError, match="model is busy"):
             tool(*pair())
+        # A caller that is willing to wait gets its turn when the model is free.
+        patient = FastFoundationStereo(url)
+        patient._endpoint.busy_wait_s = 10.0
+        second = threading.Thread(target=lambda: outcome.append(patient(*pair())))
+        second.start()
+        time.sleep(0.2)
+        assert second.is_alive() and not outcome
     finally:
         release.set()
         first.join(timeout=10)
-    assert len(outcome) == 1 and outcome[0].disparity.shape == (48, 64)
+    second.join(timeout=10)
+    assert len(outcome) == 2 and all(r.disparity.shape == (48, 64) for r in outcome)
 
 
 def test_payloads_are_sent_uncompressed_and_older_compressed_ones_still_read():

@@ -5,6 +5,16 @@ calibration parameters and chunk_steps=1. Collision handling is external.
 No hardware APIs are called.
 """
 
+#: What the program server lists and checks for this program (see
+#: clients/dfc_program_server/src/dfc_program_server/catalog.py).
+ENTRY = {"pick_orange_sponge": {
+    "summary": "Pick one orange sponge and lift it",
+    "task": "pick_orange_sponge",
+    "policy": "stream",
+    "success_status": ["lift_verified"],
+}}
+
+
 
 def _matrix(value, name):
     result = np.asarray(value, dtype=float)
@@ -29,7 +39,7 @@ def _parameters(robot):
     if robot.sides != (p["side"],):
         raise ValueError("sponge policy requires exactly one driven arm matching parameters.side")
     if robot.chunk_steps != 1:
-        raise ValueError("sponge policy requires policy.code.chunk_steps=1 for fresh tracking feedback")
+        raise ValueError("sponge policy requires chunk_steps=1 for fresh tracking feedback")
     for name in ("T_base_camera", "T_flange_tcp"):
         p[name] = _matrix(p[name], name)
     p["K"] = np.asarray(p["K"], dtype=float)
@@ -65,11 +75,23 @@ def _parameters(robot):
     return p
 
 
-def _locate(robot, p, lifted=False):
-    left, right = robot.camera(p["left_camera"]), robot.camera(p["right_camera"])
+def _view(robot, p):
+    """Left image, right image and, when the rig's depth stream has a frame of
+    the scene as it stands, that frame (its left image is the one returned).
+    Without one, the current pair; the caller then makes its own stereo call."""
     width, height = p["image_size"]
+    shot = robot.scene_depth() if p.get("use_depth_stream", True) else None
+    if shot is not None and shot.left.shape == (height, width, 3) and shot.depth_m.shape == (height, width):
+        return shot.left, None, shot
+    left, right = robot.camera(p["left_camera"]), robot.camera(p["right_camera"])
     if left.shape != (height, width, 3) or right.shape != left.shape:
         raise ValueError("camera resolution does not match calibration")
+    return left, right, None
+
+
+def _locate(robot, p, lifted=False):
+    left, right, shot = _view(robot, p)
+    width, height = p["image_size"]
     hsv = cv2.cvtColor(left, cv2.COLOR_RGB2HSV)
     # The same orange foam looks yellow on its brightly lit top face.
     orange = cv2.inRange(hsv, np.array([3, 80, 50], np.uint8), np.array([35, 255, 255], np.uint8)) > 0
@@ -87,7 +109,7 @@ def _locate(robot, p, lifted=False):
     if min(rows) < 2 or max(rows) >= height - 2 or min(cols) < 2 or max(cols) >= width - 2:
         raise ValueError("orange sponge is clipped by the camera image; its full grasp geometry is unavailable")
     mask = cv2.erode(candidates[0].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    depth = robot.tools.foundationstereo(left, right, focal_length_px=float(p["K"][0, 0]), baseline_m=p["baseline_m"])
+    depth = shot or robot.tools.foundationstereo_fast(left, right, focal_length_px=float(p["K"][0, 0]), baseline_m=p["baseline_m"])
     valid = mask & depth.valid & np.isfinite(depth.depth_m) & (depth.depth_m > 0)
     if np.sum(valid) < 32 or np.sum(valid) < 0.5 * np.sum(mask):
         raise ValueError("insufficient valid stereo depth on the sponge")

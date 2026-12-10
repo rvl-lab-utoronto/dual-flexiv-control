@@ -94,7 +94,7 @@ class SessionView:
     #: (``{phase, task, skill}``), or None.
     pending: dict | None = None
     #: Daemon-managed FACTR-Server processes: the supervisor's status dict
-    #: (state / countdown_ends_ts / units / down), or None when the daemon does
+    #: (state / units / down), or None when the daemon does
     #: not manage them (factr.launch disabled, sim, or no daemon state yet).
     factr_servers: dict | None = None
     log_path: str | None = None
@@ -312,7 +312,7 @@ class SessionManager:
         ``_MAX_EARLY_DEATHS`` consecutive boot crashes (e.g. a camera the rig
         expects that cannot open) ensure() stops retrying — the failure is
         surfaced via :meth:`view` and a rig/sim change or *Reset services*
-        (:meth:`shutdown`) re-arms it. Without this, every Streamlit rerun would
+        (:meth:`shutdown`) re-arms it. Without this, every call from the page would
         hot-loop spawn→crash→spawn against the hardware.
         """
         with self._lock:
@@ -381,7 +381,7 @@ class SessionManager:
         logf = open(self._log_path, "w")
         log.info("spawning session daemon: %s (log %s)", " ".join(cmd), self._log_path)
         try:
-            # start_new_session: the daemon must survive Streamlit's own signal
+            # start_new_session: the daemon must survive the dashboard's own signal
             # handling; its lifetime is governed by our stdin pipe (EOF = shutdown)
             # — or, detached, by the control socket's owner lease.
             self._proc = subprocess.Popen(
@@ -559,10 +559,11 @@ class SessionManager:
         skill: str | None = None,
         control_enabled: dict[str, bool] | None = None,
         ignore_policy_gripper: bool = False,
+        launch: dict | None = None,
     ) -> bool:
         return self._send_run_cmd(
             "start", phase, task, policy, host, port, skill, control_enabled,
-            ignore_policy_gripper,
+            ignore_policy_gripper, launch,
         )
 
     def switch_run(
@@ -571,12 +572,13 @@ class SessionManager:
         skill: str | None = None,
         control_enabled: dict[str, bool] | None = None,
         ignore_policy_gripper: bool = False,
+        launch: dict | None = None,
     ) -> bool:
         """Atomic mode switch: the daemon stops any active run (episode saves),
         then starts this one the moment the session is idle — no polling."""
         return self._send_run_cmd(
             "switch", phase, task, policy, host, port, skill, control_enabled,
-            ignore_policy_gripper,
+            ignore_policy_gripper, launch,
         )
 
     def reset_and_collect(
@@ -610,8 +612,13 @@ class SessionManager:
         host: str | None, port: int | None, skill: str | None,
         control_enabled: dict[str, bool] | None,
         ignore_policy_gripper: bool = False,
+        launch: dict | None = None,
     ) -> bool:
         cmd = {"cmd": kind, "phase": phase, "task": task}
+        if launch is not None and phase == "eval":
+            # A skill-server run: which skill, with which arguments.
+            cmd["launch"] = {"skill": str(launch["skill"]),
+                             "arguments": dict(launch.get("arguments") or {})}
         if ignore_policy_gripper and phase == "eval":
             cmd["ignore_policy_gripper"] = True
         if policy is not None:
@@ -658,10 +665,6 @@ class SessionManager:
         """Replace one camera node now (skips the watchdog's respawn pacing)."""
         return self.send({"cmd": "respawn_camera", "name": name})
 
-    def start_factr(self) -> bool:
-        """Launch the FACTR-Server processes after the legacy delay."""
-        return self.send({"cmd": "start_factr"})
-
     def stop_factr(self) -> bool:
         """Stop the FACTR-Server processes (SIGINT — the leaders de-energize)."""
         return self.send({"cmd": "stop_factr"})
@@ -670,13 +673,13 @@ class SessionManager:
         """Gracefully replace only the FACTR-Server processes."""
         return self.send({"cmd": "restart_factr"})
 
-    def enable_grav_comp(self, side: str | None = None) -> bool:
+    def enable_leader_torque(self, side: str | None = None) -> bool:
         """Energize one leader, or every leader when ``side`` is omitted."""
-        return self._send_factr_control("enable_grav_comp", side)
+        return self._send_factr_control("enable_leader_torque", side)
 
-    def disable_grav_comp(self, side: str | None = None) -> bool:
+    def disable_leader_torque(self, side: str | None = None) -> bool:
         """De-energize one leader, or every leader when ``side`` is omitted."""
-        return self._send_factr_control("disable_grav_comp", side)
+        return self._send_factr_control("disable_leader_torque", side)
 
     def enable_force_feedback(self, side: str | None = None) -> bool:
         """Enable follower-force feedback for one or every FACTR leader."""

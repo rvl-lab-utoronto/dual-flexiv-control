@@ -1,0 +1,171 @@
+"""Draw a wrist camera's depth as a point cloud that rides on the arm.
+
+Two kinds of wrist camera are drawn. One that publishes its two imagers
+(``ir_left``/``ir_right``) is drawn from the stereo-model depth
+``cam/<name>/depth_fs``, coloured with the left imager's grey image, which that
+depth is aligned to. That stream exists while the rig is idle (the rig's
+``viewing_streams``) and during runs whose policy asks for it; otherwise there
+is no cloud. A camera with ``color`` and its own ``depth`` is drawn from those.
+
+The points stay in the camera's own frame; the cloud node is parented to the
+measured arm's flange frame at the camera's pose on the flange, so Viser moves
+it with the arm. That pose (``T_flange_camera``) comes from the rig's
+calibration file::
+
+    "wrist_cameras": {"wrist_right": {"T_flange_camera": [[...4x4...]], "hfov_deg": 87.0}}
+
+Without an entry for a camera its cloud is not drawn: a guessed pose would put
+the points in the wrong place and look like data.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import numpy as np
+
+from ..visualization import geometry
+
+KEY = "wrist_cameras"
+
+
+def wrist_cameras(cameras) -> dict[str, dict]:
+    """``{name: {"side", "hfov_deg", "image", "depth"}}`` for the wrist cameras that can be drawn.
+
+    ``image`` and ``depth`` are the views the cloud is made from.
+    """
+    out = {}
+    for name, cam in cameras.items():
+        placement = str(getattr(cam, "placement", ""))
+        if not placement.startswith("wrist_"):
+            continue
+        side = placement.split("_", 1)[1]
+        if side not in geometry.MOUNTS:
+            continue
+        if "ir_left" in cam.views and "ir_right" in cam.views:
+            views = ("ir_left", "depth_fs")
+        elif "color" in cam.views and "depth" in cam.views:
+            views = ("color", "depth")
+        else:
+            continue
+        out[name] = {"side": side, "hfov_deg": float(cam.hfov_deg),
+                     "image": views[0], "depth": views[1]}
+    return out
+
+
+def stream_names(cameras: dict) -> list[str]:
+    return [f"cam/{name}/{meta[key]}" for name, meta in cameras.items()
+            for key in ("image", "depth")]
+
+
+def read_extrinsics(path: str) -> dict[str, dict]:
+    """The calibration file's wrist-camera entries; ``{}`` when it has none or cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            entries = json.load(handle).get(KEY) or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for name, entry in entries.items():
+        try:
+            pose = np.asarray(entry["T_flange_camera"], dtype=float)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pose.shape != (4, 4) or not np.isfinite(pose).all():
+            continue
+        hfov = entry.get("hfov_deg")
+        centre = entry.get("principal_point")
+        try:
+            centre = None if centre is None else (float(centre[0]), float(centre[1]))
+        except (TypeError, ValueError, IndexError):
+            centre = None
+        out[str(name)] = {"T_flange_camera": pose, "hfov_deg": None if hfov is None else float(hfov),
+                          "principal_point": centre}
+    return out
+
+
+def back_project(color, depth, hfov_deg: float, *, stride: int = 3, near_m: float = 0.05,
+                 far_m: float = 1.5, principal_point=None) -> tuple[np.ndarray, np.ndarray]:
+    """Camera-frame points (+z forward, +x right, +y down) and their colours.
+
+    ``color`` is RGB ``(H, W, 3)`` or a grey image ``(H, W)``. ``principal_point``
+    is the lens centre ``(cx, cy)`` in pixels; the image centre when not given.
+    """
+    color, depth = np.asarray(color), np.asarray(depth, dtype=np.float32)
+    if color.ndim == 2:
+        color = np.repeat(color[:, :, None], 3, axis=2)
+    if color.ndim != 3 or color.shape[-1] != 3 or depth.ndim != 2 or color.shape[:2] != depth.shape:
+        raise ValueError(f"incompatible RGB-D shapes {color.shape} and {depth.shape}")
+    height, width = depth.shape
+    z = depth[::stride, ::stride]
+    vs, us = np.mgrid[0:height:stride, 0:width:stride]
+    valid = np.isfinite(z) & (z > near_m) & (z <= far_m)
+    focal = (width / 2.0) / np.tan(np.deg2rad(float(hfov_deg)) / 2.0)
+    zv = z[valid]
+    cx, cy = (width / 2.0, height / 2.0) if principal_point is None else principal_point
+    points = np.stack(
+        ((us[valid] - cx) * zv / focal, (vs[valid] - cy) * zv / focal, zv), axis=1
+    ).astype(np.float32)
+    return points, color[::stride, ::stride][valid].astype(np.uint8)
+
+
+class WristClouds:
+    """One point-cloud node per wrist camera, under that arm's flange frame."""
+
+    def __init__(self, server, models: dict) -> None:
+        self.server, self.models = server, models
+        self._handles: dict[str, object] = {}
+        self._poses: dict[str, bytes] = {}
+
+    def _flange(self, side: str) -> str | None:
+        model = self.models[side]
+        return next(
+            (frame.name for link, frame in zip(model.chain, model.frames) if link.name == "flange"),
+            None,
+        )
+
+    def update(self, name: str, side: str, pose: np.ndarray, points, colors) -> None:
+        if points is None or not len(points):
+            self.hide(name)
+            return
+        key = np.asarray(pose, dtype=float).tobytes()
+        handle = self._handles.get(name)
+        if handle is not None and self._poses.get(name) != key:
+            handle.remove()                      # the calibration changed: re-place the node
+            handle = None
+        if handle is None:
+            flange = self._flange(side)
+            if flange is None:
+                return
+            self._handles[name] = self.server.scene.add_point_cloud(
+                f"{flange}/wrist_cloud/{name}", points, colors, point_size=0.002,
+                precision="float32", position=pose[:3, 3],
+                wxyz=geometry.wxyz_from_rot(pose[:3, :3]),
+            )
+            self._poses[name] = key
+        else:
+            handle.points, handle.colors, handle.visible = points, colors, True
+
+    def hide(self, name: str | None = None) -> None:
+        for key, handle in self._handles.items():
+            if name is None or key == name:
+                handle.visible = False
+
+
+class Extrinsics:
+    """The calibration file's wrist-camera poses, re-read when the file changes."""
+
+    def __init__(self, path: str) -> None:
+        self.path, self.entries, self._stamp = path, {}, None
+
+    def current(self) -> dict[str, dict]:
+        try:
+            stat = os.stat(self.path)
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = None
+        if stamp != self._stamp:
+            self._stamp = stamp
+            self.entries = read_extrinsics(self.path) if stamp else {}
+        return self.entries

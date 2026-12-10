@@ -12,20 +12,15 @@ open").
 Everything here anchors on a **provably dead supervisor**; a live pid always
 protects its processes and segments, so other live checkouts sharing this
 machine are never touched, and unreadable (other-uid) processes are skipped
-outright. Two detectors:
+outright.
 
-* **tag-based** (primary): every dfc supervisor stamps
-  ``DFC_SUPERVISOR_PID=<its pid>`` into its environment before spawning
-  anything (:func:`tag_supervisor`); spawn children inherit it, fixed at exec
-  in their ``/proc/<pid>/environ``. A same-uid process whose tag names a dead
-  pid is an orphan. Cheap and precise — used at boot *and* periodically.
-* **legacy heuristic** (pre-tag debris): a process whose cmdline is an mp
-  ``spawn_main`` child AND whose ``/proc/<pid>/maps`` maps only
-  ``/dev/shm/dfc_<pid>_<hex8>_*`` segments with dead embedded creator pids
-  (:func:`~dual_flexiv_control.system.make_run_id` embeds the supervisor pid).
-  Sharper edge, so it runs at boot only.
+Every dfc supervisor stamps ``DFC_SUPERVISOR_PID=<its pid>`` into its
+environment before spawning anything (:func:`tag_supervisor`); spawn children
+inherit it, fixed at exec in their ``/proc/<pid>/environ``. A same-uid process
+whose tag names a dead pid is an orphan. A process without the tag is never
+touched. Used at boot *and* periodically.
 
-The stale-*data* sweeps are independent of the process ones: any
+The stale-*data* sweep is independent of the process one: any
 ``/dev/shm/dfc_*`` segment or ``<runtime_dir>/<run_id>`` manifest dir whose
 embedded creator pid is dead (and isn't explicitly kept) is reclaimed.
 """
@@ -49,8 +44,6 @@ _SHM_DIR = "/dev/shm"
 _SHM_RE = re.compile(r"^dfc_(\d+)_([0-9a-f]{8})_")
 #: A run's manifest dir under the runtime dir: ``<supervisor pid>_<uuid hex8>``.
 _RUN_DIR_RE = re.compile(r"^(\d+)_([0-9a-f]{8})$")
-#: dfc shm segments in a /proc/<pid>/maps line.
-_MAPS_RE = re.compile(r"/dev/shm/dfc_(\d+)_[0-9a-f]{8}_")
 
 _TERM_GRACE_S = 5.0
 
@@ -93,31 +86,17 @@ class ProcRecord:
     pid: int
     tag: str | None                 # DFC_SUPERVISOR_PID from its environ, if any
     cmdline: tuple[str, ...]
-    mapped_creators: tuple[int, ...]  # creator pids of the dfc shm it maps
 
 
-def classify_orphan(rec: ProcRecord, *, self_pid: int, alive=pid_alive) -> str | None:
-    """Why ``rec`` is an orphan (``"tagged"`` / ``"legacy"``), or None.
+def is_orphan(rec: ProcRecord, *, self_pid: int, alive=pid_alive) -> bool:
+    """True when ``rec`` carries the tag of a dead supervisor.
 
-    A tag naming a LIVE supervisor protects the process outright — even from
-    the legacy heuristic. Untagged processes qualify only via the legacy path:
-    an mp ``spawn_main`` child mapping dfc shm segments whose creators are ALL
-    dead (a single live creator protects it: better to leak than to kill a
-    live run's node).
+    A tag naming a LIVE supervisor protects the process; so does having no tag
+    or a malformed one (unknown provenance — leave it alone).
     """
-    if rec.pid == self_pid:
-        return None
-    if rec.tag is not None:
-        if not rec.tag.isdigit():
-            return None  # malformed tag: unknown provenance — leave it alone
-        return "tagged" if not alive(int(rec.tag)) else None
-    if not any("spawn_main" in arg for arg in rec.cmdline):
-        return None
-    if not rec.mapped_creators:
-        return None
-    if any(alive(pid) for pid in rec.mapped_creators):
-        return None
-    return "legacy"
+    if rec.pid == self_pid or rec.tag is None or not rec.tag.isdigit():
+        return False
+    return not alive(int(rec.tag))
 
 
 def _read_proc_record(pid: int) -> ProcRecord | None:
@@ -130,8 +109,6 @@ def _read_proc_record(pid: int) -> ProcRecord | None:
             environ = f.read()
         with open(f"{base}/cmdline", "rb") as f:
             cmdline_raw = f.read()
-        with open(f"{base}/maps") as f:
-            maps = f.read()
     except (OSError, PermissionError):
         return None  # vanished mid-scan, kernel thread, or not readable: skip
     tag = None
@@ -142,28 +119,24 @@ def _read_proc_record(pid: int) -> ProcRecord | None:
     cmdline = tuple(
         a.decode(errors="replace") for a in cmdline_raw.split(b"\0") if a
     )
-    creators = tuple(sorted({int(m) for m in _MAPS_RE.findall(maps)}))
-    return ProcRecord(pid=pid, tag=tag, cmdline=cmdline, mapped_creators=creators)
+    return ProcRecord(pid=pid, tag=tag, cmdline=cmdline)
 
 
-def find_orphans(include_legacy: bool = False) -> list[tuple[ProcRecord, str]]:
-    """Scan /proc for provable dfc orphans; ``(record, reason)`` per hit.
+def find_orphans() -> list[ProcRecord]:
+    """Scan /proc for provable dfc orphans.
 
     Same-uid processes only; anything unreadable is skipped (never touched).
-    ``include_legacy`` adds the pre-tag heuristic — boot-time only by policy.
     """
     self_pid = os.getpid()
-    out: list[tuple[ProcRecord, str]] = []
+    out: list[ProcRecord] = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         rec = _read_proc_record(int(entry))
         if rec is None:
             continue
-        reason = classify_orphan(rec, self_pid=self_pid)
-        if reason is None or (reason == "legacy" and not include_legacy):
-            continue
-        out.append((rec, reason))
+        if is_orphan(rec, self_pid=self_pid):
+            out.append(rec)
     return out
 
 
@@ -250,27 +223,20 @@ def sweep_stale_run_dirs(runtime_dir, keep_run_ids: tuple = ()) -> int:
     return cleaned
 
 
-def sweep(
-    runtime_dir,
-    keep_run_ids: tuple = (),
-    include_legacy: bool = False,
-) -> None:
+def sweep(runtime_dir, keep_run_ids: tuple = ()) -> None:
     """Kill provable orphans, then reclaim dead-creator shm + run dirs.
 
-    ``include_legacy=True`` is the boot-time mode (a fresh session is exactly
-    when wedged ZEDs must be reclaimable); the periodic mode keeps the sharper
-    pre-tag heuristic off. Never raises — a sweep failure must not take the
-    session with it.
+    Never raises — a sweep failure must not take the session with it.
     """
     try:
-        orphans = find_orphans(include_legacy=include_legacy)
-        for rec, reason in orphans:
+        orphans = find_orphans()
+        for rec in orphans:
             log.warning(
-                "orphaned dfc process pid=%d (%s: supervisor dead) — killing: %s",
-                rec.pid, reason, " ".join(rec.cmdline)[:160],
+                "orphaned dfc process pid=%d (supervisor %s dead) — killing: %s",
+                rec.pid, rec.tag, " ".join(rec.cmdline)[:160],
             )
         if orphans:
-            kill_orphans([rec.pid for rec, _ in orphans])
+            kill_orphans([rec.pid for rec in orphans])
         n_shm = sweep_stale_shm(keep_run_ids)
         n_dirs = sweep_stale_run_dirs(runtime_dir, keep_run_ids)
         if orphans or n_shm or n_dirs:

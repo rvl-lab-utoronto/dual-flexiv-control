@@ -92,8 +92,9 @@ def discover_tasks(task_dir: Path = TASK_GROUP_DIR) -> list[TaskInfo]:
         instruction = _maybe_str(cfg, "language_instruction")
         if instruction is None:
             continue
-        collection = cfg.get("collection") or {}
-        evaluation = cfg.get("eval") or {}
+        # A task may leave either section to its defaults.
+        collection = cfg.get("collection") or OmegaConf.create({})
+        evaluation = cfg.get("eval") or OmegaConf.create({})
         collection_repo_id = _maybe_str(collection, "repo_id")
         eval_repo_id = _maybe_str(evaluation, "repo_id")
         if eval_repo_id is None and collection_repo_id is not None:
@@ -126,18 +127,47 @@ def discover_rigs(rig_dir: Path = RIG_GROUP_DIR) -> list[RigInfo]:
     ]
 
 
+def policy_file_kind(path: Path, _seen: frozenset = frozenset()) -> str:
+    """A ``conf/policy`` file's ``kind``, following its ``defaults`` parents."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.load(path)
+    if "kind" in cfg:
+        return str(cfg.kind)
+    for parent in reversed(list(cfg.get("defaults") or [])):
+        name = parent if isinstance(parent, str) else None
+        if not name or name == "_self_" or name in _seen:
+            continue
+        candidate = path.parent / f"{name}.yaml"
+        if candidate.is_file():
+            return policy_file_kind(candidate, _seen | {path.stem})
+    return "remote"
+
+
 def discover_policies(policy_dir: Path = POLICY_GROUP_DIR) -> list[str]:
     """Every selectable policy type in the ``conf/policy`` group, sorted by name.
 
     These are the eval launcher's ``policy=<name>`` choices (which endpoint adapter
     talks to the policy server — e.g. acme's multipart HTTP vs openpi's
     websocket). ``base_policy`` (the config parent the real entries extend) is
-    not selectable and is skipped.
+    not selectable and is skipped. So are per-task streaming configs (a
+    ``kind: stream`` file that is not ``stream`` itself, such as
+    ``wooden_jenga``): they name a program's depth streams, not a server, and
+    those programs are launched from the skill server (``skills``) now.
     """
-    return [
-        path.stem for path in sorted(policy_dir.glob("*.yaml"))
-        if path.stem != "base_policy"
-    ]
+    def selectable(path: Path) -> bool:
+        if path.stem in ("base_policy", "skills"):
+            # skills: chosen through "code as policy" (stream) with a skill, or by
+            # auto when the server says it is the skill server; not listed itself.
+            return False
+        if path.stem == "stream":
+            return True
+        try:
+            return policy_file_kind(path) != "stream"
+        except Exception:  # noqa: BLE001 - a broken file still shows, and fails visibly on use
+            return True
+
+    return [path.stem for path in sorted(policy_dir.glob("*.yaml")) if selectable(path)]
 
 
 def save_start_qpos(

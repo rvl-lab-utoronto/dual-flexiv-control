@@ -14,7 +14,12 @@ rollout (:mod:`.stream`) is allowed to see it:
 * well-formed: known arm, right length, finite, gripper within ``[0, 1]``;
 * fresh: sent no more than ``max_age_ms`` ago on the shared monotonic clock;
 * reachable: no further from the previous accepted target than the arm's
-  velocity cap covers in the time since (the *jump guard*).
+  velocity cap covers in the time since (the *jump guard*);
+* clear: it does not put the arm, its gripper or wrist camera into itself, the
+  mount, the table or a keep-out volume (the *workspace gate*,
+  :mod:`.workspace_gate`). The first target that fails this blocks the stream
+  for the rest of the run: the arm holds the last target that was clear, and
+  the rollout ends.
 
 A target that fails is never actuated. Two counters keep the causes apart:
 ``rejected`` for targets that were wrong (malformed, a jump), and ``late`` for
@@ -31,6 +36,7 @@ two together.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import socket
@@ -39,6 +45,8 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
+
+from ..configs import StreamPolicyCfg
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +57,14 @@ STATUS = "status"
 END = "end"
 TARGET = "target"
 DONE = "done"
+PROGRESS = "progress"
+
+#: The skill server's protocol (``policy.kind=skills``), see :class:`SkillGateway`.
+SKILL_BACKEND = "dfc-skill-server"
+SKILL_PROTOCOL_VERSION = 1
+START = "start"
+ACCEPT = "accept"
+REFUSED = "refused"
 
 END_FINISHED = "finished"
 END_STOPPED = "stopped"
@@ -61,10 +77,31 @@ MAX_MESSAGE_BYTES = 1 << 16
 
 #: How long a new connection may take to send its hello.
 _HELLO_TIMEOUT_S = 5.0
+#: How long a skill server may take to accept a run hello (it composes the rig).
+_SKILL_ACCEPT_TIMEOUT_S = 30.0
+#: The largest results report kept with the episode, encoded as JSON.
+_PROGRESS_LIMIT = 512 * 1024
+#: The longest program error kept from a ``done`` message.
+_ERROR_LIMIT = 4000
 #: Rejections are reported at most this often (a broken program rejects at 200 Hz).
 _REJECT_STATUS_PERIOD_S = 0.1
 #: A target stamped this far ahead of our clock was not stamped on this machine.
 _FUTURE_TOLERANCE_MS = 5.0
+
+
+def _plain_program(value, limit: int = 8192) -> dict | None:
+    """A client's ``program`` description, reduced to small plain JSON values.
+
+    It is only a label for the recording: anything that is not a dict of
+    JSON-serialisable values under ``limit`` bytes is dropped rather than refused.
+    """
+    if not isinstance(value, dict):
+        return None
+    try:
+        text = json.dumps(value)
+    except (TypeError, ValueError):
+        return None
+    return json.loads(text) if len(text) <= limit else None
 
 
 def socket_path(runtime_dir: str | os.PathLike) -> str:
@@ -116,14 +153,17 @@ class StreamGateway:
         run_id: str = "",
         streams_dir: str = "",
         task: str = "",
+        task_name: str = "",
         instruction: str = "",
+        policy: str = "",
         dry_run: bool = False,
         max_duration_s: float | None = None,
         command_rate_hz: float = 200.0,
-        max_age_ms: float = 50.0,
+        max_age_ms: float = StreamPolicyCfg.max_age_ms,
         max_joint_vel: float | None = None,
-        jump_margin: float = 1.5,
-        jump_window_s: float = 0.2,
+        jump_margin: float = StreamPolicyCfg.jump_margin,
+        jump_window_s: float = StreamPolicyCfg.jump_window_s,
+        workspace_gate=None,
         clock=time.monotonic_ns,
     ) -> None:
         if not sides:
@@ -143,6 +183,10 @@ class StreamGateway:
         if self.jump_margin < 1.0 or self.jump_window_s <= 0:
             raise ValueError("jump_margin must be >= 1 and jump_window_s positive")
         self._clock = clock
+        #: ``check({side: q}, previous) -> reason | None``; None: no workspace gate.
+        self.workspace_gate = workspace_gate
+        #: Why the workspace gate blocked the stream; set once, never cleared.
+        self.blocked: str | None = None
         home = home or {}
         self._hello = {
             "type": HELLO,
@@ -150,7 +194,9 @@ class StreamGateway:
             "run_id": str(run_id),
             "streams_dir": str(streams_dir),
             "task": str(task),
+            "task_name": str(task_name),
             "instruction": str(instruction),
+            "policy": str(policy),
             "dry_run": bool(dry_run),
             "max_duration_s": None if max_duration_s is None else float(max_duration_s),
             "sides": list(self.sides),
@@ -169,11 +215,13 @@ class StreamGateway:
                 "command_rate_hz": self.command_rate_hz,
                 "max_age_ms": self.max_age_ms,
                 "max_joint_vel": self.max_joint_vel,
+                "workspace_gate": workspace_gate is not None,
             },
         }
 
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._workspace_lock = threading.Lock()
         self._server = None
         self._thread: threading.Thread | None = None
         self._client = None
@@ -183,9 +231,15 @@ class StreamGateway:
         self._lost: str | None = None
         self._done: dict | None = None
         self._newest: StreamTarget | None = None
+        self._expired_seq = -1
         self._reference: dict = {}  # side -> (q, accepted_ns)
         self._last_reject_status_ns = 0
         self.client_name: str | None = None
+        #: What the program says it runs (its hello's optional ``program``): kept
+        #: only as plain JSON values, recorded with the episode.
+        self.client_program: dict | None = None
+        #: The program's newest ``progress``/``done`` results (plain JSON), if any.
+        self.progress: dict | None = None
         self.connected_ns: int | None = None
         self.last_accept_ns: int | None = None
         self.accepted = 0
@@ -277,12 +331,44 @@ class StreamGateway:
 
     @property
     def done(self) -> dict | None:
-        """The program's ``done`` message (``success``, ``note``), once sent."""
+        """The program's ``done`` message (``success``, ``note``), once sent.
+
+        It also has ``error`` when the program said it failed.
+        """
         return self._done
 
     def newest(self) -> StreamTarget | None:
         """The newest accepted target, or None before the first one."""
         return self._newest
+
+    def for_dispatch(self, last_seq: int, last_posted: dict) -> StreamTarget | None:
+        """Validate any shortcut created by taking the latest accepted command."""
+        target = self.newest()
+        if target is None or target.seq in (last_seq, self._expired_seq) or self.blocked:
+            return None
+        if self.workspace_gate is not None and target.seq != last_seq + 1:
+            reason = self._check_workspace(target.q, last_posted)
+            if reason:
+                self._reject(reason)
+                return None
+        if self._drop_if_late(target.t_ns):
+            self._expired_seq = target.seq
+            return None
+        return target if not self.blocked else None
+
+    def _check_workspace(self, q, previous):
+        with self._workspace_lock:
+            if self.blocked:
+                return self.blocked
+            try:
+                reason = self.workspace_gate.check(q, previous)
+            except Exception as exc:
+                reason = f"workspace check failed: {exc}"
+            if reason:
+                with self._lock:
+                    self.blocked = reason
+                log.error("workspace gate blocked the policy stream: %s", reason)
+            return reason
 
     def silence_s(self) -> float | None:
         """Seconds since the last accepted target (or since the program connected)."""
@@ -353,6 +439,7 @@ class StreamGateway:
                 self._claimed = True
                 self._client = ws
                 self.client_name = name
+                self.client_program = _plain_program(first.get("program"))
                 self.connected_ns = self._clock()
                 # The arm has been holding the origin since start(); measure the
                 # first target's jump from now, not from when we began listening.
@@ -366,6 +453,12 @@ class StreamGateway:
         log.info("policy program %r (pid %s) connected", name, first.get("pid"))
         self._send(ws, self._hello)
         self._connected.set()
+        self._read(ws, name)
+
+    def _read(self, ws, name: str) -> None:
+        """Follow the admitted program's messages until it goes away."""
+        from websockets.exceptions import ConnectionClosed  # noqa: PLC0415
+
         reason = "the policy program disconnected"
         try:
             for frame in ws:
@@ -376,11 +469,23 @@ class StreamGateway:
                     self._on_target(message)
                 elif message["type"] == DONE:
                     success = message.get("success")
-                    self._done = {
+                    done = {
                         "success": success if isinstance(success, bool) else None,
                         "note": str(message.get("note") or ""),
                     }
+                    error = message.get("error")
+                    if error:
+                        # The program failed: the run is reported as failed, never
+                        # as a success whatever ``success`` says.
+                        done["error"] = str(error)[:_ERROR_LIMIT]
+                        done["success"] = False
+                    self._done = done
+                    if message.get("results") is not None:
+                        self.progress = _plain_program(message.get("results"), _PROGRESS_LIMIT)
                     reason = "the policy program finished"
+                elif message["type"] == PROGRESS:
+                    # What the program reports it has found so far: kept for the record.
+                    self.progress = _plain_program(message.get("results"), _PROGRESS_LIMIT)
                 # anything else: ignored, so a newer client can add message types
         except ConnectionClosed:
             pass
@@ -412,14 +517,8 @@ class StreamGateway:
         if report and client is not None:
             self._send(client, message)
 
-    def _on_target(self, message: dict) -> None:
-        now = int(self._clock())
-        parsed = self._parse(message, now)
-        if isinstance(parsed, str):
-            self._reject(parsed)
-            return
-        q, gripper, t_ns = parsed
-        age_ms = (now - t_ns) / 1e6
+    def _drop_if_late(self, t_ns):
+        age_ms = (self._clock() - t_ns) / 1e6
         if age_ms > self.max_age_ms:
             # Valid but too old to act on. Not the program's error to fix (it may
             # be this process that stalled), so it is counted apart from rejections.
@@ -429,15 +528,35 @@ class StreamGateway:
                 first = self.late == 1
             if first:
                 log.info(
-                    "dropped a policy target that arrived %.0f ms after it was sent "
+                    "dropped a policy target checked %.0f ms after it was sent "
                     "(limit %.0f ms); further late targets are only counted",
                     age_ms, self.max_age_ms,
                 )
+            return True
+        return False
+
+    def _on_target(self, message: dict) -> None:
+        now = int(self._clock())
+        parsed = self._parse(message, now)
+        if isinstance(parsed, str):
+            self._reject(parsed)
+            return
+        q, gripper, t_ns = parsed
+        if self._drop_if_late(t_ns):
             return
         with self._lock:
             if self._ended:
                 return  # the run is over: a late target is neither followed nor counted
-            reason = self._jump_locked(q, now)
+            reason = self.blocked or self._jump_locked(q, now)
+            previous = {side: self._reference[side][0] for side in q}
+        if reason is None and self.workspace_gate is not None:
+            reason = self._check_workspace(q, previous)
+            if reason is None and self._drop_if_late(t_ns):
+                return
+        with self._lock:
+            if self._ended:
+                return
+            reason = reason or self.blocked
             if reason is None:
                 for side, target in q.items():
                     self._reference[side] = (target, now)
@@ -513,3 +632,115 @@ class StreamGateway:
                     f"{dt_s * 1e3:.0f} ms after it (velocity cap {self.max_joint_vel:g} rad/s)"
                 )
         return None
+
+
+class SkillRefused(RuntimeError):
+    """The skill server is unreachable, is not a skill server, or refused the run."""
+
+
+class SkillGateway(StreamGateway):
+    """The same gate, dialling out to a skill server instead of listening.
+
+    ``policy.kind=skills``: the control service connects to the skill server at
+    ``host:port`` like any policy server and reads its metadata frame. It sends
+    the stream hello plus the skill, its arguments and the library commit, and
+    waits for ``accept``. It then sends ``start`` with the pose the arm holds.
+    From there the server pushes targets exactly as a streaming program does,
+    and each one is checked here the same way.
+    """
+
+    def __init__(self, uri: str, *, skill: str, arguments: dict | None = None,
+                 commit: str = "", connect_timeout_s: float = 5.0, **kwargs) -> None:
+        super().__init__(uri, **kwargs)
+        self.uri = str(uri)
+        self.skill = str(skill)
+        self.arguments = dict(arguments or {})
+        self.commit = str(commit or "")
+        self.connect_timeout_s = float(connect_timeout_s)
+        #: The server's metadata frame, once connected.
+        self.server_metadata: dict = {}
+        #: The server's ``accept``: skill, commit, source hash, arguments, needs.
+        self.accepted_run: dict | None = None
+
+    def start(self, origin: dict) -> None:
+        """Connect, have the run accepted, and hand the server the arm.
+
+        Raises :class:`SkillRefused` with the server's reason when it is not
+        reachable or refuses; nothing has been sent to the arm by then.
+        """
+        import msgpack  # noqa: PLC0415 - optional dependency
+        from websockets.exceptions import WebSocketException  # noqa: PLC0415
+        from websockets.sync.client import connect  # noqa: PLC0415
+
+        if not self.skill:
+            raise SkillRefused("no skill was chosen for this run (policy.skill.name is empty)")
+        timeout = self.connect_timeout_s
+        try:
+            ws = connect(self.uri, compression=None, max_size=MAX_MESSAGE_BYTES * 16,
+                         open_timeout=timeout)
+        except (OSError, TimeoutError, WebSocketException) as exc:
+            raise SkillRefused(f"the skill server at {self.uri} is not reachable: {exc}") from exc
+        try:
+            try:
+                metadata = msgpack.unpackb(ws.recv(timeout=timeout), raw=False,
+                                           strict_map_key=False)
+            except Exception as exc:  # noqa: BLE001 - one reason for the operator
+                raise SkillRefused(f"{self.uri} sent no metadata frame: {exc}") from exc
+            if not isinstance(metadata, dict) or metadata.get("serving_backend") != SKILL_BACKEND:
+                raise SkillRefused(f"{self.uri} is not a skill server "
+                                   f"(it says it is {metadata.get('serving_backend')!r})"
+                                   if isinstance(metadata, dict) else
+                                   f"{self.uri} is not a skill server")
+            if metadata.get("protocol") != SKILL_PROTOCOL_VERSION:
+                raise SkillRefused(f"the skill server speaks protocol {metadata.get('protocol')!r}, "
+                                   f"this control service {SKILL_PROTOCOL_VERSION}")
+            self.server_metadata = metadata
+            self._send(ws, {**self._hello, "protocol": SKILL_PROTOCOL_VERSION,
+                            "skill": self.skill, "arguments": self.arguments,
+                            "commit": self.commit})
+            try:
+                # The server reads the rig config and parameters before answering.
+                reply = self._decode(ws.recv(timeout=max(timeout, _SKILL_ACCEPT_TIMEOUT_S)))
+            except Exception as exc:  # noqa: BLE001
+                raise SkillRefused(f"the skill server did not answer the run hello: {exc}") from exc
+            if reply is None or reply.get("type") == REFUSED:
+                why = (reply or {}).get("reason") or "no reason given"
+                raise SkillRefused(f"the skill server refused {self.skill}: {why}")
+            if reply.get("type") != ACCEPT:
+                raise SkillRefused(f"the skill server answered {reply.get('type')!r} to the hello")
+        except BaseException:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self.accepted_run = _plain_program(reply, limit=65536) or {}
+        now = self._clock()
+        with self._lock:
+            self._reference = {
+                side: (np.asarray(origin[side], dtype=np.float64).ravel()[: self.dof[side]].copy(), now)
+                for side in self.sides
+            }
+            self._claimed = True
+            self._client = ws
+            self.client_name = f"skill server: {self.skill}"
+            self.client_program = {
+                key: self.accepted_run.get(key)
+                for key in ("skill", "commit", "dirty", "source_sha", "arguments")
+            }
+            self.connected_ns = now
+        self._send(ws, {"type": START, "t_ns": int(now),
+                        "origin": {side: [float(x) for x in q]
+                                   for side, (q, _ns) in self._reference.items()}})
+        self._connected.set()
+        self._thread = threading.Thread(target=self._read, args=(ws, self.client_name),
+                                        name="dfc-skill-gateway", daemon=True)
+        self._thread.start()
+        log.info("skill server %s accepted %s at %s", self.uri, self.skill,
+                 self.accepted_run.get("commit"))
+
+    def close(self) -> None:
+        """End the run on the server and stop reading. Idempotent."""
+        self.end(END_STOPPED)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)

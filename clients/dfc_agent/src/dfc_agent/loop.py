@@ -43,11 +43,15 @@ class Agent:
     def __init__(self, model, rig: Rig, *, open_streams, next_episode, out_dir,
                  max_runs: int = 5, max_repairs: int = 3, max_seconds: float = 120.0,
                  examples: dict[str, str] | None = None, check_only: bool = False,
-                 api: str | None = None, say=print):
+                 api: str | None = None, say=print, runner=None):
         """
         ``open_streams()`` returns a context manager yielding the session's live
         streams (read-only). ``next_episode()`` blocks until a person starts a
         stream eval and returns its episode, or None to stop.
+
+        ``runner(source, path)``, when given, runs a checked program instead (the
+        program server: see :mod:`.server_runner`) and returns ``(result, home)``
+        in the form :func:`.execute.run_episode` reports, or None to stop.
         """
         self.model, self.rig = model, rig
         self.open_streams, self.next_episode = open_streams, next_episode
@@ -58,6 +62,7 @@ class Agent:
         self.check_only = bool(check_only)
         self.api = api
         self.say = say
+        self.runner = runner
         # Where a run starts each driven arm: the task's home pose when it has one.
         # Assumed from the rig's config until a run reports what the service used.
         self._home: dict = dict(rig.home)
@@ -94,6 +99,25 @@ class Agent:
             content = prompts.format_reminder()
         raise ModelError("the model's reply was neither a program nor a verdict, twice")
 
+    def _run_live(self, source: str, path: Path):
+        """``(result, home)`` of one live run a person starts, or None to stop."""
+        if self.runner is not None:
+            return self.runner(source, path)
+        episode = self.next_episode()
+        if episode is None:
+            return None
+        try:
+            result = run_episode(episode, self.rig, source, str(path))
+            home = {}
+            for side in self.rig.sides:
+                try:
+                    home[side] = episode.home(side)
+                except KeyError:
+                    pass
+        finally:
+            episode.close()
+        return result, home
+
     def _observe(self, task: str) -> dict:
         with self.open_streams() as streams:
             return self.rig.observation(streams, task=task)
@@ -108,9 +132,11 @@ class Agent:
         self.system = prompts.system_prompt(
             sides=self.rig.sides, rate_hz=self.rig.rate_hz, max_joint_vel=self.rig.max_joint_vel,
             max_seconds=self.max_seconds, cameras=[camera_key(c) for c in self.rig.cameras],
-            api=self.api if self.api is not None else api_reference(),
+            api=self.api if self.api is not None else api_reference(self.rig.skills),
         )
         (self.session_dir / "system_prompt.md").write_text(self.system)
+        self.say(f"[dfc-agent] skill library {self.rig.skills.digest()}: "
+                 f"{len(self.rig.skills.names())} skills")
         self.messages: list[dict] = []
         runs = programs = repairs = 0
         last: Path | None = None
@@ -120,7 +146,8 @@ class Agent:
                 shutil.copyfile(last, self.session_dir / "final.py")
             result = Outcome(status, note, runs, last, self.session_dir)
             self._save_json("outcome.json", {"status": status, "note": note, "runs": runs,
-                                             "program": None if last is None else last.name})
+                                             "program": None if last is None else last.name,
+                                             "skills": self.rig.skills.digest()})
             return result
 
         observation = self._observe(task)
@@ -167,24 +194,20 @@ class Agent:
             self.say(f"[dfc-agent] offline check passed: {report['rows']} rows, "
                      f"{report['seconds']:.1f} s of motion, peak joint speed "
                      f"{report['peak_joint_speed']:.2f} rad/s")
+            caught = (report.get("results") or {}).get("error")
+            if caught:
+                # A program may catch a skill's error and return cleanly: the check then
+                # passes although the task did not get done. Say so next to "passed".
+                self.say(f"[dfc-agent] but the program stopped itself in the check: {caught}")
             if self.check_only:
                 return outcome("checked", "the program passed the offline check; it was not run")
 
             self.say(f"[dfc-agent] read {path}, then start a stream eval in the dashboard to run "
                      f"it (run {runs + 1} of {self.max_runs}). Ctrl-C to stop without running.")
-            episode = self.next_episode()
-            if episode is None:
+            ran = self._run_live(decision.source, path)
+            if ran is None:
                 return outcome("stopped", "no run was started")
-            try:
-                result = run_episode(episode, self.rig, decision.source, str(path))
-                home = {}
-                for side in self.rig.sides:
-                    try:
-                        home[side] = episode.home(side)
-                    except KeyError:
-                        pass
-            finally:
-                episode.close()
+            result, home = ran
             runs += 1
             stem = f"program_{programs:02d}.run"
             self._save_frames(f"{stem}.before", result["before"])

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Dev dashboard with auto-reload.
 #
-# Restarts `dfc-dashboard` whenever a .py under src/ changes. A full PROCESS restart
-# (not a Streamlit "rerun on save") is used deliberately: the dashboard's logic lives
-# in imported modules held by @st.cache_resource singletons (the Rerun servers, the
-# run registry) and background emitter threads, none of which hot-swap on a Streamlit
-# rerun. Restarting the process is the only reliable way to pick up changes to those.
+# Restarts `dfc-dashboard` whenever a .py under src/ changes. A full process restart
+# is used deliberately: the dashboard holds long-lived objects (the viewer services,
+# the run registry, the daemon link) and background threads that do not hot-swap.
+# The session daemon runs detached, so it survives these restarts.
 #
 # Usage:   scripts/dev_dashboard.sh [extra dfc-dashboard args]
 # Stop:    Ctrl-C (or kill the watchmedo process)
@@ -24,4 +23,4 @@ exec "$ENV_BIN/watchmedo" auto-restart \
   --debounce-interval=1 \
   --signal=SIGTERM \
   --kill-after=4 \
-  -- "$ENV_BIN/dfc-dashboard" --server.address=0.0.0.0 "$@"
+  -- "$ENV_BIN/dfc-dashboard" "$@"

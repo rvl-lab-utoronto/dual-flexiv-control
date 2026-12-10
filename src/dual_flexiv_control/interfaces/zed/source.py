@@ -26,6 +26,7 @@ process), never at module import — consistent with the spawn-only mandate (see
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -133,6 +134,37 @@ class ZedSource:
             serial if serial is not None else "first-available",
             cam.width, cam.height, cam.fps, list(cam.views),
         )
+        self._log_gravity()
+
+    def _log_gravity(self) -> None:
+        """Log the accelerometer's reading at rest: which way is up, seen from the camera.
+
+        A check on the camera's calibrated tilt that needs no image. Cameras
+        without an inertial sensor, or any SDK error, log nothing.
+        """
+        sl = self._sl
+        try:
+            data, samples = sl.SensorsData(), []
+            for _ in range(200):
+                if self._cam.get_sensors_data(data, sl.TIME_REFERENCE.CURRENT) == sl.ERROR_CODE.SUCCESS:
+                    samples.append(list(data.get_imu_data().get_linear_acceleration()))
+                time.sleep(0.005)
+            if not samples:
+                return
+            info = self._cam.get_camera_information()
+            transform = info.sensors_configuration.camera_imu_transform
+            log.info(
+                "ZED %s gravity check: %s", self.cam.placement,
+                json.dumps({
+                    "acceleration_mean": np.mean(samples, axis=0).round(5).tolist(),
+                    "acceleration_std": np.std(samples, axis=0).round(5).tolist(),
+                    "samples": len(samples),
+                    "camera_imu_translation": [float(v) for v in transform.get_translation().get()],
+                    "camera_imu_quat_xyzw": [float(v) for v in transform.get_orientation().get()],
+                }),
+            )
+        except Exception:  # noqa: BLE001 - a diagnostic must never stop the camera
+            log.exception("[%s] gravity check failed", self.cam.placement)
 
     def read(self):
         sl = self._sl

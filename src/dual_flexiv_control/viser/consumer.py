@@ -26,8 +26,12 @@ from ..streams import StreamRegistry
 from ..visualization import geometry
 from ..visualization import schema
 from .client import HIDDEN_PANEL_LABEL
+from . import wrist_cloud
+from .layers import WRENCH_STREAM
+from .. import last_seen
 from .client import create_live_server
-from .scene_cloud import back_project
+from ..scene_depth import back_project, load_calibration
+from ..workspace_scene import revision
 from .view import ViserLiveView
 
 log = logging.getLogger(__name__)
@@ -72,9 +76,18 @@ class ViserConsumer(ProcessNode):
         factr_max_age_s: float = FACTR_MAX_AGE_S,
         scene_cloud=None,
         scene_cloud_note: str = "",
+        scene_geometry_file: str = "",
+        wrist_cameras: dict | None = None,
     ) -> None:
         self.name = "viser-consumer"
         self.scene_cloud, self.scene_cloud_note = scene_cloud, scene_cloud_note
+        self.scene_geometry_file = scene_geometry_file
+        self._scene_cloud_enabled = scene_cloud is not None
+        self._geometry_revision = None
+        # {name: {"side", "hfov_deg"}}; their poses on the flange come from the calibration file.
+        self.wrist_cameras = wrist_cameras or {}
+        self._wrist_extrinsics = wrist_cloud.Extrinsics(scene_geometry_file)
+        self._wrist_t_ns: dict[str, int] = {}
         self._cloud_t_ns = None
         self.runtime_dir = os.path.abspath(runtime_dir)
         self.stream_names = list(stream_names)
@@ -127,6 +140,7 @@ class ViserConsumer(ProcessNode):
 
                 if not readers or tick >= next_discovery:
                     next_discovery = tick + DISCOVERY_PERIOD_S
+                    self._follow_workspace(view, state)
                     candidate = self._newest_live_run()
                     if candidate is None:
                         self._close_readers(readers)
@@ -207,7 +221,22 @@ class ViserConsumer(ProcessNode):
             if eef_horizon is not None:
                 target_eef[side] = eef_horizon[0][:3]
 
+        if len(follower_q) < len(schema.SIDES) and getattr(self, "runtime_dir", None):
+            cache = self.__dict__.get("_last_seen")
+            if cache is None:
+                cache = self.__dict__["_last_seen"] = last_seen.Cache(self.runtime_dir)
+            view.scene.last_seen = cache.current()
         view.scene.update_followers(follower_q)
+        # Measured gripper state is [width_m, force_N, is_moving]; an arm whose
+        # gripper has not been set up publishes nothing and keeps its last pose.
+        view.scene.update_gripper_widths({
+            side: float(newest[f"{side}/gripper"][0][0])
+            for side in schema.SIDES if newest.get(f"{side}/gripper") is not None
+        })
+        view.scene.update_wrench(follower_eef, {
+            side: newest[f"{side}/{WRENCH_STREAM}"][0]
+            for side in schema.SIDES if f"{side}/{WRENCH_STREAM}" in newest
+        })
         view.scene.update_commands(command_q)
         view.scene.update_factr(factr_q)
         phase = (state or {}).get("phase") or (state or {}).get("state")
@@ -222,6 +251,74 @@ class ViserConsumer(ProcessNode):
             view.scene.clear_targets()
         self._render_depth(view, newest)
         self._render_scene_cloud(view, newest)
+        self._render_wrist_clouds(view, newest)
+
+    def _render_wrist_clouds(self, view, newest) -> None:
+        """Draw each wrist camera's depth on its arm, where a calibrated pose exists."""
+        if not getattr(self, "wrist_cameras", None):
+            return
+        extrinsics = self._wrist_extrinsics.current()
+        notes = []
+        for name, meta in self.wrist_cameras.items():
+            entry = extrinsics.get(name)
+            color = newest.get(f"cam/{name}/{meta.get('image', 'color')}")
+            depth = newest.get(f"cam/{name}/{meta.get('depth', 'depth')}")
+            if entry is None:
+                view.scene.wrist_clouds.hide(name)
+                notes.append(f"`{name}` not drawn: no `wrist_cameras.{name}.T_flange_camera` "
+                             "in the calibration file")
+                continue
+            if color is None or depth is None or not view.scene.layers.get("point_cloud", True):
+                view.scene.wrist_clouds.hide(name)
+                self._wrist_t_ns.pop(name, None)
+                if depth is None and meta.get("depth") == "depth_fs":
+                    notes.append(f"`{name}` no stereo depth: it runs while the rig is idle "
+                                 "and in runs whose policy asks for it")
+                elif color is None or depth is None:
+                    notes.append(f"`{name}` waiting for image and depth frames")
+                continue
+            if self._wrist_t_ns.get(name) == depth[1]:
+                continue
+            self._wrist_t_ns[name] = depth[1]
+            try:
+                points, colors = wrist_cloud.back_project(
+                    reshape_stream_frame(color[0], color[2]),
+                    reshape_stream_frame(depth[0], depth[2]),
+                    entry["hfov_deg"] or meta["hfov_deg"],
+                    principal_point=entry.get("principal_point"),
+                )
+            except (TypeError, ValueError) as exc:
+                view.scene.wrist_clouds.hide(name)
+                notes.append(f"`{name}` unusable frame: {exc}")
+                continue
+            view.scene.wrist_clouds.update(name, meta["side"], entry["T_flange_camera"], points, colors)
+            notes.append(f"`{name}` {len(points):,} points")
+        if notes:
+            view.wrist_cloud_status = " · ".join(notes)
+
+    def _follow_workspace(self, view, state) -> None:
+        # Older daemons do not publish a path. Use the rig config for those and standalone viewing.
+        path = (state or {}).get("workspace_file", self.scene_geometry_file) or ""
+        try:
+            version = revision(os.stat(path))
+        except OSError:
+            version = None
+        view.follow_geometry(path)
+        if (path, version) == self._geometry_revision:
+            return
+        self._geometry_revision = path, version
+        self._wrist_extrinsics = wrist_cloud.Extrinsics(path)
+        self._wrist_t_ns.clear()
+        if self._scene_cloud_enabled:
+            self._cloud_t_ns = None
+            try:
+                self.scene_cloud = load_calibration(path, self.cameras)
+                self.scene_cloud_note = f"calibration `{path}`"
+            except (ValueError, OSError) as exc:
+                self.scene_cloud = None
+                self.scene_cloud_note = str(exc)
+                view.scene.update_scene_cloud(None, None)
+            view.scene_cloud_status = self.scene_cloud_note
 
     def _render_scene_cloud(self, view, newest) -> None:
         """Draw the calibrated stereo camera's depth stream as a world-frame cloud."""
@@ -432,12 +529,15 @@ def start_consumer(
     factr_max_age_s: float = FACTR_MAX_AGE_S,
     scene_cloud=None,
     scene_cloud_note: str = "",
+    scene_geometry_file: str = "",
+    wrist_cameras: dict | None = None,
 ) -> ViserConsumerHandle:
     """Start or reuse the singleton isolated Viser consumer/server process."""
     global _HANDLE
     with _LOCK:
         runtime_dir = os.path.abspath(runtime_dir)
-        key = (runtime_dir, tuple(stream_names), host, int(port), float(rate_hz))
+        key = (runtime_dir, tuple(stream_names), host, int(port), float(rate_hz),
+               scene_geometry_file)
         if _HANDLE is not None and _HANDLE.process.is_alive():
             if _HANDLE.key == key:
                 return _HANDLE
@@ -451,6 +551,7 @@ def start_consumer(
             cameras=cameras, factr_urdfs=factr_urdfs,
             factr_max_age_s=factr_max_age_s,
             scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
+            scene_geometry_file=scene_geometry_file, wrist_cameras=wrist_cameras,
         )
         process = ctx.Process(target=_run_isolated, args=(node, stop_event), name=node.name)
         process.daemon = True

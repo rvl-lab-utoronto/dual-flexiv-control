@@ -1,0 +1,12 @@
+defaults:
+  - wooden_jenga
+  - _self_
+
+# The fast right-side Jenga round (policy/programs/wooden_jenga_sweep.py): the
+# same streams as wooden_jenga. Start the program first, then this eval
+# (docs/wooden-jenga.md, "One visit to the face"):
+#
+#   python examples/run_code_policy_stream.py <runtime_dir> <parameters.json> \
+#       --program wooden_jenga_sweep --policy wooden_jenga_sweep
+#   dual-flexiv-control rig=right_wrist runtime.phase=eval policy=wooden_jenga_sweep task=wooden_jenga_sweep
+name: wooden_jenga_sweep

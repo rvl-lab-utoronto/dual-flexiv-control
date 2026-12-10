@@ -173,6 +173,10 @@ Camera streams are produced unconditionally but are **not** in the brain's defau
 subscription (proprio only); subscribe to them explicitly, e.g.
 `'brain.subscribe=[left/q, cam/static/left]'`.
 
+A policy can ask for extra streams that run only while that policy does, such as
+stereo-model depth for a camera (`policy.streams`); see
+[docs/policy-streams.md](docs/policy-streams.md).
+
 Each **task** carries the `language_instruction` and `state_signals` shared by
 both phases, its demonstration dataset (`collection.repo_id` — required, so tasks
 never silently share one), plus the counts unique to each phase —
@@ -566,8 +570,8 @@ sudo udevadm control --reload-rules
 ```
 
 ```bash
-pip install -e ".[dashboard]"     # adds Viser + Plotly Dash + Rerun + Streamlit
-dfc-dashboard                      # streamlit run; open the URL it prints
+pip install -e ".[dashboard]"     # adds NiceGUI + Viser + Plotly Dash + Rerun
+dfc-dashboard --rig right_wrist   # serves the page on port 8502 (--port to change)
 # 3D: DFC_VISER_PORT (9090); plots: DFC_PLOTLY_PORT (9094)
 # replay: DFC_REPLAY_WEB_PORT (9093) + DFC_REPLAY_GRPC_PORT (9880)
 # episode-archive downloads: DFC_DOWNLOAD_PORT (default 9092)
@@ -587,15 +591,13 @@ while disk history receives every drained sample; no time-based sampling is
 applied to live batches. The viewers remain non-authoritative: control and
 recording run independently at their producer/native rates. Multiple readers
 attach to producer-owned rings, so visualization adds no producer backpressure.
-Streamlit embeds both URLs and sends only low-rate scene commands such as
+The page embeds both URLs and sends only low-rate scene commands such as
 calibration targets. Episode replay lazily starts its own Rerun
 web viewer on port 9093 and gives each selected episode a fresh, synchronized
 recording containing the 3D arms, camera video, measured-state, and commanded-
 follower-target (`action`) timelines.
 
-The former Rerun *live-stream* implementation is retained but detached and
-deprecated. Launch `dfc-rerun` explicitly if that compatibility view is needed;
-the normal dashboard uses Rerun only for Storage-tab episode replay.
+The dashboard uses Rerun only for Storage-tab episode replay.
 
 ```
  ┌──────────────┬─[ 📊 Viewer ]──[ 📷 Camera ]─[ 💾 Storage ]─┐
@@ -683,9 +685,9 @@ src/dual_flexiv_control/
   visualization/ backend-neutral typed viewer schema + robot geometry/FK
   viser/        3 Hz scene consumer + live 3D scene
   plotly_dash/  3 Hz full-stream batching + incremental Plotly Dash application
-  rerun/        deprecated detached live-stream compatibility service
-  dashboard/    Streamlit controls + session facade + viewer embedding:
-                app.py · replay.py · tasks.py · runner.py · session.py · launch.py
+  dashboard/    NiceGUI page + session facade + viewer embedding:
+                launch.py · page.py · logic.py · bus.py · session.py · runner.py ·
+                tasks.py · replay.py
   process.py    RateLimiter · ProcessNode · StreamProducerNode · run_node
   configs.py    structured config schema (StreamCfg, ArmCfg, CameraCfg, ControlCfg, …)
   conf/         Hydra YAML tree (rig/task/recording/runtime/brain/factr/arm/camera/control)

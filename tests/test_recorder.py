@@ -298,6 +298,33 @@ def test_evaluation_metadata_keeps_operator_result_in_dfc_metrics():
     }
     assert evaluation_metadata(**common)["metrics"] == {}
 
+
+def test_a_failed_rollouts_episode_is_marked_with_the_reason():
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.policy import evaluation_metadata
+
+    task = SimpleNamespace(
+        language_instruction="take a block",
+        collection=SimpleNamespace(repo_id="dfc/jenga"),
+        eval=SimpleNamespace(frequency_hz=15, num_timesteps=100, home_tolerance=0.1,
+                             home_timeout_s=5, home_settle_s=0.2),
+    )
+    policy_cfg = SimpleNamespace(
+        name="skills", kind="skills", adapter="openpi", transport="websocket",
+        host="127.0.0.1", port=28100, control=SimpleNamespace(kind="qpos"), replan_steps=1,
+    )
+    common = dict(task=task, policy_cfg=policy_cfg, policy=SimpleNamespace(server_metadata={}),
+                  run_id="run", control_sides=["right"], timesteps=19, inferences=3,
+                  completed=False, error=None)
+    error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+    marked = evaluation_metadata(**common, failure=error, stop_reason=f"policy_error: {error}")
+    assert marked["rollout"]["failed"] is True and marked["rollout"]["failure"] == error
+    assert marked["rollout"]["error"] is None  # the eval process itself did not raise
+    assert marked["metrics"] == {}  # not a trial: nobody but a person labels it
+    plain = evaluation_metadata(**common)
+    assert plain["rollout"]["failed"] is False and plain["rollout"]["failure"] is None
+
 pytest.importorskip("lerobot")
 
 

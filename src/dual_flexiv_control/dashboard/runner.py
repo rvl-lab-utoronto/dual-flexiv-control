@@ -7,11 +7,9 @@ viewing, collection, eval, skill, and home-pose modes. This module is the glue:
 
 * :class:`RunRegistry` — the UI-facing facade: launch/stop are JSON commands to
   the daemon; run state, outcomes, and alerts come from its ``session.json``.
-The primary viewer is now the independent :mod:`dual_flexiv_control.viser`
-``ProcessNode``.  It discovers and consumes the producer streams itself at 3 Hz;
-this UI facade neither reads telemetry nor owns the viewer's polling loop.  The
-old :class:`SessionMirror` remains below only as a deprecated Rerun compatibility
-implementation and is never constructed by :class:`RunRegistry`.
+The viewer is the independent :mod:`dual_flexiv_control.viser` ``ProcessNode``.
+It discovers and consumes the producer streams itself; this UI facade neither
+reads telemetry nor owns the viewer's polling loop.
 
 A recording run is **one episode** (collection = one teleop demo, eval = one
 policy rollout); launch one mode at a time, matching the single bimanual rig. Stopping is
@@ -26,41 +24,14 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from importlib import import_module
 
-import numpy as np
-from .session import RUN_STATES
 from .session import SessionManager
 from .session import SessionView
 from .tasks import TaskInfo
 
 log = logging.getLogger(__name__)
 
-
-class _LazyModule:
-    """Keep deprecated Rerun code importable without loading it in the dashboard."""
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-        self._module = None
-
-    def _load(self):
-        if self._module is None:
-            self._module = import_module(self._name)
-        return self._module
-
-    def __getattr__(self, name):
-        return getattr(self._load(), name)
-
-
-rr = _LazyModule("rerun")
-blueprints = _LazyModule("dual_flexiv_control.dashboard.blueprints")
-robot_view = _LazyModule("dual_flexiv_control.dashboard.robot_view")
-
 PHASES = ("collection", "eval", "skill", "home_pose")
-
-#: Deprecated Rerun compatibility mirror rate. Primary Viser uses the same rate.
-_MIRROR_HZ = 3.0
 #: Trailing daemon-log lines surfaced in the UI when a run errors out. The
 #: dashboard renders these in a tall scrollable dialog, so retain enough context
 #: for multi-line tracebacks and schema diagnostics instead of only their tail.
@@ -82,6 +53,18 @@ def _pedal_eval_context(view: SessionView) -> bool:
 #: A run ended by an arm leaving control is neither: the daemon names the cause
 #: (``last_outcome.arm_fault``), which reads as a warning toast with no log.
 _OK_OUTCOMES = frozenset({"saved", "finished", "stopped"})
+
+
+def failed_run_text(outcome: dict | None, run_active: bool) -> str | None:
+    """What stays on screen about the last run while it failed and nothing runs.
+
+    The alert dialog is shown once; this keeps a failed run (e.g. a skill that
+    ended with an error) visible in the Run area until the next run starts.
+    """
+    if run_active or not outcome or outcome.get("outcome") != "failed":
+        return None
+    detail = str(outcome.get("detail") or outcome.get("error") or "the run failed")
+    return f"Last run (#{outcome.get('run_seq') or '?'}) failed · {detail}"
 
 
 @dataclass
@@ -144,14 +127,6 @@ class RunRegistry:
             self._seen_seq = 0  # A new daemon starts its outcome counter at one.
         _log_event(f"session services restarted · rig={rig}")
         return True
-
-    def restart_mirror(self) -> None:
-        """Deprecated compatibility alias: restart both visualization services."""
-        from ..plotly_dash.service import restart_service as restart_plots
-        from ..viser.service import restart_service
-
-        restart_service()
-        restart_plots()
 
     # -- run state -----------------------------------------------------------------
 
@@ -241,6 +216,8 @@ class RunRegistry:
                 "outcome": outcome.get("outcome"),
                 "run_id": f"{seq}",
                 "detail": detail,
+                "error": outcome.get("error"),
+                "skill": outcome.get("skill"),
                 "tail": (
                     self.manager.log_tail(_ERROR_TAIL_LINES) if kind == "error" else None
                 ),
@@ -279,6 +256,7 @@ class RunRegistry:
         control_enabled: dict[str, bool] | None = None,
         switch: bool = False,
         ignore_policy_gripper: bool = False,
+        launch: dict | None = None,
     ) -> None:
         """Ask the daemon to start ``phase`` for ``task``; raises on a refusal.
 
@@ -301,6 +279,7 @@ class RunRegistry:
             phase, task.name, policy=policy, host=host, port=port,
             control_enabled=control_enabled,
             ignore_policy_gripper=bool(ignore_policy_gripper and phase == "eval"),
+            launch=launch if phase == "eval" else None,
         ):
             raise RuntimeError("could not reach the session daemon — see the Logs tab")
         detail = ""
@@ -311,6 +290,8 @@ class RunRegistry:
                 f" · policy {policy or 'config-type'}"
                 f" @ {host or 'config-host'}:{port or 'config-port'}"
             )
+        if launch is not None and phase == "eval":
+            detail += f" · skill {launch['skill']}"
         if control_enabled is not None:
             controlled = [side for side, enabled in control_enabled.items() if enabled]
             detail += f" · control {', '.join(controlled) if controlled else 'none'}"
@@ -535,13 +516,6 @@ class RunRegistry:
             _log_event(f"respawn requested for camera {name}")
         return ok
 
-    def start_factr_servers(self) -> bool:
-        """Ask the daemon to launch the FACTR-Server processes (countdown first)."""
-        ok = self.manager.start_factr()
-        if ok:
-            _log_event("FACTR delayed server launch requested")
-        return ok
-
     def stop_factr_servers(self) -> bool:
         """Ask the daemon to stop the FACTR-Server processes (leaders de-energize)."""
         ok = self.manager.stop_factr()
@@ -556,17 +530,17 @@ class RunRegistry:
             _log_event("FACTR-only restart requested")
         return ok
 
-    def enable_grav_comp(self, side: str | None = None) -> bool:
+    def enable_leader_torque(self, side: str | None = None) -> bool:
         """Ask the daemon to energize one or every FACTR leader."""
-        ok = self.manager.enable_grav_comp(side)
+        ok = self.manager.enable_leader_torque(side)
         if ok:
             target = side or "all"
             _log_event(f"leader torque enable requested · {target}")
         return ok
 
-    def disable_grav_comp(self, side: str | None = None) -> bool:
+    def disable_leader_torque(self, side: str | None = None) -> bool:
         """Ask the daemon to de-energize one or every FACTR leader."""
-        ok = self.manager.disable_grav_comp(side)
+        ok = self.manager.disable_leader_torque(side)
         if ok:
             target = side or "all"
             _log_event(f"leader torque disable requested · {target}")
@@ -612,20 +586,8 @@ class RunRegistry:
 
 
 # ---------------------------------------------------------------------------
-# Rerun helpers
+# Viewer events and daemon-log helpers
 # ---------------------------------------------------------------------------
-
-
-def log_welcome() -> None:
-    """Idle README shown before the session comes up (paired with the welcome blueprint)."""
-    md = (
-        "# dual-flexiv experiments\n\n"
-        "The session daemon is starting: arms connect read-only and stream live "
-        "telemetry here (**viewing**). Pick a **rig** and a **task** on the left, "
-        "then launch **Collection** (one teleop demo) or **Eval** (one policy "
-        "rollout). Each launch runs a **single episode**."
-    )
-    rr.log(blueprints.README, rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
 
 
 def reset_viewer() -> None:
@@ -635,35 +597,7 @@ def reset_viewer() -> None:
     service = service_if_started()
     if service is not None:
         service.send({"kind": "reset"})
-    if rr._module is not None:  # explicitly launched deprecated backend
-        rr.send_blueprint(blueprints.welcome_blueprint())
-        log_welcome()
     _log_event("services reset — viewers returned to idle")
-
-
-_MODE_READMES = {
-    "viewing": (
-        "_**Viewing** — arms connected read-only; live proprio, FACTR leaders, and "
-        "the 3D scene stream with no control of any kind._"
-    ),
-    "collection": "_**Collection** — teleop demo recording; live mirror of the run._",
-    "eval": (
-        "_**Eval** — recorded policy rollout; purple ghost = the policy's horizon target._"
-    ),
-    "skill": "_**Skill** — teach-and-repeat replay; purple ghost = the skill's end pose._",
-    "home_pose": "_**Home pose** — leader control is active; no episode is recording._",
-    "saving": "_**Saving** — finalizing the episode's video encode…_",
-}
-
-
-def _log_mode_readme(state: str, task: str | None) -> None:
-    title = f"# {task}" if task else "# dual-flexiv experiments"
-    body = _MODE_READMES.get(state, "")
-    rr.log(
-        blueprints.README,
-        rr.TextDocument(f"{title}\n\n{body}", media_type=rr.MediaType.MARKDOWN),
-        static=True,
-    )
 
 
 def _log_event(message: str) -> None:
@@ -673,88 +607,6 @@ def _log_event(message: str) -> None:
     service = service_if_started()
     if service is not None:
         service.log_event(message)
-    if rr._module is not None:  # explicitly launched deprecated backend
-        rr.log(blueprints.EVENTS, rr.TextLog(message, level="INFO"))
-
-
-def _style_eef_pos_series(sides) -> None:
-    """Name + colour the TCP-position x/y/z series once (static styling).
-
-    ``eef_pos`` logs three scalars per arm; logging a static ``SeriesLines`` with
-    ``names`` makes the plot legend read x/y/z (in the classic axis colours) instead
-    of anonymous indices. Static so it applies for the whole recording, set once.
-    """
-    for side in sides:
-        rr.log(
-            blueprints.proprio_path("eef_pos", side),
-            rr.SeriesLines(
-                names=list(blueprints.EEF_POS_COMPONENTS), colors=blueprints.EEF_POS_COLORS
-            ),
-            static=True,
-        )
-
-
-def _style_policy_comm_series() -> None:
-    """Name + colour the policy-server comm series once (static styling)."""
-    for series, color in zip(blueprints.POLICY_COMM_SERIES, blueprints.POLICY_COMM_COLORS):
-        rr.log(
-            blueprints.policy_comm_path(series),
-            rr.SeriesLines(names=[series.replace("_", "-")], colors=[color]),
-            static=True,
-        )
-    rr.log(
-        blueprints.POLICY_LATENCY_PATH,
-        rr.SeriesPoints(names=["round trip (ms)"], colors=[[180, 120, 240]]),
-        static=True,
-    )
-
-
-def _log_policy_comm(state: dict, t0_ns: int, now_t: float) -> None:
-    """Mirror new policy-server comm events into the metrics recording.
-
-    Reads the eval run's ``eval/policy_comm`` stream (None outside eval runs) and
-    logs each not-yet-surfaced event at its TRUE position on the viewer timeline
-    (the ring's per-sample monotonic timestamps share the mirror's clock):
-    cumulative sent/received/error counters, a 0/1 in-flight square wave between
-    a send and its response, and a round-trip latency point per completed
-    request. ``state`` persists across ticks (next ring seq to surface +
-    counters); the stream disappearing (run over) resets it so the next eval
-    starts its counters at zero. Restores the tick's ambient time before
-    returning.
-    """
-    from .arms import read_live_policy_comm
-    from ..policy.client import COMM_RECV
-    from ..policy.client import COMM_SENT
-
-    comm = read_live_policy_comm()
-    if comm is None or comm.n == 0:
-        if comm is None and state["next_seq"] > 0:
-            state.update(next_seq=0, sent=0, received=0, errors=0)
-        return
-    # Ring restarted under us (a new run's stream): the newest seq fell BELOW the
-    # last surfaced one (next_seq - 1; equal just means nothing new yet).
-    if int(comm.seq[-1]) + 1 < state["next_seq"]:
-        state.update(next_seq=0, sent=0, received=0, errors=0)
-    fresh = comm.seq >= state["next_seq"]
-    if not fresh.any():
-        return
-    for row, ev_t_ns in zip(comm.data[fresh], comm.t_ns[fresh]):
-        kind, elapsed_s = float(row[0]), float(row[2])
-        rr.set_time("elapsed", duration=max(0.0, (int(ev_t_ns) - t0_ns) / 1e9))
-        if kind == COMM_SENT:
-            state["sent"] += 1
-            rr.log(blueprints.policy_comm_path("sent"), rr.Scalars([state["sent"]]))
-            rr.log(blueprints.policy_comm_path("in_flight"), rr.Scalars([1.0]))
-            continue
-        ok = kind == COMM_RECV
-        counter = "received" if ok else "errors"
-        state[counter] += 1
-        rr.log(blueprints.policy_comm_path(counter), rr.Scalars([state[counter]]))
-        rr.log(blueprints.policy_comm_path("in_flight"), rr.Scalars([0.0]))
-        if ok:
-            rr.log(blueprints.POLICY_LATENCY_PATH, rr.Scalars([elapsed_s * 1000.0]))
-    state["next_seq"] = int(comm.seq[-1]) + 1
-    rr.set_time("elapsed", duration=now_t)  # back to the tick's ambient time
 
 
 def _log_tail(path: str | None, n: int = _ERROR_TAIL_LINES) -> str | None:
@@ -786,322 +638,3 @@ def _last_heartbeat(path: str | None) -> str | None:
         if pos != -1:
             return line[pos + len(marker):].strip() or None
     return None
-
-
-# ---------------------------------------------------------------------------
-# FACTR leaders (REAL, read-only -> Rerun): live leader joint positions
-# ---------------------------------------------------------------------------
-
-
-def _factr_leader_sides() -> list[str]:
-    """The configured leader sides, or empty if no FACTR config composes."""
-    from .arms import configured_leader_sides
-
-    try:
-        return configured_leader_sides()
-    except Exception as exc:  # noqa: BLE001 - no/invalid FACTR config -> skip leaders
-        _log_event(f"FACTR leaders unavailable: {exc}")
-        return []
-
-
-def _log_factr_leaders(sides: list[str], errored: set[str]) -> dict:
-    """Read each leader's ``factr/<side>`` stream; log joints (``q``) + gripper (``grip``).
-
-    The SAME shared-memory samples the control loop converts into setpoints (one
-    source of truth — the viewer can never show leader motion control isn't
-    seeing). Per-side tolerant: a stale/absent stream (leader server down, or no
-    running producer) is logged once and skipped, leaving its row empty; it is
-    picked back up automatically once fresh samples flow again. Each sample is a
-    flat ``DoF+1`` vector — arm joints then a trailing gripper scalar.
-
-    Returns ``{side: joint_pos}`` for every fresh leader this tick, so the caller
-    can reuse the samples (e.g. to render the commanded-teleop ghost).
-    """
-    from .arms import read_live_leader
-
-    fetched: dict = {}
-    for side in sides:
-        jp = read_live_leader(side)
-        if jp is None or jp.size == 0:
-            if side not in errored:
-                errored.add(side)
-                _log_event(f"FACTR {side} leader not streaming (server down or stale)")
-            continue
-        if side in errored:
-            errored.discard(side)
-            _log_event(f"FACTR {side} leader streaming again")
-        fetched[side] = jp
-        arm = jp[:-1] if jp.shape[0] > 1 else jp
-        rr.log(blueprints.factr_path("q", side), rr.Scalars(arm.tolist()))
-        rr.log(blueprints.factr_path("grip", side), rr.Scalars([float(jp[-1])]))
-    return fetched
-
-
-def _ghost_configs(leader_samples: dict) -> dict:
-    """Return the legacy leader ghost in canonical DFC/Rizon coordinates."""
-    return {
-        side: np.asarray(jp, dtype=float)[:7]
-        for side, jp in leader_samples.items()
-    }
-
-
-def _factr_configs(leader_samples: dict) -> dict:
-    """Return fresh calibrated FACTR-URDF configs for the current leader model.
-
-    ``model_q_rad`` is the raw Dynamixel pose after the FACTR mechanism's signs,
-    offsets, and wrapping have placed it in the actual URDF's joint coordinates.
-    There is deliberately no DFC-coordinate fallback: without a fresh model pose,
-    the native FACTR leader must disappear instead of showing a plausible but
-    incorrect pose.
-    """
-    from ..interfaces.factr import factr_telemetry_stream_name
-    from .arms import _read_live_stream_sample
-    from .arms import factr_max_age_s
-
-    configs = {}
-    for side in leader_samples:
-        sample = _read_live_stream_sample(
-            factr_telemetry_stream_name(side, "model_q_rad"),
-            None,
-            max_age_s=factr_max_age_s(),
-        )
-        if sample is None:
-            continue
-        model_q = np.asarray(sample[0], dtype=float).reshape(-1)
-        if model_q.size < 7 or not np.all(np.isfinite(model_q[:7])):
-            continue
-        configs[side] = model_q[:7]
-    return configs
-
-
-# ---------------------------------------------------------------------------
-# The persistent session mirror (shared memory + FACTR -> Rerun; never touches robots)
-# ---------------------------------------------------------------------------
-
-
-#: Proprio streams the mirror follows into the metrics plots. Maps the published
-#: stream suffix (``<side>/<suffix>``) to the blueprint row; ``eef`` is a 7-vector
-#: pose whose position part feeds the ``eef_pos`` row.
-_VIEW_STREAMS = (
-    ("q", "q", None),
-    ("dq", "dq", None),
-    ("tau", "tau", None),
-    ("tau_ext", "tau_ext", None),
-    ("tau_interact", "tau_interact", None),
-    ("ft_sensor_raw", "ft_sensor_raw", None),
-    ("wrench", "wrench", None),
-    ("eef_vel", "eef_vel", None),
-    ("eef", "eef_pos", 3),  # pose [x y z qw qx qy qz] -> position row
-)
-
-
-def _layout_key(view: SessionView) -> tuple:
-    """What determines the viewer layout: the mode family + the active task.
-
-    A queued switch (``view.pending``) jumps straight to the TARGET phase's
-    layout, so the whole transition (stopping → saving → idle gap → new run)
-    flips the viewer exactly once — the session passes through ``viewing`` for
-    a second or two between the runs, and keying on the raw state would flash
-    the viewing layout in the middle. ``saving`` keeps its run's layout
-    (``view.phase`` stays set); ``down`` and ``starting`` share the welcome
-    screen.
-    """
-    if view.pending:
-        phase = view.pending.get("phase") or "collection"
-        label = (
-            view.pending.get("skill") if phase == "skill" else view.pending.get("task")
-        )
-        return ("collection" if phase == "home_pose" else phase, label)
-    if view.state in RUN_STATES:
-        phase = view.phase or "collection"
-        return ("collection" if phase == "home_pose" else phase, view.task)
-    if view.state == "viewing":
-        return ("viewing", None)
-    return ("welcome", None)
-
-
-def _send_layout(view: SessionView) -> None:
-    kind, task = _layout_key(view)
-    if kind == "welcome":
-        rr.send_blueprint(blueprints.welcome_blueprint())
-        log_welcome()
-        return
-    rr.send_blueprint(blueprints.for_phase(kind, task))
-    # While a switch is pending the README follows the target layout too — the
-    # transient saving/viewing states mid-switch would otherwise caption the
-    # new mode's layout with the old mode's text.
-    _log_mode_readme(kind if view.pending else view.state, task)
-
-
-def activate_metrics_view(view: SessionView) -> None:
-    """Compatibility hook; Viser follows ``session.json`` without UI authority."""
-    if rr._module is not None:  # explicitly launched deprecated backend
-        _send_layout(view)
-
-
-class SessionMirror:
-    """One background thread mirroring the live system into the metrics viewer.
-
-    All real data, read-only, all from shared memory: arm proprio + status
-    (published by the session's idle or controlling arms), FACTR leaders from
-    their ``factr/<side>`` streams (the SAME samples the control loop converts
-    into setpoints — the ghost always shows exactly what teleop would command),
-    the 3D robot scene (solid = measured ``<side>/q``, translucent =
-    commanded-teleop ghost, purple = eval prediction from
-    ``eval/<side>/q_horizon`` — endpoint ghost plus full joint-path FK trace — or
-    ``eval/<side>/eef_horizon`` — a predicted-EEF trace). A stream nobody publishes
-    leaves its row empty and
-    its arm still — the viewer never shows motion the system isn't making. It
-    also switches the viewer layout + README whenever the session's mode
-    changes, so VIEWING/COLLECTION/EVAL each get their blueprint without any
-    per-run emitter threads.
-    """
-
-    def __init__(self, manager: SessionManager) -> None:
-        self._manager = manager
-        self._lock = threading.Lock()
-        self._stop: threading.Event | None = None
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop = threading.Event()
-            self._thread = threading.Thread(
-                target=self._run, args=(self._stop,), name="dfc-session-mirror", daemon=True
-            )
-            self._thread.start()
-
-    def stop(self) -> None:
-        with self._lock:
-            if self._stop is not None:
-                self._stop.set()
-            if self._thread is not None:
-                self._thread.join(timeout=2.0)
-            self._stop, self._thread = None, None
-
-    def restart(self) -> None:
-        """Fresh thread: re-reads the composed config (rig change) + re-caches the
-        Rerun recording handles (Reset services)."""
-        self.stop()
-        self.start()
-
-    def _run(self, stop: threading.Event) -> None:
-        try:
-            self._run_inner(stop)
-        except Exception:  # noqa: BLE001 - a broken mirror must not look like a broken run
-            log.exception("session mirror died (the session itself is unaffected)")
-            _log_event("live view stopped unexpectedly — the session continues; see dashboard logs")
-
-    def _run_inner(self, stop: threading.Event) -> None:
-        from .arms import read_live_horizon_eef
-        from .arms import read_live_horizon_q
-        from .arms import read_live_horizon_q_trajectory
-        from .arms import read_live_stream
-
-        dt = 1.0 / _MIRROR_HZ
-        _style_eef_pos_series(blueprints.SIDES)
-        _style_policy_comm_series()
-        factr_sides = _factr_leader_sides()
-        factr_errored: set[str] = set()
-        live_q: dict = {}      # last-known real measured q per side
-        live_eef: dict = {}    # last-known measured TCP position [x y z] per side
-        horizon_q: dict = {}      # eval horizon-end q target per side
-        horizon_q_paths: dict = {} # full per-step joint path from the latest inference
-        horizon_eef: dict = {}    # eval horizon-end TCP position (cartesian kinds)
-        # Policy-server comm mirroring (eval runs only): next ring seq to surface
-        # + the cumulative packet counters plotted below the robot metrics.
-        comm_state = {"next_seq": 0, "sent": 0, "received": 0, "errors": 0}
-        plot_every = max(1, round(_MIRROR_HZ / 5.0))   # mirror plots ~5 Hz (each read attaches shm)
-        state_every = max(1, round(_MIRROR_HZ))        # poll session.json ~1 Hz
-        layout_key: tuple | None = None
-        step = 0
-        # Anchor the viewer timeline to the wall clock (monotonic), NOT step*dt: an
-        # iteration that overruns dt must show up as sparser samples at their true
-        # times, never as the timeline lagging further and further behind reality.
-        t0_ns = time.monotonic_ns()
-        slow_warned = 0.0  # last time (s since t0) a slow-tick warning was logged
-        while not stop.is_set():
-            t = (time.monotonic_ns() - t0_ns) / 1e9
-            rr.set_time("elapsed", duration=t)
-
-            if step % state_every == 0:  # follow the session's mode (layout + README)
-                view = self._manager.view()
-                key = _layout_key(view)
-                if key != layout_key:
-                    layout_key = key
-                    _send_layout(view)
-
-            if step % plot_every == 0:
-                for side in blueprints.SIDES:
-                    for suffix, row, take in _VIEW_STREAMS:
-                        v = read_live_stream(f"{side}/{suffix}")
-                        if v is None:
-                            if suffix == "q":
-                                live_q.pop(side, None)  # producer gone → freeze this arm
-                            elif suffix == "eef":
-                                live_eef.pop(side, None)
-                            continue
-                        vec = np.asarray(v, dtype=float)
-                        if take is not None:
-                            vec = vec[:take]
-                        if suffix == "q" and len(vec) >= 7:
-                            live_q[side] = vec[:7]
-                        elif suffix == "eef" and len(vec) >= 3:
-                            live_eef[side] = vec[:3]  # base-frame TCP position
-                        rr.log(blueprints.proprio_path(row, side), rr.Scalars(vec.tolist()))
-                    path = read_live_horizon_q_trajectory(side)
-                    if path is not None and path.ndim == 2 and path.shape[1] >= 7:
-                        joint_path = np.asarray(path[:, :7], dtype=float)
-                        horizon_q_paths[side] = joint_path
-                        horizon_q[side] = joint_path[-1]
-                    else:
-                        horizon_q_paths.pop(side, None)
-                        h = read_live_horizon_q(side)  # endpoint-only compatibility
-                        if h is not None and len(h) >= 7:
-                            horizon_q[side] = np.asarray(h, dtype=float)[:7]
-                        else:
-                            horizon_q.pop(side, None)
-                    he = read_live_horizon_eef(side)
-                    if he is not None and len(he) >= 3:
-                        horizon_eef[side] = np.asarray(he, dtype=float)[:3]
-                    else:
-                        horizon_eef.pop(side, None)
-                _log_policy_comm(comm_state, t0_ns, t)
-
-            leader_samples = (
-                _log_factr_leaders(factr_sides, factr_errored) if factr_sides else {}
-            )
-            # Resolve every tick. The mirror can start just before the viewer binds
-            # its recording; caching that initial None would disable pose updates
-            # for the lifetime of the thread.
-            robot_rec = robot_view.robot_recording()
-            if robot_rec is not None:
-                real_q = dict(live_q)
-                ghost_q = _ghost_configs(leader_samples)
-                factr_q = _factr_configs(leader_samples)
-                robot_view.update_poses(
-                    robot_rec, real_q, ghost_q, t, factr_q=factr_q
-                )
-                if horizon_q or horizon_eef:
-                    robot_view.update_horizon_targets(
-                        robot_rec, horizon_q, real_q, t,
-                        target_q_paths=horizon_q_paths,
-                        target_eef=horizon_eef, real_eef=live_eef,
-                    )
-                else:
-                    robot_view.clear_horizon_targets(robot_rec)
-            step += 1
-            # Pace to the tick boundary: sleep only the remainder of dt. When an
-            # iteration overruns, surface it (throttled) — a slow mirror otherwise
-            # just looks like "the viewer is slow" with nothing in the logs.
-            tick_s = (time.monotonic_ns() - t0_ns) / 1e9 - t
-            if tick_s > 4 * dt and t - slow_warned > 30.0:
-                slow_warned = t
-                log.warning(
-                    "session mirror tick took %.2fs (target %.3fs) — live view is "
-                    "updating slower than %.0f Hz",
-                    tick_s, dt, _MIRROR_HZ,
-                )
-            stop.wait(max(0.0, dt - tick_s))

@@ -13,6 +13,14 @@ import numpy as np
 
 from ..visualization import geometry
 from ..visualization import theme
+from .layers import GEOMETRY_LAYERS
+from .layers import LAYERS
+from .layers import RIG_BODY_LAYERS
+from .layers import defaults as layer_defaults
+from .. import last_seen
+from .rig_bodies import RigBodies
+from .scene_geometry import SceneGeometryOverlay
+from .wrist_cloud import WristClouds
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +32,7 @@ ARM_COLOR = getattr(
 STALE_COLOR = (200, 90, 85)
 GHOST_COLOR = {"left": (130, 190, 255), "right": (255, 190, 140)}
 FACTR_COLOR = (70, 235, 155)
+GRIPPER_COLOR = (45, 47, 52)
 TARGET_COLOR = (168, 110, 255)
 TRACE_COLOR = (190, 130, 255)
 
@@ -252,6 +261,52 @@ class RobotModel:
             log.warning("could not load viewer mesh %s: %s", visual.mesh, exc)
 
     def _add_gripper(self, *, color, opacity) -> None:
+        """The follower gripper: Flexiv's articulated model, or the frozen STL without it."""
+        self._gripper_links: list = []
+        self.gripper_width: float | None = None
+        try:
+            self._add_articulated_gripper(color=color, opacity=opacity)
+        except Exception as exc:  # noqa: BLE001 - a missing model cannot kill the viewer
+            log.warning("articulated gripper not drawn (%s); using the fixed mesh", exc)
+            self._gripper_links = []
+            self._add_fixed_gripper(color=color, opacity=opacity)
+
+    def _add_articulated_gripper(self, *, color, opacity) -> None:
+        flange_index = next(i for i, link in enumerate(self.chain) if link.name == "flange")
+        tree = geometry.driven_tree()
+        paths = {"flange": f"{self.frames[flange_index].name}/gripper"}
+        self.server.scene.add_frame(paths["flange"], show_axes=False)
+        for link in tree:
+            path = paths[link.name] = f"{paths[link.parent]}/{link.name}"
+            frame = self.server.scene.add_frame(path, show_axes=False)
+            self._gripper_links.append((link, frame))
+            for visual in link.visuals:
+                self._add_visual(path, visual, color=GRIPPER_COLOR if color is None else color,
+                                 opacity=opacity)
+        self._gripper_tree = tree
+        self.set_gripper_width(geometry.GRIPPER_OPEN_M)
+        self.gripper_width = None            # drawn open, but not measured
+
+    def set_gripper_width(self, width_m: float) -> None:
+        """Pose the fingers so their pads are ``width_m`` apart (the measured width)."""
+        if not getattr(self, "_gripper_links", None):
+            return
+        width = float(width_m)
+        if not np.isfinite(width):
+            return
+        if self.gripper_width is not None and abs(width - self.gripper_width) < 2e-4:
+            return
+        self.gripper_width = width
+        value = geometry.gripper_driver_value(self._gripper_tree, width)
+        for link, frame in self._gripper_links:
+            quat = geometry.quat_from_rpy(*link.rpy)
+            if link.gain:
+                quat = geometry.quat_mul(
+                    quat, geometry.quat_from_axis_angle(link.axis, link.angle(value)))
+            frame.position = self.model_scale * np.asarray(link.xyz, dtype=float)
+            frame.wxyz = geometry.xyzw_to_wxyz(quat)
+
+    def _add_fixed_gripper(self, *, color, opacity) -> None:
         if not geometry.GRAV_GRIPPER_STL.is_file():
             return
         try:
@@ -302,6 +357,80 @@ class RobotModel:
             frame.wxyz = geometry.xyzw_to_wxyz(quat)
 
 
+# layer -> (wrench components, metres per unit, unit, colour)
+WRENCH_LAYERS = {
+    "tcp_force": (slice(0, 3), 0.01, "N", (255, 140, 0)),
+    "tcp_torque": (slice(3, 6), 0.1, "Nm", (190, 80, 255)),
+}
+
+
+def arrow_segments(origin, vector) -> np.ndarray:
+    """Line segments ``(3, 2, 3)`` of an arrow from ``origin`` along ``vector``: shaft and two barbs."""
+    origin, vector = np.asarray(origin, float), np.asarray(vector, float)
+    tip, length = origin + vector, float(np.linalg.norm(vector))
+    if length < 1e-9:
+        return np.broadcast_to(origin, (3, 2, 3)).astype(np.float32)
+    along = vector / length
+    side = np.cross(along, (0.0, 0.0, 1.0) if abs(along[2]) < 0.9 else (1.0, 0.0, 0.0))
+    side /= np.linalg.norm(side)
+    head = min(0.02, 0.3 * length)
+    barbs = [tip - head * along + 0.5 * head * sign * side for sign in (1.0, -1.0)]
+    return np.asarray([(origin, tip), (tip, barbs[0]), (tip, barbs[1])], dtype=np.float32)
+
+
+# The torque is drawn on a sphere of this radius around the TCP: wide enough to
+# clear the fingers and pads, which reach 6.5 cm sideways and 1 cm ahead of it.
+TORQUE_SPHERE_RADIUS_M = 0.09
+TORQUE_ARC_MAX_RAD = np.deg2rad(300.0)
+TORQUE_ARC_STEPS = 24
+
+
+def _rot_from_wxyz(quat) -> np.ndarray:
+    w, x, y, z = np.asarray(quat, float) / np.linalg.norm(quat)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def torque_arc_segments(origin, torque, tool_rot, scale) -> np.ndarray:
+    """A torque about ``origin`` (the TCP) as a curved arrow on a sphere around it.
+
+    The arrow is an arc of the great circle at right angles to the torque axis,
+    on the sphere of ``TORQUE_SPHERE_RADIUS_M`` about the TCP, turning the way
+    the torque does (right-hand rule). Its length along the arc is ``scale``
+    metres per newton-metre, and stops growing at ``TORQUE_ARC_MAX_RAD`` so a
+    large torque never closes the circle. The arc is centred ahead of the
+    fingertips where it can be, and to the side when the torque is about the
+    tool axis itself, so a small torque is not hidden by the gripper.
+    ``tool_rot`` is the TCP orientation in the frame of ``origin`` and
+    ``torque``. Returns ``(TORQUE_ARC_STEPS + 2, 2, 3)``: the arc, then the two
+    barbs, each of which starts at the arrow's tip.
+    """
+    origin, torque = np.asarray(origin, float), np.asarray(torque, float)
+    size = float(np.linalg.norm(torque))
+    if size < 1e-9:
+        return np.broadcast_to(origin, (TORQUE_ARC_STEPS + 2, 2, 3)).astype(np.float32)
+    axis = torque / size
+    tool_rot = np.asarray(tool_rot, float)
+    reference = tool_rot[:, 2] if abs(axis @ tool_rot[:, 2]) < 0.9 else tool_rot[:, 0]
+    u = reference - (reference @ axis) * axis
+    u /= np.linalg.norm(u)
+    v = np.cross(axis, u)
+    radius = TORQUE_SPHERE_RADIUS_M
+    sweep = min(size * scale / radius, TORQUE_ARC_MAX_RAD)
+    angles = np.linspace(-0.5 * sweep, 0.5 * sweep, TORQUE_ARC_STEPS + 1)
+    points = origin + radius * (np.outer(np.cos(angles), u) + np.outer(np.sin(angles), v))
+    tip, end = points[-1], angles[-1]
+    radial = np.cos(end) * u + np.sin(end) * v
+    tangent = -np.sin(end) * u + np.cos(end) * v
+    head = min(0.02, 0.3 * radius * sweep)
+    barbs = [(tip, tip - head * tangent + 0.5 * head * sign * radial) for sign in (1.0, -1.0)]
+    arc = np.stack([points[:-1], points[1:]], axis=1)
+    return np.concatenate([arc, np.asarray(barbs)]).astype(np.float32)
+
+
 class RobotScene:
     """The complete dual-arm scene shared by live view and episode replay."""
 
@@ -310,6 +439,10 @@ class RobotScene:
         self.chain = geometry.parse_chain()
         self.real: dict[str, RobotModel] = {}
         self.stale_labels = {}
+        # {side: {"q", "t"}} from the session's last-seen file: where to draw an
+        # arm that publishes nothing, and what its warning label says.
+        self.last_seen: dict[str, dict] = {}
+        self._stale_text: dict[str, str] = {}
         self.ghost: dict[str, RobotModel] = {}
         self.factr: dict[str, RobotModel] = {}
         self.target: dict[str, RobotModel] = {}
@@ -325,15 +458,18 @@ class RobotScene:
         self._scene_cloud = None
         self._frustums = {}
 
+        self.layers = layer_defaults()
+        self._wrench: dict[tuple[str, str], tuple] = {}
+        self._pedestal = None
         server.scene.set_up_direction("+z")
-        server.scene.add_grid(
+        self._grid = server.scene.add_grid(
             "/world/grid", width=4.0, height=4.0, cell_size=0.1,
             section_size=0.5, cell_color=(55, 62, 75),
             section_color=(88, 98, 116), plane="xy",
             position=(0.0, 0.0, -1.36),
         )
         if geometry.PEDESTAL_GLB.is_file():
-            server.scene.add_glb(
+            self._pedestal = server.scene.add_glb(
                 "/robot/pedestal",
                 geometry.PEDESTAL_GLB.read_bytes(),
                 position=geometry.PED_TRANSLATION,
@@ -376,27 +512,149 @@ class RobotScene:
                 scale=geometry.FACTR_LIVE_DISPLAY_SCALE, visible=False,
                 mesh_decimation=factr_mesh_decimation,
             )
+        # The planner's table, keep-out and gripper boxes, from the calibration file.
+        self.geometry = SceneGeometryOverlay(server, self.real)
+        for name, kind in GEOMETRY_LAYERS.items():
+            self.geometry.set_visible(kind, self.layers[name])
+        self.wrist_clouds = WristClouds(server, self.real)
+        # The cameras, the wrist camera mount and the mount's collision boxes.
+        self.rig_bodies = RigBodies(server, self.real)
+        for name in RIG_BODY_LAYERS:
+            self.rig_bodies.set_visible(name, self.layers[name])
+
+    def _on(self, layer: str) -> bool:
+        return bool(getattr(self, "layers", {}).get(layer, True))
+
+    def set_layer(self, name: str, visible: bool) -> None:
+        """Show or hide one layer of the view (see ``layers.LAYERS``)."""
+        if name not in LAYERS:
+            raise ValueError(f"unknown viewer layer {name!r}")
+        visible = bool(visible)
+        self.layers[name] = visible
+        if name in ("left_arm", "right_arm"):
+            side = name.split("_")[0]
+            self.real[side].visible = visible
+            if not visible:
+                self.stale_labels[side].visible = False
+        elif name == "leaders":
+            if not visible:
+                for model in (*self.ghost.values(), *self.factr.values()):
+                    model.visible = False
+        elif name == "targets":
+            if not visible:
+                self.clear_targets()
+        elif name in GEOMETRY_LAYERS:
+            self.geometry.set_visible(GEOMETRY_LAYERS[name], visible)
+        elif name in RIG_BODY_LAYERS:
+            self.rig_bodies.set_visible(name, visible)
+        elif name in WRENCH_LAYERS:
+            if not visible:
+                for (_side, layer), handles in self._wrench.items():
+                    if layer == name:
+                        for handle in handles:
+                            handle.visible = False
+        elif name == "point_cloud":
+            for handle in (self._depth, self._scene_cloud):
+                if handle is not None and not visible:
+                    handle.visible = False
+            if not visible:
+                self.wrist_clouds.hide()
+        elif name == "cameras":
+            for handle in self._frustums.values():
+                handle.visible = visible
+        else:
+            handle = self._pedestal if name == "pedestal" else self._grid
+            if handle is not None:
+                handle.visible = visible
+        # Layers fed by streams (arms, leaders, targets, clouds) come back on
+        # the consumer's next tick, which redraws them from the newest samples.
 
     def update_followers(self, configs: dict[str, np.ndarray]) -> None:
         for side in geometry.MOUNTS:
             q = configs.get(side)
             live = q is not None and np.asarray(q).size >= 7
-            self.real[side].visible = True
-            self.stale_labels[side].visible = not live
+            shown = self._on(f"{side}_arm")
+            self.real[side].visible = shown
+            self.stale_labels[side].visible = shown and not live
             if live:
                 self.real[side].update(np.asarray(q)[:7])
+                continue
+            seen = self.last_seen.get(side)
+            text = f"{side.upper()} · NO LIVE q"
+            if seen is not None:
+                text += f" · last seen {last_seen.age_text(seen['t'])}"
+                self.real[side].update(np.asarray(seen["q"], dtype=float)[:7])
+            if self._stale_text.get(side) != text:
+                self._stale_text[side] = text
+                self.stale_labels[side].text = text
+
+    def update_gripper_widths(self, widths: dict[str, float]) -> None:
+        """Set each measured arm's fingers to its gripper's measured width [m]."""
+        for side, width in widths.items():
+            if side in self.real:
+                self.real[side].set_gripper_width(width)
+
+    def gripper_summary(self) -> str:
+        parts = []
+        for side, model in self.real.items():
+            width = getattr(model, "gripper_width", None)
+            if getattr(model, "_gripper_links", None):
+                parts.append(f"{side} {width * 1e3:.1f} mm" if width is not None
+                             else f"{side} no reading (drawn open)")
+        return " · ".join(parts)
+
+    def update_wrench(self, eef: dict[str, np.ndarray], wrench: dict[str, np.ndarray]) -> None:
+        """Draw each arm's external TCP force and torque as arrows from its TCP.
+
+        ``eef[side]`` is the TCP position and ``wrench[side]`` the wrench
+        ``(fx, fy, fz, tx, ty, tz)``, both as the arm controller reports them
+        in its world frame (``geometry.arm_world_rot``). The force arrow starts
+        at the TCP and points the way the force does, 1 cm per newton. The
+        torque is a curved arrow on a sphere around the TCP, turning the way
+        the torque does, 10 cm of arc per newton-metre
+        (:func:`torque_arc_segments`). The number is at each arrow's tip.
+        """
+        for side in geometry.MOUNTS:
+            for layer, (part, scale, unit, color) in WRENCH_LAYERS.items():
+                handles = self._wrench.get((side, layer))
+                value = wrench.get(side)
+                if not self._on(layer) or side not in eef or value is None or np.size(value) < 6:
+                    for handle in handles or ():
+                        handle.visible = False
+                    continue
+                vector = geometry.arm_world_rot(side) @ np.asarray(value, float)[part]
+                origin = geometry.arm_world_point(side, eef[side])
+                if layer == "tcp_torque":
+                    pose = np.asarray(eef[side], float)
+                    tool = (_rot_from_wxyz(pose[3:7])
+                            if pose.size >= 7 and np.linalg.norm(pose[3:7]) > 1e-6 else np.eye(3))
+                    segments = torque_arc_segments(
+                        origin, vector, geometry.arm_world_rot(side) @ tool, scale)
+                else:
+                    segments = arrow_segments(origin, vector * scale)
+                text = f"{float(np.linalg.norm(vector)):.1f} {unit}"
+                if handles is None:
+                    line = self.server.scene.add_line_segments(
+                        f"/robot/{side}/{layer}", segments, color, line_width=5.0)
+                    label = self.server.scene.add_label(
+                        f"/robot/{side}/{layer}_label", text, position=segments[-1, 0])
+                    self._wrench[(side, layer)] = (line, label)
+                else:
+                    line, label = handles
+                    line.points, line.visible = segments, True
+                    label.text, label.position, label.visible = text, segments[-1, 0], True
 
     def update_commands(self, configs: dict[str, np.ndarray]) -> None:
         for side, model in self.ghost.items():
             q = configs.get(side)
-            model.visible = q is not None and np.asarray(q).size >= 7
+            model.visible = self._on("leaders") and q is not None and np.asarray(q).size >= 7
             if model.visible:
                 model.update(np.asarray(q)[:7])
 
     def update_factr(self, configs: dict[str, np.ndarray]) -> None:
         for side, model in self.factr.items():
             q = configs.get(side)
-            model.visible = q is not None and np.asarray(q).size >= 7
+            model.visible = self._on("leaders") and q is not None and np.asarray(q).size >= 7
             if model.visible:
                 model.update(np.asarray(q)[:7])
 
@@ -409,6 +667,9 @@ class RobotScene:
         target_eef: dict[str, np.ndarray] | None = None,
         real_eef: dict[str, np.ndarray] | None = None,
     ) -> None:
+        if not self._on("targets"):
+            self.clear_targets()
+            return
         q_paths, target_eef, real_eef = q_paths or {}, target_eef or {}, real_eef or {}
         active = set(target_q) | set(target_eef)
         for side, model in self.target.items():
@@ -505,10 +766,11 @@ class RobotScene:
             position=translation,
             wxyz=geometry.wxyz_from_rot(rotation),
         )
+        handle.visible = self._on("cameras")
         self._frustums[name] = handle
 
     def update_depth(self, points: np.ndarray | None, colors: np.ndarray | None) -> None:
-        if points is None or colors is None or not len(points):
+        if not self._on("point_cloud") or points is None or colors is None or not len(points):
             if self._depth is not None:
                 self._depth.visible = False
             return
@@ -526,7 +788,7 @@ class RobotScene:
 
     def update_scene_cloud(self, points: np.ndarray | None, colors: np.ndarray | None) -> None:
         """Calibrated stereo cloud of the workspace, already in world coordinates."""
-        if points is None or colors is None or not len(points):
+        if not self._on("point_cloud") or points is None or colors is None or not len(points):
             if self._scene_cloud is not None:
                 self._scene_cloud.visible = False
             return

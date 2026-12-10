@@ -820,8 +820,9 @@ class CameraCfg:
 
     A camera publishes one stream per entry in ``views`` — canonical view names
     (see :mod:`dual_flexiv_control.cameras`): ZED ``left``/``right`` or
-    RealSense ``color`` RGB (uint8, HxWx3), and optional ``depth`` (float32,
-    HxW, metres). Per-stream ``dim`` is
+    RealSense ``color`` RGB (uint8, HxWx3), optional ``depth`` (float32,
+    HxW, metres), and RealSense ``ir_left``/``ir_right`` (uint8, HxW: the
+    rectified infrared pair, for stereo matching). Per-stream ``dim`` is
     *derived* from ``width``/``height`` (× channels), so image sizes are never
     hand-computed. Streams are named ``"cam/<name>/<view>"`` where ``<name>`` is
     the camera's key in :attr:`Config.cameras` (e.g. ``cam/wrist_left/left``).
@@ -924,13 +925,6 @@ class FactrLaunchCfg:
     api_ports: List[int] = field(default_factory=lambda: [5000, 5001])
     """Ports freed (``fuser -k``) before the relay spawns — a stale/orphaned
     relay holding them would kill the fresh one at bind."""
-
-    calib_delay_s: float = 30.0
-    """Legacy/manual launch countdown in seconds. It only delays process spawn;
-    calibration is already supplied by DFC."""
-
-    calib_pose: str = "[0, 0, 0, 1.57, 0, 0, 0] (J4 ≈ 90°)"
-    """Deprecated dashboard hint retained for status-payload compatibility."""
 
     stop_grace_s: float = 10.0
     """Cooperative window after SIGINT (the only stop that de-energizes the
@@ -1128,7 +1122,19 @@ class StreamPolicyCfg:
     """The longest gap the jump guard credits: after any silence a target may be
     at most ``max_joint_vel * jump_margin * jump_window_s`` from the previous."""
 
+    workspace_gate: bool = True
+    """Collision-check every target in the control service before it is followed:
+    arm links, gripper and wrist camera against the arm itself, the mount, the
+    table and the keep-out volumes of the rig's calibration file
+    (``scene_depth.calibration_file``). The first target that fails ends the run
+    with the arm holding the last clear target. Hardware streaming requires a gate."""
+
+    workspace_clearance_m: float = 0.005
+    """The distance the workspace gate keeps between those bodies."""
+
     def __post_init__(self) -> None:
+        if not 0 < self.workspace_clearance_m <= 0.1:
+            raise ValueError("policy.stream.workspace_clearance_m must be within (0, 0.1] m")
         if not self.ready_timeout_s > 0:
             raise ValueError("policy.stream.ready_timeout_s must be positive")
         if not self.max_age_ms > 0:
@@ -1152,41 +1158,101 @@ class PolicyToolsCfg:
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
-            raise ValueError("policy.code.tools.timeout_s must be finite and positive")
+            raise ValueError("tools.timeout_s must be finite and positive")
 
 
 @dataclass
-class CodePolicyCfg:
-    """Code-as-policy settings (``policy.kind=code``).
+class PolicyStreamCfg:
+    """One extra stream a policy asks for (``policy.streams.<key>``).
 
-    A code policy is a Python program run locally in the eval process: its
-    ``run(robot)`` generator yields one canonical action row per eval tick, built
-    from the primitives in :mod:`dual_flexiv_control.policy.code`. No server is
-    involved, so ``host``/``port``/``adapter``/``transport`` are ignored.
+    The rig's own streams (proprio, camera views, FACTR) always run. A stream
+    listed here is produced only while a run of *this* policy is active: the
+    session daemon starts its producer with the run and stops it when the run
+    ends (see :mod:`dual_flexiv_control.policy_streams`).
+
+    ``kind: stereo_depth`` runs a stereo model on one camera's rectified pair
+    and publishes metric depth, float32 ``(H, W)`` in metres with NaN where the
+    model found no match, as ``cam/<camera>/<view>``. The depth is aligned to
+    the ``left`` view and stamped with that frame's time.
     """
 
-    program: str = "hold_home"
-    """A built-in program name (``policy/programs/<name>.py``) or a path to a
-    ``.py`` file defining ``run(robot)``."""
+    kind: str = "stereo_depth"
+    camera: str = MISSING
+    """The rig camera (a key of ``cameras``) whose stereo pair is matched."""
 
-    chunk_steps: int = 15
-    """Action rows returned per ``infer`` call (one row per eval tick); the
-    program sees a fresh observation at each chunk boundary."""
+    left: str = "left"
+    right: str = "right"
+    """The two camera views forming the rectified pair, e.g. ``left``/``right``
+    on a ZED or ``ir_left``/``ir_right`` on a RealSense."""
 
-    tools: PolicyToolsCfg = field(default_factory=PolicyToolsCfg)
-    """SAM3 and stereo service endpoints, independent of the policy server."""
+    view: str = "depth_fs"
+    """Published as ``cam/<camera>/<view>``. The live viewer shows ``depth_fs``."""
 
-    kinematics_urdf: str = ""
-    """Empty uses the bundled Rizon4s URDF; otherwise an explicit model path."""
+    model: str = "foundationstereo_fast"
+    """``foundationstereo_fast`` (real time) or ``foundationstereo`` (slow, exact)."""
 
-    parameters_file: str = ""
-    """Optional JSON object passed to the program as robot.parameters."""
+    url: str = ""
+    """Base URL of that model's ``dfc-tool-server``. Required outside sim."""
+
+    timeout_s: float = 5.0
+    rate_hz: float = 10.0
+    """Upper bound on depth frames per second; never faster than the camera."""
+
+    capacity: int = 4
+    focal_length_px: float = 0.0
+    baseline_m: float = 0.0
+    """Calibration of the pair at the published resolution. Leave both at 0 to
+    use the camera's own ``cam/<camera>/stereo`` calibration stream (RealSense
+    publishes one); set both where the camera publishes none (ZED)."""
 
     def __post_init__(self) -> None:
-        if not str(self.program).strip():
-            raise ValueError("policy.code.program must name a program")
-        if self.chunk_steps <= 0:
-            raise ValueError("policy.code.chunk_steps must be positive")
+        if self.kind != "stereo_depth":
+            raise ValueError(
+                f"policy stream kind must be 'stereo_depth', got {self.kind!r}"
+            )
+        if self.model not in ("foundationstereo_fast", "foundationstereo"):
+            raise ValueError(
+                "policy stream model must be 'foundationstereo_fast' or "
+                f"'foundationstereo', got {self.model!r}"
+            )
+        if self.left == self.right:
+            raise ValueError("policy stream left and right views must differ")
+        for name in ("timeout_s", "rate_hz"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"policy stream {name} must be finite and positive")
+        if self.capacity <= 0:
+            raise ValueError("policy stream capacity must be positive")
+        calibration = (self.focal_length_px, self.baseline_m)
+        if any(not math.isfinite(v) or v < 0 for v in calibration):
+            raise ValueError("policy stream calibration must be finite and not negative")
+        if (self.focal_length_px > 0) != (self.baseline_m > 0):
+            raise ValueError(
+                "set both policy stream focal_length_px and baseline_m, or neither"
+            )
+
+
+@dataclass
+class SkillPolicyCfg:
+    """Which skill a ``policy.kind=skills`` run asks the skill server for.
+
+    The skill server (``clients/dfc_skill_server``) serves the launchable
+    behaviours of the skill repository. The control service dials it at
+    ``policy.host:policy.port`` like any policy server, names the skill and its
+    arguments in its run hello, and then follows the joint targets the server
+    pushes, through the same gates as a ``stream`` run (``policy.stream``).
+    Set per run by the session daemon from the start command.
+    """
+
+    name: str = ""
+    """The behaviour to run (a name in the server's ``/catalog``)."""
+    arguments: Dict[str, Any] = field(default_factory=dict)
+    """Operator argument values; anything left out takes the skill's default."""
+    commit: str = ""
+    """The library commit the daemon's check resolved; the server refuses the run
+    if its checkout has moved since. Empty: whatever the server has now."""
+    connect_timeout_s: float = 5.0
+    """How long to wait for the server to answer the connection and the hello."""
 
 
 @dataclass
@@ -1217,7 +1283,9 @@ class PolicyCfg:
     """``remote`` — a live policy server; ``hold`` — no server: repeat the measured
     joint positions (stand still), an end-to-end smoke test of the eval path;
     ``stream`` — no server: an external policy program on this machine pushes
-    joint targets (see :attr:`stream`)."""
+    joint targets (see :attr:`stream`); ``skills`` — the skill server at
+    host/port runs a skill from the skill repository and pushes its joint
+    targets (see :attr:`skill`), checked like ``stream``."""
 
     require_server_contract: bool = False
     """Require canonical policy metadata on the inference connection.
@@ -1282,10 +1350,14 @@ class PolicyCfg:
     """Cosmos request camera mapping and expected state/action dimensions."""
 
     stream: StreamPolicyCfg = field(default_factory=StreamPolicyCfg)
-    """Streaming-policy limits and timeouts (used only when ``kind == "stream"``)."""
+    """Streaming-policy limits and timeouts (``kind`` ``stream`` and ``skills``)."""
 
-    code: CodePolicyCfg = field(default_factory=CodePolicyCfg)
-    """Local code-policy program and tool configuration."""
+    skill: SkillPolicyCfg = field(default_factory=SkillPolicyCfg)
+    """The skill a ``kind == "skills"`` run asks the skill server for."""
+
+    streams: Dict[str, PolicyStreamCfg] = field(default_factory=dict)
+    """Extra streams produced only while this policy runs, keyed by the name
+    the policy reads them under (``robot.stream("<key>")``)."""
 
     # -- request mapping (ACME endpoint adapter) --------------------------------
     acme_image_keys: Dict[str, str] = field(
@@ -1406,6 +1478,29 @@ class RuntimeCfg:
 
 
 @dataclass
+class SceneDepthCfg:
+    """Metric depth from the calibrated static stereo pair, published as a stream.
+
+    A hardware producer of the session: it reads the calibrated camera's two
+    rectified views, asks a dfc-tool-server for disparity and publishes
+    ``cam/<camera>/depth``. Off unless a rig turns it on and names its file.
+    """
+
+    enabled: bool = False
+    # JSON with side, left_camera, right_camera, image_size, K, baseline_m and
+    # T_base_camera (the left eye in that arm's base frame). Relative paths are
+    # under runtime.runtime_dir.
+    calibration_file: str = ""
+    stereo_url: str = "http://127.0.0.1:28093"
+    stereo_tool: str = "foundationstereo_fast"
+    rate_hz: float = 2.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.rate_hz) or self.rate_hz <= 0:
+            raise ValueError("scene_depth.rate_hz must be finite and positive")
+
+
+@dataclass
 class Config:
     """Top-level composed configuration."""
 
@@ -1420,6 +1515,12 @@ class Config:
     arms: Dict[str, ArmCfg] = field(default_factory=dict)
     # Likewise camera@cameras.<name> — set per rig.
     cameras: Dict[str, CameraCfg] = field(default_factory=dict)
+    # Stereo depth stream of the calibrated static camera — set per rig.
+    scene_depth: SceneDepthCfg = field(default_factory=SceneDepthCfg)
+    # Extra streams produced while the rig is idle in viewing, so the live
+    # viewer always has them. They stop when a run starts: during a run only the
+    # streams that run's policy asks for (`policy.streams`) exist. Set per rig.
+    viewing_streams: Dict[str, PolicyStreamCfg] = field(default_factory=dict)
 
 
 def register_configs() -> None:

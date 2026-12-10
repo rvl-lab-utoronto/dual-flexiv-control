@@ -7,6 +7,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 
 def test_primary_visualization_rates():
@@ -116,11 +117,12 @@ def test_scene_and_plot_consumers_subscribe_only_to_their_inputs():
 
 
 def test_dashboard_import_keeps_rerun_sdk_lazy():
+    pytest.importorskip("nicegui")
     check = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys; import dual_flexiv_control.dashboard.app; "
+            "import sys; import dual_flexiv_control.dashboard.page; "
             "raise SystemExit(int('rerun' in sys.modules))",
         ],
         check=False,
@@ -197,8 +199,14 @@ def test_collection_phase_renders_start_qpos_as_target():
         def update_followers(self, values):
             pass
 
+        def update_gripper_widths(self, widths):
+            self.gripper_widths = dict(widths)
+
         def update_commands(self, values):
             pass
+
+        def update_wrench(self, eef, wrench):
+            self.wrench = dict(wrench)
 
         def update_factr(self, values):
             pass
@@ -309,9 +317,78 @@ def test_viser_model_scale_is_applied_to_meshes_and_kinematics(monkeypatch):
         0.124,
         0.004,
     )
-    assert fake_scene.mesh_scales[
-        "/robot/test/flange/visual/grav_gripper/mesh"
-    ] == (0.002, 0.002, 0.002)
+    # The gripper is Flexiv's articulated model (millimetre meshes), scaled with the arm.
+    gripper = "/robot/test/flange/gripper/grav_base_link"
+    assert fake_scene.mesh_scales[f"{gripper}/visual/visual_0/mesh"] == (0.002, 0.002, 0.002)
+    np.testing.assert_allclose(
+        fake_scene.frames[f"{gripper}/left_outer_bar"].position, (0.0, -0.065, 0.165))
+    assert model.gripper_width is None       # drawn open until a width is measured
+
+
+def test_the_follower_gripper_is_drawn_at_its_measured_width(monkeypatch):
+    from dual_flexiv_control.visualization import geometry
+    from dual_flexiv_control.viser import scene as scene_module
+
+    class Handle:
+        def __init__(self, name, **kwargs):
+            self.name = name
+            self.position = kwargs.get("position", (0.0, 0.0, 0.0))
+            self.wxyz = kwargs.get("wxyz", (1.0, 0.0, 0.0, 0.0))
+            self.visible = kwargs.get("visible", True)
+
+    class FakeScene:
+        def __init__(self):
+            self.frames = {}
+
+        def add_frame(self, name, *args, **kwargs):
+            self.frames[name] = Handle(name, **kwargs)
+            return self.frames[name]
+
+        def add_mesh_trimesh(self, name, mesh, **kwargs):
+            return Handle(name)
+
+        add_mesh_simple = lambda self, name, vertices, faces, **kwargs: Handle(name)  # noqa: E731
+
+    fake_mesh = SimpleNamespace(vertices=np.zeros((3, 3)), faces=np.asarray(((0, 1, 2),)))
+    fake_mesh.copy = lambda: fake_mesh
+    monkeypatch.setattr(scene_module, "_load_mesh", lambda _path, _decimation=1: fake_mesh)
+
+    # The model itself: the pads are the measured width apart over the whole range,
+    # which the vendor's straight-line mimic law alone does not give in mid-travel.
+    tree = geometry.driven_tree()
+    def gap(value):
+        poses = geometry.driven_poses(tree, value)
+        return poses["right_finger_tcp"][1, 3] - poses["left_finger_tcp"][1, 3]
+    assert abs(gap(0.05) - 0.05) > 0.003
+    for width in (0.0, 0.016, 0.05, 0.08, 0.1):
+        assert abs(gap(geometry.gripper_driver_value(tree, width)) - width) < 2e-4
+    assert abs(gap(geometry.gripper_driver_value(tree, 0.3)) - 0.1) < 2e-4      # clamped
+    # The fingers stay parallel: only the bars turn.
+    poses = geometry.driven_poses(tree, 0.03)
+    np.testing.assert_allclose(poses["left_finger_tip"][:3, :3], np.eye(3), atol=1e-9)
+    assert not np.allclose(poses["left_outer_bar"][:3, :3], np.eye(3))
+
+    fake_scene = FakeScene()
+    chain = (geometry.Link("flange", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),)
+    model = scene_module.RobotModel(
+        SimpleNamespace(scene=fake_scene), "/robot/test", chain,
+        {"translation": (0.0, 0.0, 0.0), "quat_xyzw": (0.0, 0.0, 0.0, 1.0)},
+        follower_gripper=True,
+    )
+    bar = fake_scene.frames["/robot/test/flange/gripper/grav_base_link/left_outer_bar"]
+    open_wxyz = tuple(bar.wxyz)
+    model.set_gripper_width(0.0)
+    assert model.gripper_width == 0.0 and tuple(bar.wxyz) != open_wxyz
+    closed = tuple(bar.wxyz)
+    model.set_gripper_width(float("nan"))                      # an unusable reading changes nothing
+    assert model.gripper_width == 0.0 and tuple(bar.wxyz) == closed
+
+    # The scene sets only the measured arms, and says what it drew.
+    scene = object.__new__(scene_module.RobotScene)
+    scene.real = {"right": model}
+    assert scene.gripper_summary() == "right 0.0 mm"
+    scene.update_gripper_widths({"right": 0.0421, "left": 0.01})
+    assert scene.gripper_summary() == "right 42.1 mm"
 
 
 def test_factr_mesh_repair_preserves_bounds_and_is_disk_cached(
@@ -400,6 +477,11 @@ def test_live_factr_model_uses_original_high_fidelity_cad(monkeypatch):
 
         def add_label(self, *_args, **kwargs):
             return SimpleNamespace(visible=kwargs.get("visible", True))
+
+        def add_mesh_simple(self, *_args, **kwargs):      # the mount collision boxes
+            return SimpleNamespace(visible=kwargs.get("visible", True))
+
+        add_line_segments = add_mesh_simple
 
     monkeypatch.setattr(scene_module, "RobotModel", Model)
     monkeypatch.setattr(geometry, "parse_chain", lambda *_args: ())
@@ -950,7 +1032,7 @@ def _scene_cloud_calibration(tmp_path, **changes):
 
 
 def test_scene_cloud_places_stereo_points_through_the_calibrated_arm_base(tmp_path):
-    from dual_flexiv_control.viser import scene_cloud
+    from dual_flexiv_control import scene_depth as scene_cloud
     from dual_flexiv_control.visualization import geometry
 
     path, cameras = _scene_cloud_calibration(tmp_path)
@@ -972,20 +1054,24 @@ def test_scene_cloud_places_stereo_points_through_the_calibrated_arm_base(tmp_pa
     )
 
 
-def test_scene_cloud_calibration_is_found_or_explained(tmp_path, monkeypatch):
-    from dual_flexiv_control.viser import scene_cloud
+def test_scene_depth_calibration_comes_from_the_rig_config(tmp_path):
+    from types import SimpleNamespace
 
-    monkeypatch.delenv("DFC_SCENE_CLOUD_CALIBRATION", raising=False)
-    _path, cameras = _scene_cloud_calibration(tmp_path)
-    assert scene_cloud.find_calibration(str(tmp_path), cameras)[0] is None
-    folder = tmp_path / "calibrations"
-    folder.mkdir()
-    (tmp_path / "cal.parameters.json").rename(folder / "cal.parameters.json")
-    found, note = scene_cloud.find_calibration(str(tmp_path), cameras)
-    assert found is not None and "cal.parameters.json" in note
+    from dual_flexiv_control import scene_depth
+
+    path, cameras = _scene_cloud_calibration(tmp_path)
+    cfg = SimpleNamespace(enabled=True, calibration_file="cal.parameters.json")
+    found, note = scene_depth.configured_calibration(cfg, str(tmp_path), cameras)
+    assert found is not None and "cal.parameters.json" in note  # relative to the runtime dir
+    cfg.calibration_file = str(path)
+    assert scene_depth.configured_calibration(cfg, "/nowhere", cameras)[0] is not None
+    cfg.calibration_file = ""
+    assert "calibration_file" in scene_depth.configured_calibration(cfg, str(tmp_path), cameras)[1]
+    cfg.enabled, cfg.calibration_file = False, str(path)
+    assert scene_depth.configured_calibration(cfg, str(tmp_path), cameras)[0] is None
     bad, _ = _scene_cloud_calibration(tmp_path, left_camera="overhead")
-    monkeypatch.setenv("DFC_SCENE_CLOUD_CALIBRATION", str(bad))
-    found, note = scene_cloud.find_calibration(str(tmp_path), cameras)
+    cfg.enabled, cfg.calibration_file = True, str(bad)
+    found, note = scene_depth.configured_calibration(cfg, str(tmp_path), cameras)
     assert found is None and "overhead" in note
 
 
@@ -997,7 +1083,7 @@ def test_scene_depth_producer_publishes_depth_stamped_with_the_source_frames(tmp
     from dual_flexiv_control.streams import StreamRegistry
     from dual_flexiv_control.streams import StreamSpec
     from dual_flexiv_control.streams import StreamWriter
-    from dual_flexiv_control.viser import scene_cloud
+    from dual_flexiv_control import scene_depth as scene_cloud
 
     path, cameras = _scene_cloud_calibration(tmp_path)
     cal = scene_cloud.load_calibration(path, cameras)
@@ -1020,9 +1106,16 @@ def test_scene_depth_producer_publishes_depth_stamped_with_the_source_frames(tmp
             raise ConnectionRefusedError("refused")
         return np.full(left.shape[:2], 2.0, np.float32)
 
-    producer = scene_cloud.SceneDepthProducer(
-        str(tmp_path), cal, rate_hz=200.0, disparity=disparity, tool="fake",
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(
+        enabled=True, calibration_file=str(path), stereo_url="http://x", stereo_tool="fake",
+        rate_hz=200.0,
     )
+    producer = scene_cloud.SceneDepthProducer(
+        cfg, cameras, str(tmp_path), run_id, disparity=disparity,
+    )
+    assert [spec.name for spec in producer.declare_streams()] == ["cam/static/depth"]
     stop = threading.Event()
     thread = threading.Thread(target=producer.run, args=(stop,), daemon=True)
     reader = None

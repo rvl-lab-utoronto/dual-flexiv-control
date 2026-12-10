@@ -6,6 +6,8 @@ import numpy as np
 
 from ...cameras import camera_stream_name
 from ...cameras import camera_streams_to_specs
+from ...cameras import publishes_stereo_calibration
+from ...cameras import stereo_calibration_spec
 from ...configs import CameraCfg
 from ...configs import RuntimeCfg
 from ...process import StreamProducerNode
@@ -23,7 +25,10 @@ class RealSenseInterface(StreamProducerNode):
         self._source: RealSenseSource | FakeRealSenseSource | None = None
 
     def declare_streams(self) -> list[StreamSpec]:
-        return camera_streams_to_specs(self.cam_name, self.cam)
+        specs = camera_streams_to_specs(self.cam_name, self.cam)
+        if publishes_stereo_calibration(self.cam):
+            specs.append(stereo_calibration_spec(self.cam_name, self.cam))
+        return specs
 
     def open_source(self) -> None:
         self._source = FakeRealSenseSource(self.cam) if self.sim else RealSenseSource(self.cam)
@@ -33,10 +38,16 @@ class RealSenseInterface(StreamProducerNode):
         frames = self._source.read()
         if not frames:
             return None
-        return {
+        sample = {
             camera_stream_name(self.cam_name, view): np.ascontiguousarray(frame).reshape(-1)
             for view, frame in frames.items()
         }
+        if publishes_stereo_calibration(self.cam):
+            # Sent with every frame so a consumer that attaches late still has it.
+            calibration = self._source.stereo_calibration()
+            spec = stereo_calibration_spec(self.cam_name, self.cam)
+            sample[spec.name] = np.asarray(calibration, dtype=np.float64)
+        return sample
 
     def close_source(self) -> None:
         if self._source is not None:

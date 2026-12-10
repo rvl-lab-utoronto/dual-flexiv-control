@@ -1,0 +1,47 @@
+defaults:
+  - stream
+  - _self_
+
+# Wooden Jenga: feel every reachable block, then take the loosest one out.
+#
+# A streaming policy: the program (policy/programs/wooden_jenga.py) runs outside
+# the control service, sends joint targets at 100 Hz and reads the arm's force
+# on every one. Start it first, then this eval (docs/wooden-jenga.md):
+#
+#   python examples/run_code_policy_stream.py <runtime_dir> <parameters.json> \
+#       --program wooden_jenga --policy wooden_jenga
+#   dual-flexiv-control rig=right_wrist runtime.phase=eval policy=wooden_jenga task=wooden_jenga
+#
+# This policy asks for two extra streams, produced only while a run of it is
+# active (docs/policy-streams.md): Fast-FoundationStereo depth for the static
+# camera and for the wrist camera. They need the fast stereo server
+# (docs/perception-servers.md); `url` below is where serve.sh puts it.
+name: wooden_jenga
+kind: stream
+
+streams:
+  static_depth:
+    kind: stereo_depth
+    camera: static
+    left: left
+    right: right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 10.0
+    # This rig's static ZED 2i (SN39327923) at 1280x720, from its factory
+    # calibration; the same numbers as the stacking and take-block calibrations.
+    focal_length_px: 989.6666870117188
+    baseline_m: 0.120038
+  wrist_depth:
+    kind: stereo_depth
+    # The right_wrist rig's wrist RealSense. Its colour view has no stereo
+    # partner, so the pair is its two imagers (ir_left/ir_right); the depth is
+    # aligned to ir_left, not to the colour image.
+    camera: wrist_right
+    left: ir_left
+    right: ir_right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 10.0
+    # No focal_length_px/baseline_m: the RealSense publishes its own
+    # (cam/wrist_right/stereo).

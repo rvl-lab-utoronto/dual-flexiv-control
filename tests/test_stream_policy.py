@@ -140,6 +140,46 @@ def test_program_learns_the_run_from_the_hello(gw):
         assert gateway.connected and gateway.client_name == "test-program"
 
 
+def test_hello_names_the_policy_and_task_and_records_the_programs_entry(gw):
+    from dfc_policy_client import PolicyClient as Client
+
+    gateway = gw.make(policy="wooden_jenga", task_name="wooden_jenga_right")
+    entry = {"entry": "jenga_take_block", "kind": "program", "arguments": {"max_attempts": 3}}
+    client = Client(gw.runtime_dir, name="dfc-program-server", program=entry, retry_s=0.02)
+    with client.wait_for_episode(3.0) as episode:
+        assert episode.info["policy"] == "wooden_jenga"
+        assert (episode.task, episode.task_name) == ("demo", "wooden_jenga_right")
+        assert _wait(lambda: gateway.client_program is not None)
+        assert gateway.client_program == entry
+
+
+def test_an_older_client_without_a_program_entry_still_connects(gw):
+    gateway = gw.make()
+    ws, hello = _raw(gateway)  # a v1 hello with no "program"
+    try:
+        assert hello["type"] == "hello" and hello["policy"] == "" and hello["task_name"] == ""
+        assert gateway.client_program is None
+    finally:
+        ws.close()
+
+
+def test_an_oversized_or_odd_program_entry_is_dropped_not_recorded(gw):
+    gateway = gw.make()
+    ws, hello = _raw(gateway, {"type": "hello", "protocol": 1, "name": "raw", "pid": 1,
+                               "program": {"source": "x" * 20000}})
+    try:
+        assert hello["type"] == "hello" and gateway.client_program is None
+    finally:
+        ws.close()
+    gateway = gw.make()
+    ws, hello = _raw(gateway, {"type": "hello", "protocol": 1, "name": "raw", "pid": 1,
+                               "program": "not a dict"})
+    try:
+        assert hello["type"] == "hello" and gateway.client_program is None
+    finally:
+        ws.close()
+
+
 def test_accepted_targets_are_handed_over_newest_first(gw):
     gateway = gw.make()
     assert gateway.newest() is None and gateway.silence_s() is None
@@ -313,6 +353,19 @@ def test_done_carries_the_programs_outcome(gw):
     assert gateway.lost is None  # an ended run is not a lost program
 
 
+def test_done_with_an_error_is_kept_and_is_never_a_success(gw):
+    gateway = gw.make()
+    with gw.client.wait_for_episode(3.0) as episode:
+        threading.Thread(
+            target=lambda: (_wait(lambda: gateway.done is not None), gateway.end("done")),
+            daemon=True,
+        ).start()
+        assert episode.done(success=True, note="gave up",
+                            error="ValueError: push_m 0.050 m is too deep") == "done"
+    assert gateway.done == {"success": False, "note": "gave up",
+                            "error": "ValueError: push_m 0.050 m is too deep"}
+
+
 def test_end_tells_the_program_why_and_admits_nobody_after(gw):
     gateway = gw.make()
     with gw.client.wait_for_episode(3.0) as episode:
@@ -401,7 +454,7 @@ def rollout(tmp_path):
         layout = DFCStateActionLayout.bimanual_qpos()
         cfg = SimpleNamespace(kind="stream", stream=StreamPolicyCfg(**{
             "ready_timeout_s": 5.0, "silence_timeout_s": 0.0, **stream_cfg}))
-        session = StreamSession(str(runtime_dir), "run1", task="demo", instruction="do it",
+        session = StreamSession(str(runtime_dir), "run1", task="demo", instruction="do it", simulated=True,
                                 max_joint_vel=max_joint_vel)
         policy = build_policy(cfg, layout, None, stream_session=session,
                               home_q={"left": HOME, "right": HOME})
@@ -439,6 +492,42 @@ def rollout(tmp_path):
         thread.join(timeout=5.0)
     for policy in state.policies:
         policy.close()
+
+
+def test_the_eval_node_reports_how_the_rollout_ended(tmp_path):
+    from dual_flexiv_control.policy.loop import EvalNode
+    from dual_flexiv_control.run_reports import EVAL_END
+    from dual_flexiv_control.run_reports import read_report
+
+    node = SimpleNamespace(runtime=SimpleNamespace(runtime_dir=str(tmp_path)), run_id="run1",
+                           _rollout_failure=EvalNode._rollout_failure)
+    failed = SimpleNamespace(failure="ValueError: too deep", skill_name="wooden_jenga_sweep")
+    EvalNode._report_rollout_end(node, failed, SimpleNamespace(stop_reason="policy_error: x"))
+    assert read_report(tmp_path, "run1", EVAL_END) == {
+        "failure": "ValueError: too deep", "skill": "wooden_jenga_sweep",
+        "stop_reason": "policy_error: x", "ts": pytest.approx(time.time(), abs=60)}
+    # No policy was built (or one that never fails): nothing failed.
+    EvalNode._report_rollout_end(node, None, None)
+    assert read_report(tmp_path, "run1", EVAL_END)["failure"] is None
+    EvalNode._report_rollout_end(node, object(), SimpleNamespace(stop_reason=None))
+    assert read_report(tmp_path, "run1", EVAL_END)["failure"] is None
+
+
+def test_a_failed_rollouts_episode_is_labelled_only_by_the_operator():
+    from dual_flexiv_control.policy.loop import EvalNode
+
+    def success(policy, selected=None):
+        node = SimpleNamespace(_selected_success=lambda: selected,
+                               _rollout_failure=EvalNode._rollout_failure)
+        return EvalNode._episode_success(node, policy)
+
+    failed = SimpleNamespace(failure="ValueError: too deep", reported_success=False)
+    assert success(failed) is None
+    assert success(failed, selected=False) is False  # the operator's label stands
+    assert success(SimpleNamespace(failure=None, reported_success=False)) is False
+    assert success(SimpleNamespace(reported_success=True)) is True
+    assert EvalNode._rollout_failure(None) is None
+    assert EvalNode._rollout_failure(SimpleNamespace(failure="")) is None
 
 
 def test_build_policy_returns_a_stream_policy_and_requires_joint_position_control(tmp_path):
@@ -606,6 +695,7 @@ def test_program_disconnecting_ends_the_run_and_keeps_the_frames(rollout):
     run.join()
     assert run.error is None  # not a failure: the run ends and the episode is saved
     assert run.loop.stop_reason.startswith("policy_disconnected:")
+    assert run.policy.failure is None  # a program may simply leave; a skill server may not
     assert 0 < len(run.frames) < 10_000
     np.testing.assert_allclose(run.brain.last_q("left"), target)  # holding the last target
 
@@ -636,6 +726,25 @@ def test_done_ends_the_run_and_reports_the_programs_outcome(rollout):
     assert run.loop.stop_reason.startswith("policy_done")
     assert run.policy.reported_success is True
     assert run.policy.server_metadata["stream"]["note"] == "in the bin"
+    assert run.policy.failure is None and run.policy.server_metadata["stream"]["error"] is None
+
+
+def test_a_program_that_ends_with_an_error_fails_the_rollout(rollout):
+    """Seen on the rig: a skill refused its arguments after 1.5 s and the run was
+    reported as a normal finished eval."""
+    error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+    run = rollout.make(num_timesteps=10_000)
+    run.start()
+    with rollout.client.wait_for_episode(3.0) as episode:
+        episode.command(q={"left": HOME, "right": HOME + 0.1})
+        assert episode.done(success=False, note=error, error=error) == "done"
+    run.join()
+    assert run.error is None  # still a clean end: the frames so far are saved
+    assert run.policy.failure == error
+    assert run.loop.stop_reason == f"policy_error: {error}"
+    assert run.policy.reported_success is False
+    assert run.policy.server_metadata["stream"]["error"] == error
+    assert run.policy.skill_name is None  # a program, not a skill run
 
 
 def test_operator_stop_reaches_the_program(rollout):
@@ -776,6 +885,9 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
         "cameras.static.width=64", "cameras.static.height=48",
         "task.eval.num_timesteps=60",          # 4 s at 15 Hz
         "policy.stream.ready_timeout_s=4",
+        # Both arms stream here; the rig's scene calibration covers only the
+        # right arm (and is not in this tmp runtime), so run this sim test ungated.
+        "scene_depth.enabled=false", "scene_depth.calibration_file=''",
     ]
     log_path = tmp_path / "daemon.log"
     with open(log_path, "w") as logf:
@@ -905,6 +1017,33 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
         assert streams.latest("left/q").age_s() < 0.5
         assert owner.state["state"] == "viewing" and not owner.state.get("arms_down")
         assert not os.path.exists(stream_gateway.socket_path(runtime_dir))
+
+        # 4. A program that ends with an error (what the skill server sends when a
+        #    skill raises): the run is failed, with the error, not "eval finished".
+        run_seq = start_eval()
+        error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+        refusing = PolicyClient(runtime_dir, name="refuses", retry_s=0.05)
+        episode = refusing.wait_for_episode(60.0)
+        assert episode is not None, tail()
+        with episode:
+            held = episode.wait_q("left")
+            for _ in range(60):
+                episode.command(q={"left": held})
+                time.sleep(0.01)
+            assert episode.done(success=False, note=error, error=error) == "done"
+        outcome = wait_ended(run_seq)
+        assert outcome["outcome"] == "failed", (outcome, tail())
+        assert outcome["exitcode"] == 0 and outcome["error"] == error, outcome
+        assert error in outcome["detail"] and "finished" not in outcome["detail"], outcome
+        assert len(_episode_metadata(datasets)) == 3, tail()
+        third = _episode_metadata(datasets)[-1]
+        assert third["rollout"]["stop_reason"] == f"policy_error: {error}", third["rollout"]
+        assert third["policy"]["server"]["stream"]["error"] == error
+        # Saved, marked as a failed run, and not labelled a failure of the task.
+        assert third["rollout"]["failed"] is True and third["rollout"]["failure"] == error
+        assert third["metrics"] == {}
+        assert "saved to the dataset, marked as a failed run" in outcome["detail"], outcome
+        assert first["rollout"]["failed"] is False and second["rollout"]["failed"] is False
         streams.close()
     finally:
         if program is not None and program.poll() is None:
@@ -923,3 +1062,116 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
                 daemon.wait(timeout=30.0)
             except subprocess.TimeoutExpired:
                 daemon.kill()
+
+
+# ---------------------------------------------------------------------------
+# Skill runs (policy.kind=skills): how they fail
+# ---------------------------------------------------------------------------
+
+
+SKILL_ERROR = "StaleDataError: stream 'right/q': newest sample is 0.21s old (limit 0.2s)"
+
+
+@pytest.fixture
+def skill_server():
+    """A stand-in skill server: accepts any skill, then behaves as asked.
+
+    ``error``: one target, then ``done`` with an error (what the real server
+    sends when a skill raises); ``vanish``: one target, then it disconnects;
+    ``hold``: keeps holding the origin until the run ends it.
+    """
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.server import serve
+
+    state = SimpleNamespace(behaviour="error", servers=[])
+
+    def handler(ws):
+        ws.send(msgpack.packb({"serving_backend": stream_gateway.SKILL_BACKEND,
+                               "protocol": stream_gateway.SKILL_PROTOCOL_VERSION}))
+        hello = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+        ws.send(msgpack.packb({"type": "accept", "skill": hello["skill"], "commit": "c0ffee",
+                               "arguments": hello.get("arguments") or {}}))
+        start = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+
+        def target():
+            ws.send(msgpack.packb({"type": "target", "t_ns": time.monotonic_ns(),
+                                   "q": start["origin"]}))
+
+        try:
+            target()
+            if state.behaviour == "vanish":
+                return
+            if state.behaviour == "error":
+                ws.send(msgpack.packb({"type": "done", "success": False, "note": SKILL_ERROR,
+                                       "error": SKILL_ERROR}))
+            while True:
+                if state.behaviour == "hold":
+                    target()
+                try:
+                    message = msgpack.unpackb(ws.recv(timeout=0.01), raw=False)
+                except TimeoutError:
+                    continue
+                if message.get("type") == "end":
+                    return
+        except ConnectionClosed:
+            return
+
+    def start(behaviour: str) -> int:
+        state.behaviour = behaviour
+        server = serve(handler, "127.0.0.1", 0, compression=None)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        state.servers.append(server)
+        return server.socket.getsockname()[1]
+
+    state.start = start
+    yield state
+    for server in state.servers:
+        server.shutdown()
+
+
+def _skill_run(rollout, port: int, **make):
+    run = rollout.make(**make)
+    run.policy.cfg = SimpleNamespace(
+        kind="skills", host="127.0.0.1", port=port, name="skills", stream=run.policy.cfg.stream,
+        skill=SimpleNamespace(name="wooden_jenga_sweep", arguments={"push_m": 0.03}, commit="",
+                              connect_timeout_s=2.0))
+    run.policy.skills = True
+    return run
+
+
+def test_a_skill_that_ends_with_an_error_fails_the_rollout(rollout, skill_server):
+    run = _skill_run(rollout, skill_server.start("error"), num_timesteps=10_000)
+    run.start()
+    run.join()
+    assert run.error is None
+    assert run.policy.failure == SKILL_ERROR
+    assert run.policy.skill_name == "wooden_jenga_sweep"
+    assert run.loop.stop_reason == f"policy_error: {SKILL_ERROR}"
+    assert run.policy.server_metadata["skill"]["name"] == "wooden_jenga_sweep"
+
+
+def test_a_skill_server_that_disconnects_fails_the_rollout(rollout, skill_server):
+    run = _skill_run(rollout, skill_server.start("vanish"), num_timesteps=10_000)
+    run.start()
+    run.join()
+    assert run.error is None
+    assert run.policy.failure is not None
+    assert run.policy.failure.startswith("policy_disconnected:")
+
+
+def test_a_skill_cut_off_by_the_time_limit_fails_the_rollout(rollout, skill_server):
+    run = _skill_run(rollout, skill_server.start("hold"), num_timesteps=10)
+    run.start()
+    run.join()
+    assert run.error is None and run.loop.timesteps_done == 10
+    assert "did not finish within the run's time limit" in run.policy.failure
+
+
+def test_the_operator_stopping_a_skill_is_not_a_failure(rollout, skill_server):
+    run = _skill_run(rollout, skill_server.start("hold"), num_timesteps=10_000)
+    run.start()
+    assert _wait(lambda: run.policy.gateway is not None and run.policy.gateway.accepted > 3)
+    run.stop.set()
+    run.join()
+    assert run.error is None
+    assert run.policy.failure is None

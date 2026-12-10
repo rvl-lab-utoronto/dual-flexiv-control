@@ -40,7 +40,9 @@ class CollisionWorld:
     """Arm self-collisions, static boxes, tool boxes and stationary other arms.
 
     All scene transforms are relative to the moving arm's base. Adjacent URDF
-    links are excluded from self checks. Attached tool boxes may touch the final
+    links are excluded from self checks. An obstacle may carry ``name`` (used
+    in collision reports) and ``ignore_links``: arm links that are fixed to it
+    and so never checked against it. Attached tool boxes may touch the final
     movable link, but are checked against other links and the scene.
     """
 
@@ -56,6 +58,8 @@ class CollisionWorld:
         self.last_collision = None
         self.last_collision_details = None
         self._obstacle_specs = {}
+        # Static body -> arm links never checked against it (a link bolted to it).
+        self._ignored = {}
         try:
             self._mesh_shapes = self._collision_shapes()
             self.moving = self._make_arm("active")
@@ -67,8 +71,12 @@ class CollisionWorld:
                 pose, size = _box(spec)
                 body = self._body_box(size)
                 self._place(body, pose)
-                self.static.append((body, f"obstacle[{i}]"))
+                self.static.append((body, str(spec.get("name") or f"obstacle[{i}]")))
                 self._obstacle_specs[body] = spec
+                ignored = spec.get("ignore_links") or ()
+                if isinstance(ignored, str) or not all(isinstance(v, str) for v in ignored):
+                    raise PlanningError("obstacle ignore_links must be a list of link names")
+                self._ignored[body] = frozenset(ignored)
             for i, spec in enumerate(other_arms):
                 base = transform(spec["base_pose"], "other arm base pose")
                 frames = model.link_poses(model.validate_q(spec["q"], bounded=True))
@@ -94,7 +102,8 @@ class CollisionWorld:
             indices = {body: i for i, body in enumerate(self._body_ids)}
             self._query_pairs = [(a[0], b[0], a[3], b[3]) for a, b in self._pairs]
             self._query_pairs.extend((a[0], b, a[3], name)
-                                     for a in self.moving for b, name in self.static)
+                                     for a in self.moving for b, name in self.static
+                                     if a[1] not in self._ignored.get(b, ()))
             self._pair_indices = np.asarray(
                 [(indices[a], indices[b]) for a, b, _, _ in self._query_pairs], dtype=int
             ).reshape(-1, 2)
@@ -164,10 +173,16 @@ class CollisionWorld:
             self.last_collision = "joint limits"
             return False
         frames = self.model.link_poses(q)
-        for body, link, local, _ in self.moving:
-            self._place(body, frames[link] @ local)
+        # One quaternion conversion for all bodies: per-body conversion dominated
+        # the check when a gripper is modelled with many boxes.
+        from scipy.spatial.transform import Rotation
+
+        poses = np.stack([frames[link] @ local for _, link, local, _ in self.moving])
+        quats = Rotation.from_matrix(poses[:, :3, :3]).as_quat()
         self.last_collision_details = None
         for i, (body, _, _, _) in enumerate(self.moving):
+            self.bullet.resetBasePositionAndOrientation(
+                body, poses[i, :3, 3].tolist(), quats[i].tolist(), physicsClientId=self.client)
             self._aabbs[i] = self.bullet.getAABB(body, physicsClientId=self.client)
         a = self._aabbs[self._pair_indices[:, 0]]
         b = self._aabbs[self._pair_indices[:, 1]]
@@ -441,11 +456,27 @@ class RobotPlanning:
 
     def joint_path(self, side, goal, *, obstacles, start=None, **kwargs):
         return self._call(self.planner.plan, self.kinematics._q(side, start), goal,
-                          obstacles=obstacles, **kwargs)
+                          obstacles=self._with_mount(side, obstacles, kwargs), **kwargs)
 
     def cartesian_path(self, side, target, *, obstacles, start=None, **kwargs):
         return self._call(self.planner.cartesian, self.kinematics._q(side, start), target,
-                          obstacles=obstacles, **kwargs)
+                          obstacles=self._with_mount(side, obstacles, kwargs), **kwargs)
+
+    @staticmethod
+    def _with_mount(side, obstacles, kwargs):
+        """``obstacles`` plus the rig's mount and static camera (``rig_model``).
+
+        Always, for every collision-checked plan: the mount is part of the rig,
+        not of a program's scene, and no argument leaves it out.
+        """
+        if kwargs.get("check_collisions", True) is False:
+            return obstacles
+        from .rig_model import RigModelError, mount_obstacles
+
+        try:
+            return [*obstacles, *mount_obstacles(side)]
+        except RigModelError as exc:
+            raise PlanningError(str(exc)) from exc
 
     def _call(self, method, *args, **kwargs):
         try:

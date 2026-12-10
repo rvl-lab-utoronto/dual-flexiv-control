@@ -29,14 +29,13 @@ session drops back to VIEWING with the hardware untouched.
   exact replay of the active run command,
   ``{"cmd": "reconnect_arm", "side": "<side>"}`` / ``{"cmd": "respawn_camera",
   "name": "zed:<name>"}`` (replace that hardware node now, when no run needs
-  it), ``{"cmd": "start_factr"}`` / ``{"cmd": "stop_factr"}`` /
-  ``{"cmd": "restart_factr"}`` (launch, stop, or gracefully replace only the
-  external FACTR-Server processes — grav-comp leaders + API relay — when
-  ``factr.launch.enabled``; start arms a plain delayed launch — legacy,
-  the services now auto-start with the daemon), ``{"cmd": "enable_grav_comp"}`` /
-  ``{"cmd": "disable_grav_comp"}`` (legacy command names: POST every leader
-  relay to energize it, or ramp every torque term to zero and disable Dynamixel
-  torque mode over ~3s),
+  it), ``{"cmd": "stop_factr"}`` / ``{"cmd": "restart_factr"}`` (stop, or
+  gracefully replace, only the external FACTR-Server processes — grav-comp
+  leaders + API relay — when ``factr.launch.enabled``; they start with the
+  daemon, and a restart from stopped starts them again),
+  ``{"cmd": "enable_leader_torque"}`` / ``{"cmd": "disable_leader_torque"}``
+  (POST every leader relay to energize it, or ramp every torque term to zero
+  and disable Dynamixel torque mode over ~3s),
   ``{"cmd": "enable_force_feedback"}`` /
   ``{"cmd": "disable_force_feedback"}`` (ramp follower-force feedback on every
   leader independently of gravity compensation),
@@ -101,11 +100,15 @@ import numpy as np
 
 from .configs import Config
 from .configs import register_configs
+from . import last_seen
 from .interfaces.factr.launch import FactrServerSupervisor
 from .orphans import sweep as orphan_sweep
 from .orphans import tag_supervisor
+from .policy_streams import build_policy_stream_nodes
+from .policy_streams import build_viewing_stream_nodes
 from .process import run_node
 from .run_reports import arm_fault_report
+from .run_reports import EVAL_END
 from .run_reports import SAVED_EPISODE
 from .run_reports import read_report
 from .session_socket import DEFAULT_LEASE_TIMEOUT_S
@@ -115,12 +118,14 @@ from .streams.registry import StreamRegistry
 from .streams.registry import cleanup_run
 from .streams.registry import cleanup_sub
 from .streams.stream import StreamReader
+from .system import _HARDWARE_GRACE_S
 from .system import _escalate
 from .system import _shutdown
 from .system import active_coeffs
 from .system import build_consumer
 from .system import build_hardware_nodes
 from .system import make_run_id
+from .system import workspace_file
 from .interfaces.flexiv.interface import EnterControl
 from .interfaces.flexiv.interface import GripperCommand
 from .interfaces.flexiv.interface import HomeCommand
@@ -164,6 +169,7 @@ _ARM_BOOT_GRACE_S = 45.0
 #: Generous: ``enter_control()`` (Enable/brake release) blocks without ticking
 #: telemetry for several seconds.
 _ARM_FRESH_S = 20.0
+_LAST_SEEN_PERIOD_S = 2.0  # how often a live arm's joint positions are saved for the dashboards
 #: Cooperative grace when replacing a live arm node on ``reconnect_arm``.
 _ARM_KILL_GRACE_S = 2.0
 #: How long a queued (pending) start waits for the arms to finish winding down
@@ -171,8 +177,7 @@ _ARM_KILL_GRACE_S = 2.0
 #: the moment the session is otherwise idle (a stopping run's save does not
 #: eat into it — an episode save may legitimately take minutes).
 _PENDING_WINDDOWN_S = 20.0
-#: Periodic orphan-sweep cadence (tag-based detector only; the boot sweep also
-#: runs the legacy heuristic — see :mod:`dual_flexiv_control.orphans`).
+#: Periodic orphan-sweep cadence (see :mod:`dual_flexiv_control.orphans`).
 _ORPHAN_SWEEP_S = 300.0
 
 #: session.json filename under the runtime dir (one session per runtime dir).
@@ -200,13 +205,28 @@ def parse_command(line: str) -> dict | None:
     return cmd if isinstance(cmd, dict) and isinstance(cmd.get("cmd"), str) else None
 
 
-def classify_outcome(phase: str, exitcode: int | None, stopping: bool) -> tuple[str, str]:
+def classify_outcome(
+    phase: str, exitcode: int | None, stopping: bool, failure: str | None = None,
+    *, skill: str | None = None, saved: bool = True,
+) -> tuple[str, str]:
     """(outcome, human detail) for a consumer that exited with ``exitcode``.
 
     A clean exit after a user stop means the collection or partial eval episode
     saved; a clean self-exit means the run hit its target; anything non-zero is
-    a crash.
+    a crash. ``failure`` is why an eval rollout failed although it exited
+    cleanly (e.g. the error ``skill`` ended with): that run is ``failed``.
+    ``saved`` says whether that rollout's episode was saved.
     """
+    if exitcode == 0 and failure and phase == EVAL:
+        what = (
+            f"skill run failed — {skill}" if skill
+            else "eval failed — the policy program reported an error"
+        )
+        kept = (
+            "The episode recorded up to then was saved to the dataset, marked as a "
+            "failed run." if saved else "No episode was saved."
+        )
+        return "failed", f"{what}: {failure.rstrip('. ')}. {kept}"
     if exitcode == 0:
         if stopping:
             if phase == COLLECTION:
@@ -275,17 +295,28 @@ class SessionState:
     #: is respawned to IDLE telemetry automatically; runs it would feed are
     #: refused until it is back. Never auto-enters control.
     arms_down: list = field(default_factory=list)
+    #: Streams the active run's policy asked for (registry names). They exist
+    #: only during that run; empty while VIEWING and for policies that ask for none.
+    policy_streams: list = field(default_factory=list)
+    #: Those of them whose producer has died. The run continues; its policy sees
+    #: the stream go stale.
+    policy_streams_down: list = field(default_factory=list)
+    #: Streams the rig produces while idle in viewing (``viewing_streams``);
+    #: empty during a run, when only ``policy_streams`` exist.
+    viewing_streams: list = field(default_factory=list)
     #: A queued start waiting for the session to go idle (an atomic switch's tail
     #: or a successful-run continuation): ``{phase, task, skill, ...}``, or None.
     #: The UI keys its transition affordance on this; there is no separate state.
     pending: dict | None = None
     #: Daemon-managed FACTR-Server processes (grav-comp leaders + API relay):
-    #: the supervisor's status dict (state/countdown/units/down), or None when
+    #: the supervisor's status dict (state/units/down), or None when
     #: launch is not managed here (``factr.launch.enabled`` false, or sim).
     factr_servers: dict | None = None
     #: True for a ``--detached`` daemon (lifetime governed by the control
     #: socket's owner lease instead of stdin EOF).
     detached: bool = False
+    # The persistent rig owns the workspace used for both streaming and display.
+    workspace_file: str | None = None
 
     def __setattr__(self, name: str, value) -> None:
         # Count every assignment of ``message`` (not a dataclass field, so it
@@ -434,10 +465,6 @@ def advertised_policy_profile(run_config: Config) -> tuple[str | None, str]:
     """
     policy = run_config.policy
     fallback_name = str(getattr(policy, "name", None) or policy.kind or "policy")
-    if getattr(policy, "kind", None) == "code":
-        from .policy.code import code_policy_name
-
-        return None, code_policy_name(policy)
     if getattr(policy, "kind", None) != "remote":
         return None, fallback_name
 
@@ -573,6 +600,69 @@ class _ActiveRun:
     active_sides: set = field(default_factory=set)
     #: The side the dropout watchdog stopped the run for, if it did.
     fault_side: str | None = None
+    #: Producers of the streams this run's policy asked for; they end with it.
+    streams: list = field(default_factory=list)
+
+
+#: ``policy`` value of a start command that asks the daemon to pick the profile
+#: from the server's handshake (see :mod:`.policy.profiles`).
+AUTO_POLICY = "auto"
+#: The policy profile of the skill server (``conf/policy/skills.yaml``).
+SKILLS_PROFILE = "skills"
+
+
+def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) -> str:
+    """Set a ``skills`` run up from the skill server's ``resolved`` answer.
+
+    The skill, its filled-in arguments and the library commit go into
+    ``policy.skill`` (the control service sends them in its run hello, and the
+    server refuses if its commit moved since). The perception streams the skill
+    declares become the run's policy streams. Returns the name the eval dataset
+    is filed under: the skill's. Raises ValueError when the skill is for
+    another task.
+    """
+    from .configs import PolicyStreamCfg
+
+    resolved = (probe.skill if probe is not None else None) or {}
+    if not resolved:
+        raise ValueError("no skill was checked with the skill server; choose a skill and retry")
+    needs = resolved.get("needs") or {}
+    wanted = needs.get("task")
+    if wanted and wanted != task:
+        raise ValueError(f"skill {resolved.get('skill')} is for task {wanted!r}, not {task!r}; "
+                         "pick that task in the Run row")
+    # A skill drives only the arms it declares. Every other arm of the rig stays
+    # out of control for this run (observed and recorded, never commanded), so a
+    # one-arm skill runs on a two-arm rig under a one-arm workspace gate and
+    # needs a task home for its own arms only.
+    sides = [str(side) for side in needs.get("sides") or []]
+    if sides:
+        idle = [side for side in sides
+                if side not in run_config.arms or not run_config.arms[side].control_enabled]
+        if idle:
+            raise ValueError(f"skill {resolved.get('skill')} drives {sides}, but arm(s) {idle} "
+                             "are not control-enabled on this rig")
+        for side, arm in run_config.arms.items():
+            if side not in sides:
+                arm.control_enabled = False
+    policy = run_config.policy
+    policy.skill.name = str(resolved["skill"])
+    policy.skill.arguments = dict(resolved.get("arguments") or {})
+    policy.skill.commit = str(resolved.get("commit") or "")
+    import dataclasses
+
+    known = {field.name for field in dataclasses.fields(PolicyStreamCfg)}
+    streams = {}
+    for key, spec in (needs.get("streams") or {}).items():
+        unknown = sorted(set(dict(spec)) - known)
+        if unknown:
+            raise ValueError(f"skill {resolved.get('skill')} declares stream {key!r} with "
+                             f"field(s) {', '.join(unknown)} this control service does not know")
+        streams[str(key)] = PolicyStreamCfg(**dict(spec))
+    policy.streams = streams
+    log.info("skill run: %s at %s, arguments %s, streams %s", policy.skill.name,
+             policy.skill.commit, policy.skill.arguments, sorted(policy.streams))
+    return policy.skill.name
 
 
 class _PolicyProbe:
@@ -584,9 +674,20 @@ class _PolicyProbe:
     the waiting and the start resumes on the loop once it has an answer.
     """
 
-    def __init__(self, run_config: Config) -> None:
+    def __init__(self, run_config: Config, *, auto: bool = False,
+                 launch: dict | None = None) -> None:
         policy = run_config.policy
         self.endpoint = f"{policy.host}:{policy.port}"
+        #: ``{"skill", "arguments"}`` from the start command: what a skill server
+        #: is asked to resolve (``check``) once the profile is known to be ``skills``.
+        self.launch = dict(launch or {})
+        #: The skill server's ``resolved`` answer, for a ``skills`` run.
+        self.skill: dict | None = None
+        #: ``policy=auto``: the server is asked what it is, whatever it speaks,
+        #: and the profile whose ``server_match`` it satisfies is picked.
+        self.auto = auto
+        self.profile: str | None = None
+        self.metadata: dict = {}
         self.done = threading.Event()
         self._result: tuple[str | None, str] | None = None
         self._error: BaseException | None = None
@@ -597,12 +698,50 @@ class _PolicyProbe:
 
     def _run(self, run_config: Config) -> None:
         try:
-            # Looked up at call time so the daemon and this thread agree on it.
-            self._result = advertised_policy_profile(run_config)
+            if self.auto:
+                self._result = self._pick_profile(run_config)
+            else:
+                # Looked up at call time so the daemon and this thread agree on it.
+                self._result = advertised_policy_profile(run_config)
+            if self.profile == SKILLS_PROFILE or (
+                not self.auto and getattr(run_config.policy, "kind", None) == "skills"
+            ):
+                from .policy.skill_server import check_skill
+
+                policy = run_config.policy
+                self.metadata, self.skill = check_skill(
+                    str(policy.host), int(policy.port), str(self.launch.get("skill") or ""),
+                    self.launch.get("arguments") or {}, timeout_s=_PREFLIGHT_TCP_TIMEOUT_S,
+                )
         except BaseException as exc:  # noqa: BLE001 - re-raised on the loop by take()
             self._error = exc
         finally:
             self.done.set()
+
+    def _pick_profile(self, run_config: Config) -> tuple[str | None, str]:
+        from .policy import policy_contract_from_metadata
+        from .policy.profiles import infer_policy_profile
+        from .policy.profiles import probe_server
+
+        policy = run_config.policy
+        try:
+            self.metadata, _transport = probe_server(
+                str(policy.host), int(policy.port), _PREFLIGHT_TCP_TIMEOUT_S
+            )
+        except Exception as exc:  # noqa: BLE001 - one operator-facing reason
+            raise ValueError(
+                f"policy=auto: the policy server at {self.endpoint} is not reachable "
+                f"({exc}). Start it, or choose a policy type by hand."
+            ) from exc
+        choice = infer_policy_profile(self.metadata)
+        if choice.profile is None:
+            raise ValueError(
+                f"policy=auto: no policy profile could be picked for {self.endpoint}: "
+                f"{choice.reason}. Choose a policy type by hand."
+            )
+        self.profile = choice.profile
+        contract = policy_contract_from_metadata(self.metadata)
+        return (None if contract is None else contract.control_kind), choice.profile
 
     def take(self) -> tuple[str | None, str]:
         """The server's advertised profile, or the handshake's failure re-raised."""
@@ -626,6 +765,20 @@ class _PendingStart:
     #: Nonzero when this continuation may fire only if that exact run exits
     #: naturally and successfully. Ordinary atomic switches use None.
     after_success_run_seq: int | None = None
+
+
+@dataclass
+class _PolicyStreamUnit:
+    """One producer of a stream the active run's policy asked for.
+
+    Started with the run and stopped with it; never respawned. Its own stop
+    event keeps a crash from reaching anything else.
+    """
+
+    node: object
+    proc: mp.process.BaseProcess
+    stop_event: object
+    announced_down: bool = False
 
 
 @dataclass
@@ -750,6 +903,13 @@ class SessionDaemon:
         self.arms: list[_ArmUnit] = []
         self.cameras: list[_CameraUnit] = []
         self.factr: _FactrUnit | None = None
+        #: Optional stereo-depth producer. Never part of session health: runs
+        #: start with or without it.
+        self.scene_depth: _FactrUnit | None = None
+        #: Producers of the rig's ``viewing_streams``: alive only between runs.
+        self._viewing_stream_nodes: list = []
+        self.viewing_streams: list[_PolicyStreamUnit] = []
+        self._viewing_spawned_at: dict[str, float] = {}
         self.factr_servers = self._make_factr_server_supervisor(config)
         self.run: _ActiveRun | None = None
         self.pending: _PendingStart | None = None
@@ -759,6 +919,7 @@ class SessionDaemon:
             run_id=self.run_id,
             rig=_override_value(overrides, "rig") or "default",
             sim=bool(config.runtime.sim),
+            workspace_file=workspace_file(config),
             detached=self.detached,
         )
         if self.factr_servers is not None:
@@ -796,11 +957,22 @@ class SessionDaemon:
         # Arms, cameras and the FACTR producer are all supervised individually
         # (down + respawn), never session-fatal.
         cam_nodes = [n for n in nodes if hasattr(n, "cam_name")]
-        arm_nodes = [n for n in nodes if not hasattr(n, "cam_name") and n.name != "factr"]
+        arm_nodes = [
+            n for n in nodes
+            if not hasattr(n, "cam_name") and n.name not in ("factr", "scene-depth")
+        ]
         factr_node = next((n for n in nodes if n.name == "factr"), None)
+        depth_node = next((n for n in nodes if n.name == "scene-depth"), None)
         self.arms = [self._make_arm_unit(node) for node in arm_nodes]
         self.cameras = [self._make_camera_unit(node) for node in cam_nodes]
         self.factr = None if factr_node is None else self._make_factr_unit(factr_node)
+        self.scene_depth = None if depth_node is None else self._make_factr_unit(depth_node)
+        try:
+            self._viewing_stream_nodes = build_viewing_stream_nodes(self.config, self.run_id)
+        except Exception as exc:  # noqa: BLE001 - a bad request must not stop the rig
+            log.error("viewing_streams not started: %s", exc)
+            self._viewing_stream_nodes = []
+        self._start_viewing_streams()
         log.info(
             "session %s: %d arm node(s) + %d camera node(s) + %s up "
             "(rig=%s sim=%s); VIEWING",
@@ -870,8 +1042,8 @@ class SessionDaemon:
         if self.factr_servers is not None:
             # Auto-start the FACTR-Server processes with the daemon: the leaders
             # boot with gravity and feedback activation at 0; the dashboard
-            # enables each independently, so there is no calibration countdown to wait
-            # out. Safe at fresh boot — self.run is None, no arms in control.
+            # enables each independently, so there is nothing to wait out. Safe
+            # at fresh boot — self.run is None, no arms in control.
             # Never let a spawn failure take the whole daemon down before it comes
             # up: the arms/cameras must still serve even if the FACTR leaders don't.
             try:
@@ -901,17 +1073,18 @@ class SessionDaemon:
                     last_hw_tend = now
                     changed |= self._tend_cameras()
                     changed |= self._tend_arms()
+                    changed |= self._tend_policy_streams()
+                    self._tend_viewing_streams()
                     self._tend_factr()
+                    self._tend_scene_depth()
                     changed |= self._tend_factr_servers()
                 if now - last_orphan_sweep >= _ORPHAN_SWEEP_S:
                     last_orphan_sweep = now
-                    # Tag-based detector only while running (the boot sweep in
-                    # main() also ran the legacy heuristic); keeps other dead
-                    # supervisors' debris from wedging OUR devices mid-session.
+                    # Keeps other dead supervisors' debris from wedging OUR
+                    # devices mid-session.
                     orphan_sweep(
                         self.config.runtime.runtime_dir,
                         keep_run_ids=(self.run_id,),
-                        include_legacy=False,
                     )
                 if changed or now - last_beat >= _HEARTBEAT_S:
                     last_beat = now
@@ -932,12 +1105,14 @@ class SessionDaemon:
                      self.run.phase, self.config.runtime.save_grace_s)
             self.run.stop_event.set()
             _escalate([self.run.proc], cooperative_s=self.config.runtime.save_grace_s)
+            self._stop_policy_streams(self.run)
             self.run = None
+        self._stop_viewing_streams()
         if self.factr_servers is not None:
             # SIGINT now so the leaders de-energize while the hardware nodes
             # unwind in parallel; the blocking wait comes after.
             self.factr_servers.request_stop()
-        factr_units = [self.factr] if self.factr is not None else []
+        factr_units = [unit for unit in (self.factr, self.scene_depth) if unit is not None]
         for unit in (*self.arms, *self.cameras, *factr_units):  # each via its own event
             unit.stop_event.set()
         hw_procs = [unit.proc for unit in (*self.arms, *self.cameras, *factr_units)]
@@ -1048,16 +1223,14 @@ class SessionDaemon:
             self._handle_reconnect_arm(cmd)
         elif kind == "respawn_camera":
             self._handle_respawn_camera(cmd)
-        elif kind == "start_factr":
-            self._handle_start_factr()
         elif kind == "stop_factr":
             self._handle_stop_factr()
         elif kind == "restart_factr":
             self._handle_restart_factr()
-        elif kind == "enable_grav_comp":
-            self._handle_grav_comp(enable=True, side=cmd.get("side"))
-        elif kind == "disable_grav_comp":
-            self._handle_grav_comp(enable=False, side=cmd.get("side"))
+        elif kind == "enable_leader_torque":
+            self._handle_leader_torque(enable=True, side=cmd.get("side"))
+        elif kind == "disable_leader_torque":
+            self._handle_leader_torque(enable=False, side=cmd.get("side"))
         elif kind == "enable_force_feedback":
             self._handle_force_feedback(enable=True, side=cmd.get("side"))
         elif kind == "disable_force_feedback":
@@ -1183,6 +1356,18 @@ class SessionDaemon:
             )
         ):
             return f"bad start command (control_enabled={control_enabled!r})"
+        launch = cmd.get("launch")
+        if launch is not None:
+            skill = launch.get("skill") if isinstance(launch, dict) else None
+            arguments = launch.get("arguments", {}) if isinstance(launch, dict) else None
+            if not (
+                isinstance(skill, str) and skill
+                and all(c.isalnum() or c == "_" for c in skill)
+                and isinstance(arguments, dict)
+                and all(isinstance(k, str) and isinstance(v, (bool, int, float, str))
+                        for k, v in arguments.items())
+            ):
+                return f"bad start command (launch={launch!r})"
         ignore_gripper = cmd.get("ignore_policy_gripper")
         if ignore_gripper is not None and not (
             phase == EVAL and isinstance(ignore_gripper, bool)
@@ -1271,7 +1456,14 @@ class SessionDaemon:
                 )
             return
         extra = []
-        if policy is not None:
+        # "auto" is not a profile: the task's policy config says where the
+        # server is, and the server's handshake says which profile serves it.
+        auto_policy = phase == EVAL and policy == AUTO_POLICY
+        if phase == EVAL and cmd.get("launch") is not None and policy in (None, "stream"):
+            # Code as policy with a skill chosen: the skill server runs it. The
+            # same stream gates apply; only who opens the connection differs.
+            policy = SKILLS_PROFILE
+        if policy is not None and not auto_policy:
             # The group selection first: policy.host/port refine the chosen type.
             extra.append(f"policy={policy}")
         if host is not None:
@@ -1292,11 +1484,14 @@ class SessionDaemon:
             overrides = run_overrides(self.overrides, task, phase, extra)
             run_config = compose_config(overrides)
             if phase == EVAL:
-                if probe is None and getattr(run_config.policy, "kind", None) == "remote":
+                if probe is None and (
+                    auto_policy
+                    or getattr(run_config.policy, "kind", None) in ("remote", "skills")
+                ):
                     # First pass: hand the handshake to a worker and return to the
                     # loop. _tend_pending calls back with the answer, re-passing
                     # every gate above (things may have changed meanwhile).
-                    probe = _PolicyProbe(run_config)
+                    probe = _PolicyProbe(run_config, auto=auto_policy, launch=cmd.get("launch"))
                     self._set_pending(cmd, deadline=None)
                     self.pending.probe = probe
                     self.state.message = (
@@ -1308,6 +1503,22 @@ class SessionDaemon:
                     probe.take() if probe is not None
                     else advertised_policy_profile(run_config)
                 )
+                if probe is not None and probe.auto:
+                    from .policy import validate_rtc_server_metadata
+
+                    # Launch exactly as if the operator had picked this profile.
+                    extra = [f"policy={probe.profile}", *extra]
+                    overrides = run_overrides(self.overrides, task, phase, extra)
+                    run_config = compose_config(overrides)
+                    validate_rtc_server_metadata(run_config.policy, probe.metadata)
+                    advertised_name = _policy_recording_name(
+                        probe.metadata,
+                        str(getattr(run_config.policy, "name", None) or probe.profile),
+                    )
+                    log.info(
+                        "eval policy=auto picked profile %s for %s",
+                        probe.profile, probe.endpoint,
+                    )
                 if (
                     advertised_kind is not None
                     and advertised_kind != run_config.policy.control.kind
@@ -1328,6 +1539,8 @@ class SessionDaemon:
                     )
                 if advertised_kind is not None:
                     run_config.policy.require_server_contract = True
+                if run_config.policy.kind == "skills":
+                    advertised_name = _apply_skill(run_config, probe, task)
                 # Evaluation recordings are policy artifacts, not just task
                 # artifacts. Keeping each selected policy in its own dataset
                 # prevents incompatible action spaces (for example qpos and
@@ -1367,10 +1580,18 @@ class SessionDaemon:
                         "no arm will receive setpoints."
                     )
                     log.warning("%s", dry_run_note)
+            if phase == EVAL and run_config.policy.kind in ("stream", "skills"):
+                # Task composition may select the program. The host rig owns these settings.
+                run_config.runtime.sim = self.config.runtime.sim
+                run_config.scene_depth = self.config.scene_depth
+                run_config.policy.stream = self.config.policy.stream
             coeffs = active_coeffs(run_config)
             # For a skill run this also loads the skill file, so a missing/corrupt
             # skill surfaces here as a refused start, not a crashed run.
             consumer = build_consumer(run_config, self.run_id, task_name=task)
+            # The streams this policy asked for; a request the rig cannot serve
+            # refuses the start here, before any arm is touched.
+            stream_nodes = build_policy_stream_nodes(run_config, self.run_id)
         except Exception as exc:  # noqa: BLE001 - bad task/config must not kill the session
             log.exception("start %s task=%s failed to compose", phase, task)
             self.state.message = f"start failed: {exc}"
@@ -1438,6 +1659,9 @@ class SessionDaemon:
                 "automatically; retry when the arm is back."
             )
             return
+        # From here the run starts. The viewing streams end now: during a run
+        # only what its policy asked for exists.
+        self._stop_viewing_streams()
         for side in command_sides:
             self.session_qs[side].put(
                 EnterControl(
@@ -1453,6 +1677,7 @@ class SessionDaemon:
         if phase == EVAL:
             eval_result = self.ctx.Value("b", -1)
             consumer.bind_eval_result(eval_result)
+        stream_units = [self._make_policy_stream_unit(node) for node in stream_nodes]
         proc = self.ctx.Process(target=run_node, args=(consumer, stop_event), name=consumer.name)
         proc.start()
         self.run = _ActiveRun(
@@ -1461,7 +1686,10 @@ class SessionDaemon:
             start_cmd={**cmd, "cmd": "start"},
             eval_result=eval_result,
             control_released_event=control_released_event,
+            streams=stream_units,
         )
+        self.state.policy_streams = [unit.node.stream_name for unit in stream_units]
+        self.state.policy_streams_down = []
         self.state.state = phase
         self.state.task = task
         self.state.phase = phase
@@ -1483,6 +1711,101 @@ class SessionDaemon:
                  self.state.run_seq, phase, task,
                  f" skill={skill_name}" if skill_name else "",
                  proc.pid, command_sides)
+        if stream_units:
+            log.info("run %d: policy streams %s",
+                     self.state.run_seq, self.state.policy_streams)
+
+    # -- streams a policy asked for ----------------------------------------------
+
+    def _make_policy_stream_unit(self, node) -> _PolicyStreamUnit:
+        # A previous producer killed mid-life would leave its segment behind and
+        # make this one's create fail.
+        self._sweep_node_streams(node)
+        stop_event = self.ctx.Event()
+        proc = self.ctx.Process(target=run_node, args=(node, stop_event), name=node.name)
+        proc.start()
+        return _PolicyStreamUnit(node=node, proc=proc, stop_event=stop_event)
+
+    def _stop_policy_streams(self, run: _ActiveRun) -> None:
+        """End the run's requested streams: they exist only while it does."""
+        if not run.streams:
+            return
+        for unit in run.streams:
+            unit.stop_event.set()
+        _escalate([unit.proc for unit in run.streams], cooperative_s=_HARDWARE_GRACE_S)
+        for unit in run.streams:
+            self._sweep_node_streams(unit.node)
+        log.info("stopped %d policy stream(s)", len(run.streams))
+        run.streams = []
+        self.state.policy_streams = []
+        self.state.policy_streams_down = []
+
+    # -- streams the rig shows while idle ----------------------------------------
+
+    def _start_viewing_streams(self) -> None:
+        """Start the rig's ``viewing_streams`` producers (idle in viewing only)."""
+        if getattr(self, "viewing_streams", None) or not getattr(
+                self, "_viewing_stream_nodes", None):
+            return
+        self.viewing_streams = [
+            self._make_policy_stream_unit(node) for node in self._viewing_stream_nodes
+        ]
+        now = time.monotonic()
+        self._viewing_spawned_at = {unit.node.name: now for unit in self.viewing_streams}
+        self.state.viewing_streams = [unit.node.stream_name for unit in self.viewing_streams]
+        log.info("viewing streams started: %s", self.state.viewing_streams)
+
+    def _stop_viewing_streams(self) -> None:
+        """Stop them: a run is starting, or the session is ending."""
+        if not getattr(self, "viewing_streams", None):
+            return
+        for unit in self.viewing_streams:
+            unit.stop_event.set()
+        _escalate([unit.proc for unit in self.viewing_streams], cooperative_s=_HARDWARE_GRACE_S)
+        for unit in self.viewing_streams:
+            self._sweep_node_streams(unit.node)
+        log.info("viewing streams stopped: %s", self.state.viewing_streams)
+        self.viewing_streams = []
+        self.state.viewing_streams = []
+
+    def _tend_viewing_streams(self) -> None:
+        """Respawn (paced) a viewing stream whose producer died. Never during a run."""
+        if self.run is not None:
+            return
+        for index, unit in enumerate(self.viewing_streams):
+            if unit.proc.is_alive():
+                continue
+            name = unit.node.name
+            if not unit.announced_down:
+                unit.announced_down = True
+                log.warning("%s is down (exit code %s); respawning it every %.0fs",
+                            name, unit.proc.exitcode, _CAMERA_RESPAWN_S)
+            if time.monotonic() - self._viewing_spawned_at.get(name, 0.0) < _CAMERA_RESPAWN_S:
+                continue
+            fresh = self._make_policy_stream_unit(unit.node)
+            fresh.announced_down = True  # say so only once per outage
+            self.viewing_streams[index] = fresh
+            self._viewing_spawned_at[name] = time.monotonic()
+
+    def _tend_policy_streams(self) -> bool:
+        """Report a requested stream whose producer died; the run goes on."""
+        run = self.run
+        if run is None:
+            return False
+        changed = False
+        for unit in run.streams:
+            if unit.announced_down or unit.proc.is_alive():
+                continue
+            unit.announced_down = True
+            name = unit.node.stream_name
+            self.state.policy_streams_down = [*self.state.policy_streams_down, name]
+            self.state.message = (
+                f"policy stream {name} stopped (exit code {unit.proc.exitcode}); "
+                "the policy will see it go stale"
+            )
+            log.error("%s", self.state.message)
+            changed = True
+        return changed
 
     def _handle_eval_success(self, cmd: dict) -> None:
         """Set the outcome that the active eval commits with its DFC sidecar.
@@ -1848,31 +2171,6 @@ class SessionDaemon:
         self.state.message = f"camera {name}: respawning now…"
         log.info("respawn_camera %s: node respawned", name)
 
-    def _handle_start_factr(self) -> None:
-        """Arm the legacy delayed FACTR-Server launch.
-
-        Refused while a run is active or queued because launching energizes the
-        leader servos. Calibration is injected from DFC and never inferred from
-        startup pose. Processes spawn from :meth:`_tend_factr_servers` after the
-        configured legacy delay expires.
-        """
-        if self.factr_servers is None:
-            self.state.message = (
-                "FACTR launch is not managed by this session (factr.launch is "
-                "disabled for this rig, or runtime is sim) — start the servers "
-                "externally if needed"
-            )
-            return
-        if self.run is not None or self.pending is not None:
-            self.state.message = (
-                "cannot launch the FACTR servers during a run because doing so "
-                "energizes the leader arms; stop the run first"
-            )
-            return
-        ok, detail = self.factr_servers.request_start()
-        self.state.message = detail
-        self.state.factr_servers = self.factr_servers.status()
-
     def _handle_stop_factr(self) -> None:
         """Stop the FACTR-Server processes (SIGINT: the leaders de-energize).
 
@@ -1949,7 +2247,7 @@ class SessionDaemon:
         import http.client
 
         if not enable:
-            self._handle_grav_comp(enable=False)
+            self._handle_leader_torque(enable=False)
             master_message = self.state.message
             if self.config.runtime.sim:
                 return
@@ -2120,7 +2418,7 @@ class SessionDaemon:
                 cleared.append(side)
         return cleared, failures
 
-    def _handle_grav_comp(self, enable: bool, side: str | None = None) -> None:
+    def _handle_leader_torque(self, enable: bool, side: str | None = None) -> None:
         """Trigger one or every leader's master torque transition over HTTP.
 
         The teleops ramp a final gate around every torque component themselves,
@@ -2342,11 +2640,17 @@ class SessionDaemon:
         if run is None or run.proc.is_alive():
             return False
         run.proc.join()
-        outcome, detail = classify_outcome(run.phase, run.proc.exitcode, run.stopping)
+        ended = None
         if run.phase == EVAL:
             saved = (
                 None if self.state.run_started_ts is None else read_report(
                     self.config.runtime.runtime_dir, self.run_id, SAVED_EPISODE,
+                    since_ts=self.state.run_started_ts,
+                )
+            )
+            ended = (
+                None if self.state.run_started_ts is None else read_report(
+                    self.config.runtime.runtime_dir, self.run_id, EVAL_END,
                     since_ts=self.state.run_started_ts,
                 )
             )
@@ -2357,6 +2661,14 @@ class SessionDaemon:
                 "cmd": "start", "phase": EVAL, "task": run.task,
             }
             self.state.eval_next = True
+        failure = (ended or {}).get("failure") or None
+        skill = (ended or {}).get("skill") or None
+        outcome, detail = classify_outcome(
+            run.phase, run.proc.exitcode, run.stopping,
+            None if failure is None else str(failure),
+            skill=None if skill is None else str(skill),
+            saved=run.phase == EVAL and self.state.eval_saved_episode is not None,
+        )
         fault = self._arm_fault(run, self.state.run_started_ts)
         if fault is not None and fault["reason"]:
             detail = f"{fault['label']} stopped: {fault['reason']}."
@@ -2370,6 +2682,12 @@ class SessionDaemon:
             # An arm that left control is an expected rollout ending (a limit,
             # reflex or E-stop), surfaced as a notice rather than a crash log.
             self.state.last_outcome["arm_fault"] = fault
+        if failure is not None:
+            # Why the rollout failed, in its own words (a skill's exception),
+            # whatever the outcome: a crash afterwards does not hide it.
+            self.state.last_outcome["error"] = str(failure)
+            if skill is not None:
+                self.state.last_outcome["skill"] = str(skill)
         continuation = self.pending
         if (
             continuation is not None
@@ -2395,6 +2713,8 @@ class SessionDaemon:
         swept = cleanup_sub(self.config.runtime.runtime_dir, self.run_id, sub="control")
         if swept:
             log.info("swept %d leaked control channel segment(s)", swept)
+        self._stop_policy_streams(run)
+        self._start_viewing_streams()
         self.state.state = VIEWING
         self.state.task = None
         self.state.phase = None
@@ -2497,6 +2817,29 @@ class SessionDaemon:
         except Exception:  # noqa: BLE001 - racing the producer's teardown
             return False
 
+    def _record_last_seen(self, unit: _ArmUnit, now: float) -> None:
+        """Save this arm's newest joint positions for the dashboards (paced, best effort)."""
+        stamps = self.__dict__.setdefault("_last_seen_at", {})
+        if now - stamps.get(unit.side, -1e9) < _LAST_SEEN_PERIOD_S:
+            return
+        stamps[unit.side] = now
+        entry = self._registry.get(f"{unit.side}/q")
+        if entry is None:
+            return
+        try:
+            reader = StreamReader.attach(entry)
+            try:
+                s = reader.latest()
+                if s.n == 0 or (time.monotonic_ns() - s.newest_t_ns) > _ARM_FRESH_S * 1e9:
+                    return
+                q = np.asarray(s.data[-1], dtype=float).reshape(-1)[:7]
+            finally:
+                reader.close()
+            if q.size == 7 and np.isfinite(q).all():
+                last_seen.write(self.config.runtime.runtime_dir, unit.side, q)
+        except Exception:  # noqa: BLE001 - never let bookkeeping disturb supervision
+            log.debug("could not record last-seen pose for %s", unit.side, exc_info=True)
+
     def _drain_session_q(self, side: str) -> None:
         """Discard queued session messages for ``side``.
 
@@ -2570,6 +2913,8 @@ class SessionDaemon:
                                  unit.node.name)
                     if not fresh:
                         down.append(unit.node.name)  # still connecting: gate, no alarm
+                    else:
+                        self._record_last_seen(unit, now)
                     continue
                 down.append(unit.node.name)
                 if not unit.announced_down:
@@ -2719,6 +3064,29 @@ class SessionDaemon:
         unit.spawned_at = fresh.spawned_at
         log.info("respawned factr node")
 
+    def _tend_scene_depth(self) -> None:
+        """Respawn the stereo-depth producer (paced) if its process died.
+
+        Purely additive: it is not in ``cameras_down``, so a dead or idle depth
+        producer never blocks or stops a run.
+        """
+        unit = self.scene_depth
+        if unit is None or unit.proc.is_alive():
+            return
+        if not unit.announced_down:
+            unit.announced_down = True
+            log.error(
+                "scene-depth node is down (exited code %s); respawning it every %.0fs",
+                unit.proc.exitcode, _CAMERA_RESPAWN_S,
+            )
+        if time.monotonic() - unit.spawned_at < _CAMERA_RESPAWN_S:
+            return
+        self._sweep_node_streams(unit.node)
+        fresh = self._make_factr_unit(unit.node)
+        unit.proc, unit.stop_event = fresh.proc, fresh.stop_event
+        unit.spawned_at, unit.announced_down = fresh.spawned_at, False
+        log.info("respawned scene-depth node")
+
     def _factr_stale_sides(self) -> list[str]:
         """Configured leader sides whose ``factr/<side>`` stream is not fresh.
 
@@ -2764,7 +3132,7 @@ class SessionDaemon:
         reports the leader not fully energized — fail safe, never start a
         recording against an un-energized or unknown leader. Empty under
         ``runtime.sim`` (no real leaders; the producer fabricates data) or when
-        no servers are configured. Mirrors :meth:`_handle_grav_comp`'s HTTP
+        no servers are configured. Mirrors :meth:`_handle_leader_torque`'s HTTP
         style; per-server errors are folded in, never raised (this runs on the
         command loop's start path).
         """
@@ -2866,10 +3234,9 @@ def main() -> None:
 
     # Make this daemon's future children provably ours, then reclaim any dead
     # supervisor's debris (orphaned nodes holding ZED/RDK handles, leaked shm,
-    # stale run dirs) — boot is exactly when the devices must be reclaimable,
-    # so the legacy (pre-tag) heuristic runs here too.
+    # stale run dirs) — boot is exactly when the devices must be reclaimable.
     tag_supervisor()
-    orphan_sweep(config.runtime.runtime_dir, include_legacy=True)
+    orphan_sweep(config.runtime.runtime_dir)
 
     daemon = SessionDaemon(config, overrides, **options)
     daemon.install_signal_handlers()

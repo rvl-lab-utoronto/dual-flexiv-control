@@ -3,6 +3,7 @@
 from io import BytesIO
 import json
 import math
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -62,6 +63,10 @@ class Endpoint:
         self.url = str(url).strip().rstrip("/")
         self.tool = tool
         self.timeout_s = float(timeout_s)
+        #: How long to keep asking a server that answers "model is busy" (it
+        #: serves one call at a time). 0: fail at once, as a stream producer
+        #: wants, since its next frame is the retry.
+        self.busy_wait_s = 0.0
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
             raise ValueError("tool timeout_s must be finite and positive")
         if self.url:
@@ -72,21 +77,27 @@ class Endpoint:
     def infer(self, arrays: dict, **parameters) -> dict:
         if not self.url:
             raise ToolUnavailable(
-                f"{self.tool} is not configured; set policy.code.tools.{self.tool}_url "
+                f"{self.tool} is not configured; set the program's {self.tool}_url "
                 "to a dfc-tool-server base URL"
             )
         request = Request(
             f"{self.url}/infer", data=encode(arrays, {"tool": self.tool, **parameters}),
             headers={"Content-Type": "application/x-npz"}, method="POST",
         )
-        try:
-            with urlopen(request, timeout=self.timeout_s) as response:
-                data = response.read(MAX_BYTES + 1)
-        except HTTPError as exc:
-            detail = exc.read(4096).decode("utf-8", errors="replace")
-            raise ToolError(f"{self.tool} service HTTP {exc.code}: {detail}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise ToolUnavailable(f"{self.tool} service unavailable: {exc}") from exc
+        give_up = time.monotonic() + self.busy_wait_s
+        while True:
+            try:
+                with urlopen(request, timeout=self.timeout_s) as response:
+                    data = response.read(MAX_BYTES + 1)
+                break
+            except HTTPError as exc:
+                if exc.code == 503 and time.monotonic() < give_up:
+                    time.sleep(0.02)  # another caller has the model; it is quick
+                    continue
+                detail = exc.read(4096).decode("utf-8", errors="replace")
+                raise ToolError(f"{self.tool} service HTTP {exc.code}: {detail}") from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                raise ToolUnavailable(f"{self.tool} service unavailable: {exc}") from exc
         arrays, metadata = decode(data)
         if metadata.get("tool") != self.tool:
             raise ToolError(f"expected {self.tool} result, got {metadata.get('tool')!r}")

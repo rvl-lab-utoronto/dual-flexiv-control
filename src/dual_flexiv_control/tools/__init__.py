@@ -42,6 +42,10 @@ class ToolLibrary:
         return self._tools[name](*args, **kwargs)
 
 
+#: How long a program's tool call waits for a server that is serving another caller.
+BUSY_WAIT_S = 5.0
+
+
 def build_tools(cfg) -> ToolLibrary:
     """Build lightweight clients; blank URLs fail only if that tool is called."""
     library = ToolLibrary()
@@ -53,6 +57,10 @@ def build_tools(cfg) -> ToolLibrary:
         "foundationstereo_fast",
         FastFoundationStereo(cfg.foundationstereo_fast_url, timeout_s=cfg.timeout_s),
     )
+    # A program's call waits its turn: the depth streams share these servers,
+    # and a server answers "busy" to a call that overlaps another.
+    for name in library.names:
+        getattr(library, name)._endpoint.busy_wait_s = BUSY_WAIT_S
     return library
 
 

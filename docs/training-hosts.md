@@ -23,7 +23,7 @@ Both executors provide the same DFC behavior:
 1. Validate and snapshot the selected LeRobot dataset locally.
 2. Create a unique job root containing the dataset, DFC OpenPI adapter, command,
    policy metadata, and manifest.
-3. Run independently of Streamlit and preserve queued/running/terminal state.
+3. Run independently of the dashboard and preserve queued/running/terminal state.
 4. Append one remote training log.
 5. Mirror that log locally so OpenPI step, ETA, checkpoint, and W&B parsing stay
    host-independent.

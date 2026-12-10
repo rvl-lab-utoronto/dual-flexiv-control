@@ -1,0 +1,24 @@
+defaults:
+  - base_policy
+  - /control@control: qpos_impedance
+
+# The skill server (clients/dfc_skill_server, boot unit dfc-skill-server): a
+# long-lived process on this machine that serves the launchable skills of the
+# skill repository (~/cijntje-skills) at its committed HEAD.
+#
+# Like any policy server, the control service dials it at host:port and reads
+# its metadata frame first; `auto` picks this profile from that frame. The run
+# hello names the skill and its arguments (policy.skill, set per run from the
+# dashboard's Run row); the server accepts or refuses. Then the server pushes
+# absolute joint targets and every one passes the stream gates (policy.stream:
+# freshness, jump guard, workspace gate). The perception streams a run starts
+# are the ones the chosen skill declares, so this file lists none.
+#
+#   dual-flexiv-control runtime.phase=eval policy=skills task=<the skill's task>
+name: skills
+kind: skills
+host: 127.0.0.1
+port: 28100
+
+server_match:
+  serving_backend: [dfc-skill-server]

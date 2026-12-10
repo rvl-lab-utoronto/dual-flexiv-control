@@ -8,7 +8,7 @@ travels as an ``(H*W*C,)`` vector. The producer publishes the logical H×W×C
 sample shape in its stream manifest, allowing generic consumers such as dataset
 writers to recover it without reading camera rig configuration.
 
-Four canonical views, mapped onto the camera SDKs:
+Six canonical views, mapped onto the camera SDKs:
 
     view     SDK source                  dtype     frame shape  channels
     -------  --------------------------  --------  -----------  --------
@@ -16,6 +16,12 @@ Four canonical views, mapped onto the camera SDKs:
     right    ``VIEW.RIGHT`` (RGB)        uint8     ``(H,W,3)``  3
     depth    ``MEASURE.DEPTH`` (metres)  float32   ``(H,W)``    1
     color    RealSense color (RGB)       uint8     ``(H,W,3)``  3
+    ir_left  RealSense infrared 1 (Y8)   uint8     ``(H,W)``    1
+    ir_right RealSense infrared 2 (Y8)   uint8     ``(H,W)``    1
+
+The infrared pair is rectified by the camera and exists for stereo matching; it
+is never recorded. A camera that knows its stereo calibration also publishes it
+as ``cam/<camera>/stereo`` (see :func:`stereo_calibration_spec`).
 
 Stream names are ``"cam/<camera>/<view>"`` (e.g. ``"cam/wrist_left/left"``); the
 ``cam/`` namespace keeps them clear of the arm ``left``/``right`` and ``factr``
@@ -35,25 +41,33 @@ VIEW_LEFT = "left"
 VIEW_RIGHT = "right"
 VIEW_COLOR = "color"
 VIEW_DEPTH = "depth"
+VIEW_IR_LEFT = "ir_left"
+VIEW_IR_RIGHT = "ir_right"
+#: Not a view: the camera's own stereo calibration, ``[focal_length_px, baseline_m]``.
+STEREO_CALIBRATION = "stereo"
 
 #: RGB stereo views (uint8, 3 channels).
 RGB_VIEWS: tuple[str, ...] = (VIEW_LEFT, VIEW_RIGHT, VIEW_COLOR)
 #: Stable ordering / canonical set of camera views.
-CAMERA_VIEWS: tuple[str, ...] = (VIEW_LEFT, VIEW_RIGHT, VIEW_COLOR, VIEW_DEPTH)
+#: Rectified infrared pair (uint8, 1 channel); matched, never recorded.
+IR_VIEWS: tuple[str, ...] = (VIEW_IR_LEFT, VIEW_IR_RIGHT)
+CAMERA_VIEWS: tuple[str, ...] = (
+    VIEW_LEFT, VIEW_RIGHT, VIEW_COLOR, VIEW_DEPTH, VIEW_IR_LEFT, VIEW_IR_RIGHT,
+)
 
 
 def view_channels(view: str) -> int:
-    """Channels for a canonical view: RGB -> 3, depth -> 1."""
+    """Channels for a canonical view: RGB -> 3, depth and infrared -> 1."""
     if view in RGB_VIEWS:
         return 3
-    if view == VIEW_DEPTH:
+    if view == VIEW_DEPTH or view in IR_VIEWS:
         return 1
     raise ValueError(f"unknown camera view {view!r}; expected one of {CAMERA_VIEWS}")
 
 
 def view_dtype(view: str) -> str:
-    """Element dtype for a canonical view: RGB -> ``uint8``, depth -> ``float32``."""
-    if view in RGB_VIEWS:
+    """Element dtype for a canonical view: RGB/infrared ``uint8``, depth ``float32``."""
+    if view in RGB_VIEWS or view in IR_VIEWS:
         return "uint8"
     if view == VIEW_DEPTH:
         return "float32"
@@ -61,8 +75,8 @@ def view_dtype(view: str) -> str:
 
 
 def view_shape(cam, view: str) -> tuple[int, ...]:
-    """Unflattened frame shape for a view: ``(H, W, 3)`` RGB or ``(H, W)`` depth."""
-    if view == VIEW_DEPTH:
+    """Unflattened frame shape: ``(H, W, 3)`` RGB, ``(H, W)`` depth or infrared."""
+    if view == VIEW_DEPTH or view in IR_VIEWS:
         return (int(cam.height), int(cam.width))
     return (int(cam.height), int(cam.width), view_channels(view))
 
@@ -100,6 +114,26 @@ def camera_streams_to_specs(name: str, cam) -> list[StreamSpec]:
             )
         )
     return specs
+
+
+def publishes_stereo_calibration(cam) -> bool:
+    """Whether this camera publishes ``cam/<camera>/stereo``.
+
+    Only a RealSense publishing its infrared pair does: its SDK reports the
+    pair's focal length and baseline at the streamed resolution.
+    """
+    return cam.backend.lower() == "realsense" and all(v in cam.views for v in IR_VIEWS)
+
+
+def stereo_calibration_spec(name: str, cam) -> StreamSpec:
+    """``cam/<camera>/stereo``: ``[focal_length_px, baseline_m]``, one per frame."""
+    return StreamSpec(
+        name=camera_stream_name(name, STEREO_CALIBRATION),
+        dim=2,
+        capacity=4,
+        dtype="float64",
+        rate_hz=cam.fps,
+    )
 
 
 def camera_stream_names(cameras) -> list[str]:

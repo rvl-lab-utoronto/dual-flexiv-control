@@ -1,27 +1,28 @@
-"""Code as policy: a local Python program that drives the eval loop.
+"""Code as policy: the ``run(robot)`` program library used by policy programs.
 
-A code policy is a program, not a model. It defines a generator::
+A program defines a generator::
 
     def run(robot):
         yield from robot.hold_home()
 
 that yields one canonical action row (``(layout.dim,)``, the same 16-wide
-``[q_d, gripper]`` per side vector a model server returns) per eval tick.
-:class:`CodePolicy` adapts it to the :class:`~.client.Policy` protocol:
-each ``infer(obs)`` refreshes the program's view of the robot and pulls the next
-``chunk_steps`` rows, so the rest of the eval path — chunk validation, the
-action executor, interpolation, recording, visualization, and every arm-side
-guardrail — is unchanged. Nothing the program does reaches the robot except
-through those rows.
+``[q_d, gripper]`` per side vector a model server returns) per tick.
+:class:`CodePolicy` pulls rows from it, refreshing the program's view of the
+robot every ``chunk_steps`` rows.
+
+Programs run outside the control service: an external process
+(``examples/run_code_policy_stream.py``, ``clients/dfc_agent``) loads them with
+this module and sends their rows as joint targets to a ``policy.kind=stream``
+eval. The control service never imports this module.
 
 Programs see :class:`Robot`, its camera snapshots and tool library (plus ``np``,
-``cv2`` and ``math``), and run with a
+``cv2``, ``math`` and ``skills``, the shared :class:`SkillLibrary` of reviewed
+functions kept in its own repository, see ``SKILLS_DIR``), and run with a
 restricted set of builtins (no ``import``, ``open``, ``eval``…). That keeps
 programs to the primitive API; it is a guard against mistakes, not a security
 sandbox for untrusted code.
 
-Primitives currently emit absolute joint targets, so every driven side must use
-a ``qpos`` controller.
+Primitives currently emit absolute joint targets.
 """
 
 from __future__ import annotations
@@ -31,7 +32,9 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -82,14 +85,14 @@ class CodePolicyError(RuntimeError):
 
 
 def builtin_programs() -> list[str]:
-    """Names of the built-in programs (``policy.code.program=<name>``)."""
+    """Names of the built-in programs (``policy/programs/<name>.py``)."""
     return sorted(
         path.stem for path in PROGRAMS_DIR.glob("*.py") if not path.stem.startswith("_")
     )
 
 
 def resolve_program(spec: str) -> Path:
-    """Map ``policy.code.program`` to a source file.
+    """Map a program name or path to a source file.
 
     A bare name selects a built-in program; anything with a ``.py`` suffix or a
     path separator is a file path (``~`` expanded, relative to the cwd).
@@ -117,21 +120,7 @@ def program_name(spec: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_") or "program"
 
 
-def code_policy_name(cfg) -> str:
-    """Recording identity for a code policy: ``<policy.name>_<program>``.
-
-    Each program then records into its own eval dataset rather than every code
-    program sharing one ``code`` dataset.
-    """
-    base = str(getattr(cfg, "name", None) or "code")
-    program = program_name(cfg.code.program)
-    if base == program or base.endswith(f"_{program}"):
-        return base
-    return f"{base}_{program}"
-
-
-def compile_program(source: str, filename: str = "<code policy>"):
-    """Execute program source in a restricted namespace; return its ``run``."""
+def _cv2():
     try:
         import cv2
     except ImportError as exc:
@@ -139,13 +128,128 @@ def compile_program(source: str, filename: str = "<code policy>"):
             "code policies require OpenCV; install opencv-python-headless "
             "in the session daemon's Python environment (included in .[policy])"
         ) from exc
-    namespace = {
+    return cv2
+
+
+def _namespace(name: str, skills) -> dict:
+    """What program and skill source runs with: restricted builtins and the APIs."""
+    return {
         "__builtins__": {**_SAFE_BUILTINS, "__import__": _numpy_internal_import},
-        "__name__": "dfc_code_policy",
+        "__name__": name,
         "np": np,
-        "cv2": cv2,
+        "cv2": _cv2(),
         "math": math,
+        "skills": skills,
     }
+
+
+# --------------------------------------------------------------------------- #
+# The skill library
+# --------------------------------------------------------------------------- #
+
+#: Shared, reviewed functions every program can call as ``skills.<name>``.
+#: (Not to be confused with teach-and-repeat skills in :mod:`dual_flexiv_control.skills`.)
+#: The library is not part of this package: it is its own git repository
+#: (``~/cijntje-skills``, github.com/rvl-lab-utoronto/cijntje-skills), so that it is versioned apart from the platform.
+#: ``DFC_SKILLS_DIR`` names another checkout's ``skills`` directory.
+SKILLS_DIR = Path(os.environ.get("DFC_SKILLS_DIR") or "~/cijntje-skills/skills").expanduser()
+
+
+class SkillLibrary:
+    """The functions of a skill-library directory, as one namespace.
+
+    Each ``*.py`` file in the directory is restricted code like a program (no
+    imports; ``np``, ``cv2``, ``math`` and ``skills`` are supplied). Its public
+    functions — names without a leading underscore — become attributes of the
+    library; its private helpers stay inside the file. A skill may call another
+    as ``skills.<name>``: lookups happen at call time, after every file loaded.
+    """
+
+    def __init__(self, directory: str | Path | None = None, *, load: bool = True) -> None:
+        self.directory = Path(directory).expanduser() if directory is not None else SKILLS_DIR
+        if directory is None and load and not self.directory.is_dir():
+            # An empty library would let a program fail later with "no skill named ...".
+            raise CodePolicyError(
+                f"the skill library is not at {self.directory}: check out the cijntje-skills "
+                "repository there or set DFC_SKILLS_DIR to its skills directory")
+        self._functions: dict = {}
+        self._files: dict[str, str] = {}
+        self._origin: dict[str, str] = {}
+        if not load or not self.directory.is_dir():
+            return
+        for path in sorted(self.directory.glob("*.py")):
+            if path.stem.startswith("_"):
+                continue
+            self.add_source(path.read_text(), str(path))
+
+    def add_source(self, source: str, filename: str) -> list[str]:
+        """Load one skill file's source; return the public functions it adds."""
+        namespace = _namespace("dfc_skill_library", self)
+        try:
+            exec(compile(source, filename, "exec"), namespace)  # noqa: S102 - by design
+        except Exception as exc:
+            raise CodePolicyError(f"skill file {filename} failed to load: {exc}") from exc
+        if "run" in namespace:
+            raise CodePolicyError(f"skill file {filename} defines run(); skills are not programs")
+        added = []
+        for name, value in namespace.items():
+            if name.startswith("_") or not inspect.isfunction(value):
+                continue
+            if value.__code__.co_filename != filename:
+                continue  # not defined here
+            if name in self._functions:
+                raise CodePolicyError(
+                    f"skill {name!r} is defined in both {self._origin[name]} and {filename}")
+            if not (value.__doc__ or "").strip():
+                raise CodePolicyError(f"skill {name!r} in {filename} has no docstring")
+            self._functions[name] = value
+            self._origin[name] = filename
+            added.append(name)
+        self._files[filename] = source
+        return added
+
+    def __getattr__(self, name: str):
+        functions = self.__dict__.get("_functions", {})
+        try:
+            return functions[name]
+        except KeyError:
+            raise AttributeError(
+                f"no skill named {name!r}; the skill library has: {sorted(functions)}") from None
+
+    def __dir__(self):
+        return sorted(self._functions)
+
+    def names(self) -> list[str]:
+        return sorted(self._functions)
+
+    def files(self) -> dict[str, str]:
+        """Source of every loaded file, keyed by path."""
+        return dict(self._files)
+
+    def digest(self) -> str:
+        """Short hash of the library's source, to tell which version a program ran with."""
+        import hashlib
+
+        h = hashlib.sha256()
+        for filename in sorted(self._files):
+            h.update(Path(filename).name.encode() + b"\0" + self._files[filename].encode() + b"\0")
+        return h.hexdigest()[:12]
+
+
+def load_skill_library(directory: str | Path | None = None) -> SkillLibrary:
+    """The skill library in ``directory`` (default: ``SKILLS_DIR``, the cijntje-skills checkout)."""
+    return SkillLibrary(directory)
+
+
+def compile_program(source: str, filename: str = "<code policy>", *, skills=None):
+    """Execute program source in a restricted namespace; return its ``run``.
+
+    ``skills`` is the :class:`SkillLibrary` the program sees as ``skills``;
+    by default the library in ``SKILLS_DIR``, loaded fresh.
+    """
+    if skills is None:
+        skills = load_skill_library()
+    namespace = _namespace("dfc_code_policy", skills)
     try:
         exec(compile(source, filename, "exec"), namespace)  # noqa: S102 - by design
     except Exception as exc:
@@ -192,7 +296,15 @@ class Robot:
         self._state: np.ndarray | None = None
         self._task = ""
         self._images: dict[str, np.ndarray] = {}
+        self._depth_source = None
+        self._depth_shot = None
+        self._depth_asked = False
+        self._observed_ns = 0
+        self._looked = False
+        self._last_look_ns = -1
+        self._wrench: dict[str, np.ndarray] = {}
         self.tools = tools
+        self._policy_streams = None
         self._kinematics_urdf = kinematics_urdf
         self._kinematics = None
         self._planning = None
@@ -234,6 +346,56 @@ class Robot:
             key[len(prefix):]: np.asarray(value).copy()
             for key, value in obs.items() if key.startswith(prefix)
         }
+        prefix = "observation.wrench."
+        self._wrench = {
+            key[len(prefix):]: np.asarray(value, dtype=np.float64).ravel().copy()
+            for key, value in obs.items() if key.startswith(prefix)
+        }
+        prefix = "observation.gripper."
+        self._gripper = {key[len(prefix):]: float(value)
+                         for key, value in obs.items() if key.startswith(prefix)}
+        if self._looked:  # the program looked at the previous observation
+            self._last_look_ns = self._observed_ns
+        self._observed_ns, self._looked = time.monotonic_ns(), False
+        self._depth_source = obs.get("scene_depth")
+        self._depth_shot, self._depth_asked = None, False
+
+    @property
+    def streams(self) -> tuple[str, ...]:
+        """Names of the extra streams this policy asked for (``policy.streams``)."""
+        return () if self._policy_streams is None else self._policy_streams.keys
+
+    def stream_age(self, name: str) -> float | None:
+        """Seconds since the newest sample of a requested stream was captured.
+
+        None until the stream has published its first sample. Use it to wait
+        for a stream without raising.
+        """
+        return self._stream_call("age_s", name)
+
+    def stream(self, name: str, max_age_s: float = 1.0) -> np.ndarray:
+        """Newest sample of a requested stream, in its published shape.
+
+        Unlike ``camera()``, this reads the live stream when called: it is not
+        tied to the chunk's observation. A depth stream is float32 ``(H, W)``
+        metres aligned to its left view, NaN where nothing was matched. Raises
+        if the stream was not requested, has not started, or its newest sample
+        is older than ``max_age_s``.
+        """
+        return self._stream_call("read", name, max_age_s)
+
+    def _stream_call(self, method: str, name: str, *args):
+        from ..policy_streams import PolicyStreamError
+
+        if self._policy_streams is None:
+            raise CodePolicyError(
+                f"stream {name!r} unavailable: no streams in this run. Request it "
+                "under policy.streams, and note streams only run in a live eval."
+            )
+        try:
+            return getattr(self._policy_streams, method)(name, *args)
+        except PolicyStreamError as exc:
+            raise CodePolicyError(str(exc)) from None
 
     @property
     def cameras(self) -> tuple[str, ...]:
@@ -246,6 +408,7 @@ class Robot:
         Names are canonical feature suffixes (e.g. ``static_left``). This does
         not capture a new frame; images refresh together with joint state.
         """
+        self._looked = True
         try:
             return self._images[name].copy()
         except KeyError:
@@ -253,6 +416,26 @@ class Robot:
                 f"camera {name!r} unavailable; available: {self.cameras}. "
                 "Enable the camera/view and recording.video in the eval configuration."
             ) from None
+
+    def scene_depth(self):
+        """The session's stereo depth for this observation, or ``None``.
+
+        A shot (``left``, ``depth_m``, ``valid``) from the rig's depth stream:
+        the left image and the metric depth computed from that same capture,
+        taken with the arm where it is now. ``None`` when the rig publishes no
+        depth, the frame is too old, the arm has moved since, or the frame was
+        captured before the program's previous look — a second look is always
+        of a later moment than the first. Fall back to
+        ``robot.tools.foundationstereo`` on ``robot.camera`` then.
+        """
+        self._looked = True
+        if not self._depth_asked:
+            self._depth_asked = True
+            source = self._depth_source
+            shot = source() if callable(source) else source
+            if shot is not None and int(shot.t_ns) > self._last_look_ns:
+                self._depth_shot = shot
+        return self._depth_shot
 
     @property
     def task(self) -> str:
@@ -269,6 +452,32 @@ class Robot:
             raise CodePolicyError(
                 f"unknown side {side!r}; driven sides: {list(self.sides)}"
             ) from None
+
+    def wrench(self, side: str) -> np.ndarray:
+        """Latest external wrench at the TCP of ``side``: ``[fx, fy, fz, mx, my, mz]``.
+
+        Forces [N] and moments [Nm] as the arm estimates them, in its world
+        frame (RDK ``ext_wrench_in_world``: the base frame unless the arm is
+        set up otherwise). The reading carries a constant
+        offset of a few newtons: use the change since a moment when the arm
+        was still and touching nothing, not the value itself. Refreshes with
+        the joint state. Raises if the run supplies no wrench for this arm.
+        """
+        try:
+            return self._wrench[side].copy()
+        except KeyError:
+            raise CodePolicyError(
+                f"no wrench reading for {side!r}: this run does not supply one"
+            ) from None
+
+    def gripper_width(self, side: str) -> float | None:
+        """Measured finger opening of ``side`` in metres, or None if the run supplies none.
+
+        Refreshes with the joint state. A gripper that has not been homed
+        reports 0 whatever it is told: compare the reading open and closed
+        before relying on the fingers.
+        """
+        return getattr(self, "_gripper", {}).get(side)
 
     def home(self, side: str) -> np.ndarray:
         """Configured home joint positions of ``side`` (``task.collection.start_qpos``)."""
@@ -399,60 +608,5 @@ class CodePolicy:
     def close(self) -> None:
         if self._program is not None:
             self._program.close()
-
-
-def build_code_policy(
-    cfg,
-    layout,
-    observer,
-    *,
-    home_q: dict[str, np.ndarray] | None = None,
-    frequency_hz: float = 15.0,
-) -> CodePolicy:
-    """The :class:`CodePolicy` selected by ``cfg.code`` (a ``PolicyCfg``)."""
-    not_qpos = [side for side in layout.sides if layout.field(side) != "q_d"]
-    if not_qpos:
-        raise ValueError(
-            "code policies emit absolute joint targets; select a qpos controller "
-            f"(sides with another action space: {not_qpos})"
-        )
-    try:
-        q_slices = {side: observer.state_slice(side, "q") for side in layout.sides}
-    except KeyError as exc:
-        raise ValueError("policy.kind=code needs 'q' among task.state_signals") from exc
-    home = {}
-    for side, q in (home_q or {}).items():
-        if side not in layout.sides:
-            continue
-        target = np.asarray(q, dtype=np.float64).ravel()
-        if target.shape != (layout.action_dof(side),) or not np.all(np.isfinite(target)):
-            raise ValueError(
-                f"home pose for {side} must be {layout.action_dof(side)} finite joint "
-                f"values, got shape {target.shape}"
-            )
-        home[side] = target
-    path = resolve_program(cfg.code.program)
-    run = compile_program(path.read_text(), str(path))
-    from ..tools import build_tools
-
-    robot = Robot(layout, q_slices, home, frequency_hz, tools=build_tools(cfg.code.tools),
-                  kinematics_urdf=cfg.code.kinematics_urdf)
-    if cfg.code.parameters_file:
-        try:
-            parameters = json.loads(Path(cfg.code.parameters_file).expanduser().read_text())
-            if not isinstance(parameters, dict):
-                raise ValueError("parameters must be a JSON object")
-        except (OSError, ValueError) as exc:
-            raise CodePolicyError(f"cannot load policy parameters: {exc}") from exc
-        robot.parameters = parameters
-    # Lazy wrappers keep optional model/planning dependencies out of motion-only
-    # policies and expose the same APIs through the generic tool registry.
-    robot.tools.register("fk", lambda *a, **kw: robot.kinematics.fk(*a, **kw))
-    robot.tools.register("ik", lambda *a, **kw: robot.kinematics.ik(*a, **kw))
-    robot.tools.register("jacobian", lambda *a, **kw: robot.kinematics.jacobian(*a, **kw))
-    robot.tools.register("plan_joint", lambda *a, **kw: robot.planning.joint_path(*a, **kw))
-    robot.tools.register("plan_cartesian", lambda *a, **kw: robot.planning.cartesian_path(*a, **kw))
-    log.info("code policy: program %s (%d rows per chunk)", path, cfg.code.chunk_steps)
-    return CodePolicy(
-        run, robot, chunk_steps=cfg.code.chunk_steps, name=program_name(cfg.code.program)
-    )
+        if self.robot._policy_streams is not None:
+            self.robot._policy_streams.close()

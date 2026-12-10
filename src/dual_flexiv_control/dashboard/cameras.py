@@ -302,7 +302,7 @@ def depth_point_cloud(
 
 
 def _to_display(frame: np.ndarray, view: CameraView) -> np.ndarray:
-    """Coerce a raw frame to a uint8 array Streamlit can show directly."""
+    """Coerce a raw frame to a uint8 array that can be shown directly."""
     if view.view == "depth":  # float32 metres -> normalized grayscale
         finite = np.nan_to_num(frame.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         hi = float(finite.max()) or 1.0

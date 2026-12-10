@@ -18,8 +18,7 @@ Lifecycle, mirroring the task's semantics:
 * **Start is automatic at daemon boot** (:meth:`start_now`). The leader teleops
   receive their DFC-owned calibration as a launch contract, boot with gravity
   and feedback activation at 0, and ramp each independently when told to over
-  HTTP. The legacy user-initiated path (``request_start()``) remains as a plain
-  delayed launch; startup pose never defines calibration.
+  HTTP. Startup pose never defines calibration.
 * **Stop means SIGINT.** The teleop nodes de-energize (zero + disable torque,
   close the serial port) only from ``KeyboardInterrupt``; SIGTERM kills them
   with the servos still energized. Escalation past ``cfg.stop_grace_s`` is
@@ -55,7 +54,6 @@ log = logging.getLogger(__name__)
 
 #: Supervisor states, surfaced verbatim in ``session.json`` (``factr_servers``).
 OFF = "off"
-COUNTDOWN = "countdown"
 RUNNING = "running"
 STOPPING = "stopping"
 
@@ -89,10 +87,10 @@ class _ServerUnit:
 
 
 class FactrServerSupervisor:
-    """Own the FACTR-Server process group: countdown → spawn → watch → SIGINT.
+    """Own the FACTR-Server process group: spawn → watch → SIGINT.
 
     Driven by the session daemon exactly like the hardware units: commands call
-    :meth:`request_start` / :meth:`request_stop`, the supervise loop calls
+    :meth:`start_now` / :meth:`request_stop`, the supervise loop calls
     :meth:`tend` about once a second, and :meth:`status` is what lands in
     ``session.json`` for the dashboard. All methods are cheap and non-blocking
     except :meth:`shutdown` (daemon teardown), which waits out the stop grace.
@@ -134,10 +132,8 @@ class FactrServerSupervisor:
             )
         )
         self.state = OFF
-        #: Monotonic deadline the countdown/stop waits against…
+        #: Monotonic deadline the stop grace waits against.
         self._deadline: float | None = None
-        #: …and its wall-clock twin for the dashboard's live countdown.
-        self._countdown_ends_ts: float | None = None
         self._terminated = False  # SIGTERM already sent while stopping
         # A dashboard restart is a graceful stop followed by an immediate
         # respawn.  Keep that intent in the supervisor so it survives the
@@ -147,42 +143,21 @@ class FactrServerSupervisor:
 
     # -- commands ---------------------------------------------------------------
 
-    def request_start(self) -> tuple[bool, str]:
-        """Arm the legacy delayed launch; processes spawn when it ends."""
-        if self.state == COUNTDOWN:
-            return False, "FACTR launch already counting down"
-        if self.state == STOPPING:
-            return False, "FACTR servers are still stopping — retry when they are down"
-        if self.state == RUNNING:
-            return False, (
-                "FACTR servers already launched — stop them first to relaunch"
-            )
-        delay = max(0.0, float(self.cfg.calib_delay_s))
-        self.state = COUNTDOWN
-        self._deadline = time.monotonic() + delay
-        self._countdown_ends_ts = time.time() + delay
-        log.info("FACTR delayed launch armed — spawning in %.0fs", delay)
-        return True, f"FACTR delayed launch armed — spawning in {delay:.0f}s"
-
     def start_now(self) -> tuple[bool, str]:
-        """Spawn the processes immediately, skipping the legacy launch delay.
+        """Spawn the processes immediately.
 
         The daemon's boot auto-start: leader calibration comes from DFC, while
         gravity and follower-feedback activation start at 0 and ramp each term
         independently from its dashboard signal. Idempotent — a no-op once the
-        servers are counting down, running, or stopping (guards double-start).
+        servers are running or stopping (guards double-start).
         """
-        if self.state in (COUNTDOWN, RUNNING, STOPPING):
+        if self.state in (RUNNING, STOPPING):
             return False, "FACTR servers already started"
-        self._spawn_all()  # straight to state RUNNING, no countdown
+        self._spawn_all()
         return True, "FACTR servers started (force terms disabled; API relay up)"
 
     def request_stop(self) -> tuple[bool, str]:
-        """SIGINT every live process (the only de-energizing stop); cancel a countdown."""
-        if self.state == COUNTDOWN:
-            self._to_off()
-            log.info("FACTR launch countdown cancelled")
-            return True, "FACTR launch cancelled (nothing was spawned)"
+        """SIGINT every live process (the only de-energizing stop)."""
         if self.state not in (RUNNING, STOPPING):
             return False, "FACTR servers are not running"
         if self.state == STOPPING:
@@ -206,9 +181,6 @@ class FactrServerSupervisor:
         if self.state == STOPPING:
             self._restart_requested = True
             return True, "FACTR restart queued — waiting for leaders to de-energize"
-        if self.state == COUNTDOWN:
-            self._to_off()
-            return self.start_now()
         if self.state == OFF:
             return self.start_now()
         ok, detail = self.request_stop()
@@ -220,12 +192,8 @@ class FactrServerSupervisor:
     # -- supervision ------------------------------------------------------------
 
     def tend(self) -> None:
-        """One supervision beat: fire the countdown, watch/respawn, drive the stop."""
+        """One supervision beat: watch/respawn, drive the stop."""
         now = time.monotonic()
-        if self.state == COUNTDOWN:
-            if now >= self._deadline:
-                self._spawn_all()
-            return
         if self.state == RUNNING:
             self._tend_running(now)
             return
@@ -291,9 +259,6 @@ class FactrServerSupervisor:
         """Blocking stop for daemon teardown: SIGINT, wait out the grace, escalate."""
         # Daemon shutdown always wins over an earlier dashboard restart request.
         self._restart_requested = False
-        if self.state == COUNTDOWN:
-            self._to_off()
-            return
         if self.state == OFF:
             return
         if self.state == RUNNING:
@@ -314,24 +279,19 @@ class FactrServerSupervisor:
         """The ``session.json`` payload: plain JSON the dashboard renders from."""
         return {
             "state": self.state,
-            "countdown_ends_ts": (
-                self._countdown_ends_ts if self.state == COUNTDOWN else None
-            ),
-            "countdown_total_s": float(max(0.0, self.cfg.calib_delay_s)),
             "restart_pending": self._restart_requested,
             "units": {unit.name: self._unit_state(unit) for unit in self.units},
             "down": sorted(
                 unit.name for unit in self.units
                 if self.state == RUNNING and not unit.alive()
             ),
-            "calib_pose": self.cfg.calib_pose,
             # The daemon and dashboard share the filesystem: the panel tails
             # these for the teleops' boot phase + servo health readouts.
             "logs": {unit.name: unit.log_path for unit in self.units},
         }
 
     def _unit_state(self, unit: _ServerUnit) -> str:
-        if self.state in (OFF, COUNTDOWN):
+        if self.state == OFF:
             return self.state
         if unit.alive():
             return "stopping" if self.state == STOPPING else "running"
@@ -344,7 +304,6 @@ class FactrServerSupervisor:
             unit.announced_down = False
         self.state = OFF
         self._deadline = None
-        self._countdown_ends_ts = None
         self._terminated = False
 
     # -- spawning ---------------------------------------------------------------
@@ -355,7 +314,6 @@ class FactrServerSupervisor:
             self._spawn_unit(unit)
         self.state = RUNNING
         self._deadline = None
-        self._countdown_ends_ts = None
         log.info(
             "FACTR servers spawned: %s (workdir %s)",
             ", ".join(u.name for u in self.units), self.workdir,

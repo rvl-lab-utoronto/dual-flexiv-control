@@ -1463,6 +1463,8 @@ def test_eval_selects_every_configured_live_visualization_producer_stream():
             sides=("left",), camera_names=("static",)
         )
         if not name.startswith("eval/")
+        # A policy's own depth stream is drawn live but is not a rig producer.
+        and name != "cam/static/depth_fs"
     }
 
     assert set(names) == expected

@@ -19,7 +19,7 @@ task ──> model writes program_01.py
         waits for you to start a stream eval        <- the only step that moves the arm
             │
             ▼
-        run through dfc-policy-client
+        runs it as its own stream client
             │
             ▼
         model gets the report + before/after frames ──> next program, or DONE
@@ -42,7 +42,7 @@ uv pip install --python ~/dfc-agent/venv/bin/python anthropic
 
 ```bash
 cd ~/dual-flexiv-control/.claude/worktrees/stream-policy
-export PYTHONPATH=$PWD/src:$PWD/clients/dfc_policy_client/src:$PWD/clients/dfc_agent/src:$(.venv/bin/python -c "import site; print(site.getsitepackages()[0])")
+export PYTHONPATH=$PWD/src:$PWD/clients/dfc_policy_client/src:$PWD/clients/dfc_program_server/src:$PWD/clients/dfc_agent/src:$(.venv/bin/python -c "import site; print(site.getsitepackages()[0])")
 ```
 
 Credentials are read by the SDK: `ant auth login`, or `ANTHROPIC_API_KEY`.
@@ -57,10 +57,16 @@ With the dashboard up:
 ```
 
 It prints the path of each program it writes. When one passes the offline check
-it says so and waits. Read the program, then start an eval with the **stream**
-policy in the dashboard (or start it as a dry run first). After the run the
-model either writes the next program or ends with `DONE: success` /
-`DONE: failure`.
+it waits for a run: read the program, then start an eval with the **stream** policy
+in the dashboard (or start it as a dry run first). Ctrl-C stops the agent without a
+run. After the run the model either writes the next program or ends with
+`DONE: success` / `DONE: failure`. A program the agent writes never joins the skill
+library on its own: a person adds it with `dfc-agent-skills accept`.
+
+`--runner server` is retired (2026-12-10). The program server it used was replaced
+by the [skill server](../dfc_skill_server/README.md), which runs only skills
+committed to the library. The agent still imports `execute` and `rig` from
+`clients/dfc_program_server/src`, so that folder stays on its PYTHONPATH.
 
 `--task` names the task you will start the eval with (default `default`). An
 eval first moves the arm to that task's home pose (`collection.start_qpos`,
@@ -68,6 +74,10 @@ unless `eval.move_to_home` is off), so every program starts there: the model is
 told so and the offline check starts from that pose. If the run turns out to
 have started somewhere else, the agent says so and uses what the service
 reported from then on.
+
+Programs also read the arm's external force estimate, `robot.wrench(side)`, when
+the session publishes `<side>/wrench_world`; in the offline check it stays at
+its value when the check started.
 
 `--check-only` stops after the first program that passes the offline check and
 never waits for a run. `dfc-agent --help` lists the rest (model, effort, limits,
@@ -87,7 +97,7 @@ Each session gets a directory under `~/dfc-agent/sessions/` (`--out`):
 | `program_NN.run.json` | its run: error, rows sent, measured joints before/after, the service's accepted/rejected/late counts, `robot.results` |
 | `program_NN.run.before.<camera>.jpg`, `...after...` | camera frames around the run |
 | `final.py` | the last program that ran, if the model's verdict was success |
-| `outcome.json` | `success`, `failure`, `checked`, `gave_up` or `stopped`, with the reason |
+| `outcome.json` | `success`, `failure`, `checked`, `gave_up` or `stopped`, with the reason and the skill library digest |
 
 A saved program is an ordinary `run(robot)` program: it can be run again without
 the agent or a model through `examples/run_code_policy_stream.py`.
@@ -105,6 +115,35 @@ commanding after `--max-seconds`.
 It shows that a program is well formed and within limits. It does not show that
 the program does the task, and it does not check for collisions.
 
+## The skill library
+
+Programs can call the shared, reviewed functions of the skill library as
+`skills.<name>`: stereo perception, top-face fitting, top-down grasps and their
+plans, row generators that hold, follow a plan or ramp the gripper, and one
+round of Jenga (`skills.jenga_round`, see `docs/jenga-take-block.md`). The
+model gets their source as part of its API reference and is told to build on
+them. One library is loaded per session (`--skills DIR` picks another), so the
+offline check and the runs mean the same thing throughout; its digest goes into
+`outcome.json`.
+
+`dfc-agent-skills` grows the library from programs that worked, after CaP-X:
+
+```bash
+dfc-agent-skills propose [--builtins] [--program FILE]   # candidates + report.md
+```
+
+```bash
+dfc-agent-skills accept ~/dfc-agent/skill_candidates/<time>/<file>.py
+```
+
+`propose` reads the `final.py` of every session whose verdict was success (and
+the built-in programs with `--builtins`), asks the model for task-agnostic skill
+files, checks that each loads next to the library, and writes them with a report
+under `~/dfc-agent/skill_candidates/`. It never writes to the library. `accept`
+is the human step: it re-checks the file and copies it into
+the skill library's own repository (`~/cijntje-skills/skills`), to test and commit
+there. `check FILE` and `list` are also there. See `docs/skill-library.md`.
+
 ## What it does not do
 
 - It does not check collisions. The service's own guards (jump guard, workspace
@@ -112,8 +151,8 @@ the program does the task, and it does not check for collisions.
 - It does not judge success itself: the verdict is the model's reading of the
   frames and the report. The episode is recorded with no success label unless
   the run failed.
-- There is no skill library yet. `--example` shows the model programs you pick;
-  nothing is carried from one session to the next automatically.
+- Nothing is carried from one session to the next automatically. What carries
+  over is the skill library, which grows only through `dfc-agent-skills accept`.
 - Objects are not reset between runs; only the arm goes back to home.
 
 ## Tests
@@ -123,7 +162,8 @@ cd clients/dfc_agent && PYTHONPATH=$PWD/../../src:$PWD/../dfc_policy_client/src:
     ../../../../../.venv/bin/python -m pytest tests -q -p no:cacheprovider
 ```
 
-`tests/test_agent.py` uses fakes for the session's streams and the eval run, and
+`tests/test_skills.py` covers the skill library in the loop and
+`dfc-agent-skills` with a scripted model. `tests/test_agent.py` uses fakes for the session's streams and the eval run, and
 a scripted model. `tests/test_e2e_sim.py` (marked `slow`, about 10 s) starts the
 real control service in simulation and has the loop drive a run through the real
 stream policy and policy client.

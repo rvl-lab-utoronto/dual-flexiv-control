@@ -20,6 +20,15 @@ ASSETS = Path(__file__).resolve().parents[1] / "dashboard" / "assets" / "robot"
 URDF_PATH = ASSETS / "urdf" / "Rizon4s.urdf"
 PEDESTAL_GLB = ASSETS / "pedestal.glb"
 GRAV_GRIPPER_STL = ASSETS / "meshes" / "GRAV" / "Grav-PVT-50mm.stl"
+# The follower gripper with its finger linkage, driven by one joint: the gap
+# between the finger pads in metres.
+GRIPPER_URDF = ASSETS / "urdf" / "grav_gn01.urdf"
+GRIPPER_WIDTH_JOINT = "finger_width_joint"
+GRIPPER_OPEN_M = 0.100
+# Fixed bodies drawn from their own URDFs: the static camera, hung from its left
+# eye's optical frame, and the wrist camera with its mount, hung from a flange.
+STATIC_CAMERA_URDF = ASSETS / "urdf" / "static_camera.urdf"
+WRIST_CAMERA_URDF = ASSETS / "urdf" / "wrist_camera.urdf"
 
 PED_QUAT_XYZW = (math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4))
 PED_TRANSLATION = (0.8881, -0.3835, -0.6457)
@@ -234,6 +243,161 @@ def parse_chain(urdf_path: Path = URDF_PATH, root_link: str = "base_link") -> tu
     )
 
 
+@lru_cache(maxsize=8)
+def fixed_visuals(urdf_path: Path) -> tuple[tuple[Visual, np.ndarray], ...]:
+    """Every mesh of a URDF with only fixed joints, as ``(visual, pose in the root link)``.
+
+    The pose is 4x4 and already includes the visual's own origin. Raises
+    ``ValueError`` for a joint that moves or a tree without a single root.
+    """
+    root = ET.parse(urdf_path).getroot()
+
+    def origin(element) -> np.ndarray:
+        found = element.find("origin")
+        pose = np.eye(4)
+        if found is not None:
+            pose[:3, :3] = rot_from_rpy(*(float(v) for v in found.get("rpy", "0 0 0").split()))
+            pose[:3, 3] = [float(v) for v in found.get("xyz", "0 0 0").split()]
+        return pose
+
+    children: dict[str, list[tuple[str, np.ndarray]]] = {}
+    has_parent = set()
+    for joint in root.findall("joint"):
+        if joint.get("type") != "fixed":
+            raise ValueError(f"{urdf_path.name}: joint {joint.get('name')!r} is not fixed")
+        parent, child = joint.find("parent").get("link"), joint.find("child").get("link")
+        children.setdefault(parent, []).append((child, origin(joint)))
+        has_parent.add(child)
+    roots = [link.get("name") for link in root.findall("link") if link.get("name") not in has_parent]
+    if len(roots) != 1:
+        raise ValueError(f"{urdf_path.name}: expected one root link, found {roots}")
+    visuals = _parse_visuals(root, urdf_path)
+    out, queue = [], [(roots[0], np.eye(4))]
+    while queue:
+        name, pose = queue.pop()
+        for visual in visuals.get(name, ()):
+            local = np.eye(4)
+            local[:3, :3], local[:3, 3] = rot_from_rpy(*visual.rpy), visual.xyz
+            out.append((visual, pose @ local))
+        queue.extend((child, pose @ joint_pose) for child, joint_pose in children.get(name, ()))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class DrivenLink:
+    """One link of a mechanism driven by a single joint value ``w``.
+
+    Its joint turns ``clip(gain * w + offset, lower, upper)`` about ``axis``
+    (``gain`` 0 for a fixed joint), after the fixed ``xyz``/``rpy`` from ``parent``.
+    """
+
+    name: str
+    parent: str
+    xyz: tuple[float, float, float]
+    rpy: tuple[float, float, float]
+    axis: tuple[float, float, float]
+    gain: float
+    offset: float
+    lower: float
+    upper: float
+    visuals: tuple[Visual, ...] = ()
+
+    def angle(self, value: float) -> float:
+        return float(min(max(self.gain * float(value) + self.offset, self.lower), self.upper))
+
+
+@lru_cache(maxsize=8)
+def driven_tree(urdf_path: Path = GRIPPER_URDF, driver: str = GRIPPER_WIDTH_JOINT) -> tuple[DrivenLink, ...]:
+    """A URDF whose moving joints all mimic ``driver``, as links in parent-first order.
+
+    The root link is left out (its frame is the caller's), and so is the
+    driver's own child, which is a placeholder. Raises ``ValueError`` for a
+    moving joint that does not lead back to ``driver`` through ``<mimic>``.
+    """
+    root = ET.parse(urdf_path).getroot()
+    joints = {joint.get("name"): joint for joint in root.findall("joint")}
+    if driver not in joints:
+        raise ValueError(f"{urdf_path.name}: no joint {driver!r}")
+
+    def law(name: str, seen=()) -> tuple[float, float]:
+        """``(gain, offset)`` of joint ``name`` in terms of the driver's value."""
+        if name == driver:
+            return 1.0, 0.0
+        mimic = joints[name].find("mimic")
+        if mimic is None or mimic.get("joint") not in joints or name in seen:
+            raise ValueError(f"{urdf_path.name}: joint {name!r} does not mimic {driver!r}")
+        gain, offset = law(mimic.get("joint"), (*seen, name))
+        multiplier = float(mimic.get("multiplier", "1"))
+        return multiplier * gain, multiplier * offset + float(mimic.get("offset", "0"))
+
+    visuals = _parse_visuals(root, urdf_path)
+    children: dict[str, list[DrivenLink]] = {}
+    has_parent = set()
+    for name, joint in joints.items():
+        parent, child = joint.find("parent").get("link"), joint.find("child").get("link")
+        has_parent.add(child)
+        if name == driver:
+            continue
+        origin = joint.find("origin")
+        xyz = tuple(float(v) for v in origin.get("xyz", "0 0 0").split()) if origin is not None else (0.0,) * 3
+        rpy = tuple(float(v) for v in origin.get("rpy", "0 0 0").split()) if origin is not None else (0.0,) * 3
+        axis_el = joint.find("axis")
+        axis = tuple(float(v) for v in axis_el.get("xyz").split()) if axis_el is not None else (0.0, 0.0, 1.0)
+        if joint.get("type") == "fixed":
+            gain = offset = lower = upper = 0.0
+        else:
+            gain, offset = law(name)
+            limit = joint.find("limit")
+            lower = float(limit.get("lower")) if limit is not None else -math.inf
+            upper = float(limit.get("upper")) if limit is not None else math.inf
+        children.setdefault(parent, []).append(DrivenLink(
+            child, parent, xyz, rpy, axis, gain, offset, lower, upper, visuals.get(child, ())))
+    roots = [link.get("name") for link in root.findall("link") if link.get("name") not in has_parent]
+    if len(roots) != 1:
+        raise ValueError(f"{urdf_path.name}: expected one root link, found {roots}")
+    out, queue = [], list(children.get(roots[0], ()))
+    while queue:
+        link = queue.pop(0)
+        out.append(link)
+        queue.extend(children.get(link.name, ()))
+    return tuple(out)
+
+
+def driven_poses(tree: tuple[DrivenLink, ...], value: float) -> dict[str, np.ndarray]:
+    """4x4 pose of every link of ``tree`` in the root link's frame at driver value ``value``."""
+    poses: dict[str, np.ndarray] = {}
+    for link in tree:
+        local = np.eye(4)
+        local[:3, :3] = rot_from_rpy(*link.rpy) @ rot_from_axis_angle(link.axis, link.angle(value))
+        local[:3, 3] = link.xyz
+        poses[link.name] = poses.get(link.parent, np.eye(4)) @ local
+    return poses
+
+
+def gripper_driver_value(tree: tuple[DrivenLink, ...], width_m: float,
+                         pads=("left_finger_tcp", "right_finger_tcp")) -> float:
+    """The driver value at which the model's finger pads are ``width_m`` apart.
+
+    The vendor's mimic law is a straight line through a linkage that is not:
+    fed the measured width directly, the pads are up to 4 mm too far apart in
+    mid-travel. Solving for the pad gap keeps the drawn fingers at the measured
+    width over the whole range. The width is clamped to what the model can do.
+    """
+    def gap(value: float) -> float:
+        poses = driven_poses(tree, value)
+        return float(np.linalg.norm(poses[pads[1]][:3, 3] - poses[pads[0]][:3, 3]))
+
+    lo, hi = 0.0, GRIPPER_OPEN_M
+    target = min(max(float(width_m), gap(lo)), gap(hi))
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        if gap(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 def localize_factr_base_meshes(chain: tuple[Link, ...]) -> tuple[Link, ...]:
     out = []
     translation, rotation = np.zeros(3), np.eye(3)
@@ -282,6 +446,27 @@ def mount_world_point(side: str, point) -> np.ndarray:
         np.asarray(mount["rot"]) @ np.asarray(point, dtype=float)[:3]
         + np.asarray(mount["translation"])
     )
+
+
+def arm_world_rot(side: str) -> np.ndarray:
+    """Rotation from an arm controller's world frame to the viewer's world.
+
+    The Flexiv controller knows its arm is mounted tilted, so the poses and
+    wrenches it reports "in world" (``eef``, ``flange_pose``, ``wrench_world``)
+    are in a gravity-aligned frame at the arm's base: the mount's yaw without
+    its tilt. That is not the tilted base frame joint-angle FK and the
+    calibration files use (``MOUNTS[side]["rot"]``). Checked on the right arm
+    against FK on 2026-12-09; the left arm is assumed to be set up the same way.
+    """
+    if side not in MOUNTS:
+        raise KeyError(side)
+    return rot_from_axis_angle((0.0, 0.0, 1.0), MOUNT_YAW_RAD)
+
+
+def arm_world_point(side: str, point) -> np.ndarray:
+    """A point the arm controller reports in its world frame, in the viewer's world."""
+    return arm_world_rot(side) @ np.asarray(point, dtype=float)[:3] + np.asarray(
+        MOUNTS[side]["translation"])
 
 
 def camera_world_pose(cam) -> tuple[np.ndarray, np.ndarray]:

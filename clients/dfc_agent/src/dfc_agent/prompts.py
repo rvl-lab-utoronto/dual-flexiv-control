@@ -74,12 +74,24 @@ operator.
 - Consecutive rows must be close together: the arm follows them directly, with no \
 interpolation between rows, so a jump is a jerk. Start from `robot.q(side)` and \
 move along a sampled path (see `JointPlan.sample`). The control service refuses a \
-target that is too far from the previous one and the run ends.
+target that is too far from the previous one, or that would bring the arm, its \
+gripper or wrist camera into the arm itself, the mount, the table or a keep-out \
+volume, and the run ends. A program proposes moves; that check is the service's.
 - Slow work between yields is fine: while your code is computing, the last \
-target is held. `robot.q` and `robot.camera` refresh after every yield.
+target is held. `robot.q`, `robot.camera` and `robot.wrench` (the arm's \
+external force estimate, for feeling contact) refresh after every yield.
 - Return from `run` when the task is done. The arm holds its last target.
-- The namespace has `np`, `cv2` and `math`, and a small set of builtins. There is \
-no `import`, `print`, `open` or `eval`. Report through `robot.results`, a dict you \
+- The namespace has `np`, `cv2`, `math` and `skills`, and a small set of \
+builtins. There is no `import`, `print`, `open` or `eval`.
+- `skills` is the skill library: reviewed functions shared by every program \
+(stereo perception, surface fitting, top-down grasps and their plans, row \
+generators that hold, follow a plan or ramp the gripper, taking a block out of \
+a Jenga tower: `skills.jenga_round` with its default planner arguments; \
+never set or loosen its `keep_out` yourself, pass on what the parameters say). Call them as \
+`skills.<name>(...)`; their source is in the API reference. Build on them for \
+the steps they cover instead of writing your own version, and write a helper \
+in your program only for what they lack. A skill raises `ValueError` with a \
+reason when its input does not fit; let that reach the report or catch it. Report through `robot.results`, a dict you \
 may fill with plain values (stage reached, measured positions, errors you \
 caught); it comes back to you in every report and is the only way the program \
 can tell you what it measured.

@@ -15,8 +15,8 @@ import time
 
 from dual_flexiv_control.orphans import ENV_TAG
 from dual_flexiv_control.orphans import ProcRecord
-from dual_flexiv_control.orphans import classify_orphan
 from dual_flexiv_control.orphans import find_orphans
+from dual_flexiv_control.orphans import is_orphan
 from dual_flexiv_control.orphans import kill_orphans
 from dual_flexiv_control.orphans import pid_alive
 from dual_flexiv_control.orphans import sweep_stale_run_dirs
@@ -45,41 +45,24 @@ def test_tag_supervisor_stamps_the_environment(monkeypatch):
     assert os.environ[ENV_TAG] == str(os.getpid())
 
 
-def test_classify_orphan_matrix():
+def test_is_orphan_matrix():
     """Pure classification over plain records (no /proc needed)."""
     alive = {100}.__contains__  # pid 100 lives; everything else is dead
 
-    def rec(pid=5, tag=None, cmdline=(), creators=()):
-        return ProcRecord(pid=pid, tag=tag, cmdline=tuple(cmdline),
-                          mapped_creators=tuple(creators))
+    def rec(pid=5, tag=None, cmdline=()):
+        return ProcRecord(pid=pid, tag=tag, cmdline=tuple(cmdline))
 
     spawn = ("python", "-c", "from multiprocessing.spawn import spawn_main; spawn_main(...)")
 
-    # Tagged with a dead supervisor: orphan. Live supervisor: protected —
-    # even when the legacy evidence would otherwise match.
-    assert classify_orphan(rec(tag="999"), self_pid=1, alive=alive) == "tagged"
-    assert classify_orphan(rec(tag="100"), self_pid=1, alive=alive) is None
-    assert classify_orphan(
-        rec(tag="100", cmdline=spawn, creators=(999,)), self_pid=1, alive=alive
-    ) is None
+    # Tagged with a dead supervisor: orphan. Live supervisor: protected.
+    assert is_orphan(rec(tag="999"), self_pid=1, alive=alive) is True
+    assert is_orphan(rec(tag="100"), self_pid=1, alive=alive) is False
     # A malformed tag is unknown provenance: never touched.
-    assert classify_orphan(rec(tag="junk"), self_pid=1, alive=alive) is None
+    assert is_orphan(rec(tag="junk"), self_pid=1, alive=alive) is False
     # Never self.
-    assert classify_orphan(rec(pid=1, tag="999"), self_pid=1, alive=alive) is None
-
-    # Legacy: an mp spawn child mapping only dead-creator dfc shm.
-    assert classify_orphan(
-        rec(cmdline=spawn, creators=(999,)), self_pid=1, alive=alive
-    ) == "legacy"
-    # One live creator protects it (better to leak than kill a live run's node).
-    assert classify_orphan(
-        rec(cmdline=spawn, creators=(999, 100)), self_pid=1, alive=alive
-    ) is None
-    # No dfc shm mapped, or not a spawn child: not our evidence.
-    assert classify_orphan(rec(cmdline=spawn), self_pid=1, alive=alive) is None
-    assert classify_orphan(
-        rec(cmdline=("sleep", "60"), creators=(999,)), self_pid=1, alive=alive
-    ) is None
+    assert is_orphan(rec(pid=1, tag="999"), self_pid=1, alive=alive) is False
+    # No tag: never touched, whatever the process looks like.
+    assert is_orphan(rec(cmdline=spawn), self_pid=1, alive=alive) is False
 
 
 def test_find_and_kill_tagged_orphans_with_live_decoys():
@@ -91,8 +74,8 @@ def test_find_and_kill_tagged_orphans_with_live_decoys():
     orphan = subprocess.Popen(["sleep", "60"], env=env_dead)
     protected = subprocess.Popen(["sleep", "60"], env=env_live)
     try:
-        found = {rec.pid: reason for rec, reason in find_orphans()}
-        assert found.get(orphan.pid) == "tagged"
+        found = {rec.pid for rec in find_orphans()}
+        assert orphan.pid in found
         assert protected.pid not in found
 
         killed = kill_orphans([orphan.pid], term_grace_s=5.0)
@@ -154,13 +137,13 @@ def test_spawn_children_inherit_the_tag():
     )
     try:
         deadline = time.monotonic() + 10.0
-        found = {}
+        found = set()
         while time.monotonic() < deadline:
-            found = {rec.pid: reason for rec, reason in find_orphans()}
+            found = {rec.pid for rec in find_orphans()}
             if child.pid in found:
                 break
             time.sleep(0.2)
-        assert found.get(child.pid) == "tagged"
+        assert child.pid in found
     finally:
         child.kill()
         child.wait(timeout=10.0)

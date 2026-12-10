@@ -6,7 +6,7 @@ left over, or one whose thickness matches no partner, becomes a single centred
 layer.
 
 Blocks are found with SAM3 (one colour at a time) and measured with
-FoundationStereo, so each must be completely visible in the left image and also
+Fast-FoundationStereo, so each must be completely visible in the left image and also
 seen by the right camera, lying on the table outside the stack site. The tower
 is built at `stack_center_table`, a point in the calibrated table frame. After
 each block the arm returns to where it started and the stack height at that
@@ -14,13 +14,24 @@ block is checked from fresh stereo before the next pick.
 
 The cameras see the gripper too. Where the arm waits is known from its joints,
 so its points are left out of every measurement, a block it partly hides is
-passed over, and a run whose arm waits over the stack site is refused: start
-with the arm off to the side.
+passed over. Where the arm waits is not checked against the stack site: if it
+hides the site from the cameras, the run stops at the site-visibility check.
 
 Loaded through compile_program, which provides np/cv2/math; imports are
 unavailable. Requires calibration parameters and chunk_steps=1. Only the motion
 planner's own checks apply to collisions. No hardware APIs are called.
 """
+
+#: What the program server lists and checks for this program (see
+#: clients/dfc_program_server/src/dfc_program_server/catalog.py).
+ENTRY = {"jenga_stack": {
+    "summary": "Stack the loose foam blocks into a tower",
+    "task": "jenga_stack",
+    "policy": "stream",
+    "parameters_file": "jenga_stack",
+    "success_status": ["stacked"],
+}}
+
 
 _HSV = {
     "orange": [[3, 80, 50], [35, 255, 255]],
@@ -52,7 +63,7 @@ def _parameters(robot):
     if robot.sides != (p["side"],):
         raise ValueError("jenga policy requires exactly one driven arm matching parameters.side")
     if robot.chunk_steps != 1:
-        raise ValueError("jenga policy requires policy.code.chunk_steps=1 for fresh tracking feedback")
+        raise ValueError("jenga policy requires chunk_steps=1 for fresh tracking feedback")
     for name in ("T_base_camera", "T_flange_tcp"):
         p[name] = _matrix(p[name], name)
     p["K"] = np.asarray(p["K"], dtype=float)
@@ -143,7 +154,7 @@ def _images(robot, p):
 
 
 def _depth(robot, p, left, right):
-    depth = robot.tools.foundationstereo(left, right, focal_length_px=float(p["K"][0, 0]),
+    depth = robot.tools.foundationstereo_fast(left, right, focal_length_px=float(p["K"][0, 0]),
                                          baseline_m=p["baseline_m"])
     valid = depth.valid & np.isfinite(depth.depth_m) & (depth.depth_m > 0)
     return depth.depth_m, valid
@@ -171,23 +182,19 @@ def _on_arm(p, arm, points):
     return (along > 0) & (along < arm["length"]) & (radial < p["arm_radius_m"])
 
 
-def _arm_off_site(p, arm):
-    """The arm must not hang over the stack site while the cameras look."""
-    ends = [(point - p["table_top"]) @ p["basis"]
-            for point in (arm["start"], arm["start"] + arm["axis"] * arm["length"])]
-    span = ends[1] - ends[0]
-    reach = float(span @ span)
-    along = 0.0 if reach < 1e-12 else float(np.clip((p["stack_center_table"] - ends[0]) @ span / reach, 0, 1))
-    distance = float(np.linalg.norm(ends[0] + along * span - p["stack_center_table"]))
-    if distance < 0.75 * p["stack_zone_radius_m"] + p["arm_radius_m"]:
-        raise ValueError("the arm is waiting over the stack site and hides it from the cameras: "
-                         "start with the arm off to the side, or move stack_center_table")
-
-
 def _look(robot, p):
-    """Fresh images and depth, with the arm's own pixels taken out of the depth."""
-    left, right = _images(robot, p)
-    depth_m, valid = _depth(robot, p, left, right)
+    """Fresh images and depth, with the arm's own pixels taken out of the depth.
+
+    Depth comes from the rig's depth stream when it has a frame of the scene as
+    it stands (the arm at rest since the capture); otherwise from a stereo call
+    on the current pair."""
+    width, height = p["image_size"]
+    shot = robot.scene_depth() if p.get("use_depth_stream", True) else None
+    if shot is not None and shot.left.shape == (height, width, 3) and shot.depth_m.shape == (height, width):
+        left, depth_m, valid = shot.left, shot.depth_m, shot.valid
+    else:
+        left, right = _images(robot, p)
+        depth_m, valid = _depth(robot, p, left, right)
     points, _, _ = _cloud(p, depth_m, valid)
     arm = np.zeros(valid.shape, dtype=bool)
     arm[valid] = _on_arm(p, _arm(robot, p), points)
@@ -582,9 +589,9 @@ def run(robot):
     side = p["side"]
     result = {"status": "perceiving", "placed": 0, "top_heights_m": []}
     robot.results["jenga_stack"] = result
-    # Where the arm waits while the cameras look: it must not hide the stack site.
+    # Where the arm waits while the cameras look. If it hides the stack site,
+    # the site check below fails on what the cameras actually see.
     watch = robot.q(side).copy()
-    _arm_off_site(p, _arm(robot, p))
     scene = _observe(robot, p)
     result["skipped"] = scene["skipped"]
     if any(block["in_zone"] for block in scene["blocks"]):

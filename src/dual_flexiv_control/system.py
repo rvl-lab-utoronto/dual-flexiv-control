@@ -48,6 +48,7 @@ from .interfaces.flexiv import FlexivInterface
 from .interfaces.realsense import RealSenseInterface
 from .interfaces.zed import ZedInterface
 from .policy import EvalNode
+from .policy_streams import build_policy_stream_nodes
 from .process import ProcessNode
 from .process import run_node
 from .skills import SkillNode
@@ -123,6 +124,12 @@ def build_hardware_nodes(
         # The single FACTR reader: publishes factr/<side> leader streams that the
         # consumers AND the dashboard read (never the HTTP servers directly).
         nodes.append(FactrInterface(config.factr, config.runtime, run_id))
+    if config.scene_depth.enabled:
+        from .scene_depth import SceneDepthProducer
+
+        nodes.append(SceneDepthProducer(
+            config.scene_depth, config.cameras, config.runtime.runtime_dir, run_id,
+        ))
     return nodes
 
 
@@ -205,7 +212,17 @@ def build_consumer(
         config.arms,
         config.cameras,
         factr=config.factr,
+        workspace_file=workspace_file(config),
+        task_name=task_name,
     )
+
+
+def workspace_file(config: Config) -> str | None:
+    """The rig's calibration file, which a stream run's workspace gate is built from."""
+    from .scene_depth import calibration_path
+
+    path = calibration_path(config.scene_depth, config.runtime.runtime_dir)
+    return None if path is None else str(path.absolute())
 
 
 def build_nodes(config: Config, run_id: str) -> list[ProcessNode]:
@@ -215,7 +232,12 @@ def build_nodes(config: Config, run_id: str) -> list[ProcessNode]:
     subscription (proprio only); subscribe to them via ``brain.subscribe`` (see
     :func:`dual_flexiv_control.cameras.camera_stream_names`).
     """
-    return [*build_hardware_nodes(config, run_id), build_consumer(config, run_id)]
+    return [
+        *build_hardware_nodes(config, run_id),
+        # Streams the selected policy asked for (eval only; usually none).
+        *build_policy_stream_nodes(config, run_id),
+        build_consumer(config, run_id),
+    ]
 
 
 def run_system(config: Config, run_id: str | None = None) -> None:

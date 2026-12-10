@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 
@@ -24,6 +25,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--example", action="append", default=[],
                    help="a program to show the model for reference: a built-in name or a .py "
                         "path (repeatable)")
+    p.add_argument("--skills", help="skill library directory programs see as `skills` "
+                                    "(default: ~/cijntje-skills/skills or DFC_SKILLS_DIR)")
     p.add_argument("--rate-hz", type=float, default=100.0, help="rows per second")
     p.add_argument("--max-joint-vel", type=float, default=1.0,
                    help="joint speed the offline check allows [rad/s]")
@@ -42,6 +45,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-fallback", action="store_true",
                    help="do not re-run a declined request on another model")
     p.add_argument("--out", default="~/dfc-agent/sessions", help="where sessions are saved")
+    p.add_argument("--runner", choices=["direct", "server"], default="direct",
+                   help="run checked programs as this process's own stream client (start a "
+                        "'stream' run in the dashboard). 'server' is retired: the program server "
+                        "was replaced by the skill server, which runs only committed skills")
+    p.add_argument("--program-server", default=None, help=argparse.SUPPRESS)
     return p
 
 
@@ -70,9 +78,16 @@ def main(argv=None) -> int:
     rig = Rig.from_config(
         args.rig, args.sides, task=args.eval_task, cameras=args.cameras, rate_hz=args.rate_hz, parameters=parameters,
         max_joint_vel=args.max_joint_vel, sam3_url=args.sam3_url, stereo_url=args.stereo_url,
-        stereo_fast_url=args.stereo_fast_url,
+        stereo_fast_url=args.stereo_fast_url, skills=args.skills,
     )
     client = PolicyClient(runtime_dir, name="dfc_agent")
+    runner = None
+    if args.runner == "server" and not args.check_only:
+        print("[dfc-agent] --runner server is retired: the program server was replaced by the "
+              "skill server (127.0.0.1:28100), which runs only skills committed to cijntje-skills. "
+              "Use --runner direct (the default) and start a 'stream' run in the dashboard.",
+              file=sys.stderr)
+        return 2
 
     def next_episode():
         try:
@@ -86,6 +101,7 @@ def main(argv=None) -> int:
             model, rig, open_streams=lambda: Streams.open(runtime_dir), next_episode=next_episode,
             out_dir=args.out, max_runs=args.max_runs, max_repairs=args.max_repairs,
             max_seconds=args.max_seconds, examples=examples, check_only=args.check_only,
+            runner=runner,
         )
         outcome = agent.run(args.task)
     except (ModelError, StaleObservation) as exc:

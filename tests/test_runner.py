@@ -3,46 +3,13 @@
 The registry is now a thin client over the session daemon (see
 :mod:`dual_flexiv_control.session`); here the daemon is stood in by a scripted
 :class:`FakeManager` so the launch gating, one-shot alert, status panel, and
-history paths are exercised without processes. The Rerun calls inside the
-registry are no-ops without an active recording, so no viewer is needed. The
-real daemon protocol is covered end-to-end in ``test_session.py``.
+history paths are exercised without processes. The real daemon protocol is
+covered end-to-end in ``test_session.py``.
 """
 
 from __future__ import annotations
 
-import importlib.util
-
-import numpy as np
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("rerun") is None
-    or importlib.util.find_spec("streamlit") is None,
-    reason="dashboard extras not installed",
-)
-
-
-@pytest.fixture(autouse=True)
-def _rerun_recording():
-    """A sink-less Rerun recording: the registry's viewer calls become no-ops.
-
-    ``rr.log`` raises without an active recording (production always has one,
-    created by the dashboard's viewer startup).
-    """
-    import rerun as rr
-
-    rr.init("dfc-test", spawn=False)
-    yield
-
-
-def test_ghost_configs_uses_converted_stream_without_diagnostics():
-    """A converted FACTR stream animates even before diagnostics polling succeeds."""
-    from dual_flexiv_control.dashboard.runner import _ghost_configs
-
-    sample = np.arange(8, dtype=float)
-    ghosts = _ghost_configs({"right": sample})
-
-    np.testing.assert_array_equal(ghosts["right"], sample[:7])
 
 
 def _task():
@@ -131,12 +98,12 @@ class FakeManager:
         self.commands.append(("restart_factr",))
         return True
 
-    def enable_grav_comp(self, side=None):
-        self.commands.append(("enable_grav_comp", side))
+    def enable_leader_torque(self, side=None):
+        self.commands.append(("enable_leader_torque", side))
         return True
 
-    def disable_grav_comp(self, side=None):
-        self.commands.append(("disable_grav_comp", side))
+    def disable_leader_torque(self, side=None):
+        self.commands.append(("disable_leader_torque", side))
         return True
 
     def enable_force_feedback(self, side=None):
@@ -368,10 +335,10 @@ def test_session_manager_serializes_per_side_leader_controls():
     manager = SessionManager.__new__(SessionManager)
     manager.send = lambda command: sent.append(command) or True
 
-    assert manager.enable_grav_comp("left")
+    assert manager.enable_leader_torque("left")
     assert manager.disable_force_feedback("right")
     assert sent == [
-        {"cmd": "enable_grav_comp", "side": "left"},
+        {"cmd": "enable_leader_torque", "side": "left"},
         {"cmd": "disable_force_feedback", "side": "right"},
     ]
 
@@ -379,13 +346,13 @@ def test_session_manager_serializes_per_side_leader_controls():
 def test_registry_forwards_per_side_leader_controls():
     registry, mgr = _registry()
 
-    assert registry.enable_grav_comp("left")
-    assert registry.disable_grav_comp("right")
+    assert registry.enable_leader_torque("left")
+    assert registry.disable_leader_torque("right")
     assert registry.enable_force_feedback("right")
     assert registry.disable_force_feedback("left")
     assert mgr.commands == [
-        ("enable_grav_comp", "left"),
-        ("disable_grav_comp", "right"),
+        ("enable_leader_torque", "left"),
+        ("disable_leader_torque", "right"),
         ("enable_force_feedback", "right"),
         ("disable_force_feedback", "left"),
     ]
@@ -519,31 +486,6 @@ def test_eval_outcome_passthrough_is_dfc_metadata():
     ]
 
 
-def test_layout_key_follows_a_pending_switch():
-    """A queued switch keys the viewer layout on the TARGET phase throughout
-    the transition, so the layout flips exactly once (no flash of the viewing
-    layout in the idle gap between the two runs)."""
-    from dual_flexiv_control.dashboard.runner import _layout_key
-    from dual_flexiv_control.dashboard.session import SessionView
-
-    assert _layout_key(SessionView(state="viewing")) == ("viewing", None)
-    assert _layout_key(SessionView(state="down")) == ("welcome", None)
-    running = dict(state="collection", phase="collection", task="t")
-    assert _layout_key(SessionView(**running)) == ("collection", "t")
-
-    pend = {"phase": "eval", "task": "t2", "skill": None}
-    # From switch click, through saving, through the idle gap: one stable key.
-    assert _layout_key(SessionView(**running, pending=pend)) == ("eval", "t2")
-    assert _layout_key(
-        SessionView(state="saving", phase="collection", task="t", pending=pend)
-    ) == ("eval", "t2")
-    assert _layout_key(SessionView(state="viewing", pending=pend)) == ("eval", "t2")
-
-    # A pending skill run is labelled by its skill name.
-    sk = {"phase": "skill", "task": "default", "skill": "wave"}
-    assert _layout_key(SessionView(state="viewing", pending=sk)) == ("skill", "wave")
-
-
 def test_launch_refused_when_session_down_or_starting():
     registry, mgr = _registry()
     mgr.set_view(state="down")
@@ -640,6 +582,33 @@ def test_crash_outcome_alerts_with_log_tail():
     assert run.status == "crashed"
 
 
+def test_failed_skill_run_alerts_as_an_error_with_its_error():
+    from dual_flexiv_control.dashboard.runner import failed_run_text
+
+    error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+    outcome = {
+        "run_seq": 1, "phase": "eval", "task": "wooden_jenga_sweep",
+        "outcome": "failed", "exitcode": 0, "error": error, "skill": "wooden_jenga_sweep",
+        "detail": f"skill run failed — wooden_jenga_sweep: {error}. The episode recorded "
+                  "up to then was saved to the dataset.",
+    }
+    registry, mgr = _registry()
+    mgr.set_view(last_outcome=outcome)
+    alert = registry.take_alert()
+    assert alert is not None and alert["kind"] == "error"  # the dialog, not a toast
+    assert alert["outcome"] == "failed"
+    assert alert["error"] == error and alert["skill"] == "wooden_jenga_sweep"
+    assert error in alert["detail"]
+    (run,) = registry.history()
+    assert run.status == "failed"
+    # ...and it stays in the Run area until the next run starts.
+    banner = failed_run_text(outcome, run_active=False)
+    assert banner.startswith("Last run (#1) failed · skill run failed") and error in banner
+    assert failed_run_text(outcome, run_active=True) is None
+    assert failed_run_text({**outcome, "outcome": "finished"}, run_active=False) is None
+    assert failed_run_text(None, run_active=False) is None
+
+
 def test_new_outcome_seq_raises_a_new_alert():
     registry, mgr = _registry()
     mgr.set_view(last_outcome={"run_seq": 1, "phase": "collection", "task": "fake",
@@ -698,60 +667,3 @@ def test_running_status_surfaces_collection_heartbeat(tmp_path):
     cs = registry.collection_status()
     assert cs is not None and cs.state == "running"
     assert "42 frames" in cs.detail
-
-
-def test_log_policy_comm_counts_events_and_resets_between_runs(monkeypatch):
-    """The mirror's comm logger: counters step per event at true event times,
-    only not-yet-surfaced ring samples are logged, and the stream disappearing
-    (run over) resets the counters for the next eval."""
-    import numpy as np
-
-    from dual_flexiv_control.dashboard import arms
-    from dual_flexiv_control.dashboard import runner
-    from dual_flexiv_control.streams.ring import Samples
-
-    logged = []
-    monkeypatch.setattr(runner.rr, "log", lambda path, val, **kw: logged.append((path, val)))
-    monkeypatch.setattr(runner.rr, "set_time", lambda name, duration=None: None)
-    monkeypatch.setattr(runner.rr, "Scalars", lambda values: list(values))
-
-    feed = {"value": None}
-    monkeypatch.setattr(
-        arms, "read_live_policy_comm", lambda runtime_dir=None: feed["value"]
-    )
-
-    state = {"next_seq": 0, "sent": 0, "received": 0, "errors": 0}
-
-    # sent -> received (200 ms round trip)
-    feed["value"] = Samples(
-        data=np.array([[0.0, 1.0, 0.0], [1.0, 1.0, 0.2]]),
-        t_ns=np.array([100, 300], np.int64),
-        seq=np.array([0, 1], np.int64),
-    )
-    runner._log_policy_comm(state, t0_ns=0, now_t=5.0)
-    assert state == {"next_seq": 2, "sent": 1, "received": 1, "errors": 0}
-    assert ("policy/comm/sent", [1]) in logged
-    assert ("policy/comm/received", [1]) in logged
-    assert ("policy/comm/in_flight", [1.0]) in logged
-    assert ("policy/comm/in_flight", [0.0]) in logged
-    assert (runner.blueprints.POLICY_LATENCY_PATH, [pytest.approx(200.0)]) in logged
-
-    # Same ring again: everything already surfaced -> nothing new logged.
-    logged.clear()
-    runner._log_policy_comm(state, t0_ns=0, now_t=6.0)
-    assert logged == []
-
-    # Run over: stream gone -> counters reset for the next eval.
-    feed["value"] = None
-    runner._log_policy_comm(state, t0_ns=0, now_t=7.0)
-    assert state == {"next_seq": 0, "sent": 0, "received": 0, "errors": 0}
-
-    # Next eval: a fresh ring starting at seq 0, whose request errors out.
-    feed["value"] = Samples(
-        data=np.array([[0.0, 1.0, 0.0], [2.0, 1.0, 1.5]]),
-        t_ns=np.array([900, 2400], np.int64),
-        seq=np.array([0, 1], np.int64),
-    )
-    runner._log_policy_comm(state, t0_ns=0, now_t=8.0)
-    assert state == {"next_seq": 2, "sent": 1, "received": 0, "errors": 1}
-    assert ("policy/comm/errors", [1]) in logged

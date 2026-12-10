@@ -18,6 +18,10 @@ from ..proprio import PROPRIO_SIGNALS
 
 SIDES = ("left", "right")
 
+#: Camera depth signals the scene can draw, best first: stereo-model depth a
+#: policy asked for (present only while that policy runs), then the camera's own.
+DEPTH_SIGNALS = ("depth_fs", "depth")
+
 PROPRIO_TITLES = {
     "q": "Joint position q (rad)",
     "dq": "Joint velocity dq (rad/s)",
@@ -63,7 +67,8 @@ def parse_stream_name(name: str) -> StreamRoute:
     if (
         len(parts) == 2
         and parts[0] in SIDES
-        and parts[1] in (*PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL)
+        # wrench_world: read by the 3D view only, for its TCP force and torque arrows.
+        and parts[1] in (*PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL, "wrench_world")
     ):
         return StreamRoute("proprio", parts[0], parts[1])
     if len(parts) == 2 and parts[0] == "factr" and parts[1] in SIDES:
@@ -98,8 +103,10 @@ def entry_matches(route: StreamRoute, entry) -> bool:
             size *= extent
         if size != entry.dim:
             return False
-        if route.signal == "depth":
+        if route.signal in DEPTH_SIGNALS:
             return entry.dtype == "float32" and len(shape) == 2
+        if route.signal in ("ir_left", "ir_right"):
+            return entry.dtype == "uint8" and len(shape) == 2
         return entry.dtype == "uint8" and len(shape) == 3 and shape[-1] == 3
     if entry.dtype not in ("float32", "float64") or entry.dim <= 0:
         return False
@@ -119,16 +126,17 @@ def scene_stream_names(
     """Typed streams needed to pose the live Viser scene.
 
     Viser deliberately does not attach plot-only telemetry.  Joint positions,
-    TCP position, leader/model position, policy horizons, and RGB-D are the
-    minimal inputs required by the 3D scene.
+    TCP position, measured gripper width, leader/model position, policy
+    horizons, and RGB-D are the minimal inputs required by the 3D scene.
     """
     names = []
     for side in sides:
-        names.extend((f"{side}/q", f"{side}/eef", f"factr/{side}"))
+        names.extend((f"{side}/q", f"{side}/eef", f"{side}/gripper", f"factr/{side}"))
         names.append(f"factr/telemetry/{side}/model_q_rad")
         names.extend((f"eval/{side}/q_horizon", f"eval/{side}/eef_horizon"))
     for camera in camera_names:
-        names.extend((f"cam/{camera}/left", f"cam/{camera}/depth"))
+        names.append(f"cam/{camera}/left")
+        names.extend(f"cam/{camera}/{signal}" for signal in DEPTH_SIGNALS)
     return names
 
 

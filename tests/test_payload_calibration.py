@@ -206,14 +206,25 @@ class _FakeToolParams:
 
 
 class _FakeRdk(types.ModuleType):
-    """Just enough of flexivrdk for the calibration flow, with a 1.47 kg payload."""
+    """Just enough of flexivrdk for the calibration flow, with a 1.47 kg payload.
 
-    def __init__(self, *, true_mass: float = _MASS, estop_released: bool = True):
+    Like the real controller, it compensates with the values it loaded when the
+    tool was selected: ``Tool.Update`` alone changes the stored profile only.
+    ``reload_on_switch=False`` stands in for a controller that never reloads.
+    """
+
+    def __init__(
+        self, *, true_mass: float = _MASS, estop_released: bool = True,
+        reload_on_switch: bool = True,
+    ):
         super().__init__("flexivrdk")
         rdk = self
         self.calls: list[tuple] = []
-        self.tools = {"Flexiv-GN01": _FakeToolParams()}
+        flange = _FakeToolParams()
+        flange.mass, flange.CoM = 0.0, [0.0, 0.0, 0.0]
+        self.tools = {"Flange": flange, "Flexiv-GN01": _FakeToolParams()}
         self.active_tool = "Flexiv-GN01"
+        self.loaded_mass = self.tools["Flexiv-GN01"].mass
         self.Mode = types.SimpleNamespace(
             IDLE="IDLE", NRT_PRIMITIVE_EXECUTION="NRT_PRIMITIVE_EXECUTION"
         )
@@ -241,8 +252,7 @@ class _FakeRdk(types.ModuleType):
                 self._tick += 1
                 rotation = _wrist_rotation(self._q)
                 raw = _raw_wrench(rotation, true_mass)
-                params = rdk.tools[rdk.active_tool]
-                modelled = rotation.T @ (params.mass * STANDARD_GRAVITY_M_S2 * _DOWN)
+                modelled = rotation.T @ (rdk.loaded_mass * STANDARD_GRAVITY_M_S2 * _DOWN)
                 external_flange = raw[:3] - modelled - self._ft_zero[:3]
                 pose = [0.5, 0.0, 0.4, *_rotation_to_wxyz(rotation)]
                 return types.SimpleNamespace(
@@ -288,8 +298,7 @@ class _FakeRdk(types.ModuleType):
                     self._q = np.radians(np.asarray(params["target"], dtype=np.float64))
                 elif name == "ZeroFTSensor":
                     rotation = _wrist_rotation(self._q)
-                    tool = rdk.tools[rdk.active_tool]
-                    modelled = rotation.T @ (tool.mass * STANDARD_GRAVITY_M_S2 * _DOWN)
+                    modelled = rotation.T @ (rdk.loaded_mass * STANDARD_GRAVITY_M_S2 * _DOWN)
                     self._ft_zero[:3] = _raw_wrench(rotation, true_mass)[:3] - modelled
 
             def primitive_states(self):
@@ -316,8 +325,11 @@ class _FakeRdk(types.ModuleType):
                 return rdk.tools[name or rdk.active_tool]
 
             def Switch(self, name):
+                assert self._robot.mode() == rdk.Mode.IDLE, "Tool.Switch needs IDLE"
                 rdk.calls.append(("Tool.Switch", name))
                 rdk.active_tool = name
+                if reload_on_switch:
+                    rdk.loaded_mass = rdk.tools[name].mass
 
             def Update(self, name, params):
                 assert self._robot.mode() == rdk.Mode.IDLE, "Tool.Update needs IDLE"
@@ -392,10 +404,21 @@ def test_script_apply_updates_the_tool_in_idle_and_can_zero_the_sensor(
     assert report["applied"]["tool"] == "Flexiv-GN01"
     assert report["applied"]["action"] == "updated"
     assert report["previous_tool"]["mass_kg"] == pytest.approx(1.294)
-    # Zeroing comes after the new payload is in place, and leaves ~no rest force.
+    # The update alone is not enough: the tool is re-selected so the controller
+    # loads it, the rest force moves by the weight of the change, and only then
+    # is the sensor zeroed.
     update = rdk.calls.index(("Tool.Update", "Flexiv-GN01"))
+    away = rdk.calls.index(("Tool.Switch", "Flange"))
+    back = rdk.calls.index(("Tool.Switch", "Flexiv-GN01"))
     zero = rdk.calls.index(("ExecutePrimitive", "ZeroFTSensor"))
-    assert update < zero
+    assert update < away < back < zero
+    assert rdk.active_tool == "Flexiv-GN01"
+    assert rdk.loaded_mass == pytest.approx(_MASS, abs=0.005)
+    activation = report["applied"]["activation"]
+    assert activation["active"] is True and activation["reselected_via"] == "Flange"
+    assert activation["rest_force_shift_n"] == pytest.approx(
+        (_MASS - 1.294) * STANDARD_GRAVITY_M_S2, abs=0.05
+    )
     assert report["zeroed"]["rest_force_after_n"] < 0.1
     assert rdk.calls[-1] == ("Stop",)
 
@@ -409,7 +432,26 @@ def test_script_apply_as_adds_a_new_profile_and_keeps_the_original(
     assert code == 0
     assert rdk.tools["Flexiv-GN01"].mass == 1.294
     assert rdk.tools["Flexiv-GN01-cal"].mass == pytest.approx(_MASS, abs=0.005)
-    assert json.loads((out / "report.json").read_text())["applied"]["action"] == "added"
+    applied = json.loads((out / "report.json").read_text())["applied"]
+    assert applied["action"] == "added" and applied["activation"] is None
+    # The new profile is stored only: the original stays selected and loaded.
+    assert rdk.active_tool == "Flexiv-GN01" and rdk.loaded_mass == 1.294
+    assert not any(call[0] == "Tool.Switch" for call in rdk.calls)
+
+
+def test_script_does_not_zero_when_the_controller_ignores_the_new_profile(
+    script, monkeypatch, tmp_path
+):
+    rdk = _FakeRdk(reload_on_switch=False)
+    code, out = _run(script, monkeypatch, tmp_path, rdk, "--apply", "--zero-ft-sensor")
+
+    assert code == 3
+    report = json.loads((out / "report.json").read_text())
+    assert report["applied"]["activation"]["active"] is False
+    assert report["applied"]["activation"]["rest_force_shift_n"] < 0.1
+    assert report["zeroed"] is None
+    assert ("ExecutePrimitive", "ZeroFTSensor") not in rdk.calls
+    assert rdk.calls[-1] == ("Stop",)
 
 
 def test_script_refuses_to_apply_when_the_fit_fails_quality(

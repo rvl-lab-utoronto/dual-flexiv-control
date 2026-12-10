@@ -35,6 +35,11 @@ values to the controller::
     # Recompute the report of an earlier run, no robot needed:
     .venv/bin/python scripts/flexiv_payload_calibrate.py --refit calibration_runs/<run>
 
+``--apply`` updates the profile and then selects another tool and comes back,
+because the controller only loads a profile's values when the tool is selected.
+It confirms the rest force moved by the weight of the mass change and exits with
+status 3, without zeroing, if it did not.
+
 Inertia cannot be identified from static postures and the TCP is geometry, so
 both are carried over from the existing profile.  ``Tool.CalibratePayloadParams``
 is the RDK's own routine for the same quantities and makes a useful cross-check.
@@ -85,6 +90,10 @@ VECTOR_FIELDS = (
     "tau_ext",
 )
 TAG = "[payload-cal]"
+# After re-selecting a tool, wait this long before reading the rest force again.
+ACTIVATION_SETTLE_S = 1.5
+# A mass change whose weight is below this cannot be confirmed from the rest force.
+MIN_CHECKABLE_SHIFT_N = 0.5
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -545,6 +554,7 @@ def _apply(
     robot.Stop()  # tool profiles can only change in IDLE
     if robot.mode() != flexivrdk.Mode.IDLE:
         raise RuntimeError(f"robot did not reach IDLE (mode {robot.mode()}); nothing applied")
+    rest_before = _rest_force_vector(robot)
     if args.apply_as:
         tool.Add(target, params)
     else:
@@ -555,20 +565,73 @@ def _apply(
     ):
         raise RuntimeError(f"tool {target!r} read back differently after the write")
     print(f"{TAG} {'added' if args.apply_as else 'updated'} tool profile {target!r}")
-    return {
+    applied = {
         "tool": target,
         "action": "added" if args.apply_as else "updated",
         "stored": base._tool_dict(target, stored),
+        "activation": None,
+    }
+    if args.apply_as:
+        print(f"{TAG} {target!r} is stored but not selected; {tool.name()!r} stays active")
+    else:
+        mass_change = params.mass - float(report["previous_tool"]["mass_kg"])
+        applied["activation"] = _activate(robot, tool, target, rest_before, mass_change)
+    return applied
+
+
+def _activate(
+    robot: Any, tool: Any, target: str, rest_before: np.ndarray, mass_change_kg: float
+) -> dict[str, Any]:
+    """Make the controller use the profile that was just written.
+
+    ``Tool.Update()`` on the selected tool only stores the values: the controller
+    keeps compensating with the ones it loaded when the tool was selected (seen on
+    a Rizon4s, software v3.10.3: it still removed the old mass a full run later).
+    Selecting another tool and coming back loads them.  The check is the rest
+    force, which must move by the weight of the mass change.
+    """
+    others = [name for name in tool.list() if name != target]
+    if not others:
+        raise RuntimeError(
+            f"{target!r} is updated but cannot be reloaded: no other tool to select in between"
+        )
+    via = "Flange" if "Flange" in others else others[0]
+    tool.Switch(via)
+    tool.Switch(target)
+    if tool.name() != target:
+        raise RuntimeError(f"re-selecting {target!r} failed: robot reports {tool.name()!r}")
+    time.sleep(ACTIVATION_SETTLE_S)
+    rest_after = _rest_force_vector(robot)
+    shift = float(np.linalg.norm(rest_after - rest_before))
+    expected = abs(mass_change_kg) * STANDARD_GRAVITY_M_S2
+    if expected < MIN_CHECKABLE_SHIFT_N:
+        active = None  # change too small to see in the rest force
+    else:
+        active = bool(abs(shift - expected) <= max(MIN_CHECKABLE_SHIFT_N, 0.3 * expected))
+    verdict = {None: "too small a change to confirm", True: "confirmed", False: "NOT CONFIRMED"}
+    print(
+        f"{TAG} re-selected {target!r} via {via!r}: rest force moved {shift:.2f} N, "
+        f"expected {expected:.2f} N ({verdict[active]})"
+    )
+    return {
+        "reselected_via": via,
+        "rest_force_shift_n": shift,
+        "expected_shift_n": expected,
+        "active": active,
     }
 
 
-def _rest_force(robot: Any, seconds: float = 0.5) -> float:
+def _rest_force_vector(robot: Any, seconds: float = 0.5) -> np.ndarray:
     deadline = time.monotonic() + seconds
     samples = []
     while time.monotonic() < deadline or len(samples) < 5:
         samples.append(np.asarray(robot.states().ext_wrench_in_world, dtype=np.float64)[:3])
         time.sleep(0.005)
-    return float(np.linalg.norm(np.median(samples, axis=0)))
+    return np.median(samples, axis=0)
+
+
+def _rest_force(robot: Any, seconds: float = 0.5) -> float:
+    return float(np.linalg.norm(_rest_force_vector(robot, seconds)))
 
 
 def _zero_ft_sensor(flexivrdk: Any, robot: Any, timeout_s: float = 30.0) -> dict[str, Any]:
@@ -717,6 +780,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply or args.apply_as:
             report["applied"] = _apply(flexivrdk, robot, tool, args, report)
             base._write_json(output_dir / "report.json", report)
+            activation = report["applied"]["activation"]
+            if activation is not None and activation["active"] is False:
+                print(
+                    f"{TAG} the profile is stored but the controller does not appear to use "
+                    "it; sensor not zeroed. Check the rest force after the next enable.",
+                    file=sys.stderr,
+                )
+                return 3
             if args.zero_ft_sensor:
                 report["zeroed"] = _zero_ft_sensor(flexivrdk, robot)
                 base._write_json(output_dir / "report.json", report)

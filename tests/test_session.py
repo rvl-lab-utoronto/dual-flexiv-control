@@ -59,6 +59,100 @@ def test_classify_outcome_matrix():
     assert outcome == "stopped-error" and "code 2" in detail
 
 
+def test_a_failed_rollout_is_reported_as_failed_with_its_error():
+    error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+    outcome, detail = classify_outcome(
+        "eval", 0, stopping=False, failure=error, skill="wooden_jenga_sweep")
+    assert outcome == "failed"
+    assert detail.startswith("skill run failed — wooden_jenga_sweep: ValueError: push_m")
+    assert "saved to the dataset" in detail and "finished" not in detail
+    outcome, detail = classify_outcome("eval", 0, stopping=False, failure=error + ".", saved=False)
+    assert outcome == "failed" and "policy program reported an error" in detail
+    assert "enter. No episode was saved." in detail
+    # The operator's stop after the failure does not turn it into a normal stop.
+    assert classify_outcome("eval", 0, stopping=True, failure=error)[0] == "failed"
+    # Unchanged without a failure, and a crash stays a crash.
+    assert classify_outcome("eval", 0, stopping=False, failure=None)[0] == "finished"
+    assert classify_outcome("eval", 1, stopping=False, failure=error)[0] == "crashed"
+
+
+def _reaped_eval(tmp_path, monkeypatch, *, reports: dict, run_started_ts: float = 1.0,
+                 pending: bool = False):
+    """A daemon whose eval consumer has just exited cleanly, reaped once."""
+    from dual_flexiv_control import session as sess
+    from dual_flexiv_control.run_reports import write_report
+
+    class Process:
+        exitcode = 0
+
+        def is_alive(self):
+            return False
+
+        def join(self):
+            pass
+
+    for name, payload in reports.items():
+        write_report(tmp_path, "test-run", name, payload)
+    monkeypatch.setattr(sess, "cleanup_sub", lambda *_a, **_kw: 0)
+    daemon = sess.SessionDaemon.__new__(sess.SessionDaemon)
+    daemon.config = SimpleNamespace(runtime=SimpleNamespace(runtime_dir=str(tmp_path)))
+    daemon.run_id = "test-run"
+    daemon.state = SimpleNamespace(
+        run_seq=2, last_outcome=None, state=sess.EVAL, task="wooden_jenga_sweep",
+        phase=sess.EVAL, run_started_ts=run_started_ts, message=None, pending=None,
+        eval_saved_episode=None, eval_next=False, eval_success=None,
+    )
+    daemon.run = sess._ActiveRun(
+        phase=sess.EVAL, task="wooden_jenga_sweep", proc=Process(), stop_event=None,
+        command_sides=["right"],
+        start_cmd={"cmd": "start", "phase": "eval", "task": "wooden_jenga_sweep",
+                   "launch": {"skill": "wooden_jenga_sweep", "arguments": {"push_m": 0.05}}},
+    )
+    daemon.pending = None
+    if pending:
+        daemon.pending = sess._PendingStart(
+            cmd={"cmd": "start", "phase": "collection", "task": "t"}, after_success_run_seq=2)
+        daemon.state.pending = {"phase": "collection", "task": "t", "skill": None,
+                                "after_success_run_seq": 2}
+    assert daemon._reap_consumer() is True
+    return daemon
+
+
+def test_a_skill_run_that_ended_with_an_error_is_recorded_as_failed(tmp_path, monkeypatch):
+    """The 2026-12-10 rig case: the skill raised, the eval exited cleanly and
+    ``last_outcome`` said "eval finished — rollout episode saved"."""
+    from dual_flexiv_control.run_reports import EVAL_END
+    from dual_flexiv_control.run_reports import SAVED_EPISODE
+
+    error = "ValueError: push_m 0.050 m is more than the slender fingertips can enter"
+    daemon = _reaped_eval(tmp_path, monkeypatch, pending=True, reports={
+        SAVED_EPISODE: {"repo_id": "dfc/wooden_jenga_sweep_eval", "episode_index": 1},
+        EVAL_END: {"failure": error, "skill": "wooden_jenga_sweep",
+                   "stop_reason": f"policy_error: {error}"},
+    })
+    outcome = daemon.state.last_outcome
+    assert outcome["outcome"] == "failed" and outcome["exitcode"] == 0
+    assert outcome["error"] == error and outcome["skill"] == "wooden_jenga_sweep"
+    assert error in outcome["detail"] and "wooden_jenga_sweep" in outcome["detail"]
+    assert "saved to the dataset, marked as a failed run" in outcome["detail"]
+    assert daemon.state.eval_saved_episode["episode_index"] == 1
+    # A start queued for after a successful run does not follow a failed one.
+    assert daemon.pending is None and "cancelled" in daemon.state.message
+
+
+def test_a_rollout_that_did_not_fail_still_finishes(tmp_path, monkeypatch):
+    from dual_flexiv_control.run_reports import EVAL_END
+
+    clean = _reaped_eval(tmp_path / "clean", monkeypatch, reports={
+        EVAL_END: {"failure": None, "skill": "wooden_jenga_sweep", "stop_reason": None}})
+    assert clean.state.last_outcome["outcome"] == "finished"
+    assert "error" not in clean.state.last_outcome
+    # A report left by an earlier run of this session is not this run's.
+    stale = _reaped_eval(tmp_path / "stale", monkeypatch, run_started_ts=time.time() + 60,
+                         reports={EVAL_END: {"failure": "old", "skill": "x"}})
+    assert stale.state.last_outcome["outcome"] == "finished"
+
+
 def test_dropout_watchdog_distinguishes_finalizing_from_real_dropout(
     tmp_path, monkeypatch
 ):
@@ -193,13 +287,13 @@ def test_force_feedback_command_fans_out_to_every_factr_leader(monkeypatch):
 
     requests.clear()
     daemon.run = None
-    daemon._handle_grav_comp(enable=True, side="left")
+    daemon._handle_leader_torque(enable=True, side="left")
     assert requests == [
         ("leader-a", 5000, 0.5, "POST", "/enable_grav_comp_left")
     ]
 
     requests.clear()
-    daemon._handle_grav_comp(enable=True, side="middle")
+    daemon._handle_leader_torque(enable=True, side="middle")
     assert requests == []
     assert "unknown leader side" in daemon.state.message
 
@@ -1052,6 +1146,29 @@ def test_eval_start_does_not_block_the_daemon_on_a_slow_policy_server(tmp_path, 
     assert len(probed) == 1  # the answer was reused, not fetched again
 
 
+def test_code_as_policy_with_a_skill_runs_on_the_skill_server(tmp_path, monkeypatch):
+    """A ``stream`` start that names a skill goes to the skill server (profile
+    ``skills``): the daemon checks the skill there and the run carries it."""
+    from dual_flexiv_control.policy import skill_server
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    asked = []
+
+    def check(host, port, skill, arguments, timeout_s=3.0):
+        asked.append((host, int(port), skill, dict(arguments)))
+        return ({"serving_backend": "dfc-skill-server"},
+                {"skill": skill, "arguments": {"amplitude": 0.02}, "commit": "c" * 40,
+                 "needs": {"task": None, "streams": {}}})
+
+    monkeypatch.setattr(skill_server, "check_skill", check)
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default", "policy": "stream",
+                          "launch": {"skill": "wave", "arguments": {"amplitude": 0.02}}})
+    _finish_start(daemon)
+    assert asked == [("127.0.0.1", 28100, "wave", {"amplitude": 0.02})]
+    assert len(built) == 1 and built[0].policy.kind == "skills"
+    assert built[0].policy.skill.name == "wave" and built[0].policy.name == "wave"
+
+
 def test_eval_start_reports_a_failed_policy_handshake(tmp_path, monkeypatch):
     from dual_flexiv_control import session as sess
 
@@ -1682,7 +1799,6 @@ def test_session_manager_backoff_and_give_up_on_boot_crashes(tmp_path, monkeypat
     """A daemon that dies at boot must NOT be hot-respawned on every rerun: each
     attempt seizes cameras/arms. ensure() backs off, gives up after 3 early
     deaths (surfacing why), and re-arms on shutdown() (Reset services)."""
-    pytest.importorskip("streamlit")
     import time as _time
 
     from dual_flexiv_control.dashboard import session as dsession
@@ -1733,7 +1849,6 @@ def test_session_manager_spawns_views_and_shuts_down(tmp_path, monkeypatch):
     """The dashboard's SessionManager drives a real (sim) daemon: spawn on
     ensure(), read state through view(), refuse a redundant respawn, and shut
     down cleanly (stdin EOF) leaving no state file behind."""
-    pytest.importorskip("streamlit")
     from dual_flexiv_control.dashboard.session import SessionManager
 
     # The daemon resolves runtime_dir against its cwd; the manager reads
@@ -1780,3 +1895,102 @@ def test_second_daemon_on_same_runtime_dir_is_refused(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=10.0)
+
+
+def test_eval_start_with_policy_auto_picks_the_profile_from_the_server(tmp_path, monkeypatch):
+    """The daemon, not the dashboard, turns ``auto`` into a profile: an eval
+    started any way gets the same answer."""
+    from dual_flexiv_control import session as sess
+    from dual_flexiv_control.policy import profiles
+
+    from dual_flexiv_control.configs import RTCCfg
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    asked = []
+    rtc = RTCCfg()  # the server advertises what the openpi_rtc profile expects
+
+    def probe_server(host, port, timeout_s):
+        asked.append((host, port))
+        return {
+            "robot": "dual_flexiv",
+            "rtc": {
+                "enabled": True, "protocol_version": 1,
+                "execution_horizon": rtc.execution_horizon,
+                "prefix_attention_schedule": rtc.prefix_attention_schedule,
+                "max_guidance_weight": rtc.max_guidance_weight,
+            },
+            "policy_name": "served_policy",
+        }, "websocket"
+
+    monkeypatch.setattr(profiles, "probe_server", probe_server)
+    monkeypatch.setattr(
+        sess, "advertised_policy_profile",
+        lambda _cfg: pytest.fail("auto must not take the configured profile's word"),
+    )
+    daemon._handle_start(
+        {"cmd": "start", "phase": "eval", "task": "default", "policy": "auto", "port": 8123})
+    assert daemon.pending.probe is not None and daemon.pending.probe.auto
+    _finish_start(daemon)
+    assert asked == [("localhost", 8123)]  # the task's host, the operator's port
+    assert len(built) == 1
+    assert built[0].policy.rtc.enabled and built[0].policy.port == 8123  # openpi_rtc, as picked
+    assert built[0].policy.name == "served_policy"
+    assert daemon.state.message == "test stop"
+
+
+def test_eval_start_with_policy_auto_refuses_a_server_it_cannot_place(tmp_path, monkeypatch):
+    from dual_flexiv_control import session as sess
+    from dual_flexiv_control.policy import profiles
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        profiles, "probe_server", lambda host, port, timeout_s: ({"robot": "franka"}, "websocket"))
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default", "policy": "auto"})
+    _finish_start(daemon)
+    assert not built
+    assert "no policy profile could be picked" in daemon.state.message
+    assert "by hand" in daemon.state.message
+
+    def down(host, port, timeout_s):
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(profiles, "probe_server", down)
+    daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default", "policy": "auto"})
+    _finish_start(daemon)
+    assert not built and "is not reachable" in daemon.state.message
+
+
+def test_dead_scene_depth_producer_is_respawned_and_never_a_camera_fault(tmp_path, monkeypatch):
+    """The stereo-depth producer is supervised by the daemon like FACTR: a dead
+    process is respawned at the camera pace, and it is never part of the
+    health that blocks or stops a run."""
+    from types import SimpleNamespace
+
+    from dual_flexiv_control import session as sess
+
+    config, overrides = _compose_config(tmp_path)
+    daemon = sess.SessionDaemon(config, overrides)
+    daemon._tend_scene_depth()  # rig without a depth producer: nothing to do
+
+    node = SimpleNamespace(name="scene-depth")
+    dead = SimpleNamespace(is_alive=lambda: False, exitcode=1)
+    alive = SimpleNamespace(is_alive=lambda: True, exitcode=None)
+    daemon.scene_depth = sess._FactrUnit(
+        node=node, proc=dead, stop_event=None, spawned_at=time.monotonic())
+    swept, spawned = [], []
+    monkeypatch.setattr(daemon, "_sweep_node_streams", swept.append)
+    monkeypatch.setattr(
+        daemon, "_make_factr_unit",
+        lambda n: spawned.append(n) or sess._FactrUnit(
+            node=n, proc=alive, stop_event="fresh", spawned_at=time.monotonic()),
+    )
+
+    daemon._tend_scene_depth()  # just spawned: paced, not respawned yet
+    assert not spawned and daemon.scene_depth.announced_down
+    daemon.scene_depth.spawned_at -= sess._CAMERA_RESPAWN_S + 1.0
+    daemon._tend_scene_depth()
+    assert spawned == [node] and swept == [node]
+    assert daemon.scene_depth.proc is alive and not daemon.scene_depth.announced_down
+    daemon._tend_scene_depth()  # alive: left alone
+    assert spawned == [node]
+    assert daemon.state.cameras_down == []

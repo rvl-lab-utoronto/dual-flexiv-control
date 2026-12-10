@@ -10,9 +10,14 @@ its OpenPI profiles differ by exactly those two server options.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.error import URLError
+from urllib.request import Request
+from urllib.request import urlopen
 
 from omegaconf import OmegaConf
 
@@ -100,3 +105,71 @@ def infer_policy_profile(
     if len(names) > 1:
         return ProfileChoice(None, f"profiles {names} all match {described}")
     return ProfileChoice(names[0], described)
+
+
+def probe_websocket(host: str, port: int, timeout_s: float) -> dict:
+    """Read the initial metadata frame from an OpenPI-compatible server."""
+    from .client import WebsocketTransport
+
+    transport = WebsocketTransport(
+        host,
+        port,
+        connect_timeout_s=0.0,  # one inspection attempt; never enter the eval retry loop
+        infer_timeout_s=timeout_s,
+    )
+    try:
+        metadata = transport.server_metadata
+        return metadata if isinstance(metadata, dict) else {"metadata": metadata}
+    finally:
+        transport.close()
+
+
+def probe_http(endpoint: str, timeout_s: float) -> dict:
+    """Read ACME's root description and best-effort ``/conventions`` contract."""
+    metadata: dict = {}
+    root = _get_json(endpoint + "/", timeout_s, required=True)
+    if root:
+        metadata["server"] = root
+    conventions = _get_json(endpoint + "/conventions", timeout_s, required=False)
+    if conventions:
+        metadata["conventions"] = conventions
+    return metadata
+
+
+def _get_json(url: str, timeout_s: float, *, required: bool) -> object | None:
+    request = Request(url, headers={"Accept": "application/json"})
+    try:
+        with urlopen(request, timeout=timeout_s) as response:  # noqa: S310 - operator-entered host
+            body = response.read()
+    except HTTPError:
+        if not required:
+            return None
+        raise
+    except URLError:
+        raise
+    if not body:
+        return None
+    try:
+        return json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # A successful root response is enough to establish reachability even
+        # when an older ACME server returns plain text.
+        return None
+
+
+def probe_server(host: str, port: int, timeout_s: float = 1.5) -> tuple[dict, str]:
+    """Ask a policy server what it is, whatever it speaks: ``(metadata, transport)``.
+
+    Tries the websocket handshake, then the HTTP description. Raises the first
+    failure when neither answers.
+    """
+    errors: list[BaseException] = []
+    for transport, probe in (
+        ("websocket", lambda: probe_websocket(host, port, timeout_s)),
+        ("http", lambda: probe_http(f"http://{host}:{port}", timeout_s)),
+    ):
+        try:
+            return probe(), transport
+        except Exception as exc:  # noqa: BLE001 - try the next transport
+            errors.append(exc)
+    raise errors[0]

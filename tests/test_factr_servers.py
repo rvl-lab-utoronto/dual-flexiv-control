@@ -112,10 +112,10 @@ def test_supervisor_status_carries_log_paths(tmp_path, monkeypatch):
 
     cfg = FactrLaunchCfg(
         enabled=True, workdir=str(tmp_path),
-        teleop_modules={"left": "m.left"}, calib_delay_s=7.5,
+        teleop_modules={"left": "m.left"},
     )
     sup = fl.FactrServerSupervisor(cfg, ["left"])
     status = sup.status()
-    assert status["countdown_total_s"] == 7.5
+    assert "countdown_ends_ts" not in status and "calib_pose" not in status
     assert status["logs"]["teleop:left"].endswith("logs/factr_health_left.log")
     assert status["logs"]["api"].endswith("logs/factr_api.log")

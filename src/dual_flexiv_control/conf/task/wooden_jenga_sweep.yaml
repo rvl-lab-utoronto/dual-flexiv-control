@@ -1,0 +1,10 @@
+defaults:
+  - wooden_jenga_right
+  - _self_
+
+language_instruction: "Approach the Jenga tower from the side nearest the right arm, feel every reachable block in one visit, and push the loosest block partway out."
+collection:
+  repo_id: dfc/wooden_jenga_sweep
+eval:
+  # 4 min at 15 Hz: the whole round is about 1.5 min for nine blocks.
+  num_timesteps: 3600

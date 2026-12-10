@@ -18,7 +18,10 @@ run waits ``ready_timeout_s`` for a program to connect. The run ends when the
 horizon is reached, the operator stops it, the program says ``done``, the
 program disconnects, or it goes silent for ``silence_timeout_s`` — in every case
 the arm is left holding its last target and the episode recorded so far is
-saved.
+saved. A program that ends with an error (its ``done`` carries ``error``), and a
+skill run that ends any way but the skill finishing or the operator stopping
+it, is a failed rollout (:attr:`StreamPolicy.failure`): the session reports the
+run as failed with that reason.
 """
 
 from __future__ import annotations
@@ -37,6 +40,8 @@ from .stream_gateway import END_ERROR
 from .stream_gateway import END_FINISHED
 from .stream_gateway import END_STOPPED
 from .stream_gateway import StreamGateway
+from .stream_gateway import SkillGateway
+from .stream_gateway import SkillRefused
 from .stream_gateway import socket_path
 
 log = logging.getLogger(__name__)
@@ -58,9 +63,17 @@ class StreamSession:
     runtime_dir: str
     run_id: str
     task: str = ""
+    """The task's dataset repo id (what protocol v1 calls ``task``)."""
+    task_name: str = ""
+    """The task's config name (``task=<name>``)."""
     instruction: str = ""
     max_joint_vel: float | None = None
     """The eval phase's joint velocity cap [rad/s]; drives the jump guard."""
+    workspace_file: str | None = None
+    """The rig's calibration file (table, keep-out volumes, gripper boxes) the
+    workspace gate is built from; None when the rig configures none."""
+    simulated: bool = False
+    mounted_tool_sides: tuple[str, ...] = ()
 
 
 class StreamPolicy:
@@ -83,6 +96,12 @@ class StreamPolicy:
         self.max_command_gap_s = 0.0
         #: ``(frame index, gap ms)`` for each setpoint posted notably late.
         self.slow_ticks: list = []
+        #: ``policy.kind=skills``: dial the skill server instead of listening.
+        self.skills = getattr(cfg, "kind", "stream") == "skills"
+        #: Why the rollout failed, once it has: the error the program ended with
+        #: (``done`` carried one) or, for a skill run, any ending other than the
+        #: skill finishing or the operator stopping it. None otherwise.
+        self.failure: str | None = None
         for side in layout.sides:
             if layout.field(side) != "q_d":
                 raise ValueError(
@@ -97,8 +116,10 @@ class StreamPolicy:
              max_duration_s: float | None, origin: dict) -> StreamGateway:
         """Start listening for the program. ``origin`` is what the arm holds now."""
         cfg = self.cfg.stream
-        self.gateway = StreamGateway(
-            socket_path(self.session.runtime_dir),
+        if self.workspace_gate is not None and control_sides:
+            if reason := self.workspace_gate.check({side: origin[side] for side in control_sides}):
+                raise PolicyUnavailable(f"workspace gate refused the stream origin: {reason}")
+        common = dict(
             sides=list(self.layout.sides),
             dof={side: self.layout.action_dof(side) for side in self.layout.sides},
             home=self.home_q,
@@ -108,7 +129,9 @@ class StreamPolicy:
                 os.path.abspath(self.session.runtime_dir), self.session.run_id, "streams"
             ),
             task=self.session.task,
+            task_name=self.session.task_name,
             instruction=self.session.instruction,
+            policy=str(getattr(self.cfg, "name", "") or ""),
             dry_run=not control_sides,
             max_duration_s=max_duration_s,
             command_rate_hz=command_rate_hz,
@@ -116,15 +139,61 @@ class StreamPolicy:
             max_joint_vel=self.session.max_joint_vel if cfg.jump_guard else None,
             jump_margin=cfg.jump_margin,
             jump_window_s=cfg.jump_window_s,
+            workspace_gate=self.workspace_gate,
         )
+        if self.skills:
+            skill = self.cfg.skill
+            self.gateway = SkillGateway(
+                f"ws://{self.cfg.host}:{int(self.cfg.port)}", skill=skill.name,
+                arguments=dict(skill.arguments or {}), commit=skill.commit,
+                connect_timeout_s=skill.connect_timeout_s, **common)
+        else:
+            self.gateway = StreamGateway(socket_path(self.session.runtime_dir), **common)
         try:
             self.gateway.start(origin)
+        except SkillRefused as exc:
+            raise PolicyUnavailable(str(exc)) from exc
         except ImportError as exc:
             raise PolicyUnavailable(
                 "policy.kind=stream needs the 'websockets' and 'msgpack' packages "
                 "(pip install 'dual-flexiv-control[policy]')"
             ) from exc
         return self.gateway
+
+    def _workspace_gate(self, control_sides, joint_limits=None):
+        from .workspace_gate import WorkspaceGate, WorkspaceGateError, load_scene
+
+        cfg = self.cfg.stream
+        path = self.session.workspace_file
+        hardware = bool(control_sides) and not self.session.simulated
+        try:
+            if not cfg.workspace_gate or not path:
+                if hardware:
+                    raise WorkspaceGateError("hardware streaming requires an enabled workspace gate "
+                                             "and a rig calibration file")
+                return None
+            scene = load_scene(path)
+            if hardware and joint_limits is None:
+                raise WorkspaceGateError("workspace gate requires the controller's joint limits")
+            if hardware and self.session.mounted_tool_sides and not scene["tool_boxes"]:
+                raise WorkspaceGateError("workspace gate has no collision boxes for the mounted tool")
+            gate = WorkspaceGate(control_sides or self.layout.sides, scene,
+                                 clearance_m=cfg.workspace_clearance_m, joint_limits=joint_limits)
+        except WorkspaceGateError as exc:
+            if control_sides:
+                raise PolicyUnavailable(f"workspace gate unavailable: {exc}") from exc
+            log.warning("stream rollout (dry run): no workspace gate: %s", exc)
+            return None
+        log.info("stream rollout: workspace gate from %s sha256=%s: %s",
+                 path, gate.scene_sha256, gate.coverage)
+        return gate
+
+    @property
+    def skill_name(self) -> str | None:
+        """The skill this run asked the skill server for (None: not a skill run)."""
+        if not self.skills:
+            return None
+        return str(getattr(getattr(self.cfg, "skill", None), "name", "") or "") or None
 
     @property
     def reported_success(self) -> bool | None:
@@ -140,9 +209,21 @@ class StreamPolicy:
         if gateway is None:
             return {}
         done = gateway.done or {}
+        skill = {}
+        if isinstance(gateway, SkillGateway):
+            accepted = gateway.accepted_run or {}
+            library = (gateway.server_metadata or {}).get("library") or {}
+            skill = {"skill": {
+                "server": gateway.uri, "name": gateway.skill,
+                "commit": accepted.get("commit") or library.get("commit"),
+                "dirty": library.get("dirty"), "source_sha": accepted.get("source_sha"),
+                "arguments": accepted.get("arguments"), "results": gateway.progress,
+            }}
         return {
+            **skill,
             "stream": {
                 "program": gateway.client_name,
+                "program_entry": gateway.client_program,
                 "accepted_targets": gateway.accepted,
                 "rejected_targets": gateway.rejected,
                 "late_targets": gateway.late,
@@ -150,8 +231,14 @@ class StreamPolicy:
                 "last_reject": gateway.last_reject,
                 "reported_success": done.get("success"),
                 "note": done.get("note") or None,
+                "error": done.get("error"),
                 "max_age_ms": gateway.max_age_ms,
                 "jump_guard_max_joint_vel": gateway.max_joint_vel,
+                "workspace_gate": gateway.workspace_gate is not None,
+                "workspace_gate_blocked": gateway.blocked,
+                "workspace_calibration_sha256": (
+                    gateway.workspace_gate.scene_sha256 if gateway.workspace_gate else None),
+                "workspace_coverage": gateway.workspace_gate.coverage if gateway.workspace_gate else {},
                 "max_command_gap_ms": round(self.max_command_gap_s * 1e3, 2),
                 "slow_command_ticks": len(self.slow_ticks),
             }
@@ -160,6 +247,10 @@ class StreamPolicy:
     def close(self) -> None:
         if self.gateway is not None:
             self.gateway.close()
+        gate = getattr(self, "workspace_gate", None)
+        if gate is not None:
+            gate.close()
+            self.workspace_gate = None
 
 
 def build_stream_policy(cfg, layout, *, session: StreamSession | None,
@@ -196,7 +287,7 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
                 samples.n and np.all(np.isfinite(samples.newest[:dof]))
                 and (joint_sample_is_live(samples) or not controlled)
             ):
-                if q is None:
+                if q is None or (controlled and not loop.policy.session.simulated):
                     q = np.asarray(samples.newest, dtype=np.float64)
                 break
             if stop_event.is_set():
@@ -212,6 +303,40 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     return row, origin
 
 
+def _home_move_is_clear(loop, stop_event) -> bool:
+    """Check the move from where each arm is now to the task home.
+
+    The arm controller opens a run with its own joint-space move (MoveJ) from
+    the measured pose to the first setpoint it is sent, which is the task home.
+    No program sends that move, so it is put to the gate here, before the home
+    is posted. Raises when the gate refuses it; False if a stop arrived first.
+    """
+    from .loop import joint_sample_is_live  # noqa: PLC0415 - loop imports this module lazily
+
+    deadline = time.monotonic() + loop.initial_pose_timeout_s
+    start: dict = {}
+    for side, home in loop.initial_q.items():
+        while True:
+            samples = loop.brain.latest(f"{side}/q")
+            if joint_sample_is_live(samples) and np.all(np.isfinite(samples.newest[:home.size])):
+                break
+            if stop_event.is_set():
+                return False
+            if time.monotonic() > deadline:
+                raise PolicyUnavailable(
+                    f"no live joint positions on {side}/q within "
+                    f"{loop.initial_pose_timeout_s:.0f}s; the move to the task home cannot be checked"
+                )
+            time.sleep(0.01)
+        start[side] = np.asarray(samples.newest, dtype=np.float64).ravel()[:home.size].copy()
+    if reason := loop.policy.workspace_gate.check(loop.initial_q, start):
+        raise PolicyUnavailable(
+            f"workspace gate refused the move from where the arm is to the task home: {reason}. "
+            "Move the arm clear by hand, then start the run again"
+        )
+    return True
+
+
 def run_stream_rollout(loop, stop_event) -> None:
     """Drive ``loop`` (an :class:`~.loop.EvalLoop`) from its stream policy's program."""
     policy: StreamPolicy = loop.policy
@@ -221,6 +346,25 @@ def run_stream_rollout(loop, stop_event) -> None:
     command_period = 1.0 / loop.command_frequency_hz
     source_period = 1.0 / loop.frequency_hz
 
+    joint_limits = None
+    if loop.control_arms and not policy.session.simulated:
+        from ..interfaces.flexiv import joint_limits_stream_name
+
+        joint_limits = {}
+        for side in loop.control_arms:
+            sample = loop.brain.latest(joint_limits_stream_name(side))
+            if not sample.n:
+                raise PolicyUnavailable(f"workspace gate has no controller joint limits for {side}")
+            joint_limits[side] = sample.newest
+
+    policy.workspace_gate = policy._workspace_gate(list(loop.control_arms), joint_limits)
+    if loop.initial_q and policy.workspace_gate is not None:
+        if reason := policy.workspace_gate.check(loop.initial_q):
+            raise PolicyUnavailable(f"workspace gate refused the task home: {reason}")
+        if not policy.session.simulated and not _home_move_is_clear(loop, stop_event):
+            return
+    if not loop._move_to_initial_pose(stop_event):
+        return
     held = _origin(loop, stop_event)
     if held is None:
         return
@@ -231,8 +375,6 @@ def run_stream_rollout(loop, stop_event) -> None:
     gripper_allowed = set(executor.gripper_sides)
     executor.gripper_sides = set()
     commanded_grippers: set = set()
-    executor.step(row)  # hold the origin while we wait
-
     gateway = policy.open(
         control_sides=list(loop.control_arms),
         gripper_sides=gripper_allowed,
@@ -242,6 +384,7 @@ def run_stream_rollout(loop, stop_event) -> None:
     )
     end = (END_ERROR, "the eval run failed")
     try:
+        executor.step(row)  # hold the validated origin while we wait
         log.info(
             "stream rollout: waiting up to %.0fs for a policy program on %s "
             "(arm(s) %s hold meanwhile)",
@@ -272,6 +415,7 @@ def run_stream_rollout(loop, stop_event) -> None:
             if gateway.max_joint_vel else "off",
         )
         last_seq = -1
+        last_posted = origin.copy()
         last_post = time.perf_counter()
         next_command = last_post + command_period
         next_source = last_post + source_period
@@ -285,8 +429,17 @@ def run_stream_rollout(loop, stop_event) -> None:
                 end = (END_STOPPED, str(loop.stop_reason))
                 break
             if gateway.done is not None:
-                loop.stop_reason = "policy_done: the policy program finished the episode"
+                if error := gateway.done.get("error"):
+                    loop.stop_reason = f"policy_error: {error}"
+                    policy.failure = str(error)
+                else:
+                    loop.stop_reason = "policy_done: the policy program finished the episode"
                 end = (END_DONE, "")
+                break
+            if gateway.blocked is not None:
+                # The arm holds the last target that was clear; nothing later is followed.
+                loop.stop_reason = f"workspace_gate: {gateway.blocked}"
+                end = (END_STOPPED, loop.stop_reason)
                 break
             if gateway.lost is not None:
                 loop.stop_reason = f"policy_disconnected: {gateway.lost}"
@@ -304,8 +457,13 @@ def run_stream_rollout(loop, stop_event) -> None:
                 end = (END_STOPPED, loop.stop_reason)
                 break
 
-            target = gateway.newest()
-            if target is not None and target.seq != last_seq:
+            if gateway.workspace_gate is not None:
+                if reason := gateway.workspace_gate.source_error():
+                    loop.stop_reason = f"workspace_gate: {reason}"
+                    end = (END_STOPPED, loop.stop_reason)
+                    break
+            target = gateway.for_dispatch(last_seq, last_posted)
+            if target is not None:
                 last_seq = target.seq
                 for side, q in target.q.items():
                     row[layout.primary_slice(side)] = q
@@ -314,6 +472,7 @@ def run_stream_rollout(loop, stop_event) -> None:
                     commanded_grippers.add(side)
                 executor.gripper_sides = gripper_allowed & commanded_grippers
                 executor.step(row)
+                last_posted.update(target.q)
             else:
                 executor.repost()
             now = time.perf_counter()
@@ -339,8 +498,18 @@ def run_stream_rollout(loop, stop_event) -> None:
                 next_command = now
             else:
                 time.sleep(next_command - now)
+        if policy.skills and policy.failure is None and gateway.done is None \
+                and not stop_event.is_set():
+            # The skill server ends every skill it runs with ``done``; any other
+            # ending (other than the operator's stop) cut the skill short.
+            policy.failure = loop.stop_reason or (
+                "the skill did not finish within the run's time limit "
+                f"({loop.num_timesteps * source_period:.0f} s)"
+            )
         if loop.stop_reason:
             log.warning("stream rollout ended early: %s", loop.stop_reason)
+        if policy.failure:
+            log.error("stream rollout failed: %s", policy.failure)
     except BaseException as exc:
         end = (END_ERROR, f"{type(exc).__name__}: {exc}")
         raise

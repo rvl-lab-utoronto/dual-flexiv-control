@@ -16,11 +16,13 @@ Service -> program
     {"type": "hello", "protocol": 1,
      "run_id": str,            # the session's run id
      "streams_dir": str,       # where the stream manifests live
-     "task": str,              # task config name
+     "task": str,              # the task's dataset repo id (collection.repo_id)
+     "task_name": str,         # the task's config name (task=<name>); newer services
      "instruction": str,       # the task's language instruction
      "dry_run": bool,          # true: targets are validated but never actuated
      "max_duration_s": float | None,
      "sides": [str, ...],      # arms this program commands, in order
+     "policy": str,            # optional: the eval's policy config name
      "arms": {side: {"dof": int, "home": [float]*dof | None, "gripper": bool}},
      "limits": {"command_rate_hz": float,   # the rate targets are consumed at
                 "max_age_ms": float,        # targets older than this are dropped
@@ -39,7 +41,9 @@ Program -> service
 ------------------
 ``hello`` — first message::
 
-    {"type": "hello", "protocol": 1, "name": str, "pid": int}
+    {"type": "hello", "protocol": 1, "name": str, "pid": int,
+     "program": {...}}         # optional: what it runs (entry, source_sha,
+                               # arguments); recorded with the episode
 
 ``target`` — one absolute joint target per commanded arm::
 
@@ -50,7 +54,10 @@ Program -> service
 ``done`` — the program has finished the episode; the service ends the run and
 saves the recording::
 
-    {"type": "done", "success": bool | None, "note": str}
+    {"type": "done", "success": bool | None, "note": str,
+     "error": str}             # optional: the program failed (an exception, a
+                               # refusal); the service reports the run as
+                               # failed with this reason, and success as false
 
 Semantics
 ---------

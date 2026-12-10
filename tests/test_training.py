@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import replace
 import itertools
 import json
@@ -1743,114 +1742,6 @@ def test_rsync_progress_parser_reads_overall_transfer_line():
     )
 
 
-def test_policy_job_history_renders_log_and_outer_wandb_action(tmp_path, monkeypatch):
-    from dual_flexiv_control.dashboard import app
-    from dual_flexiv_control.dashboard import training
-
-    log_path = tmp_path / "run.log"
-    log_text = (
-        "step 1\n"
-        "wandb: View run at https://wandb.ai/dfc/openpi/runs/abc123\n"
-        "step 2\n"
-    )
-    log_path.write_text(log_text)
-    calls = []
-    monkeypatch.setattr(
-        app.st,
-        "download_button",
-        lambda label, **kwargs: calls.append(("download", label, kwargs)),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "caption",
-        lambda message: calls.append(("caption", message)),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "link_button",
-        lambda label, url, **kwargs: calls.append(
-            ("link", label, url, kwargs)
-        ),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "code",
-        lambda body, **kwargs: calls.append(("code", body, kwargs)),
-    )
-    job = training.PolicyTrainingJob(
-        job_id="run",
-        repo_id="dfc/replug",
-        policy_type="pi05",
-        policy_label="OpenPI π0.5 Base",
-        pid=0,
-        output_dir=str(tmp_path / "run"),
-        log_path=str(log_path),
-        command=(),
-        config=training.PolicyTrainingConfig(),
-        returncode=0,
-        state="succeeded",
-        started_at="2026-08-27T01:00:00-04:00",
-        record_path=str(tmp_path / "history" / "run.json"),
-    )
-
-    app._render_policy_job_log(job)
-    app._render_policy_job_wandb_link(job)
-
-    download = calls[0]
-    assert download[0:2] == ("download", "Download run log")
-    assert download[2]["data"]() == log_text.encode()
-    assert download[2]["file_name"] == "run.log"
-    assert calls[-1][0:3] == (
-        "link",
-        "Open in W&B",
-        "https://wandb.ai/dfc/openpi/runs/abc123",
-    )
-    assert calls[-1][3]["disabled"] is False
-    assert [call[0] for call in calls[:-1]] == ["download", "caption", "code"]
-    code = calls[-2]
-    assert code[0:2] == ("code", log_text)
-    assert code[2]["language"] == "text"
-    assert code[2]["height"] <= app.POLICY_JOB_LOG_MAX_HEIGHT_PX
-
-
-def test_exited_policy_server_renders_and_downloads_its_log(tmp_path, monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    log_path = tmp_path / "policy.server-8000.log"
-    log_text = "Loading checkpoint\nTraceback: failed to start server\n"
-    log_path.write_text(log_text)
-    calls = []
-    monkeypatch.setattr(
-        app.st,
-        "download_button",
-        lambda label, **kwargs: calls.append(("download", label, kwargs)),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "caption",
-        lambda message: calls.append(("caption", message)),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "code",
-        lambda body, **kwargs: calls.append(("code", body, kwargs)),
-    )
-    server = SimpleNamespace(job_id="policy", log_path=str(log_path))
-
-    app._render_policy_server_log(server)
-
-    download = calls[0]
-    assert download[0:2] == ("download", "Download server log")
-    assert download[2]["data"]() == log_text.encode()
-    assert download[2]["file_name"] == log_path.name
-    assert calls[1][0] == "caption"
-    assert calls[1][1].startswith("Server log preview · ")
-    code = calls[-1]
-    assert code[0:2] == ("code", log_text)
-    assert code[2]["language"] == "text"
-    assert code[2]["height"] <= app.POLICY_JOB_LOG_MAX_HEIGHT_PX
-
-
 def test_wandb_run_url_is_gated_by_job_config(tmp_path):
     from dataclasses import replace
 
@@ -2180,10 +2071,9 @@ def test_resume_remote_service_uses_registered_unit(tmp_path, monkeypatch):
 
 
 def test_policy_job_progress_renders_step_and_eta(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
-    calls = []
     job = SimpleNamespace(
         log_path="/tmp/policy-progress.log",
         state="running",
@@ -2202,25 +2092,18 @@ def test_policy_job_progress_renders_step_and_eta(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        app,
+        logic,
         "_policy_eta_text",
         lambda _job, _progress: "ETA Sep 1, 01:30 EDT",
     )
     monkeypatch.setattr(
-        app,
-        "_policy_checkpoint_steps",
+        logic,
+        "policy_checkpoint_steps",
         lambda _job: (5_000, 10_000, 13_000),
     )
-    monkeypatch.setattr(
-        app.st,
-        "markdown",
-        lambda body, **kwargs: calls.append((body, kwargs)),
-    )
 
-    app._render_policy_job_progress(job)
+    body = logic.policy_job_progress_markup(job)
 
-    assert len(calls) == 1
-    body, kwargs = calls[0]
     assert "Step ≈13,600 / 20,000" in body
     assert "ETA Sep 1, 01:30 EDT" in body
     assert "height:0.8rem" in body
@@ -2230,14 +2113,12 @@ def test_policy_job_progress_renders_step_and_eta(monkeypatch):
     assert "background:linear-gradient(90deg,#2563eb,#3b82f6)" in body
     assert 'title="Checkpoint 10,000"' in body
     assert ">13k</span>" in body
-    assert kwargs == {"unsafe_allow_html": True}
 
 
 def test_finished_policy_job_progress_bar_is_green(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
-    calls = []
     job = SimpleNamespace(
         log_path="/tmp/completed-policy-progress.log",
         state="succeeded",
@@ -2249,24 +2130,18 @@ def test_finished_policy_job_progress_bar_is_green(monkeypatch):
         "training_progress",
         lambda _job: training.TrainingProgress(20_000, 20_000),
     )
-    monkeypatch.setattr(app, "_policy_checkpoint_steps", lambda _job: (20_000,))
-    monkeypatch.setattr(
-        app.st,
-        "markdown",
-        lambda body, **kwargs: calls.append((body, kwargs)),
-    )
+    monkeypatch.setattr(logic, "policy_checkpoint_steps", lambda _job: (20_000,))
 
-    app._render_policy_job_progress(job)
+    body = logic.policy_job_progress_markup(job)
 
-    assert "background:linear-gradient(90deg,#16a34a,#22c55e)" in calls[0][0]
+    assert "background:linear-gradient(90deg,#16a34a,#22c55e)" in body
 
 
 def test_active_checkpoint_download_fills_gold_toward_target_step(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import policy_pulls
     from dual_flexiv_control.dashboard import training
 
-    calls = []
     job = SimpleNamespace(
         job_id="active-download",
         log_path="/tmp/active-download.log",
@@ -2280,10 +2155,10 @@ def test_active_checkpoint_download_fills_gold_toward_target_step(monkeypatch):
         lambda _job: training.TrainingProgress(14_000, 20_000),
     )
     monkeypatch.setattr(
-        app, "_policy_checkpoint_steps", lambda _job: (5_000, 10_000)
+        logic, "policy_checkpoint_steps", lambda _job: (5_000, 10_000)
     )
     monkeypatch.setattr(
-        app._policy_pulls,
+        logic._policy_pulls,
         "status",
         lambda _job_id: policy_pulls.PolicyPullStatus(
             job_id="active-download",
@@ -2295,15 +2170,9 @@ def test_active_checkpoint_download_fills_gold_toward_target_step(monkeypatch):
             elapsed="0:00:04",
         ),
     )
-    monkeypatch.setattr(
-        app.st,
-        "markdown",
-        lambda body, **kwargs: calls.append((body, kwargs)),
-    )
 
-    app._render_policy_job_progress(job)
+    body = logic.policy_job_progress_markup(job)
 
-    body = calls[0][0]
     assert "Downloading checkpoint 10,000 · 50%" in body
     assert "1.5 MB · 12.50MB/s · 0:00:04 elapsed" in body
     # The transfer is half complete and targets the halfway checkpoint, so the
@@ -2317,10 +2186,9 @@ def test_active_checkpoint_download_fills_gold_toward_target_step(monkeypatch):
 def test_downloaded_intermediate_checkpoint_is_partial_gold_with_gold_marker(
     monkeypatch,
 ):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
-    calls = []
     job = SimpleNamespace(
         job_id="downloaded-intermediate",
         log_path="/tmp/downloaded-intermediate.log",
@@ -2340,22 +2208,16 @@ def test_downloaded_intermediate_checkpoint_is_partial_gold_with_gold_marker(
         ),
     )
     monkeypatch.setattr(
-        app, "_policy_checkpoint_steps", lambda _job: (5_000, 10_000, 14_000)
+        logic, "policy_checkpoint_steps", lambda _job: (5_000, 10_000, 14_000)
     )
-    monkeypatch.setattr(app._policy_pulls, "status", lambda _job_id: None)
-    monkeypatch.setattr(
-        app.st,
-        "markdown",
-        lambda body, **kwargs: calls.append((body, kwargs)),
-    )
+    monkeypatch.setattr(logic._policy_pulls, "status", lambda _job_id: None)
 
-    app._render_policy_job_progress(
+    body = logic.policy_job_progress_markup(
         job,
         downloaded_policy=True,
         downloaded_checkpoint_step=10_000,
     )
 
-    body = calls[0][0]
     assert "Step 14,000 / 20,000" in body
     assert "gradient steps/s" in body
     assert "Policy available locally" not in body
@@ -2366,10 +2228,9 @@ def test_downloaded_intermediate_checkpoint_is_partial_gold_with_gold_marker(
 
 
 def test_downloaded_final_policy_has_full_gold_bar(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
-    calls = []
     job = SimpleNamespace(
         job_id="downloaded-final",
         log_path="/tmp/downloaded-final.log",
@@ -2382,28 +2243,22 @@ def test_downloaded_final_policy_has_full_gold_bar(monkeypatch):
         "training_progress",
         lambda _job: training.TrainingProgress(20_000, 20_000),
     )
-    monkeypatch.setattr(app, "_policy_checkpoint_steps", lambda _job: (20_000,))
-    monkeypatch.setattr(app._policy_pulls, "status", lambda _job_id: None)
-    monkeypatch.setattr(
-        app.st,
-        "markdown",
-        lambda body, **kwargs: calls.append((body, kwargs)),
-    )
+    monkeypatch.setattr(logic, "policy_checkpoint_steps", lambda _job: (20_000,))
+    monkeypatch.setattr(logic._policy_pulls, "status", lambda _job_id: None)
 
-    app._render_policy_job_progress(
+    body = logic.policy_job_progress_markup(
         job,
         downloaded_policy=True,
         downloaded_checkpoint_step=20_000,
     )
 
-    body = calls[0][0]
     assert "width:100.000%;height:100%" in body
     assert "background:linear-gradient(90deg,#ca8a04,#facc15)" in body
     assert "background:#facc15" in body
 
 
 def test_policy_checkpoint_markers_only_include_retained_steps(tmp_path):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
     log_path = tmp_path / "train.log"
     log_path.write_text(
@@ -2419,13 +2274,13 @@ def test_policy_checkpoint_markers_only_include_retained_steps(tmp_path):
     )
     job = SimpleNamespace(log_path=str(log_path))
 
-    assert app._policy_checkpoint_steps(job) == (5_000, 10_000)
+    assert logic.policy_checkpoint_steps(job) == (5_000, 10_000)
 
 
 def test_active_checkpoint_pull_recovers_stale_cluster_record(
     tmp_path, monkeypatch
 ):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
     job_id = "active-cluster-job"
@@ -2458,7 +2313,7 @@ def test_active_checkpoint_pull_recovers_stale_cluster_record(
     )
     pulled = []
     sentinel = object()
-    monkeypatch.setattr(app, "_policy_checkpoint_steps", lambda _job: (14_000,))
+    monkeypatch.setattr(logic, "policy_checkpoint_steps", lambda _job: (14_000,))
 
     def pull_policy(recovered, *, checkpoint_step=None):
         pulled.append((recovered, checkpoint_step))
@@ -2470,7 +2325,7 @@ def test_active_checkpoint_pull_recovers_stale_cluster_record(
         pull_policy,
     )
 
-    result = app._pull_policy_checkpoint(job)
+    result = logic.pull_policy_checkpoint(job)
 
     assert result is sentinel
     recovered, checkpoint_step = pulled[0]
@@ -2484,7 +2339,7 @@ def test_active_checkpoint_pull_recovers_stale_cluster_record(
 def test_policy_job_eta_uses_lifetime_average_gradient_step_rate():
     import datetime as dt
 
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
     timezone = dt.timezone(dt.timedelta(hours=-4), "EDT")
@@ -2504,15 +2359,15 @@ def test_policy_job_eta_uses_lifetime_average_gradient_step_rate():
         steps_per_second=99,
     )
 
-    assert app._policy_eta_text(job, progress, now=now) == (
+    assert logic._policy_eta_text(job, progress, now=now) == (
         "ETA Sep 1, 01:26 EDT · 0.8 gradient steps/s"
     )
 
 
 def test_policy_job_state_shows_interrupted_as_unknown():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
-    assert app._policy_job_state(SimpleNamespace(state="interrupted")) == (
+    assert logic.policy_job_state(SimpleNamespace(state="interrupted")) == (
         "⚪ unknown"
     )
 
@@ -2520,7 +2375,7 @@ def test_policy_job_state_shows_interrupted_as_unknown():
 def test_policy_job_eta_accepts_fresh_log_when_registry_is_stale(tmp_path):
     import datetime as dt
 
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
     log_path = tmp_path / "train.log"
@@ -2539,8 +2394,8 @@ def test_policy_job_eta_accepts_fresh_log_when_registry_is_stale(tmp_path):
     timezone = dt.timezone(dt.timedelta(hours=-4), "EDT")
     now = dt.datetime(2026, 8, 31, 23, 33, tzinfo=timezone)
 
-    assert app._policy_job_progress_is_live(job, progress) is True
-    assert app._policy_eta_text(job, progress, now=now) == (
+    assert logic.policy_job_progress_is_live(job, progress) is True
+    assert logic._policy_eta_text(job, progress, now=now) == (
         "ETA Sep 1, 01:29 EDT · 0.8 gradient steps/s"
     )
 
@@ -2548,7 +2403,7 @@ def test_policy_job_eta_accepts_fresh_log_when_registry_is_stale(tmp_path):
 def test_policy_job_progress_supports_live_pre_upgrade_module(
     tmp_path, monkeypatch
 ):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
     log_path = tmp_path / "train.log"
@@ -2563,7 +2418,7 @@ def test_policy_job_progress_supports_live_pre_upgrade_module(
     )
     monkeypatch.delattr(training, "training_progress")
 
-    progress = app._policy_training_progress(job)
+    progress = logic.policy_training_progress(job)
 
     assert progress.current_step == 14_100
     assert progress.total_steps == 20_000
@@ -2575,7 +2430,7 @@ def test_policy_job_progress_supports_live_pre_upgrade_module(
 def test_policy_job_summary_uses_mode_demos_and_dataset_hours():
     from dataclasses import replace
 
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
     from dual_flexiv_control.dashboard import training
 
     job = training.PolicyTrainingJob(
@@ -2595,11 +2450,11 @@ def test_policy_job_summary_uses_mode_demos_and_dataset_hours():
         dataset_duration_s=5_400,
     )
 
-    assert app._policy_job_dataset_summary(job) == "Full Rank · 18 demos · 1.50 h"
-    assert app._policy_job_dataset_summary(
+    assert logic.policy_job_dataset_summary(job) == "Full Rank · 18 demos · 1.50 h"
+    assert logic.policy_job_dataset_summary(
         replace(job, config=training.PolicyTrainingConfig(), dataset_duration_s=1_800)
     ) == "LoRA · 18 demos · 30.0 min"
-    assert app._policy_job_dataset_summary(
+    assert logic.policy_job_dataset_summary(
         replace(
             job,
             config=training.PolicyTrainingConfig(
@@ -2607,7 +2462,7 @@ def test_policy_job_summary_uses_mode_demos_and_dataset_hours():
             ),
         )
     ) == "LoRA · PaliGemma frozen · 18 demos · 1.50 h"
-    assert app._policy_job_dataset_summary(
+    assert logic.policy_job_dataset_summary(
         replace(
             job,
             config=training.PolicyTrainingConfig(
@@ -2777,73 +2632,8 @@ def test_launch_rejects_non_bimanual_dataset(tmp_path):
         training.launch(ds, training.PolicyTrainingConfig(job_name="single-arm"))
 
 
-def test_storage_task_selector_has_tabs_and_no_training_shortcut(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    selectbox_calls = []
-    markdown_calls = []
-    ds = SimpleNamespace(
-        repo_id="dfc/current",
-        path="/data/current",
-        num_episodes=3,
-        kind="collection",
-        video_keys=("observation.images.static_left",),
-    )
-    group = app._StorageTaskGroup(
-        key="task:current",
-        label="current",
-        demonstrations=(ds,),
-    )
-
-    class FakeLabelColumn:
-        def markdown(self, value, **kwargs):
-            markdown_calls.append((value, kwargs))
-
-    class FakeSelectorColumn:
-        def selectbox(self, label, options, **kwargs):
-            selectbox_calls.append((label, options, kwargs))
-            return "task:current"
-
-    class FakeRefreshColumn:
-        def button(self, *_args, **_kwargs):
-            return False
-
-    monkeypatch.setattr(app.st, "columns", lambda *args, **kwargs: [
-        FakeLabelColumn(), FakeSelectorColumn(), FakeRefreshColumn()
-    ])
-    segmented_calls = []
-    monkeypatch.setattr(
-        app.st,
-        "segmented_control",
-        lambda label, options, **kwargs: (
-            segmented_calls.append((label, options, kwargs)) or "Demo"
-        ),
-    )
-
-    selected, kind = app._render_storage_task_selector([group])
-
-    assert selected is group
-    assert kind == "Demo"
-    assert markdown_calls == [(
-        '<div class="dfc-storage-task-label">Task</div>',
-        {"unsafe_allow_html": True},
-    )]
-    assert len(selectbox_calls) == 1
-    label, options, kwargs = selectbox_calls[0]
-    assert label == "Task"
-    assert options == ["task:current"]
-    assert kwargs["key"] == "storage_task"
-    assert kwargs["label_visibility"] == "collapsed"
-    assert kwargs["disabled"] is False
-    assert kwargs["format_func"]("task:current") == "current"
-    assert segmented_calls[0][0:2] == ("Asset type", ("Demo", "Skill", "Eval"))
-    assert segmented_calls[0][2]["key"] == "storage_kind"
-    assert segmented_calls[0][2]["default"] is None
-    assert segmented_calls[0][2]["required"] is False
-
-
 def test_storage_groups_demo_and_eval_under_one_task():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
     task = SimpleNamespace(
         name="pick",
@@ -2873,7 +2663,7 @@ def test_storage_groups_demo_and_eval_under_one_task():
             }
         },
     )
-    groups = app._storage_task_groups([task], [demo, legacy_demo, evaluation])
+    groups = logic.storage_task_groups([task], [demo, legacy_demo, evaluation])
 
     assert len(groups) == 1
     assert groups[0].label == "pick"
@@ -2881,235 +2671,22 @@ def test_storage_groups_demo_and_eval_under_one_task():
     assert groups[0].evaluations == (evaluation,)
 
 
-def test_policy_learning_workspace_selects_dataset_above_history(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    ds = SimpleNamespace(
-        repo_id="dfc/current",
-        path="/data/current",
-        num_episodes=3,
-        num_frames=300,
-        size_bytes=1024,
-        kind="collection",
-    )
-    calls = []
-    monkeypatch.setattr(app.st, "session_state", {})
-    monkeypatch.setattr(app._storage, "collection_root", lambda: "/data")
-    monkeypatch.setattr(app._storage, "discover_datasets", lambda _root: [ds])
-    monkeypatch.setattr(app._storage, "human_size", lambda _size: "1 KiB")
-    monkeypatch.setattr(app.st, "caption", lambda message: calls.append(("caption", message)))
-    monkeypatch.setattr(
-        app.st,
-        "selectbox",
-        lambda label, options, **kwargs: (
-            calls.append(("selectbox", label, options, kwargs))
-            or "killarney"
-        ),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "multiselect",
-        lambda label, options, **kwargs: (
-            calls.append(("multiselect", label, options, kwargs))
-            or ["dfc/current"]
-        ),
-    )
-    monkeypatch.setattr(app.st, "divider", lambda: calls.append(("divider",)))
-    monkeypatch.setattr(
-        app,
-        "_render_policy_learning_panel",
-        lambda selected, registry: calls.append(("panel", selected, registry)),
-    )
-    monkeypatch.setattr(
-        app,
-        "_render_remote_policy_registration",
-        lambda selected, host: calls.append(("register", selected, host.key)),
-    )
-    monkeypatch.setattr(
-        app,
-        "_render_policy_learning_history",
-        lambda received_registry, summaries, revision: calls.append(
-            ("history", received_registry, summaries, revision)
-        ),
-    )
-    monkeypatch.setattr(app, "_policy_eval_metadata_revision", lambda _root: ())
-    registry = object()
-
-    app._render_policy_learning_workspace(registry)
-
-    host_selector = next(call for call in calls if call[0] == "selectbox")
-    assert host_selector[1:3] == (
-        "Training host",
-        ("killarney", "borabora"),
-    )
-    selector = next(call for call in calls if call[0] == "multiselect")
-    assert selector == (
-        "multiselect",
-        "Training datasets",
-        ["dfc/current"],
-        {
-            "key": "learning_datasets",
-            "placeholder": "Select one or more demonstration datasets…",
-        },
-    )
-    assert calls.index(host_selector) < calls.index(selector)
-    assert ("register", (ds,), "killarney") in calls
-    assert calls.index(("panel", (ds,), registry)) < calls.index(("divider",))
-    history_call = next(call for call in calls if call[0] == "history")
-    assert history_call[1:] == (registry, {}, ())
-    assert calls.index(("divider",)) < calls.index(history_call)
-
-
-def test_policy_learning_host_selector_syncs_connection_and_user(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    state = {
-        app._TRAINING_HOST_STATE_KEY: "killarney",
-        app._LEARNING_HOST_STATE_KEY: "borabora",
-        app._CLUSTER_USER_STATE_KEY: "kutyash",
-    }
-    monkeypatch.setattr(app.st, "session_state", state)
-
-    app._select_learning_training_host()
-
-    assert state[app._TRAINING_HOST_STATE_KEY] == "borabora"
-    assert state[app._CLUSTER_USER_STATE_KEY] == "james"
-
-
-def test_policy_learning_history_offers_local_server_controls():
-    import inspect
-
-    from dual_flexiv_control.dashboard import app
-
-    controls = inspect.getsource(app._render_pulled_policy_server_controls)
-    policies = inspect.getsource(app._render_policies_section)
-    history = inspect.getsource(app._render_policy_learning_history)
-    pull_control = inspect.getsource(app._render_policy_pull_control)
-    resume_control = inspect.getsource(app._render_policy_resume_control)
-    poller = inspect.getsource(app._poll_policy_learning_history)
-
-    assert '"▶ Launch local server"' in controls
-    assert "launch_pulled_policy_server" in controls
-    assert '"Server version"' in controls
-    assert "POLICY_SERVER_TYPES" in controls
-    assert "server_type=server_type" in controls
-    assert 'f"`ws://localhost:{server.port}`"' in controls
-    assert '"■ Stop local server"' in controls
-    assert "_render_policy_server_log(server)" in controls
-    assert controls.count('st.expander("Server log", expanded=False)') == 2
-    openpi_return = controls.index("return", controls.index("if running:"))
-    assert controls.index('st.expander("Server log", expanded=False)') < openpi_return
-    assert 'if model_family == "cosmos":' in controls
-    assert "Cosmos model bundle stored locally" in controls
-    assert '@st.fragment(run_every="2s")' in controls
-    assert '.st-key-learning_launch button:not(:disabled)' in app._PAGE_CSS
-    assert '[class*="st-key-policy_server_launch"] button:not(:disabled)' in (
-        app._PAGE_CSS
-    )
-    assert "background-color: #2563eb !important" in app._PAGE_CSS
-    assert "background-color: #7c3aed !important" in app._PAGE_CSS
-    assert "background-color: #6d28d9 !important" in app._PAGE_CSS
-    assert "_render_pulled_policy_server_controls(policy)" in policies
-    assert '"Delete"' in policies
-    assert '[class*="st-key-policy_delete"] button p' in app._PAGE_CSS
-    assert '"✓ Confirm delete"' in policies
-    assert '"policy_delete_pending"' in policies
-    assert "_training.delete_pulled_policy(" in policies
-    assert "background_artifacts=True" in policies
-    assert 'with heading[1].popover(' in policies
-    assert 'key=f"policy_config::{policy.policy_id}"' in policies
-    assert "policy.pulled_at" not in policies
-    assert "st.json(asdict(policy.config), expanded=True)" in policies
-    assert 'policy.policy_label.removeprefix("OpenPI ").removesuffix(' in policies
-    assert "_pulled_policy_checkpoint_step(policy)" in policies
-    assert 'f"{checkpoint_step:,} grad steps"' in policies
-    assert 'f"**{model_label}: {mode}** · {checkpoint_step_label}' in policies
-    assert "_training.job_name_suffix(policy.config.job_name)" in policies
-    assert 'job_name_label = job_name or "Unnamed job"' in policies
-    assert 'f"**`{job_name_label}`**"' in policies
-    assert "card = st.columns((1, 1)" in policies
-    assert "with card[0]:" in policies
-    assert "with card[1]:" in policies
-    assert policies.index("_render_pulled_policy_server_controls(policy)") < (
-        policies.index("with card[1]:")
-    )
-    assert "if summaries:" in policies
-    assert "_render_policy_eval_chart(policy.policy_id, summaries, registry)" in policies
-    assert policies.index("with heading[1].popover(") < policies.index(
-        "checkpoint_name = Path(policy.checkpoint).name"
-    )
-    assert policies.index("with heading[1].popover(") < policies.index(
-        'st.caption(f"`{policy.checkpoint}`")'
-    )
-    assert '"Select training log"' not in policies
-    assert '"policy_selected_job_log"' not in policies
-    assert 'st.subheader("Policies")' in policies
-    assert "_render_policies_section(policies, registry, eval_summaries)" in history
-    assert 'st.subheader("Job history")' in history
-    assert "_training.job_name_suffix(job.config.job_name)" in history
-    assert 'job_name_label = job_name or "Unnamed job"' in history
-    assert 'class="dfc-policy-job-name"' in history
-    assert 'class="dfc-policy-job-dataset"' in history
-    assert "color: #22c55e" in app._PAGE_CSS
-    assert "color: #75aeea" in app._PAGE_CSS
-    assert history.index(
-        "_render_policies_section(policies, registry, eval_summaries)"
-    ) < history.index(
-        'st.subheader("Job history")'
-    )
-    assert 'st.expander("Artifacts and logs")' in history
-    assert '"policy_selected_job_log"' not in history
-    assert "artifact_row = st.columns(" in history
-    assert "with artifact_row[0]:" in history
-    assert "with artifact_row[1]:" in history
-    assert "_render_live_policy_job_wandb_link(job)" in history
-    assert "_render_policy_job_wandb_link(job)" in history
-    assert '"Pull checkpoint"' in pull_control
-    assert "_render_policy_pull_control(" in history
-    assert '"▶ Resume"' in resume_control
-    assert 'getattr(_training, "resume", None)' in resume_control
-    assert "_render_policy_resume_control(" in history
-    assert "checkpoint_steps=checkpoint_steps" in history
-    assert '@st.fragment(run_every="1s")' in pull_control
-    assert "_policy_pulls.start(" in pull_control
-    assert "_pull_policy_checkpoint(" in pull_control
-    assert "st.progress(" not in pull_control
-    assert "Other checkpoint pulls can run at the same time" in pull_control
-    assert "Pulling checkpoint and normalization stats" not in history
-    assert "progress_row = st.columns(" in history
-    assert "with progress_row[0]:" in history
-    assert "with progress_row[1]:" in history
-    assert history.index("_render_policy_job_progress(") < history.index(
-        "_render_policy_pull_control("
-    )
-    assert "_render_pulled_policy_server_controls(job)" not in history
-    assert "_training.history(refresh_cluster=False)" in history
-    assert '@st.fragment(run_every="30s")' in poller
-    annotation_guard = poller.index(
-        "st.session_state.get(_OOPSIE_ANNOTATOR_SERVICE_KEY)"
-    )
-    assert annotation_guard < poller.index("_training.history()")
-    assert "return" in poller[annotation_guard:poller.index("_training.history()")]
-    assert "_training.history()" in poller
-    assert "st.rerun()" in poller
-
-
 def test_pulled_policy_checkpoint_step_prefers_artifact_metadata():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
     policy = SimpleNamespace(
         checkpoint="/tmp/checkpoints/7000",
         metadata=SimpleNamespace(checkpoint=SimpleNamespace(step=6000)),
     )
 
-    assert app._pulled_policy_checkpoint_step(policy) == 6000
-    assert app._pulled_policy_checkpoint_step(
+    assert logic.pulled_policy_checkpoint_step(policy) == 6000
+    assert logic.pulled_policy_checkpoint_step(
         SimpleNamespace(checkpoint="/tmp/checkpoints/7000", metadata=None)
     ) == 7000
 
 
 def test_policy_eval_summaries_group_exact_artifact_by_dataset(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import evaluation
 
     def episode(policy_id=None, success="missing"):
         metadata = {"metrics": {}}
@@ -3154,12 +2731,12 @@ def test_policy_eval_summaries_group_exact_artifact_by_dataset(monkeypatch):
         second.repo_id: [episode("policy-a", True), episode("policy-a")],
     }
     monkeypatch.setattr(
-        app._storage,
+        evaluation._storage,
         "list_episodes",
         lambda dataset: episodes[dataset.repo_id],
     )
 
-    index = app._policy_eval_summary_index(
+    index = evaluation._policy_eval_summary_index(
         [first, second, ignored_collection]
     )
 
@@ -3188,7 +2765,7 @@ def test_policy_eval_summaries_group_exact_artifact_by_dataset(monkeypatch):
 
 def test_policy_eval_summaries_prefer_human_oopsie_outcome(monkeypatch):
     """Any annotator's label outranks the quick metric, whoever is viewing."""
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import evaluation
     from dual_flexiv_control.datasets import oopsie_annotation_attrs
 
     dataset = SimpleNamespace(
@@ -3211,18 +2788,18 @@ def test_policy_eval_summaries_prefer_human_oopsie_outcome(monkeypatch):
     unlabelled = SimpleNamespace(metadata={
         **episode.metadata, "episode_annotations": {},
     })
-    monkeypatch.setattr(app._storage, "list_episodes", lambda _dataset: [episode])
+    monkeypatch.setattr(evaluation._storage, "list_episodes", lambda _dataset: [episode])
     for viewer in ("kutyash", ""):
-        [summary] = app._policy_eval_summary_index([dataset], annotator=viewer)["policy-a"]
+        [summary] = evaluation._policy_eval_summary_index([dataset], annotator=viewer)["policy-a"]
         assert (summary.success, summary.failure) == (1, 0)
 
-    monkeypatch.setattr(app._storage, "list_episodes", lambda _dataset: [unlabelled])
-    [summary] = app._policy_eval_summary_index([dataset])["policy-a"]
+    monkeypatch.setattr(evaluation._storage, "list_episodes", lambda _dataset: [unlabelled])
+    [summary] = evaluation._policy_eval_summary_index([dataset])["policy-a"]
     assert (summary.success, summary.failure) == (0, 1)
 
 
 def test_policy_eval_annotation_sources_include_only_exact_policy(monkeypatch):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
     first = SimpleNamespace(kind="eval", repo_id="dfc/eval_a", num_episodes=2)
     second = SimpleNamespace(kind="eval", repo_id="dfc/eval_b", num_episodes=1)
@@ -3248,44 +2825,28 @@ def test_policy_eval_annotation_sources_include_only_exact_policy(monkeypatch):
         first.repo_id: [first_a, first_b],
         second.repo_id: [second_a],
     }
-    monkeypatch.setattr(app._storage, "collection_root", lambda: "/datasets")
+    monkeypatch.setattr(logic._storage, "collection_root", lambda: "/datasets")
     monkeypatch.setattr(
-        app._storage,
+        logic._storage,
         "discover_datasets",
         lambda root: [first, second, collection] if root == "/datasets" else [],
     )
     monkeypatch.setattr(
-        app._storage,
+        logic._storage,
         "list_episodes",
         lambda dataset: by_repo[dataset.repo_id],
     )
 
-    sources = app._policy_eval_annotation_sources("policy-a")
+    sources = logic.policy_eval_annotation_sources("policy-a")
 
     assert sources == ((first, (first_a,)), (second, (second_a,)))
 
 
-def test_policy_eval_chart_has_policy_wide_oopsiedata_action():
-    import inspect
-
-    from dual_flexiv_control.dashboard import app
-
-    source = inspect.getsource(app._render_policy_eval_chart)
-
-    assert 'heading[0].markdown("**Evaluation outcomes**")' in source
-    assert "heading[1].button(" in source
-    assert 'f"📝 Annotate ({rollout_count})"' in source
-    assert "_refresh_oopsie_conversion_runtime()" in source
-    assert "_policy_eval_annotation_sources(policy_id)" in source
-    assert "_oopsie_annotator.start_task_service(" in source
-    assert "_render_oopsie_annotation_dialog(" in source
-
-
 def test_policy_eval_figure_stacks_all_three_outcomes_per_dataset():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import evaluation
 
     summaries = (
-        app._PolicyEvalDatasetSummary(
+        evaluation._PolicyEvalDatasetSummary(
             policy_id="policy-a",
             dataset_repo_id="dfc/eval_a",
             task_label="task a",
@@ -3293,7 +2854,7 @@ def test_policy_eval_figure_stacks_all_three_outcomes_per_dataset():
             failure=1,
             unannotated=2,
         ),
-        app._PolicyEvalDatasetSummary(
+        evaluation._PolicyEvalDatasetSummary(
             policy_id="policy-a",
             dataset_repo_id="dfc/eval_b",
             task_label="task b",
@@ -3303,7 +2864,7 @@ def test_policy_eval_figure_stacks_all_three_outcomes_per_dataset():
         ),
     )
 
-    figure = app._policy_eval_figure(summaries)
+    figure = evaluation._policy_eval_figure(summaries)
 
     assert figure.layout.barmode == "stack"
     assert [trace.name for trace in figure.data] == [
@@ -3323,68 +2884,42 @@ def test_policy_eval_figure_stacks_all_three_outcomes_per_dataset():
 
 
 def test_policy_eval_metadata_revision_tracks_saved_annotations(tmp_path):
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
     metadata = tmp_path / "dfc" / "eval" / "meta" / "dfc.json"
     metadata.parent.mkdir(parents=True)
     metadata.write_text("{}")
-    before = app._policy_eval_metadata_revision(str(tmp_path))
+    before = logic.policy_eval_metadata_revision(str(tmp_path))
 
     metadata.write_text('{"episodes":{"0":{"metrics":{"success":true}}}}')
-    after = app._policy_eval_metadata_revision(str(tmp_path))
+    after = logic.policy_eval_metadata_revision(str(tmp_path))
 
     assert before != after
     assert after[0][0] == "dfc/eval/meta/dfc.json"
 
 
-def test_policy_learning_form_has_arm_proprio_masks_without_camera_flavor_text():
-    import inspect
-
-    from dual_flexiv_control.dashboard import app
-
-    panel = inspect.getsource(app._render_policy_learning_panel)
-
-    assert 'mask_columns[0].markdown("**Camera masking**")' in panel
-    assert 'mask_columns[4].markdown("**Proprio masking**")' in panel
-    assert 'f"Mask {arm} arm"' in panel
-    assert "masked_proprio=masked_proprio" in panel
-    assert '"Freeze PaliGemma backbone"' in panel
-    assert "freeze_paligemma_backbone=freeze_paligemma_backbone" in panel
-    assert '"Job name"' in panel
-    assert "normalized_job_name_prefix = _training.job_name_suffix" in panel
-    assert "or job_name_missing" in panel
-    assert '"Job name (optional)"' not in panel
-    assert '"Base checkpoint"' not in panel
-    assert '"Base model"' in panel
-    assert '"Output space"' in panel
-    assert "output_spaces=selected_output_spaces" in panel
-    assert "training_shape = st.columns(3)" in panel
-    assert "resources = st.columns(3)" in panel
-    assert "Checked cameras are omitted before video decode" not in panel
-
-
 def test_policy_learning_sweep_parsers_dedupe_and_validate():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
-    assert app._comma_sweep_tokens("alpha, beta, alpha", "Job name") == (
+    assert logic._comma_sweep_tokens("alpha, beta, alpha", "Job name") == (
         ("alpha", "beta"),
         "",
     )
-    assert app._positive_int_sweep("8, 16, 8", "Batch size") == (
+    assert logic.positive_int_sweep("8, 16, 8", "Batch size") == (
         (8, 16),
         "",
     )
-    assert app._positive_int_sweep("8, nope", "Batch size") == (
+    assert logic.positive_int_sweep("8, nope", "Batch size") == (
         (),
         "Batch size values must be whole numbers; got 'nope'.",
     )
-    assert app._comma_sweep_tokens("alpha,", "Job name")[0] == ()
+    assert logic._comma_sweep_tokens("alpha,", "Job name")[0] == ()
 
 
 def test_policy_learning_sweep_builds_cartesian_configs():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
-    configs = app._training_sweep_configs(
+    configs = logic.training_sweep_configs(
         base_policies=("pi05_base", "pi0_base"),
         output_spaces=("qpos", "delta_qpos"),
         finetune_modes=("lora", "full"),
@@ -3428,266 +2963,22 @@ def test_policy_learning_sweep_builds_cartesian_configs():
 
 
 def test_policy_learning_sweep_active_field_css_is_blue():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
-    assert "st-key-learning_sweep_field_" in app._PAGE_CSS
-    assert '[class*="_active"] label' in app._PAGE_CSS
-    assert "border-color: #3b82f6" in app._PAGE_CSS
-    assert '[data-baseweb="tag"]' in app._PAGE_CSS
-    assert "background: #17345f" in app._PAGE_CSS
+    assert "st-key-learning_sweep_field_" in logic.PAGE_CSS
+    assert '[class*="_active"] label' in logic.PAGE_CSS
+    assert "border-color: #3b82f6" in logic.PAGE_CSS
+    assert '[data-baseweb="tag"]' in logic.PAGE_CSS
+    assert "background: #17345f" in logic.PAGE_CSS
 
 
 def test_policy_learning_training_dataset_tags_are_blue():
-    from dual_flexiv_control.dashboard import app
+    from dual_flexiv_control.dashboard import logic
 
-    assert '.st-key-learning_datasets [data-baseweb="tag"]' in app._PAGE_CSS
-    assert "border: 1px solid #315b91" in app._PAGE_CSS
-    assert "background: #17345f" in app._PAGE_CSS
-    assert "color: #e6f0ff" in app._PAGE_CSS
-
-
-def test_policy_learning_sweep_label_shows_active_multiplier(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    class Target:
-        keys = []
-
-        def container(self, **_kwargs):
-            self.keys.append(_kwargs["key"])
-            return self
-
-    monkeypatch.setattr(
-        app.st,
-        "session_state",
-        {"learning_test_sweep": ["lora", "full"]},
-    )
-
-    _field, display_label = app._sweep_field_container(
-        Target(),
-        field_key="test",
-        widget_key="learning_test_sweep",
-        label="Fine-tuning method",
-        default=("lora",),
-    )
-
-    assert display_label == "Fine-tuning method `×2`"
-    assert Target.keys == ["learning_sweep_field_test_active"]
-
-
-def test_policy_learning_panel_launches_selected_job_config(monkeypatch):
-    from dual_flexiv_control.dashboard import app
-
-    ds = SimpleNamespace(
-        repo_id="dfc/current",
-        path="/data/dfc/current",
-        num_episodes=3,
-        num_frames=300,
-        size_bytes=1024,
-        video_keys=(
-            "observation.images.static_left",
-            "observation.images.wrist_left",
-            "observation.images.wrist_right",
-        ),
-    )
-    second = SimpleNamespace(
-        repo_id="dfc/second",
-        path="/data/dfc/second",
-        num_episodes=2,
-        num_frames=200,
-        size_bytes=512,
-        video_keys=(
-            "observation.images.static_left",
-            "observation.images.wrist_left",
-            "observation.images.wrist_right",
-        ),
-    )
-    launched = []
-    compilations = []
-    toasts = []
-    reruns = []
-    wandb_widgets = []
-    training_option_widgets = []
-    mask_widgets = []
-    mask_headers = []
-
-    class Column:
-        def container(self, **_kwargs):
-            return self
-
-        def multiselect(self, label, _options, **_kwargs):
-            return {
-                "Base model": ["OpenPI π0 Base"],
-                "Output space": ["Joint position"],
-                "Fine-tuning method": ["Full Rank"],
-                "GPU partition": ["h100"],
-                "Walltime": ["3-00:00:00"],
-            }[label]
-
-        def text_input(self, label, **_kwargs):
-            return {
-                "Training steps": "12000",
-                "Batch size": "4",
-                "GPU request": "2",
-                "Job name": "cube run",
-            }[label]
-
-        def checkbox(self, label, **_kwargs):
-            target = (
-                mask_widgets
-                if label.startswith("Mask ")
-                else training_option_widgets
-            )
-            target.append((label, _kwargs))
-            return {
-                "Mask static left": False,
-                "Mask left wrist": False,
-                "Mask right wrist": True,
-                "Mask left arm": True,
-                "Mask right arm": True,
-                "Freeze PaliGemma backbone": True,
-                "Log this run to Weights & Biases": True,
-            }[label]
-
-        def markdown(self, value, **_kwargs):
-            if value.startswith("**"):
-                mask_headers.append((value, _kwargs))
-
-    monkeypatch.setattr(
-        app._training,
-        "statuses",
-        lambda _repo_ids: pytest.fail(
-            "the launch form must not synchronously refresh training status"
-        ),
-    )
-    compiled = SimpleNamespace(
-        repo_id="dfc/combined-test",
-        path="/outputs/train/compiled/dfc/combined-test",
-        num_episodes=5,
-        num_frames=500,
-        size_bytes=1536,
-        video_keys=ds.video_keys,
-    )
-    monkeypatch.setattr(
-        app._training_dataset,
-        "compile_training_datasets",
-        lambda selected: compilations.append(tuple(selected)) or compiled,
-    )
-    monkeypatch.setattr(
-        app._training,
-        "launch",
-        lambda selected, config, *, cluster_user: launched.append(
-            (selected, config, cluster_user)
-        )
-        or SimpleNamespace(
-            policy_label="OpenPI π0 Base",
-            pid=77,
-            backend="local",
-            cluster_job_id="",
-        ),
-    )
-    monkeypatch.setattr(app, "_active_cluster_username", lambda: "kutyash")
-    monkeypatch.setattr(
-        app.st,
-        "columns",
-        lambda spec: tuple(
-            Column() for _ in range(spec if isinstance(spec, int) else len(spec))
-        ),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "container",
-        lambda **_kwargs: Column(),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "text_input",
-        lambda label, **_kwargs: {"Job name": "cube run"}[label],
-    )
-    monkeypatch.setattr(app.st, "caption", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        app.st,
-        "checkbox",
-        lambda label, **kwargs: (
-            wandb_widgets.append((label, kwargs)) or kwargs["value"]
-        ),
-    )
-    launch_buttons = []
-    monkeypatch.setattr(
-        app.st,
-        "button",
-        lambda label, **kwargs: (
-            launch_buttons.append((label, kwargs)) or True
-        ),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "spinner",
-        lambda *_args, **_kwargs: contextlib.nullcontext(),
-    )
-    monkeypatch.setattr(
-        app.st,
-        "toast",
-        lambda message, **kwargs: toasts.append((message, kwargs)),
-    )
-    monkeypatch.setattr(app.st, "rerun", lambda: reruns.append(True))
-    registry = SimpleNamespace(active=lambda: SimpleNamespace(phase="collection"))
-
-    app._render_policy_learning_panel((ds, second), registry)
-
-    assert compilations == [(ds, second)]
-    assert launch_buttons[0][0] == "Launch 1 policy learning job"
-    assert launch_buttons[0][1]["key"] == "learning_launch"
-    assert launch_buttons[0][1]["disabled"] is False
-    assert [selected for selected, _config, _user in launched] == [compiled]
-    assert {cluster_user for _selected, _config, cluster_user in launched} == {
-        "kutyash"
-    }
-    config = launched[0][1]
-    assert config == app._training.PolicyTrainingConfig(
-        base_policy="pi0_base",
-        base_checkpoint="gs://openpi-assets/checkpoints/pi0_base",
-        num_train_steps=12_000,
-        batch_size=4,
-        finetune_mode="full",
-        gpu_devices=2,
-        gpu_type="h100",
-        walltime="3-00:00:00",
-        masked_cameras=("wrist_right",),
-        masked_proprio=("left", "right"),
-        freeze_paligemma_backbone=True,
-        job_name="cube-run",
-        wandb_enabled=True,
-    )
-    assert "Launched 1 policy learning job" in toasts[0][0]
-    assert "5-episode dataset" in toasts[0][0]
-    assert reruns == [True]
-    assert mask_headers == [
-        ("**Camera masking**", {}),
-        ("**Proprio masking**", {}),
-    ]
-    assert all(
-        kwargs["value"] is False
-        for label, kwargs in mask_widgets
-        if label.startswith("Mask ")
-    )
-    assert training_option_widgets == [
-        (
-            "Freeze PaliGemma backbone",
-            {
-                "value": False,
-                "key": "learning_freeze_paligemma_backbone",
-                "help": (
-                    "Freeze PaliGemma's vision and language backbone. The "
-                    "action expert and policy heads remain trainable."
-                ),
-            },
-        ),
-        (
-            "Log this run to Weights & Biases",
-            {"value": True, "key": "learning_wandb_default_on"},
-        ),
-    ]
-    assert wandb_widgets == []
+    assert '.st-key-learning_datasets [data-baseweb="tag"]' in logic.PAGE_CSS
+    assert "border: 1px solid #315b91" in logic.PAGE_CSS
+    assert "background: #17345f" in logic.PAGE_CSS
+    assert "color: #e6f0ff" in logic.PAGE_CSS
 
 
 def test_training_history_survives_in_memory_registry_reset(tmp_path, monkeypatch):

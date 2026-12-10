@@ -1,9 +1,9 @@
 """The FACTR-Server process supervisor + its session-daemon integration.
 
 The supervisor tests drive :class:`FactrServerSupervisor` against a fake
-``subprocess.Popen`` (no bash, no ROS): countdown → spawn, teleop-vs-API death
+``subprocess.Popen`` (no bash, no ROS): spawn, teleop-vs-API death
 policy, SIGINT-first stop with SIGTERM/SIGKILL escalation. The daemon tests
-exercise the ``start_factr``/``stop_factr`` command gates and the state-file
+exercise the ``stop_factr``/``restart_factr`` command gates and the state-file
 sync in-process, same style as ``test_session.py``.
 """
 
@@ -90,7 +90,6 @@ def _cfg(tmp_path, **kw) -> FactrLaunchCfg:
     defaults = dict(
         enabled=True,
         workdir=str(tmp_path / "FACTR_Teleop"),
-        calib_delay_s=0.0,
         stop_grace_s=0.1,
         teleop_modules={
             "left": "src.factr_teleop.factr_teleop.factr_rizon_teleop",
@@ -103,8 +102,7 @@ def _cfg(tmp_path, **kw) -> FactrLaunchCfg:
 
 def _running_supervisor(tmp_path, spawned, **kw):
     sup = fl.FactrServerSupervisor(_cfg(tmp_path, **kw), sides=["left", "right"])
-    sup.request_start()
-    sup.tend()  # calib_delay_s=0 -> countdown fires immediately
+    sup.start_now()
     assert sup.state == fl.RUNNING
     return sup
 
@@ -114,24 +112,17 @@ def _running_supervisor(tmp_path, spawned, **kw):
 # ---------------------------------------------------------------------------
 
 
-def test_countdown_gates_the_spawn(tmp_path, spawned):
-    sup = fl.FactrServerSupervisor(_cfg(tmp_path, calib_delay_s=0.15), ["left", "right"])
-    ok, detail = sup.request_start()
-    assert ok and "delayed launch" in detail.lower()
-    assert sup.state == fl.COUNTDOWN and not spawned
-    ends = sup.status()["countdown_ends_ts"]
-    assert ends == pytest.approx(time.time() + 0.15, abs=0.1)
-
-    sup.tend()  # too early: still counting down, nothing spawned
-    assert sup.state == fl.COUNTDOWN and not spawned
-
-    time.sleep(0.2)
-    sup.tend()
+def test_start_spawns_at_once_and_only_once(tmp_path, spawned):
+    sup = fl.FactrServerSupervisor(_cfg(tmp_path), ["left", "right"])
+    assert sup.state == fl.OFF and not spawned
+    ok, _detail = sup.start_now()
+    assert ok
     assert sup.state == fl.RUNNING and len(spawned) == 3  # 2 teleops + api
 
     # A second start is refused while running.
-    ok, detail = sup.request_start()
-    assert not ok and "stop them first" in detail
+    ok, detail = sup.start_now()
+    assert not ok and "already started" in detail
+    assert len(spawned) == 3
 
 
 def test_spawn_commands_and_logs(tmp_path, spawned):
@@ -217,14 +208,6 @@ def test_managed_teleop_receives_dfc_leader_contract(tmp_path, spawned):
     assert "offset_rad" not in payload["dfc_to_factr"]
     api = next(u for u in sup.units if u.name == "api").proc
     assert "DFC_LEADER_CONFIG" not in api.kwargs["env"]
-
-
-def test_cancel_during_countdown_spawns_nothing(tmp_path, spawned):
-    sup = fl.FactrServerSupervisor(_cfg(tmp_path, calib_delay_s=60.0), ["left"])
-    sup.request_start()
-    ok, detail = sup.request_stop()
-    assert ok and "cancelled" in detail
-    assert sup.state == fl.OFF and not spawned
 
 
 # ---------------------------------------------------------------------------
@@ -343,33 +326,26 @@ def _daemon(tmp_path, monkeypatch=None, managed=False, spawned=None):
 def test_daemon_refuses_unmanaged_factr_commands(tmp_path):
     daemon = _daemon(tmp_path)  # sim compose -> supervisor is None
     assert daemon.factr_servers is None
-    daemon._handle_start_factr()
-    assert "not managed" in daemon.state.message
     daemon._handle_stop_factr()
     assert "not managed" in daemon.state.message
     daemon._handle_restart_factr()
     assert "not managed" in daemon.state.message
 
 
-def test_daemon_gates_launch_on_idle_and_stop_on_collection(tmp_path, spawned):
+def test_daemon_gates_stop_on_collection_and_restarts_from_off(tmp_path, spawned):
     import threading
 
     from dual_flexiv_control import session as sess
 
     daemon = _daemon(tmp_path, managed=True)
 
-    # Launch refused while a run is active (the leaders must be posable).
     daemon.run = sess._ActiveRun(
         phase="collection", task="t", proc=None,
         stop_event=threading.Event(), command_sides=["left"],
     )
-    daemon._handle_start_factr()
-    assert "stop the run first" in daemon.state.message
-    assert daemon.factr_servers.state == fl.OFF
 
     # Stop refused mid-collection (teleop is fed by these leaders)…
-    daemon.factr_servers.request_start()
-    daemon.factr_servers.tend()
+    daemon.factr_servers.start_now()
     daemon._handle_stop_factr()
     assert "stop the run first" in daemon.state.message
     assert daemon.factr_servers.state == fl.RUNNING
@@ -380,11 +356,12 @@ def test_daemon_gates_launch_on_idle_and_stop_on_collection(tmp_path, spawned):
     assert daemon.factr_servers.state == fl.STOPPING
     assert daemon.state.factr_servers["state"] == "stopping"
 
-    # Idle: launch arms the countdown and syncs state.
+    # Idle and stopped: a restart starts the servers again and syncs state.
     daemon.factr_servers.tend()  # fakes die on SIGINT -> off
-    daemon._handle_start_factr()
-    assert daemon.factr_servers.state == fl.COUNTDOWN
-    assert daemon.state.factr_servers["state"] == "countdown"
+    assert daemon.factr_servers.state == fl.OFF
+    daemon._handle_restart_factr()
+    assert daemon.factr_servers.state == fl.RUNNING
+    assert daemon.state.factr_servers["state"] == "running"
 
 
 def test_daemon_factr_restart_is_scoped_and_idle_gated(tmp_path, spawned):
@@ -415,8 +392,8 @@ def test_daemon_tend_syncs_state_and_flags_teleop_death_mid_collection(tmp_path,
     from dual_flexiv_control import session as sess
 
     daemon = _daemon(tmp_path, managed=True)
-    daemon._handle_start_factr()
-    assert daemon._tend_factr_servers() is True  # countdown fired -> running
+    daemon.factr_servers.start_now()
+    assert daemon._tend_factr_servers() is True  # off -> running reaches the state file
     assert daemon.state.factr_servers["state"] == "running"
     assert daemon._tend_factr_servers() is False  # steady state: no rewrite
 

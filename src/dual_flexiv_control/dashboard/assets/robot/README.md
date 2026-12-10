@@ -27,3 +27,35 @@
   If `pedestal.glb` is absent the 3D robot scene still renders the two arms, just
   without the pedestal mesh. If the visual meshes are absent, the arms fall
   back to a kinematic skeleton (tubes + joint balls).
+- `urdf/static_camera.urdf`, `meshes/cameras/zed2i.stl` — the static camera, a
+  Stereolabs ZED 2i. The mesh and the joint offsets are Stereolabs' own
+  (`stereolabs/zed-ros2-description`, Apache-2.0: `meshes/zed2i.stl` and model
+  `zed2i` of `urdf/zed_macro.urdf.xacro`), the mesh unchanged, in metres. The
+  URDF's root is the left eye's optical frame, because that is the frame the
+  rig's calibration gives (`T_base_camera`).
+- `urdf/wrist_camera.urdf`, `meshes/cameras/wrist_mount.stl`,
+  `meshes/cameras/wrist_camera.stl` — the wrist camera and its bracket, in the
+  flange frame, in metres. They are the three bodies of the mount CAD placed on
+  the flange (`replug_20261111/rizon_mount/mount_in_flange.stl`), split into
+  bracket and camera body.
+- `mount_collision.json` contains pedestal boxes generated from the Vention CAD.
+  The gateway and viewer read those boxes and place the static camera using the
+  rig calibration and the same camera URDF and mesh. The camera box is padded by
+  5 cm, because the calibrated camera position is only known to a few
+  centimetres. Its support is modeled as a column down to the pedestal top. The file also contains a camera snapshot for
+  standalone planning programs without a rig calibration. Rebuild that snapshot
+  after moving the camera, or rebuild the pedestal boxes after a CAD change.
+
+  ```bash
+  python scripts/build_mount_model.py --calibration /path/to/the/rig/calibration.json
+  ```
+- `urdf/grav_gn01.urdf`, `meshes/GRAV/gn01/` — the GRAV GN01 gripper with its
+  finger linkage: Flexiv's own model (`flexivrobotics/flexiv_description`, jazzy
+  b37bb31, macro `flexiv_GN01` of `urdf/common/grav_macro.xacro`) expanded with
+  an empty prefix; meshes in millimetres. `finger_width_joint` is the gap
+  between the finger pads in metres and every knuckle mimics it. The 3D viewer
+  draws the follower gripper from it at the measured width (`<side>/gripper`);
+  it solves for the pad gap rather than feeding the width straight in, because
+  the vendor's straight-line mimic law is up to 4 mm wide in mid-travel. The
+  older `Grav-PVT-50mm.stl` (fingers frozen 50 mm apart) is the fallback and is
+  still what the metrics viewer's replay scene uses.
