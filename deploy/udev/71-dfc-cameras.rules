@@ -1,0 +1,24 @@
+# Rig cameras: Intel RealSense D405 (wrist cameras) and Stereolabs ZED 2i
+# (static camera). Give the robot-operator group access to their USB and video
+# nodes, so the session daemon can open them whether or not anyone is logged in
+# at the rig's screen.
+#
+# Without this, access comes only from the desktop login (systemd-logind's
+# "uaccess" ACL for the user at seat0). When that session ends, e.g. after a
+# gnome-shell crash leaves seat0 on the login screen, newly started camera
+# processes get "No device connected" while lsusb still lists the cameras.
+#
+# Install:
+#   sudo cp deploy/udev/71-dfc-cameras.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+#   sudo udevadm trigger --subsystem-match=usb --subsystem-match=video4linux --subsystem-match=hidraw
+
+# RealSense D405 (8086:0b5b): librealsense uses the USB node and the UVC video nodes.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="8086", ATTR{idProduct}=="0b5b", GROUP:="flexiv", MODE:="0660"
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="8086", ATTRS{idProduct}=="0b5b", GROUP:="flexiv", MODE:="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8086", ATTRS{idProduct}=="0b5b", GROUP:="flexiv", MODE:="0660"
+
+# ZED 2i camera body (2b03:f880): the ZED SDK uses the USB node and the UVC video nodes.
+# Its sensor interface (2b03:f881) is already open to all in 99-zed-curacao.rules.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2b03", ATTR{idProduct}=="f880", GROUP:="flexiv", MODE:="0660"
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f880", GROUP:="flexiv", MODE:="0660"
