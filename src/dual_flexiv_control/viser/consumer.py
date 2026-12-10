@@ -78,8 +78,12 @@ class ViserConsumer(ProcessNode):
         scene_cloud_note: str = "",
         scene_geometry_file: str = "",
         wrist_cameras: dict | None = None,
+        scene_camera_views: dict | None = None,
     ) -> None:
         self.name = "viser-consumer"
+        # {camera: [views]} of the rig: what the static calibration is re-read against
+        # when its file changes (``cameras`` above is display metadata, not the rig's).
+        self.scene_camera_views = dict(scene_camera_views or {})
         self.scene_cloud, self.scene_cloud_note = scene_cloud, scene_cloud_note
         self.scene_geometry_file = scene_geometry_file
         self._scene_cloud_enabled = scene_cloud is not None
@@ -188,6 +192,7 @@ class ViserConsumer(ProcessNode):
                     newest.pop(name, None)
                     last_seq.pop(name, None)
 
+                self._readers = readers             # joint history for the wrist clouds
                 self._render_scene(view, newest, horizon_paths, state)
                 elapsed = time.monotonic() - tick
                 stop_event.wait(max(0.0, period - elapsed))
@@ -279,6 +284,11 @@ class ViserConsumer(ProcessNode):
                 continue
             if self._wrist_t_ns.get(name) == depth[1]:
                 continue
+            q = self._q_at(meta["side"], depth[1])
+            if q is None:
+                view.scene.wrist_clouds.hide(name)
+                notes.append(f"`{name}` not drawn: no {meta['side']} arm joint reading at the frame's time")
+                continue
             self._wrist_t_ns[name] = depth[1]
             try:
                 points, colors = wrist_cloud.back_project(
@@ -291,10 +301,24 @@ class ViserConsumer(ProcessNode):
                 view.scene.wrist_clouds.hide(name)
                 notes.append(f"`{name}` unusable frame: {exc}")
                 continue
-            view.scene.wrist_clouds.update(name, meta["side"], entry["T_flange_camera"], points, colors)
+            view.scene.wrist_clouds.update(name, meta["side"], entry["T_flange_camera"], points, colors, q=q[:7])
             notes.append(f"`{name}` {len(points):,} points")
         if notes:
             view.wrist_cloud_status = " · ".join(notes)
+
+    def _q_at(self, side: str, t_ns: int):
+        """``side``'s measured joints at ``t_ns`` (a camera frame's capture time), or None."""
+        reader = (getattr(self, "_readers", None) or {}).get(f"{side}/q")
+        if reader is None:
+            return None
+        rate = reader.entry.rate_hz if reader.entry.rate_hz and reader.entry.rate_hz > 0 else 500.0
+        lag_s = max(0.0, (time.monotonic_ns() - t_ns) * 1e-9)
+        k = int(min(reader.capacity, np.ceil(lag_s * rate * 1.5) + 16))
+        try:
+            samples = reader.last(k)
+        except Exception:  # noqa: BLE001 - producer may be exiting
+            return None
+        return wrist_cloud.q_at(samples, int(t_ns))
 
     def _follow_workspace(self, view, state) -> None:
         # Older daemons do not publish a path. Use the rig config for those and standalone viewing.
@@ -312,7 +336,7 @@ class ViserConsumer(ProcessNode):
         if self._scene_cloud_enabled:
             self._cloud_t_ns = None
             try:
-                self.scene_cloud = load_calibration(path, self.cameras)
+                self.scene_cloud = load_calibration(path, _camera_views(self.scene_camera_views))
                 self.scene_cloud_note = f"calibration `{path}`"
             except (ValueError, OSError) as exc:
                 self.scene_cloud = None
@@ -517,6 +541,13 @@ _LOCK = threading.Lock()
 _HANDLE: ViserConsumerHandle | None = None
 
 
+def _camera_views(views: dict) -> dict:
+    """``{camera: [views]}`` in the shape ``scene_depth.load_calibration`` reads (``cam.views``)."""
+    from types import SimpleNamespace
+
+    return {name: SimpleNamespace(views=list(v)) for name, v in views.items()}
+
+
 def start_consumer(
     runtime_dir: str,
     stream_names: list[str],
@@ -531,6 +562,7 @@ def start_consumer(
     scene_cloud_note: str = "",
     scene_geometry_file: str = "",
     wrist_cameras: dict | None = None,
+    scene_camera_views: dict | None = None,
 ) -> ViserConsumerHandle:
     """Start or reuse the singleton isolated Viser consumer/server process."""
     global _HANDLE
@@ -552,6 +584,7 @@ def start_consumer(
             factr_max_age_s=factr_max_age_s,
             scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
             scene_geometry_file=scene_geometry_file, wrist_cameras=wrist_cameras,
+            scene_camera_views=scene_camera_views,
         )
         process = ctx.Process(target=_run_isolated, args=(node, stop_event), name=node.name)
         process.daemon = True

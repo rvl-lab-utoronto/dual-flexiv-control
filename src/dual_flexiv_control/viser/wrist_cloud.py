@@ -7,15 +7,19 @@ depth is aligned to. That stream exists while the rig is idle (the rig's
 ``viewing_streams``) and during runs whose policy asks for it; otherwise there
 is no cloud. A camera with ``color`` and its own ``depth`` is drawn from those.
 
-The points stay in the camera's own frame; the cloud node is parented to the
-measured arm's flange frame at the camera's pose on the flange, so Viser moves
-it with the arm. That pose (``T_flange_camera``) comes from the rig's
-calibration file::
+The points stay in the camera's own frame. The cloud node sits under the
+measured arm's mount frame, at the flange pose of the moment the depth frame
+was captured (the arm's joint readings at the frame's time) times the camera's
+pose on the flange. It is not hung on the live flange: the stereo depth comes
+a few hundred milliseconds late, and a late frame drawn on where the flange is
+now slides with the camera instead of staying on the scene. The camera's pose
+on the flange (``T_flange_camera``) comes from the rig's calibration file::
 
     "wrist_cameras": {"wrist_right": {"T_flange_camera": [[...4x4...]], "hfov_deg": 87.0}}
 
 Without an entry for a camera its cloud is not drawn: a guessed pose would put
-the points in the wrong place and look like data.
+the points in the wrong place and look like data. For the same reason a frame
+whose capture time has no joint reading around it is not drawn.
 """
 
 from __future__ import annotations
@@ -111,46 +115,62 @@ def back_project(color, depth, hfov_deg: float, *, stride: int = 3, near_m: floa
 
 
 class WristClouds:
-    """One point-cloud node per wrist camera, under that arm's flange frame."""
+    """One point-cloud node per wrist camera, under its arm's mount frame."""
 
     def __init__(self, server, models: dict) -> None:
         self.server, self.models = server, models
         self._handles: dict[str, object] = {}
-        self._poses: dict[str, bytes] = {}
 
-    def _flange(self, side: str) -> str | None:
-        model = self.models[side]
-        return next(
-            (frame.name for link, frame in zip(model.chain, model.frames) if link.name == "flange"),
-            None,
-        )
-
-    def update(self, name: str, side: str, pose: np.ndarray, points, colors) -> None:
-        if points is None or not len(points):
+    def update(self, name: str, side: str, pose: np.ndarray, points, colors, q=None) -> None:
+        """Draw ``points`` (camera frame) seen at joints ``q``; ``pose`` is ``T_flange_camera``."""
+        if points is None or not len(points) or q is None:
             self.hide(name)
             return
-        key = np.asarray(pose, dtype=float).tobytes()
+        model = self.models[side]
+        try:
+            flange = geometry.chain_link_pose(model.chain, q, "flange")
+        except KeyError:
+            return
+        camera = flange @ np.asarray(pose, dtype=float)
+        position, wxyz = camera[:3, 3], geometry.wxyz_from_rot(camera[:3, :3])
         handle = self._handles.get(name)
-        if handle is not None and self._poses.get(name) != key:
-            handle.remove()                      # the calibration changed: re-place the node
-            handle = None
         if handle is None:
-            flange = self._flange(side)
-            if flange is None:
-                return
             self._handles[name] = self.server.scene.add_point_cloud(
-                f"{flange}/wrist_cloud/{name}", points, colors, point_size=0.002,
-                precision="float32", position=pose[:3, 3],
-                wxyz=geometry.wxyz_from_rot(pose[:3, :3]),
+                f"{model.root}/wrist_cloud/{name}", points, colors, point_size=0.002,
+                precision="float32", position=position, wxyz=wxyz,
             )
-            self._poses[name] = key
         else:
-            handle.points, handle.colors, handle.visible = points, colors, True
+            handle.points, handle.colors = points, colors
+            handle.position, handle.wxyz, handle.visible = position, wxyz, True
 
     def hide(self, name: str | None = None) -> None:
         for key, handle in self._handles.items():
             if name is None or key == name:
                 handle.visible = False
+
+
+def q_at(samples, t_ns: int, *, tolerance_ns: int = 50_000_000):
+    """Joint positions at ``t_ns``, interpolated from ``samples`` (oldest -> newest), or None.
+
+    None when ``t_ns`` is outside the samples by more than ``tolerance_ns``.
+    """
+    if samples is None or not samples.n:
+        return None
+    times = np.asarray(samples.t_ns, dtype=np.int64)
+    data = np.asarray(samples.data, dtype=float)
+    if t_ns < times[0] - tolerance_ns or t_ns > times[-1] + tolerance_ns:
+        return None
+    k = int(np.searchsorted(times, t_ns))
+    if k <= 0:
+        return data[0].copy()
+    if k >= len(times):
+        return data[-1].copy()
+    t0, t1 = times[k - 1], times[k]
+    if t1 - t0 > tolerance_ns:                      # a gap in the readings: no reading near t_ns
+        nearest = k - 1 if t_ns - t0 <= t1 - t_ns else k
+        return data[nearest].copy() if abs(int(times[nearest]) - t_ns) <= tolerance_ns else None
+    w = (t_ns - t0) / (t1 - t0) if t1 > t0 else 0.0
+    return (1 - w) * data[k - 1] + w * data[k]
 
 
 class Extrinsics:

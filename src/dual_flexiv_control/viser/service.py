@@ -149,6 +149,7 @@ def start_service(
             factr_max_age_s=float(cfg.factr.max_age_s),
             scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
             scene_geometry_file=str(calibration_path(cfg.scene_depth, runtime_dir) or ""), wrist_cameras=wrist,
+            scene_camera_views={name: list(cam.views) for name, cam in cfg.cameras.items()},
         )
         _SERVICE = ViserService(
             host, port, runtime_dir, stream_names, consumer, viewer_rate_hz

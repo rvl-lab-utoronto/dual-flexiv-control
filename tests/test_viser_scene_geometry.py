@@ -370,16 +370,46 @@ def test_wrist_cloud_needs_a_calibrated_pose_and_back_projects_in_the_camera_fra
             self.added[name] = Handle(name, points=points, colors=colors, visible=True, **fields)
             return self.added[name]
 
-    geometry, _ = overlay()
+    from dual_flexiv_control.tools.kinematics import ArmKinematics
+    from dual_flexiv_control.visualization import geometry as viz
+
+    chain = viz.parse_chain()
+    model = SimpleNamespace(root="/robot/right/measured", chain=chain)
     scene = Scene()
-    clouds = wrist_cloud.WristClouds(SimpleNamespace(scene=scene), geometry.models)
-    clouds.update("wrist_right", "right", entries["wrist_right"]["T_flange_camera"], points, colors)
-    node = scene.added["/robot/right/measured/base_link/flange/wrist_cloud/wrist_right"]
-    np.testing.assert_allclose(node.position, [0.07, 0.0, 0.05])     # rides on the flange
+    clouds = wrist_cloud.WristClouds(SimpleNamespace(scene=scene), {"right": model})
+    extrinsic = np.asarray(entries["wrist_right"]["T_flange_camera"])
+    seen_at = np.deg2rad([20, -30, 10, 90, 0, 40, 0])
+    clouds.update("wrist_right", "right", extrinsic, points, colors)        # no joints: not drawn
+    assert not scene.added
+    clouds.update("wrist_right", "right", extrinsic, points, colors, q=seen_at)
+    # Under the arm's mount frame (not the live flange), at the flange pose of the capture time.
+    node = scene.added["/robot/right/measured/wrist_cloud/wrist_right"]
+    expected = ArmKinematics().link_poses(seen_at)["flange"] @ extrinsic
+    np.testing.assert_allclose(node.position, expected[:3, 3], atol=1e-9)
+    np.testing.assert_allclose(node.position, viz.chain_link_pose(chain, seen_at, "flange")[:3, 3]
+                               + viz.chain_link_pose(chain, seen_at, "flange")[:3, :3] @ extrinsic[:3, 3])
     clouds.hide()
     assert not node.visible
-    clouds.update("wrist_right", "right", entries["wrist_right"]["T_flange_camera"], points, colors)
+    later = seen_at + 0.3
+    clouds.update("wrist_right", "right", extrinsic, points, colors, q=later)
     assert node.visible
+    np.testing.assert_allclose(node.position, (ArmKinematics().link_poses(later)["flange"] @ extrinsic)[:3, 3],
+                               atol=1e-9)
+
+
+def test_a_late_depth_frame_takes_the_joints_of_its_capture_time():
+    from dual_flexiv_control.streams.ring import Samples
+    from dual_flexiv_control.viser import wrist_cloud
+
+    t = np.arange(0, 1_000_000_000, 5_000_000, dtype=np.int64)          # 1 s at 200 Hz
+    q = np.stack([t * 1e-9] * 7, axis=1)                                 # every joint = time in s
+    samples = Samples(data=q, t_ns=t, seq=np.arange(len(t)))
+    np.testing.assert_allclose(wrist_cloud.q_at(samples, 402_500_000), 0.4025)
+    np.testing.assert_allclose(wrist_cloud.q_at(samples, 0), 0.0)
+    assert wrist_cloud.q_at(samples, -100_000_000) is None               # before the history
+    assert wrist_cloud.q_at(samples, 1_200_000_000) is None              # after the newest reading
+    gap = Samples(data=q[[0, -1]], t_ns=t[[0, -1]], seq=np.arange(2))
+    assert wrist_cloud.q_at(gap, 500_000_000) is None                    # no reading near it
 
 
 def test_wrist_cloud_uses_the_calibrated_lens_centre(tmp_path):

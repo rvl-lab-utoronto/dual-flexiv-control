@@ -1151,3 +1151,38 @@ def test_scene_depth_producer_publishes_depth_stamped_with_the_source_frames(tmp
             writer.close()
             writer.unlink()
     assert registry.get(cal.depth_stream) is None  # withdrawn on shutdown
+
+
+def test_editing_the_calibration_file_keeps_the_static_cloud(tmp_path):
+    """The reload on a file change reads the rig's camera views, not the viewer's display metadata.
+
+    2026-12-10: adding a wrist camera entry to the file dropped the static cloud until a restart.
+    """
+    import os
+    from types import SimpleNamespace
+
+    from dual_flexiv_control import scene_depth
+    from dual_flexiv_control.viser.consumer import ViserConsumer
+
+    path, cameras = _scene_cloud_calibration(tmp_path)
+    consumer = ViserConsumer(
+        str(tmp_path), [], "127.0.0.1", 0, None, None, None,
+        cameras={"static": {"label": "Static"}},                 # display metadata only
+        scene_cloud=scene_depth.load_calibration(path, cameras), scene_cloud_note="x",
+        scene_geometry_file=str(path),
+        scene_camera_views={name: cam.views for name, cam in cameras.items()},
+    )
+    cleared = []
+
+    class Scene:
+        def update_scene_cloud(self, points, colors):
+            cleared.append(points)
+
+    view = SimpleNamespace(scene=Scene(), follow_geometry=lambda path: None, scene_cloud_status="")
+    consumer._follow_workspace(view, {"workspace_file": str(path)})
+    text = path.read_text().replace('"baseline_m": 0.1', '"baseline_m": 0.1, "wrist_cameras": {}')
+    path.write_text(text)
+    os.utime(path, ns=(1, 1))                                     # a different revision for sure
+    consumer._follow_workspace(view, {"workspace_file": str(path)})
+    assert consumer.scene_cloud is not None, view.scene_cloud_status
+    assert consumer.scene_cloud.depth_stream == "cam/static/depth" and not cleared

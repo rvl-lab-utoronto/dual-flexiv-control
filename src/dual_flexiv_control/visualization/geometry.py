@@ -29,6 +29,8 @@ GRIPPER_OPEN_M = 0.100
 # eye's optical frame, and the wrist camera with its mount, hung from a flange.
 STATIC_CAMERA_URDF = ASSETS / "urdf" / "static_camera.urdf"
 WRIST_CAMERA_URDF = ASSETS / "urdf" / "wrist_camera.urdf"
+#: Each arm's wrist camera and mount. The left arm carries the same mount turned half a turn.
+WRIST_CAMERA_URDFS = {"right": WRIST_CAMERA_URDF, "left": ASSETS / "urdf" / "wrist_camera_left.urdf"}
 
 PED_QUAT_XYZW = (math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4))
 PED_TRANSLATION = (0.8881, -0.3835, -0.6457)
@@ -438,6 +440,45 @@ def fk_world_eef(side: str, q: np.ndarray, chain: tuple[Link, ...] | None = None
             rotation = rotation @ rot_from_axis_angle(link.axis, float(q[joint_index]))
             joint_index += 1
     return translation
+
+
+def chain_link_pose(chain: tuple[Link, ...], q, link_name: str) -> np.ndarray:
+    """4x4 pose of ``link_name`` in the chain's root frame at joints ``q``.
+
+    The same composition the viewer's arm models draw with (``RobotModel.update``).
+    """
+    q = np.asarray(q, dtype=float).reshape(-1)
+    pose = np.eye(4)
+    joint_index = 0
+    for index, link in enumerate(chain):
+        step = np.eye(4)
+        step[:3, 3] = np.asarray(link.xyz, dtype=float)
+        step[:3, :3] = rot_from_rpy(*link.rpy)
+        if index > 0 and joint_index < q.size:
+            step[:3, :3] = step[:3, :3] @ rot_from_axis_angle(link.axis, float(q[joint_index]))
+            joint_index += 1
+        pose = pose @ step
+        if link.name == link_name:
+            return pose
+    raise KeyError(f"{link_name!r} is not in the chain")
+
+
+def wrist_camera_urdf(side: str) -> Path:
+    """The URDF of the wrist camera and mount on ``side``'s flange."""
+    try:
+        return WRIST_CAMERA_URDFS[side]
+    except KeyError:
+        raise ValueError(f"no wrist camera URDF for arm {side!r}") from None
+
+
+def wrist_camera_turn(side: str) -> np.ndarray:
+    """4x4 that takes the right arm's wrist camera and mount (``wrist_camera.urdf``) to
+    ``side``'s, both in the flange frame. Identity for the right arm."""
+    reference = {v.name: pose for v, pose in fixed_visuals(WRIST_CAMERA_URDF)}
+    turns = [pose @ np.linalg.inv(reference[v.name]) for v, pose in fixed_visuals(wrist_camera_urdf(side))]
+    if not turns or any(not np.allclose(t, turns[0], atol=1e-9) for t in turns):
+        raise ValueError(f"{side}'s wrist camera URDF is not a rigid move of the right arm's")
+    return turns[0]
 
 
 def mount_world_point(side: str, point) -> np.ndarray:

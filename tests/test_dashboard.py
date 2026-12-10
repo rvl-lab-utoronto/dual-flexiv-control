@@ -903,9 +903,10 @@ def test_discover_camera_views_from_config():
         keys = {v.key for v in views}
         assert {
             "cam/wrist_left/color",
-            "cam/wrist_left/depth",
             "cam/wrist_right/color",
-            # The right wrist's imagers feed the stereo model; no RealSense depth.
+            # Both wrists' imagers feed the stereo model; no RealSense depth.
+            "cam/wrist_left/ir_left",
+            "cam/wrist_left/ir_right",
             "cam/wrist_right/ir_left",
             "cam/wrist_right/ir_right",
             "cam/static/left",

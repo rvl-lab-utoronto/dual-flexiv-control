@@ -66,6 +66,8 @@ cameras:
   wrist_left:
     placement: wrist_left
     serial: "260322274508"  # librealsense serial, USB4 port 8-2
+    # Like the right: no RealSense depth; the two imagers feed the stereo model.
+    views: [color, ir_left, ir_right]
   wrist_right:
     placement: wrist_right
     serial: "260322275173"  # librealsense serial, USB4 port 8-1
@@ -85,10 +87,19 @@ scene_depth:
   enabled: true
   calibration_file: calibrations/static_stereo.json
 
-# Fast-FoundationStereo depth of the right wrist camera (cam/wrist_right/depth_fs)
-# while idle in viewing, as on right_wrist, so the viewer draws its cloud. It
-# stops when a run starts. In sim the stereo model is a stand-in, not the server.
+# Fast-FoundationStereo depth of both wrist cameras (cam/wrist_<side>/depth_fs)
+# while idle in viewing, so the viewer draws their clouds. Only FS-Fast depth is
+# used for the wrist cameras, never the RealSense's own. It stops when a run
+# starts. In sim the stereo model is a stand-in, not the server.
 viewing_streams:
+  wrist_left_depth:
+    kind: stereo_depth
+    camera: wrist_left
+    left: ir_left
+    right: ir_right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 2.0
   wrist_depth:
     kind: stereo_depth
     camera: wrist_right

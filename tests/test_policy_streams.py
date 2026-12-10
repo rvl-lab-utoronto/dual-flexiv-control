@@ -146,7 +146,10 @@ def test_realsense_infrared_pair_and_calibration_streams():
 
 
 def test_a_colour_only_realsense_publishes_no_calibration():
-    cam = compose_config(["rig=bimanual"]).cameras["wrist_left"]  # colour + depth
+    from dataclasses import replace
+
+    # Neither wrist on bimanual is colour-only any more (both feed FS-Fast), so make one.
+    cam = replace(compose_config(["rig=bimanual"]).cameras["wrist_left"], views=["color", "depth"])
     assert not publishes_stereo_calibration(cam)
     assert FakeRealSenseSource(cam).stereo_calibration() is None
 

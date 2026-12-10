@@ -175,10 +175,11 @@ class StreamPolicy:
             scene = load_scene(path)
             if hardware and joint_limits is None:
                 raise WorkspaceGateError("workspace gate requires the controller's joint limits")
-            if hardware and self.session.mounted_tool_sides and not scene["tool_boxes"]:
-                raise WorkspaceGateError("workspace gate has no collision boxes for the mounted tool")
+            # Every arm of the rig is in the model: the ones this run does not
+            # command are placed where they are measured (``observe``).
             gate = WorkspaceGate(control_sides or self.layout.sides, scene,
-                                 clearance_m=cfg.workspace_clearance_m, joint_limits=joint_limits)
+                                 clearance_m=cfg.workspace_clearance_m, joint_limits=joint_limits,
+                                 rig_sides=list(self.layout.sides))
         except WorkspaceGateError as exc:
             if control_sides:
                 raise PolicyUnavailable(f"workspace gate unavailable: {exc}") from exc
@@ -303,6 +304,17 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     return row, origin
 
 
+def _measured_q(loop, side: str):
+    """``side``'s newest live joint positions, or None (the gate then refuses)."""
+    from .loop import joint_sample_is_live  # noqa: PLC0415 - loop imports this module lazily
+
+    samples = loop.brain.latest(f"{side}/q")
+    if not joint_sample_is_live(samples):
+        return None
+    q = np.asarray(samples.newest, dtype=np.float64).ravel()[:loop.layout.action_dof(side)]
+    return q if np.all(np.isfinite(q)) else None
+
+
 def _home_move_is_clear(loop, stop_event) -> bool:
     """Check the move from where each arm is now to the task home.
 
@@ -358,6 +370,8 @@ def run_stream_rollout(loop, stop_event) -> None:
             joint_limits[side] = sample.newest
 
     policy.workspace_gate = policy._workspace_gate(list(loop.control_arms), joint_limits)
+    if policy.workspace_gate is not None:
+        policy.workspace_gate.observe = lambda side: _measured_q(loop, side)
     if loop.initial_q and policy.workspace_gate is not None:
         if reason := policy.workspace_gate.check(loop.initial_q):
             raise PolicyUnavailable(f"workspace gate refused the task home: {reason}")

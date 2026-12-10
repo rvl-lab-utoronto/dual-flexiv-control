@@ -163,7 +163,7 @@ class RigBodies:
                 flange = self._flange(side)
                 if flange is None:
                     continue
-                self._add_urdf(f"{flange}/camera_models", geometry.WRIST_CAMERA_URDF,
+                self._add_urdf(f"{flange}/camera_models", geometry.wrist_camera_urdf(side),
                                {"wrist_mount": MOUNT_COLOR})
                 self.drawn.append(f"{WRIST_PREFIX}{side}")
         except (OSError, ValueError) as exc:

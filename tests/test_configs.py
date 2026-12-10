@@ -453,7 +453,9 @@ def test_cameras_compose_to_typed_objects():
     # Wrist cams: RealSense RGB-D; static cam: lower-GPU ZED 2 stereo RGB.
     assert obj.cameras["wrist_left"].backend == "realsense"
     assert obj.cameras["wrist_left"].model == "d4xx"
-    assert obj.cameras["wrist_left"].views == ["color", "depth"]
+    # Both wrists: the two imagers feed FS-Fast; no RealSense depth (user, 2026-12-10).
+    assert obj.cameras["wrist_left"].views == ["color", "ir_left", "ir_right"]
+    assert obj.cameras["wrist_right"].views == ["color", "ir_left", "ir_right"]
     assert obj.cameras["wrist_left"].serial == "260322274508"
     assert obj.cameras["wrist_right"].serial == "260322275173"
     assert obj.cameras["static"].model == "zed2"
@@ -468,7 +470,10 @@ def test_cameras_compose_to_typed_objects():
 def test_camera_stream_specs_derive_image_dims():
     obj = OmegaConf.to_object(_compose("rig=bimanual"))  # full camera set
 
-    wl = obj.cameras["wrist_left"]
+    from dataclasses import replace
+
+    # A RealSense publishing its own depth (no wrist on this rig does any more).
+    wl = replace(obj.cameras["wrist_left"], views=["color", "depth"])
     specs = {s.name: s for s in camera_streams_to_specs("wrist_left", wl)}
     color = camera_stream_name("wrist_left", "color")
     assert color == "cam/wrist_left/color"
