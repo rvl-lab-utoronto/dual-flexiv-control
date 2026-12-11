@@ -1062,97 +1062,20 @@ def test_scene_depth_calibration_comes_from_the_rig_config(tmp_path):
     from dual_flexiv_control import scene_depth
 
     path, cameras = _scene_cloud_calibration(tmp_path)
-    cfg = SimpleNamespace(enabled=True, calibration_file="cal.parameters.json")
-    found, note = scene_depth.configured_calibration(cfg, str(tmp_path), cameras)
+    # The camera under the rig's `depth` with a calibration file is the scene camera.
+    depth = {"wrist_right": SimpleNamespace(calibration_file=""),
+             "static": SimpleNamespace(calibration_file="cal.parameters.json")}
+    found, note = scene_depth.configured_calibration(depth, str(tmp_path), cameras)
     assert found is not None and "cal.parameters.json" in note  # relative to the runtime dir
-    cfg.calibration_file = str(path)
-    assert scene_depth.configured_calibration(cfg, "/nowhere", cameras)[0] is not None
-    cfg.calibration_file = ""
-    assert "calibration_file" in scene_depth.configured_calibration(cfg, str(tmp_path), cameras)[1]
-    cfg.enabled, cfg.calibration_file = False, str(path)
-    assert scene_depth.configured_calibration(cfg, str(tmp_path), cameras)[0] is None
+    assert found.depth_stream == "cam/static/depth"
+    depth["static"].calibration_file = str(path)
+    assert scene_depth.configured_calibration(depth, "/nowhere", cameras)[0] is not None
+    depth["static"].calibration_file = ""
+    assert "calibration_file" in scene_depth.configured_calibration(depth, str(tmp_path), cameras)[1]
     bad, _ = _scene_cloud_calibration(tmp_path, left_camera="overhead")
-    cfg.enabled, cfg.calibration_file = True, str(bad)
-    found, note = scene_depth.configured_calibration(cfg, str(tmp_path), cameras)
+    depth["static"].calibration_file = str(bad)
+    found, note = scene_depth.configured_calibration(depth, str(tmp_path), cameras)
     assert found is None and "overhead" in note
-
-
-def test_scene_depth_producer_publishes_depth_stamped_with_the_source_frames(tmp_path):
-    import threading
-    import time
-
-    from dual_flexiv_control.streams import StreamReader
-    from dual_flexiv_control.streams import StreamRegistry
-    from dual_flexiv_control.streams import StreamSpec
-    from dual_flexiv_control.streams import StreamWriter
-    from dual_flexiv_control import scene_depth as scene_cloud
-
-    path, cameras = _scene_cloud_calibration(tmp_path)
-    cal = scene_cloud.load_calibration(path, cameras)
-    assert cal.depth_stream == "cam/static/depth"
-    run_id = f"scenedepth{int(time.time() * 1000) % 100000}"
-    registry = StreamRegistry(tmp_path, run_id)
-    writers = [
-        StreamWriter.create(
-            StreamSpec(name=name, dim=6 * 8 * 3, capacity=4, dtype="uint8",
-                       rate_hz=30.0, sample_shape=(6, 8, 3)),
-            run_id, registry,
-        )
-        for name in cal.stream_names
-    ]
-    calls = []
-
-    def disparity(url, tool, left, right):
-        calls.append(tool)
-        if left[0, 0, 0] == 9:
-            raise ConnectionRefusedError("refused")
-        return np.full(left.shape[:2], 2.0, np.float32)
-
-    from types import SimpleNamespace
-
-    cfg = SimpleNamespace(
-        enabled=True, calibration_file=str(path), stereo_url="http://x", stereo_tool="fake",
-        rate_hz=200.0,
-    )
-    producer = scene_cloud.SceneDepthProducer(
-        cfg, cameras, str(tmp_path), run_id, disparity=disparity,
-    )
-    assert [spec.name for spec in producer.declare_streams()] == ["cam/static/depth"]
-    stop = threading.Event()
-    thread = threading.Thread(target=producer.run, args=(stop,), daemon=True)
-    reader = None
-    try:
-        frame = np.zeros(6 * 8 * 3, np.uint8)
-        for writer in writers:
-            writer.write(frame, 1234)
-        thread.start()
-        entry = registry.wait_for([cal.depth_stream], timeout_s=3.0)[cal.depth_stream]
-        assert entry.dtype == "float32" and tuple(entry.sample_shape) == (6, 8)
-        reader = StreamReader.attach(entry)
-        deadline = time.monotonic() + 3.0
-        while reader.latest().n == 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        sample = reader.latest()
-        assert sample.newest_t_ns == 1234  # the frames' time, not the time depth finished
-        depth = np.asarray(sample.newest).reshape(6, 8)
-        assert depth[3, 4] == np.float32(0.5) and np.isnan(depth[3, 0])
-        # A failing stereo server publishes nothing new and does not kill the producer.
-        for writer in writers:
-            writer.write(frame + 9, 5678)
-        deadline = time.monotonic() + 1.0
-        while len(calls) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.05)
-        assert len(calls) == 2 and reader.latest().newest_t_ns == 1234 and thread.is_alive()
-    finally:
-        stop.set()
-        thread.join(timeout=3.0)
-        if reader is not None:
-            reader.close()
-        for writer in writers:
-            writer.close()
-            writer.unlink()
-    assert registry.get(cal.depth_stream) is None  # withdrawn on shutdown
 
 
 def test_editing_the_calibration_file_keeps_the_static_cloud(tmp_path):

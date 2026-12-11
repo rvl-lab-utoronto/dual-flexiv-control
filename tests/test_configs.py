@@ -253,12 +253,11 @@ def test_single_arm_rig_matches_bimanual_subset(side):
     bimanual["factr"]["launch"]["teleop_modules"] = {
         side: bimanual["factr"]["launch"]["teleop_modules"][side]
     }
-    # Without a wrist camera there is no wrist depth to show while idle, and the
-    # bimanual rig's scene calibration (static stereo + workspace gate) is a
-    # right-arm file the single-arm rigs do not opt into.
-    bimanual["viewing_streams"] = {}
-    bimanual.pop("scene_depth")
-    single.pop("scene_depth")
+    # Without a wrist camera there is no wrist depth, and the bimanual rig's
+    # scene calibration (static stereo depth + workspace gate) is a right-arm
+    # file the single-arm rigs do not opt into.
+    bimanual.pop("depth")
+    single.pop("depth")
 
     assert single == bimanual
 

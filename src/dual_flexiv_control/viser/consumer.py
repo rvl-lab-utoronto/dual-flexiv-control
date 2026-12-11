@@ -276,7 +276,7 @@ class ViserConsumer(ProcessNode):
             if color is None or depth is None or not view.scene.layers.get("point_cloud", True):
                 view.scene.wrist_clouds.hide(name)
                 self._wrist_t_ns.pop(name, None)
-                if depth is None and meta.get("depth") == "depth_fs":
+                if depth is None and meta.get("stereo"):
                     notes.append(f"`{name}` no stereo depth: it runs while the rig is idle "
                                  "and in runs whose policy asks for it")
                 elif color is None or depth is None:

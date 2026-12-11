@@ -1,10 +1,20 @@
-"""Streams that exist only because a policy asked for them.
+"""Depth the rig makes, and streams that exist only because a policy asked for them.
 
 The rig's own streams always run: arm proprioception, every camera view, the
 FACTR leaders. They are produced by the persistent hardware nodes and are there
 whether or not anything is running.
 
-A policy can ask for more in its config::
+**Rig depth.** How a camera's metric depth is made is said once, in the rig
+config under ``depth.<camera>`` (pair, model, server, calibration source), and
+published as ``cam/<camera>/depth``. A policy only names the cameras whose
+depth it reads (``policy.depth``; a skill lists ``<camera>/depth`` among its
+views) with the rate it needs. The session daemon keeps one producer per
+camera: all of them while idle, and during a run those marked ``during_runs``
+plus those the run asks for, at the asked rate. A producer that is already
+running is kept (its rate changed in place), never started twice.
+
+**Policy streams.** A policy can still ask for its own producers in its
+config::
 
     streams:
       static_depth:
@@ -13,23 +23,17 @@ A policy can ask for more in its config::
         ...
 
 Each entry becomes one producer process that lives exactly as long as a run of
-that policy. The session daemon starts them with the run and stops them when it
-ends, so a model server is only loaded while a policy that needs it is running,
-and the live viewer only shows such a stream during that run. Collection, skill
-replay and idle viewing never start them.
+that policy (published as ``cam/<camera>/<view>``, ``depth_fs`` by default).
+Collection, skill replay and idle viewing never start them.
 
 Readers are ordinary: the stream is in the same registry as every other, so an
 external streaming policy reads it by name, and a code policy reads it as
 ``robot.stream("<key>")``.
-
-A rig can list the same kind of request under ``viewing_streams``. Those run
-while the rig is idle in viewing, so the live viewer shows them, and stop when
-any run starts. During a run a stream is there only if that run's policy asks
-for it; when the run ends the viewing streams come back.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 
@@ -38,11 +42,14 @@ import numpy as np
 from .cameras import CAMERA_VIEWS
 from .cameras import IR_VIEWS
 from .cameras import STEREO_CALIBRATION
+from .cameras import VIEW_DEPTH
 from .cameras import camera_stream_name
 from .cameras import publishes_stereo_calibration
 from .cameras import reshape_stream_frame
 from .streams.registry import StreamRegistry
 from .streams.stream import StreamReader
+
+log = logging.getLogger(__name__)
 
 _KEY = re.compile(r"^[a-z][a-z0-9_]*$")
 _VIEW = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -71,9 +78,128 @@ def validate_policy_streams(config) -> None:
     _validate(config, config.policy.streams, "policy.streams")
 
 
-def validate_viewing_streams(config) -> None:
-    """The same checks for the rig's ``viewing_streams``."""
-    _validate(config, config.viewing_streams, "viewing_streams")
+# -- the rig's depth ------------------------------------------------------------
+
+
+def depth_stream_name(camera: str) -> str:
+    """``cam/<camera>/depth``: where the rig publishes a camera's metric depth."""
+    return camera_stream_name(camera, VIEW_DEPTH)
+
+
+def depth_request(config, camera: str, rate_hz: float = 0.0):
+    """The producer request for ``cam/<camera>/depth`` (a ``PolicyStreamCfg``).
+
+    Raises ``ValueError`` saying why this rig cannot make it: no ``depth``
+    entry, a view the camera does not publish, no calibration, no server.
+    """
+    where = f"depth.{camera}"
+    depth = (config.depth or {}).get(camera)
+    if depth is None:
+        raise ValueError(
+            f"this rig makes no depth for camera {camera!r}: it has no {where} "
+            f"(cameras with depth: {sorted(config.depth or {})})"
+        )
+    cam = config.cameras.get(camera)
+    if cam is None:
+        raise ValueError(
+            f"{where}: this rig has no camera {camera!r} (cameras: {sorted(config.cameras)})"
+        )
+    for view in (depth.left, depth.right):
+        if view not in cam.views:
+            raise ValueError(
+                f"{where}: camera {camera!r} does not publish the {view!r} view "
+                f"(it publishes {list(cam.views)})"
+            )
+    if VIEW_DEPTH in cam.views:
+        raise ValueError(
+            f"{where}: camera {camera!r} publishes its own depth view; drop "
+            f"{VIEW_DEPTH!r} from its views or this entry"
+        )
+    request = depth.stream(camera, rate_hz)
+    if request.calibration_file:
+        from .scene_depth import calibration_path
+        from .scene_depth import stereo_numbers
+
+        path = calibration_path(request, config.runtime.runtime_dir)
+        _focal, _baseline, size = stereo_numbers(path)
+        if size is not None and tuple(size) != (int(cam.width), int(cam.height)):
+            raise ValueError(
+                f"{where}: {path} is calibrated for {size[0]}x{size[1]}, camera "
+                f"{camera!r} publishes {cam.width}x{cam.height}"
+            )
+        request.calibration_file = str(path.absolute())
+    elif not (publishes_stereo_calibration(cam) and (depth.left, depth.right) == IR_VIEWS):
+        raise ValueError(
+            f"{where}: set calibration_file; camera {camera!r} publishes no "
+            f"calibration for the {depth.left}/{depth.right} pair"
+        )
+    if not config.runtime.sim and not str(request.url).strip():
+        raise ValueError(f"{where}: url is empty; point it at the {request.model} dfc-tool-server")
+    return request
+
+
+def build_depth_node(config, camera: str, run_id: str, rate_hz: float = 0.0):
+    """The producer of ``cam/<camera>/depth`` (raises ``ValueError`` like :func:`depth_request`)."""
+    from .interfaces.stereo_depth import StereoDepthInterface
+
+    request = depth_request(config, camera, rate_hz)
+    return StereoDepthInterface(
+        f"{camera}_depth", request, config.cameras[camera], config.runtime, run_id
+    )
+
+
+def idle_depth_rates(config) -> dict[str, float]:
+    """``camera -> Hz`` of the depth the rig makes while idle: all of it, at its own rate."""
+    return {str(camera): float(depth.rate_hz) for camera, depth in (config.depth or {}).items()}
+
+
+def run_depth_rates(config) -> dict[str, float]:
+    """``camera -> Hz`` of the depth a run of ``config`` needs.
+
+    The rig's ``during_runs`` cameras at their rate, and in an eval the
+    cameras its policy reads (``policy.depth``) at the rate it gives, never
+    slower than the rig's own for a ``during_runs`` one. Raises ``ValueError``
+    when the policy reads a camera the rig makes no depth for.
+    """
+    rig = config.depth or {}
+    rates = {str(camera): float(depth.rate_hz) for camera, depth in rig.items()
+             if depth.during_runs}
+    if config.runtime.phase != "eval":
+        return rates
+    for camera, wanted in (config.policy.depth or {}).items():
+        camera, wanted = str(camera), float(wanted or 0.0)
+        if camera not in rig:
+            raise ValueError(
+                f"policy {config.policy.name or config.policy.kind!r} reads {camera}/depth, "
+                f"but this rig makes no depth for camera {camera!r} "
+                f"(cameras with depth: {sorted(rig)})"
+            )
+        if wanted < 0 or wanted != wanted:
+            raise ValueError(f"policy.depth.{camera} must be a rate in Hz, or 0 for the rig's")
+        rate = wanted or float(rig[camera].rate_hz)
+        rates[camera] = max(rate, rates.get(camera, 0.0))
+    return rates
+
+
+def build_run_depth_nodes(config, run_id: str) -> list:
+    """The depth producers of a one-shot run (``run_system``; the daemon keeps its own).
+
+    A ``during_runs`` camera this rig cannot serve is left out with a warning,
+    as the session daemon does; one the policy reads refuses the run.
+    """
+    wanted = (config.policy.depth or {}) if config.runtime.phase == "eval" else {}
+    nodes = []
+    for camera, rate in run_depth_rates(config).items():
+        try:
+            nodes.append(build_depth_node(config, camera, run_id, rate))
+        except ValueError as exc:
+            if camera in wanted:
+                raise
+            log.warning("no depth for camera %s: %s", camera, exc)
+    return nodes
+
+
+# -- streams a policy starts itself ---------------------------------------------
 
 
 def _validate(config, streams, group: str) -> None:
@@ -106,7 +232,7 @@ def _validate(config, streams, group: str) -> None:
         if name in taken:
             raise ValueError(f"{where}: {name} is already published by {taken[name]}")
         taken[name] = where
-        if request.focal_length_px <= 0 and not (
+        if request.focal_length_px <= 0 and not request.calibration_file and not (
             publishes_stereo_calibration(cam)
             and (request.left, request.right) == IR_VIEWS
         ):
@@ -134,21 +260,6 @@ def build_policy_stream_nodes(config, run_id: str) -> list:
             key, request, config.cameras[request.camera], config.runtime, run_id
         )
         for key, request in config.policy.streams.items()
-    ]
-
-
-def build_viewing_stream_nodes(config, run_id: str) -> list:
-    """One producer per stream the rig shows while idle in viewing."""
-    if not config.viewing_streams:
-        return []
-    validate_viewing_streams(config)
-    from .interfaces.stereo_depth import StereoDepthInterface
-
-    return [
-        StereoDepthInterface(
-            key, request, config.cameras[request.camera], config.runtime, run_id
-        )
-        for key, request in config.viewing_streams.items()
     ]
 
 

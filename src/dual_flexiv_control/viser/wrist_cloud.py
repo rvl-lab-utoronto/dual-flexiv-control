@@ -1,11 +1,11 @@
 """Draw a wrist camera's depth as a point cloud that rides on the arm.
 
-Two kinds of wrist camera are drawn. One that publishes its two imagers
-(``ir_left``/``ir_right``) is drawn from the stereo-model depth
-``cam/<name>/depth_fs``, coloured with the left imager's grey image, which that
-depth is aligned to. That stream exists while the rig is idle (the rig's
-``viewing_streams``) and during runs whose policy asks for it; otherwise there
-is no cloud. A camera with ``color`` and its own ``depth`` is drawn from those.
+Two kinds of wrist camera are drawn. One the rig makes stereo depth for
+(``depth.<name>`` in the rig config) is drawn from ``cam/<name>/depth``,
+coloured with the image of the pair's left view (the grey ``ir_left`` imager),
+which that depth is aligned to. That stream exists while the rig is idle and
+during runs that read it; otherwise there is no cloud. A camera with ``color``
+and its own ``depth`` view is drawn from those.
 
 The points stay in the camera's own frame. The cloud node sits under the
 measured arm's mount frame, at the flange pose of the moment the depth frame
@@ -34,11 +34,13 @@ from ..visualization import geometry
 KEY = "wrist_cameras"
 
 
-def wrist_cameras(cameras) -> dict[str, dict]:
-    """``{name: {"side", "hfov_deg", "image", "depth"}}`` for the wrist cameras that can be drawn.
+def wrist_cameras(cameras, depth=None) -> dict[str, dict]:
+    """``{name: {"side", "hfov_deg", "image", "depth", "stereo"}}`` for the wrist cameras that can be drawn.
 
-    ``image`` and ``depth`` are the views the cloud is made from.
+    ``image`` and ``depth`` are the views the cloud is made from; ``depth`` is
+    the rig config's ``depth`` mapping (``stereo``: the rig makes this depth).
     """
+    depth = depth or {}
     out = {}
     for name, cam in cameras.items():
         placement = str(getattr(cam, "placement", ""))
@@ -47,14 +49,15 @@ def wrist_cameras(cameras) -> dict[str, dict]:
         side = placement.split("_", 1)[1]
         if side not in geometry.MOUNTS:
             continue
-        if "ir_left" in cam.views and "ir_right" in cam.views:
-            views = ("ir_left", "depth_fs")
+        stereo = name in depth
+        if stereo:
+            views = (str(depth[name].left), "depth")
         elif "color" in cam.views and "depth" in cam.views:
             views = ("color", "depth")
         else:
             continue
         out[name] = {"side": side, "hfov_deg": float(cam.hfov_deg),
-                     "image": views[0], "depth": views[1]}
+                     "image": views[0], "depth": views[1], "stereo": stereo}
     return out
 
 

@@ -44,23 +44,29 @@ RESOLVED = {
     "commit": "f55cbe3" + "0" * 33,
     "needs": {
         "task": "wooden_jenga_sweep",
-        "streams": {"static_depth": {"kind": "stereo_depth", "camera": "static",
-                                     "url": "http://127.0.0.1:28093", "rate_hz": 10.0,
-                                     "focal_length_px": 989.67, "baseline_m": 0.12}},
+        "cameras": ["static/left", "static/depth", "wrist_right/color", "wrist_right/depth"],
+        "rate_hz": {"static/depth": 10.0},
     },
 }
 
 
 def test_the_checked_skill_goes_into_the_run_config():
-    cfg = compose_config(["policy=skills", "runtime.sim=true"])
+    cfg = compose_config(["rig=bimanual", "policy=skills", "runtime.sim=true",
+                          "runtime.phase=eval"])
     assert cfg.policy.kind == "skills" and int(cfg.policy.port) == 28100
     name = _apply_skill(cfg, SimpleNamespace(skill=RESOLVED), "wooden_jenga_sweep")
     assert name == "wooden_jenga_sweep"
     assert cfg.policy.skill.name == "wooden_jenga_sweep"
     assert cfg.policy.skill.arguments == {"push_m": 0.03}
     assert cfg.policy.skill.commit == RESOLVED["commit"]
-    assert list(cfg.policy.streams) == ["static_depth"]
-    assert cfg.policy.streams["static_depth"].camera == "static"
+    # The skill names views only; the depth among them is the rig's to make.
+    assert cfg.policy.depth == {"static": 10.0, "wrist_right": 0.0}
+    assert cfg.policy.streams == {}
+    from dual_flexiv_control.policy_streams import run_depth_rates
+
+    # The static depth runs through runs at 2 Hz and goes to the asked 10 Hz; the
+    # wrist's runs at the rig's rate; the left wrist's stops for this run.
+    assert run_depth_rates(cfg) == {"static": 10.0, "wrist_right": 2.0}
 
 
 def test_a_one_arm_skill_on_the_bimanual_rig_drives_only_its_arm():
@@ -85,19 +91,31 @@ def test_the_bimanual_rig_builds_a_right_arm_workspace_gate():
     from dual_flexiv_control.system import workspace_file
 
     cfg = compose_config(["rig=bimanual"])
-    assert cfg.scene_depth.enabled
+    assert cfg.depth["static"].during_runs
+    assert cfg.depth["static"].calibration_file == "calibrations/static_stereo.json"
     assert workspace_file(cfg).endswith("calibrations/static_stereo.json")
     assert "ir_left" in cfg.cameras["wrist_right"].views
     assert "ir_right" in cfg.cameras["wrist_right"].views
-    assert cfg.viewing_streams["wrist_depth"].camera == "wrist_right"
+    assert (cfg.depth["wrist_right"].left, cfg.depth["wrist_right"].right) == ("ir_left", "ir_right")
 
 
-def test_a_stream_field_the_control_service_does_not_know_is_refused():
+def test_a_skill_that_brings_its_own_stream_requests_is_refused():
     cfg = compose_config(["policy=skills", "runtime.sim=true"])
     odd = {**RESOLVED, "needs": {**RESOLVED["needs"], "streams": {
-        "static_depth": {"camera": "static", "colour": "blue"}}}}
-    with pytest.raises(ValueError, match="colour"):
+        "static_depth": {"camera": "static", "focal_length_px": 989.67, "baseline_m": 0.12}}}}
+    with pytest.raises(ValueError, match="rig config"):
         _apply_skill(cfg, SimpleNamespace(skill=odd), "wooden_jenga_sweep")
+
+
+def test_a_skill_reading_depth_the_rig_does_not_make_is_refused():
+    from dual_flexiv_control.policy_streams import run_depth_rates
+
+    cfg = compose_config(["rig=bimanual", "policy=skills", "runtime.sim=true",
+                          "runtime.phase=eval"])
+    odd = {**RESOLVED, "needs": {**RESOLVED["needs"], "cameras": ["overhead/depth"]}}
+    _apply_skill(cfg, SimpleNamespace(skill=odd), "wooden_jenga_sweep")
+    with pytest.raises(ValueError, match="no depth for camera 'overhead'"):
+        run_depth_rates(cfg)
 
 
 def test_a_skill_for_another_task_is_refused():

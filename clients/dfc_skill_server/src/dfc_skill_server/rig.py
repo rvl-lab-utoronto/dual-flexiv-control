@@ -71,11 +71,14 @@ class Rig:
     @classmethod
     def from_config(cls, rig: str, sides, *, task: str | None = None, sam3_url: str = "",
                     stereo_url: str = "", stereo_fast_url: str = "",
-                    tool_timeout_s: float = 120.0, **kwargs) -> "Rig":
+                    tool_timeout_s: float = 120.0, depth=(), **kwargs) -> "Rig":
         """Build from a ``conf/rig/<rig>.yaml`` name and the arms the program drives.
 
         ``task`` is the task the operator will start the eval with: when it moves
         the arms to a home pose first, programs are checked from that pose.
+        ``cameras`` (image streams) and ``depth`` (``cam/<camera>/depth``
+        streams) are what the program looks through; a view the rig does not
+        publish, or depth it does not make, is refused here.
         """
         from dual_flexiv_control.layout import DFCStateActionLayout
         from dual_flexiv_control.session import compose_config
@@ -86,6 +89,7 @@ class Rig:
         missing = [side for side in sides if side not in cfg.arms]
         if missing:
             raise ValueError(f"rig {rig!r} has no arm {missing}; it has {sorted(cfg.arms)}")
+        check_views(cfg, kwargs.get("cameras", ()), depth, rig)
         layout = DFCStateActionLayout.from_arms(cfg.arms, ["q"], list(sides))
         tools = build_tools(SimpleNamespace(
             sam3_url=sam3_url, foundationstereo_url=stereo_url,
@@ -202,6 +206,22 @@ class Rig:
                     raise StaleObservation(f"camera {name} is stale")
                 out[name] = sample.data[index].reshape(streams.info(name).sample_shape).copy()
         return {name: out[name] for name in self.cameras}
+
+
+def check_views(cfg, cameras, depth, rig: str = "") -> None:
+    """Raise ``ValueError`` for an image view the rig does not publish or depth it
+    does not make (``cameras``/``depth`` are ``cam/<camera>/<view>`` streams)."""
+    for stream in cameras:
+        _, camera, view = (stream.split("/", 2) + ["", ""])[:3]
+        cam = cfg.cameras.get(camera)
+        if cam is None or view not in cam.views:
+            raise ValueError(f"rig {rig!r} publishes no {camera}/{view} view "
+                             f"(cameras: { {name: list(c.views) for name, c in cfg.cameras.items()} })")
+    for stream in depth:
+        camera = stream.split("/")[1] if stream.count("/") >= 2 else stream
+        if camera not in (cfg.depth or {}):
+            raise ValueError(f"rig {rig!r} makes no depth for camera {camera!r} "
+                             f"(depth: {sorted(cfg.depth or {})})")
 
 
 def api_reference(skills=None) -> str:

@@ -22,7 +22,7 @@ from .layers import LAYERS
 from .layers import WRENCH_STREAM
 from .layers import defaults as layer_defaults
 from .consumer import stop_consumer
-from ..scene_depth import calibration_path, configured_calibration
+from ..scene_depth import configured_calibration, scene_calibration_file
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9090
@@ -126,17 +126,17 @@ def start_service(
             runtime_dir or os.environ.get("DFC_RUNTIME_DIR") or cfg.runtime.runtime_dir
         )
         stream_names = schema.scene_stream_names(camera_names=tuple(cameras))
-        # The session publishes the calibrated camera's depth (scene_depth in
-        # the rig config); the viewer only reads it and draws the points.
+        # The session publishes the calibrated camera's depth (its `depth` entry
+        # in the rig config); the viewer only reads it and draws the points.
         scene_cloud, scene_cloud_note = configured_calibration(
-            cfg.scene_depth, runtime_dir, cfg.cameras
+            cfg.depth, runtime_dir, cfg.cameras
         )
         if scene_cloud is not None:
             stream_names = [
                 *stream_names, scene_cloud.left_stream, scene_cloud.depth_stream,
             ]
         # Wrist RGB-D cameras: their colour and depth streams, drawn on the arm.
-        wrist = wrist_cloud.wrist_cameras(cfg.cameras)
+        wrist = wrist_cloud.wrist_cameras(cfg.cameras, cfg.depth)
         stream_names = [*stream_names, *wrist_cloud.stream_names(wrist)]
         # External TCP wrench in each arm's base frame, drawn as arrows at the
         # TCP. Listed here, not in the scene schema, so it is not also recorded.
@@ -148,7 +148,7 @@ def start_service(
             cameras=cameras, factr_urdfs=factr_urdfs,
             factr_max_age_s=float(cfg.factr.max_age_s),
             scene_cloud=scene_cloud, scene_cloud_note=scene_cloud_note,
-            scene_geometry_file=str(calibration_path(cfg.scene_depth, runtime_dir) or ""), wrist_cameras=wrist,
+            scene_geometry_file=str(scene_calibration_file(cfg.depth, runtime_dir) or ""), wrist_cameras=wrist,
             scene_camera_views={name: list(cam.views) for name, cam in cfg.cameras.items()},
         )
         _SERVICE = ViserService(

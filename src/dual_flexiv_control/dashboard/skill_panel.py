@@ -268,10 +268,10 @@ class SkillPanel:
             self._build_arguments(entry)
             task = self.page.task_name
             where = f"task `{entry['task']}`" if entry.get("task") else "any task"
-            streams = ", ".join(f"`{s}`" for s in entry.get("streams") or {}) or "none"
+            views = ", ".join(f"`{v}`" for v in entry.get("cameras") or []) or "none"
             stx.caption(f":gray[{_t(entry.get('summary'))} · {where} · arms "
-                        f"{', '.join(entry.get('sides') or []) or 'from parameters'} · streams "
-                        f"{streams} · {record_text(entry.get('record'))}]",
+                        f"{', '.join(entry.get('sides') or []) or 'from parameters'} · views "
+                        f"{views} · {record_text(entry.get('record'))}]",
                         help=_t(entry.get("doc") or ""), wide_help=True)
             if entry.get("task") and task and entry["task"] != task:
                 stx.caption(f":red[{entry['name']} is for task `{entry['task']}`; the Task row "

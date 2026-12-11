@@ -105,7 +105,10 @@ from .interfaces.factr.launch import FactrServerSupervisor
 from .orphans import sweep as orphan_sweep
 from .orphans import tag_supervisor
 from .policy_streams import build_policy_stream_nodes
-from .policy_streams import build_viewing_stream_nodes
+from .policy_streams import build_depth_node
+from .policy_streams import depth_stream_name
+from .policy_streams import idle_depth_rates
+from .policy_streams import run_depth_rates
 from .process import run_node
 from .run_reports import arm_fault_report
 from .run_reports import EVAL_END
@@ -295,15 +298,17 @@ class SessionState:
     #: is respawned to IDLE telemetry automatically; runs it would feed are
     #: refused until it is back. Never auto-enters control.
     arms_down: list = field(default_factory=list)
-    #: Streams the active run's policy asked for (registry names). They exist
-    #: only during that run; empty while VIEWING and for policies that ask for none.
+    #: Streams the active run's policy asked for (registry names): the rig depth
+    #: it reads (``policy.depth``) and the producers it starts itself
+    #: (``policy.streams``). Empty while VIEWING and for policies that ask for none.
     policy_streams: list = field(default_factory=list)
     #: Those of them whose producer has died. The run continues; its policy sees
     #: the stream go stale.
     policy_streams_down: list = field(default_factory=list)
-    #: Streams the rig produces while idle in viewing (``viewing_streams``);
-    #: empty during a run, when only ``policy_streams`` exist.
-    viewing_streams: list = field(default_factory=list)
+    #: The rig's depth being made now (``cam/<camera>/depth``): every camera under
+    #: ``depth`` while idle; during a run the ``during_runs`` ones and those the
+    #: run reads.
+    depth_streams: list = field(default_factory=list)
     #: A queued start waiting for the session to go idle (an atomic switch's tail
     #: or a successful-run continuation): ``{phase, task, skill, ...}``, or None.
     #: The UI keys its transition affordance on this; there is no separate state.
@@ -616,13 +621,13 @@ def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) ->
 
     The skill, its filled-in arguments and the library commit go into
     ``policy.skill`` (the control service sends them in its run hello, and the
-    server refuses if its commit moved since). The perception streams the skill
-    declares become the run's policy streams. Returns the name the eval dataset
-    is filed under: the skill's. Raises ValueError when the skill is for
-    another task.
+    server refuses if its commit moved since). The depth the skill
+    reads (the ``<camera>/depth`` among its views) becomes ``policy.depth``,
+    so the rig's producers for those cameras run for it at the rate it asks for;
+    how the depth is made is the rig's (``depth.<camera>``). Returns the name
+    the eval dataset is filed under: the skill's. Raises ValueError when the
+    skill is for another task.
     """
-    from .configs import PolicyStreamCfg
-
     resolved = (probe.skill if probe is not None else None) or {}
     if not resolved:
         raise ValueError("no skill was checked with the skill server; choose a skill and retry")
@@ -631,6 +636,10 @@ def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) ->
     if wanted and wanted != task:
         raise ValueError(f"skill {resolved.get('skill')} is for task {wanted!r}, not {task!r}; "
                          "pick that task in the Run row")
+    if needs.get("streams"):
+        raise ValueError(f"skill {resolved.get('skill')} declares its own perception streams; "
+                         "this control service makes depth from the rig config only. Restart "
+                         "the skill server so it sends the skill's camera views")
     # A skill drives only the arms it declares. Every other arm of the rig stays
     # out of control for this run (observed and recorded, never commanded), so a
     # one-arm skill runs on a two-arm rig under a one-arm workspace gate and
@@ -649,19 +658,16 @@ def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) ->
     policy.skill.name = str(resolved["skill"])
     policy.skill.arguments = dict(resolved.get("arguments") or {})
     policy.skill.commit = str(resolved.get("commit") or "")
-    import dataclasses
-
-    known = {field.name for field in dataclasses.fields(PolicyStreamCfg)}
-    streams = {}
-    for key, spec in (needs.get("streams") or {}).items():
-        unknown = sorted(set(dict(spec)) - known)
-        if unknown:
-            raise ValueError(f"skill {resolved.get('skill')} declares stream {key!r} with "
-                             f"field(s) {', '.join(unknown)} this control service does not know")
-        streams[str(key)] = PolicyStreamCfg(**dict(spec))
-    policy.streams = streams
-    log.info("skill run: %s at %s, arguments %s, streams %s", policy.skill.name,
-             policy.skill.commit, policy.skill.arguments, sorted(policy.streams))
+    rates = needs.get("rate_hz") or {}
+    depth = {}
+    for view in needs.get("cameras") or []:
+        camera, _, kind = str(view).rpartition("/")
+        if kind == "depth" and camera:
+            depth[camera] = float(rates.get(view) or 0.0)
+    policy.depth = depth
+    policy.streams = {}
+    log.info("skill run: %s at %s, arguments %s, depth %s", policy.skill.name,
+             policy.skill.commit, policy.skill.arguments, policy.depth)
     return policy.skill.name
 
 
@@ -769,16 +775,19 @@ class _PendingStart:
 
 @dataclass
 class _PolicyStreamUnit:
-    """One producer of a stream the active run's policy asked for.
+    """One stream producer: the rig's depth for a camera, or a stream a run's
+    policy started itself.
 
-    Started with the run and stopped with it; never respawned. Its own stop
-    event keeps a crash from reaching anything else.
+    A policy's own is started with the run and stopped with it, never
+    respawned; the rig's depth is kept across runs and respawned (paced). Its
+    own stop event keeps a crash from reaching anything else.
     """
 
     node: object
     proc: mp.process.BaseProcess
     stop_event: object
     announced_down: bool = False
+    spawned_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -903,13 +912,16 @@ class SessionDaemon:
         self.arms: list[_ArmUnit] = []
         self.cameras: list[_CameraUnit] = []
         self.factr: _FactrUnit | None = None
-        #: Optional stereo-depth producer. Never part of session health: runs
-        #: start with or without it.
-        self.scene_depth: _FactrUnit | None = None
-        #: Producers of the rig's ``viewing_streams``: alive only between runs.
-        self._viewing_stream_nodes: list = []
-        self.viewing_streams: list[_PolicyStreamUnit] = []
-        self._viewing_spawned_at: dict[str, float] = {}
+        #: The rig's depth producers by camera (``depth.<camera>``), built once.
+        #: Never part of session health: runs that do not read them start
+        #: without them.
+        self.depth_nodes: dict = {}
+        #: Why a camera under ``depth`` has no producer (a missing calibration…).
+        self.depth_problems: dict[str, str] = {}
+        #: The ones running now, by camera.
+        self.depth: dict[str, _PolicyStreamUnit] = {}
+        #: Cameras whose depth the active run reads.
+        self._run_depth: tuple[str, ...] = ()
         self.factr_servers = self._make_factr_server_supervisor(config)
         self.run: _ActiveRun | None = None
         self.pending: _PendingStart | None = None
@@ -959,20 +971,19 @@ class SessionDaemon:
         cam_nodes = [n for n in nodes if hasattr(n, "cam_name")]
         arm_nodes = [
             n for n in nodes
-            if not hasattr(n, "cam_name") and n.name not in ("factr", "scene-depth")
+            if not hasattr(n, "cam_name") and n.name != "factr"
         ]
         factr_node = next((n for n in nodes if n.name == "factr"), None)
-        depth_node = next((n for n in nodes if n.name == "scene-depth"), None)
         self.arms = [self._make_arm_unit(node) for node in arm_nodes]
         self.cameras = [self._make_camera_unit(node) for node in cam_nodes]
         self.factr = None if factr_node is None else self._make_factr_unit(factr_node)
-        self.scene_depth = None if depth_node is None else self._make_factr_unit(depth_node)
-        try:
-            self._viewing_stream_nodes = build_viewing_stream_nodes(self.config, self.run_id)
-        except Exception as exc:  # noqa: BLE001 - a bad request must not stop the rig
-            log.error("viewing_streams not started: %s", exc)
-            self._viewing_stream_nodes = []
-        self._start_viewing_streams()
+        for camera in self.config.depth or {}:
+            try:
+                self.depth_nodes[camera] = build_depth_node(self.config, camera, self.run_id)
+            except Exception as exc:  # noqa: BLE001 - a bad entry must not stop the rig
+                self.depth_problems[camera] = str(exc)
+                log.error("no depth for camera %s: %s", camera, exc)
+        self._set_depth(idle_depth_rates(self.config))
         log.info(
             "session %s: %d arm node(s) + %d camera node(s) + %s up "
             "(rig=%s sim=%s); VIEWING",
@@ -1074,9 +1085,8 @@ class SessionDaemon:
                     changed |= self._tend_cameras()
                     changed |= self._tend_arms()
                     changed |= self._tend_policy_streams()
-                    self._tend_viewing_streams()
+                    changed |= self._tend_depth()
                     self._tend_factr()
-                    self._tend_scene_depth()
                     changed |= self._tend_factr_servers()
                 if now - last_orphan_sweep >= _ORPHAN_SWEEP_S:
                     last_orphan_sweep = now
@@ -1107,12 +1117,12 @@ class SessionDaemon:
             _escalate([self.run.proc], cooperative_s=self.config.runtime.save_grace_s)
             self._stop_policy_streams(self.run)
             self.run = None
-        self._stop_viewing_streams()
+        self._set_depth({})
         if self.factr_servers is not None:
             # SIGINT now so the leaders de-energize while the hardware nodes
             # unwind in parallel; the blocking wait comes after.
             self.factr_servers.request_stop()
-        factr_units = [unit for unit in (self.factr, self.scene_depth) if unit is not None]
+        factr_units = [unit for unit in (self.factr,) if unit is not None]
         for unit in (*self.arms, *self.cameras, *factr_units):  # each via its own event
             unit.stop_event.set()
         hw_procs = [unit.proc for unit in (*self.arms, *self.cameras, *factr_units)]
@@ -1583,7 +1593,7 @@ class SessionDaemon:
             if phase == EVAL and run_config.policy.kind in ("stream", "skills"):
                 # Task composition may select the program. The host rig owns these settings.
                 run_config.runtime.sim = self.config.runtime.sim
-                run_config.scene_depth = self.config.scene_depth
+                run_config.depth = self.config.depth
                 run_config.policy.stream = self.config.policy.stream
             coeffs = active_coeffs(run_config)
             # For a skill run this also loads the skill file, so a missing/corrupt
@@ -1592,6 +1602,7 @@ class SessionDaemon:
             # The streams this policy asked for; a request the rig cannot serve
             # refuses the start here, before any arm is touched.
             stream_nodes = build_policy_stream_nodes(run_config, self.run_id)
+            depth_rates = self._depth_for_run(run_config, phase)
         except Exception as exc:  # noqa: BLE001 - bad task/config must not kill the session
             log.exception("start %s task=%s failed to compose", phase, task)
             self.state.message = f"start failed: {exc}"
@@ -1659,9 +1670,12 @@ class SessionDaemon:
                 "automatically; retry when the arm is back."
             )
             return
-        # From here the run starts. The viewing streams end now: during a run
-        # only what its policy asked for exists.
-        self._stop_viewing_streams()
+        # From here the run starts. The rig's depth becomes what the run needs:
+        # the producers it reads are kept or started (at its rate), the others
+        # stop for as long as it runs.
+        self._run_depth = tuple(
+            camera for camera in (run_config.policy.depth or {}) if phase == EVAL)
+        self._set_depth(depth_rates)
         for side in command_sides:
             self.session_qs[side].put(
                 EnterControl(
@@ -1688,7 +1702,10 @@ class SessionDaemon:
             control_released_event=control_released_event,
             streams=stream_units,
         )
-        self.state.policy_streams = [unit.node.stream_name for unit in stream_units]
+        self.state.policy_streams = [
+            *(depth_stream_name(camera) for camera in self._run_depth),
+            *(unit.node.stream_name for unit in stream_units),
+        ]
         self.state.policy_streams_down = []
         self.state.state = phase
         self.state.task = task
@@ -1729,6 +1746,8 @@ class SessionDaemon:
     def _stop_policy_streams(self, run: _ActiveRun) -> None:
         """End the run's requested streams: they exist only while it does."""
         if not run.streams:
+            self.state.policy_streams = []
+            self.state.policy_streams_down = []
             return
         for unit in run.streams:
             unit.stop_event.set()
@@ -1740,52 +1759,88 @@ class SessionDaemon:
         self.state.policy_streams = []
         self.state.policy_streams_down = []
 
-    # -- streams the rig shows while idle ----------------------------------------
+    # -- the rig's depth -------------------------------------------------------
 
-    def _start_viewing_streams(self) -> None:
-        """Start the rig's ``viewing_streams`` producers (idle in viewing only)."""
-        if getattr(self, "viewing_streams", None) or not getattr(
-                self, "_viewing_stream_nodes", None):
-            return
-        self.viewing_streams = [
-            self._make_policy_stream_unit(node) for node in self._viewing_stream_nodes
-        ]
-        now = time.monotonic()
-        self._viewing_spawned_at = {unit.node.name: now for unit in self.viewing_streams}
-        self.state.viewing_streams = [unit.node.stream_name for unit in self.viewing_streams]
-        log.info("viewing streams started: %s", self.state.viewing_streams)
+    def _depth_for_run(self, run_config: Config, phase: str) -> dict[str, float]:
+        """``camera -> Hz`` of the depth a run keeps; raises if it reads depth the rig
+        cannot make now."""
+        rates = run_depth_rates(run_config)
+        reads = (run_config.policy.depth or {}) if phase == EVAL else {}
+        for camera in reads:
+            if camera not in getattr(self, "depth_nodes", {}):
+                why = getattr(self, "depth_problems", {}).get(camera, "no producer")
+                raise ValueError(f"the policy reads {camera}/depth, which this rig "
+                                 f"cannot make now: {why}")
+        return rates
 
-    def _stop_viewing_streams(self) -> None:
-        """Stop them: a run is starting, or the session is ending."""
-        if not getattr(self, "viewing_streams", None):
-            return
-        for unit in self.viewing_streams:
-            unit.stop_event.set()
-        _escalate([unit.proc for unit in self.viewing_streams], cooperative_s=_HARDWARE_GRACE_S)
-        for unit in self.viewing_streams:
-            self._sweep_node_streams(unit.node)
-        log.info("viewing streams stopped: %s", self.state.viewing_streams)
-        self.viewing_streams = []
-        self.state.viewing_streams = []
+    def _set_depth(self, rates: dict[str, float]) -> None:
+        """Run exactly the rig depth producers in ``rates`` (camera -> Hz).
 
-    def _tend_viewing_streams(self) -> None:
-        """Respawn (paced) a viewing stream whose producer died. Never during a run."""
-        if self.run is not None:
+        One that is running and still wanted is kept, its rate changed in place;
+        the others stop and the missing ones start.
+        """
+        running = getattr(self, "depth", None)
+        if running is None:
             return
-        for index, unit in enumerate(self.viewing_streams):
-            if unit.proc.is_alive():
+        nodes = getattr(self, "depth_nodes", {})
+        stopping = [running.pop(camera) for camera in list(running) if camera not in rates]
+        if stopping:
+            for unit in stopping:
+                unit.stop_event.set()
+            _escalate([unit.proc for unit in stopping], cooperative_s=_HARDWARE_GRACE_S)
+            for unit in stopping:
+                self._sweep_node_streams(unit.node)
+            log.info("depth stopped: %s", [unit.node.stream_name for unit in stopping])
+        started = []
+        for camera, rate in rates.items():
+            node = nodes.get(camera)
+            if node is None:
                 continue
-            name = unit.node.name
+            if node.live_rate is None:
+                node.live_rate = self.ctx.Value("d", float(rate))
+            elif node.live_rate.value != float(rate):
+                log.info("depth %s: %.1f Hz -> %.1f Hz", node.stream_name,
+                         node.live_rate.value, float(rate))
+                node.live_rate.value = float(rate)
+            if camera not in running:
+                running[camera] = self._make_policy_stream_unit(node)
+                started.append(f"{node.stream_name} at {float(rate):.1f} Hz")
+        if started:
+            log.info("depth started: %s", started)
+        self.state.depth_streams = [unit.node.stream_name for unit in running.values()]
+
+    def _tend_depth(self) -> bool:
+        """Respawn (paced) a rig depth producer that died; say so once per outage.
+
+        A run that reads it lists it under ``policy_streams_down`` until it is back.
+        """
+        changed = False
+        for camera, unit in list(getattr(self, "depth", {}).items()):
+            name = unit.node.stream_name
+            if unit.proc.is_alive():
+                if name in self.state.policy_streams_down and \
+                        time.monotonic() - unit.spawned_at > _CAMERA_RESPAWN_S:
+                    self.state.policy_streams_down = [
+                        down for down in self.state.policy_streams_down if down != name]
+                    changed = True
+                continue
             if not unit.announced_down:
                 unit.announced_down = True
                 log.warning("%s is down (exit code %s); respawning it every %.0fs",
-                            name, unit.proc.exitcode, _CAMERA_RESPAWN_S)
-            if time.monotonic() - self._viewing_spawned_at.get(name, 0.0) < _CAMERA_RESPAWN_S:
+                            unit.node.name, unit.proc.exitcode, _CAMERA_RESPAWN_S)
+                if self.run is not None and camera in self._run_depth \
+                        and name not in self.state.policy_streams_down:
+                    self.state.policy_streams_down = [*self.state.policy_streams_down, name]
+                    self.state.message = (f"depth stream {name} stopped (exit code "
+                                          f"{unit.proc.exitcode}); respawning it")
+                    changed = True
+            if time.monotonic() - unit.spawned_at < _CAMERA_RESPAWN_S:
                 continue
             fresh = self._make_policy_stream_unit(unit.node)
-            fresh.announced_down = True  # say so only once per outage
-            self.viewing_streams[index] = fresh
-            self._viewing_spawned_at[name] = time.monotonic()
+            # A producer that dies right after each start is announced only once.
+            fresh.announced_down = time.monotonic() - unit.spawned_at < 3 * _CAMERA_RESPAWN_S
+            self.depth[camera] = fresh
+        return changed
 
     def _tend_policy_streams(self) -> bool:
         """Report a requested stream whose producer died; the run goes on."""
@@ -2714,7 +2769,8 @@ class SessionDaemon:
         if swept:
             log.info("swept %d leaked control channel segment(s)", swept)
         self._stop_policy_streams(run)
-        self._start_viewing_streams()
+        self._run_depth = ()
+        self._set_depth(idle_depth_rates(self.config))
         self.state.state = VIEWING
         self.state.task = None
         self.state.phase = None
@@ -3063,29 +3119,6 @@ class SessionDaemon:
         unit.proc, unit.stop_event = fresh.proc, fresh.stop_event
         unit.spawned_at = fresh.spawned_at
         log.info("respawned factr node")
-
-    def _tend_scene_depth(self) -> None:
-        """Respawn the stereo-depth producer (paced) if its process died.
-
-        Purely additive: it is not in ``cameras_down``, so a dead or idle depth
-        producer never blocks or stops a run.
-        """
-        unit = self.scene_depth
-        if unit is None or unit.proc.is_alive():
-            return
-        if not unit.announced_down:
-            unit.announced_down = True
-            log.error(
-                "scene-depth node is down (exited code %s); respawning it every %.0fs",
-                unit.proc.exitcode, _CAMERA_RESPAWN_S,
-            )
-        if time.monotonic() - unit.spawned_at < _CAMERA_RESPAWN_S:
-            return
-        self._sweep_node_streams(unit.node)
-        fresh = self._make_factr_unit(unit.node)
-        unit.proc, unit.stop_event = fresh.proc, fresh.stop_event
-        unit.spawned_at, unit.announced_down = fresh.spawned_at, False
-        log.info("respawned scene-depth node")
 
     def _factr_stale_sides(self) -> list[str]:
         """Configured leader sides whose ``factr/<side>`` stream is not fresh.

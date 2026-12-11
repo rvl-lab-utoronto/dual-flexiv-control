@@ -2,48 +2,33 @@
 
 The static camera publishes two rectified RGB views and no depth. A calibration
 file gives its intrinsics, baseline and the left eye's pose in one arm's base
-frame; a stereo-matching tool server turns a pair into disparity.
+frame. The rig config names it as the ``calibration_file`` of that camera's
+entry under ``depth``; the session daemon's stereo depth producer for that
+camera (:mod:`dual_flexiv_control.interfaces.stereo_depth`) reads its focal
+length and baseline from it and publishes ``cam/<camera>/depth`` (float32
+metres aligned to the left view, NaN where there is no match), stamped with
+the time of the frames it was computed from.
 
-:class:`SceneDepthProducer` is a hardware producer like the camera nodes: the
-session daemon builds it from ``scene_depth`` in the rig config, supervises it,
-and stops it with the session. It publishes metric depth aligned to the left
-view as ``cam/<camera>/depth`` (float32 metres, NaN where there is no match),
-stamped with the time of the frames it was computed from. Programs and the 3D
-viewer read that one stream; :func:`back_project` turns a depth frame into
-world-frame points.
-
-It reads two camera streams and adds one. It never touches the arms or the
-camera drivers, and its absence or failure never blocks a run.
+Here: reading that file, the scene cloud the 3D viewer draws from the depth
+(:func:`back_project`), and :func:`resting_depth_shot`, the frame a program's
+``robot.scene_depth()`` gets.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import os
 import time
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request
-from urllib.request import urlopen
 
 import numpy as np
 
-from .process import ProcessNode
-from .streams import StreamReader
-from .streams import StreamRegistry
-from .streams import StreamSpec
-from .streams import StreamWriter
 from .visualization import geometry
-
-log = logging.getLogger(__name__)
 
 MAX_DEPTH_M = 3.0
 MIN_DEPTH_M = 0.15
 PIXEL_STRIDE = 3
-_META_KEY = "__metadata__"  # dfc-tool-server wire format
 _REQUIRED = ("side", "left_camera", "right_camera", "image_size", "K", "baseline_m", "T_base_camera")
 
 
@@ -129,17 +114,58 @@ def calibration_path(cfg, runtime_dir: str) -> Path | None:
     return path if path.is_absolute() else Path(runtime_dir) / path
 
 
-def configured_calibration(cfg, runtime_dir: str, cameras: dict) -> tuple[SceneCloudCalibration | None, str]:
-    """``(calibration or None, one line saying which file or why there is none)``."""
-    if not getattr(cfg, "enabled", False):
-        return None, "scene depth is off (`scene_depth.enabled`)"
-    path = calibration_path(cfg, runtime_dir)
-    if path is None:
-        return None, "no `scene_depth.calibration_file` is set for this rig"
+def scene_camera(depth: dict) -> str | None:
+    """The camera under the rig's ``depth`` whose calibration is a file: the scene camera."""
+    for camera, cfg in (depth or {}).items():
+        if str(getattr(cfg, "calibration_file", "") or "").strip():
+            return str(camera)
+    return None
+
+
+def scene_calibration_file(depth: dict, runtime_dir: str) -> Path | None:
+    """The rig's calibration file (``depth`` is the rig config's mapping)."""
+    camera = scene_camera(depth)
+    return None if camera is None else calibration_path(depth[camera], runtime_dir)
+
+
+def scene_calibration_path(config) -> Path | None:
+    """The rig's calibration file: the workspace gate's scene and the viewer's cloud."""
+    return scene_calibration_file(config.depth, config.runtime.runtime_dir)
+
+
+def configured_calibration(depth: dict, runtime_dir: str, cameras: dict) -> tuple[SceneCloudCalibration | None, str]:
+    """``(calibration or None, one line saying which file or why there is none)``.
+
+    ``depth`` is the rig config's ``depth`` mapping.
+    """
+    camera = scene_camera(depth)
+    if camera is None:
+        return None, "no camera under the rig's `depth` has a `calibration_file`"
+    path = calibration_path(depth[camera], runtime_dir)
     try:
         return load_calibration(path, cameras), f"calibration `{path}`"
     except ValueError as exc:
         return None, str(exc)
+
+
+def stereo_numbers(path: str | os.PathLike) -> tuple[float, float, tuple[int, int] | None]:
+    """``(focal length px, baseline m, (width, height) or None)`` of a calibration file.
+
+    All a stereo depth producer needs from it; raises ``ValueError`` saying
+    what is wrong.
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+        k = np.asarray(data["K"], dtype=float).reshape(3, 3)
+        baseline = float(data["baseline_m"])
+        size = data.get("image_size")
+        size = None if size is None else tuple(int(v) for v in size)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"cannot read the stereo calibration {path}: {exc}") from None
+    focal = float(k[0, 0])
+    if not (np.isfinite(focal) and np.isfinite(baseline) and focal > 0 and baseline > 0):
+        raise ValueError(f"{path}: focal length and baseline must be finite and positive")
+    return focal, baseline, size
 
 
 def depth_from_disparity(calibration: SceneCloudCalibration, disparity: np.ndarray) -> np.ndarray:
@@ -169,37 +195,6 @@ def back_project(
     )
     points = camera @ calibration.rotation_world.T + calibration.translation_world
     return points.astype(np.float32), colors[valid].astype(np.uint8)
-
-
-def stereo_disparity(url: str, tool: str, left: np.ndarray, right: np.ndarray, timeout_s: float = 10.0,
-                     busy_wait_s: float = 0.5) -> np.ndarray:
-    """Ask a dfc-tool-server for the disparity of one rectified pair.
-
-    The server serves one call at a time and answers 503 to one that overlaps
-    another; other depth streams share it, so that answer is retried for up to
-    ``busy_wait_s``.
-    """
-    buffer = BytesIO()
-    np.savez_compressed(
-        buffer, left=left, right=right,
-        **{_META_KEY: np.asarray(json.dumps({"tool": tool, "version": 1}))},
-    )
-    request = Request(
-        f"{url.rstrip('/')}/infer", data=buffer.getvalue(),
-        headers={"Content-Type": "application/x-npz"}, method="POST",
-    )
-    give_up = time.monotonic() + busy_wait_s
-    while True:
-        try:
-            with urlopen(request, timeout=timeout_s) as response:
-                data = response.read()
-            break
-        except HTTPError as exc:
-            if exc.code != 503 or time.monotonic() >= give_up:
-                raise
-            time.sleep(0.02)
-    with np.load(BytesIO(data), allow_pickle=False) as archive:
-        return np.asarray(archive["disparity"], dtype=np.float32)
 
 
 @dataclass(frozen=True)
@@ -262,119 +257,3 @@ def resting_depth_shot(
         return None  # no depth producer on this rig, or it is restarting
     valid = np.isfinite(depth_m) & (depth_m > 0)
     return SceneDepthShot(left=left, depth_m=depth_m, valid=valid, t_ns=t_ns)
-
-
-def _pid_is_live(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-class SceneDepthProducer(ProcessNode):
-    """Publish ``cam/<camera>/depth`` for this session's run.
-
-    The calibration is read in the child process, so a missing or broken file
-    is this node's problem alone: it logs why and waits, and never takes the
-    session down. Camera nodes can be respawned under it; it re-attaches.
-    """
-
-    def __init__(self, cfg, cameras: dict, runtime_dir: str, run_id: str, *, disparity=stereo_disparity) -> None:
-        self.name = "scene-depth"
-        self.cfg = cfg
-        self.cameras = cameras
-        self.runtime_dir = os.path.abspath(runtime_dir)
-        self.run_id = run_id
-        self.rate_hz = float(cfg.rate_hz)
-        self._disparity = disparity
-
-    def depth_stream(self) -> str | None:
-        """The stream this node publishes, when its calibration loads."""
-        calibration, _note = configured_calibration(self.cfg, self.runtime_dir, self.cameras)
-        return None if calibration is None else calibration.depth_stream
-
-    def declare_streams(self) -> list[StreamSpec]:
-        calibration, _note = configured_calibration(self.cfg, self.runtime_dir, self.cameras)
-        return [] if calibration is None else [self.spec(calibration)]
-
-    def spec(self, cal: SceneCloudCalibration) -> StreamSpec:
-        return StreamSpec(
-            name=cal.depth_stream, dim=cal.width * cal.height, capacity=4,
-            dtype="float32", rate_hz=self.rate_hz, sample_shape=(cal.height, cal.width),
-        )
-
-    def run(self, stop_event) -> None:
-        calibration, note = configured_calibration(self.cfg, self.runtime_dir, self.cameras)
-        if calibration is None:
-            log.warning("[%s] not publishing depth: %s", self.name, note)
-            stop_event.wait()
-            return
-        log.info("[%s] using %s", self.name, note)
-        registry = StreamRegistry(self.runtime_dir, self.run_id)
-        while not stop_event.is_set():
-            entries = registry.discover()
-            pair = [entries.get(name) for name in calibration.stream_names]
-            if not all(entry is not None and _pid_is_live(entry.pid) for entry in pair):
-                stop_event.wait(1.0)  # camera not up (yet, or being respawned)
-                continue
-            try:
-                self._serve(calibration, registry, pair, stop_event)
-            except Exception:  # noqa: BLE001 - keep serving the session
-                log.exception("[%s] lost the stereo streams; re-attaching", self.name)
-                stop_event.wait(1.0)
-
-    def _serve(self, cal: SceneCloudCalibration, registry: StreamRegistry, pair: list, stop_event) -> None:
-        expected = (cal.height, cal.width, 3)
-        for entry in pair:
-            if tuple(entry.sample_shape) != expected or entry.dtype != "uint8":
-                log.warning(
-                    "[%s] %s is %s, calibration is %dx%d; not publishing depth",
-                    self.name, entry.name, tuple(entry.sample_shape), cal.width, cal.height,
-                )
-                stop_event.wait(5.0)
-                return
-        readers = [StreamReader.attach(entry) for entry in pair]
-        writer = StreamWriter.create(self.spec(cal), self.run_id, registry)
-        log.info("[%s] publishing %s at %.1f Hz", self.name, cal.depth_stream, self.rate_hz)
-        period, last_t_ns, failing = 1.0 / self.rate_hz, None, False
-        try:
-            while not stop_event.is_set():
-                started = time.monotonic()
-                if not all(_pid_is_live(entry.pid) for entry in pair):
-                    return
-                left, right = (reader.latest() for reader in readers)
-                # One camera tick stamps both views; never pair frames across ticks.
-                if (
-                    left.n and right.n and left.newest_t_ns == right.newest_t_ns
-                    and left.newest_t_ns != last_t_ns
-                ):
-                    last_t_ns = int(left.newest_t_ns)
-                    try:
-                        disparity = self._disparity(
-                            str(self.cfg.stereo_url), str(self.cfg.stereo_tool),
-                            np.asarray(left.newest).reshape(expected).copy(),
-                            np.asarray(right.newest).reshape(expected).copy(),
-                        )
-                        if disparity.shape != expected[:2]:
-                            raise ValueError("stereo server returned a disparity of another size")
-                    except Exception as exc:  # noqa: BLE001 - server down: keep trying quietly
-                        if not failing:
-                            log.warning("[%s] stereo depth unavailable: %s", self.name, exc)
-                        failing = True
-                    else:
-                        if failing:
-                            log.info("[%s] stereo depth is back", self.name)
-                        failing = False
-                        writer.write(depth_from_disparity(cal, disparity).ravel(), last_t_ns)
-                stop_event.wait(max(0.01, period - (time.monotonic() - started)))
-        finally:
-            for reader in readers:
-                reader.close()
-            try:
-                writer.close()
-                writer.unlink()
-            finally:
-                registry.remove(cal.depth_stream)

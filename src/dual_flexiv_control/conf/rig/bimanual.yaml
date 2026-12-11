@@ -79,30 +79,38 @@ cameras:
     serial: ""
     auto_serial: true
 
-# Same static camera and calibration file as right_wrist: static stereo depth
-# (cam/static/depth) and the scene a skill/stream run's workspace gate is built
-# from. The file covers the right arm only, so such a run on this rig drives
-# only the arms its skill declares (see session._apply_skill).
-scene_depth:
-  enabled: true
-  calibration_file: calibrations/static_stereo.json
-
-# Fast-FoundationStereo depth of both wrist cameras (cam/wrist_<side>/depth_fs)
-# while idle in viewing, so the viewer draws their clouds. Only FS-Fast depth is
-# used for the wrist cameras, never the RealSense's own. It stops when a run
-# starts. In sim the stereo model is a stand-in, not the server.
-viewing_streams:
-  wrist_left_depth:
-    kind: stereo_depth
-    camera: wrist_left
+# How each camera's metric depth (cam/<camera>/depth) is made: the one place.
+# A policy or skill only names `<camera>/depth` among the views it reads; the
+# session daemon starts or keeps that producer for the run, at the rate the
+# skill asks for. Wrist depth is Fast-FoundationStereo on the infrared pair,
+# never the RealSense's own, with the camera's own calibration
+# (cam/<camera>/stereo). In sim the stereo model is a stand-in, not the server.
+depth:
+  # The static ZED pair, calibrated by calibrations/static_stereo.json (focal
+  # length and baseline are read from it). It runs through every run: it is
+  # robot.scene_depth()'s source, and the file is also the scene a skill/stream
+  # run's workspace gate is built from. That file covers the right arm only, so
+  # such a run on this rig drives only the arms its skill declares (see
+  # session._apply_skill).
+  static:
+    left: left
+    right: right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 2.0
+    calibration_file: calibrations/static_stereo.json
+    during_runs: true
+    min_depth_m: 0.15
+    max_depth_m: 3.0
+  # Both wrists while idle (so the viewer draws their clouds); during a run only
+  # when the run asks for them.
+  wrist_left:
     left: ir_left
     right: ir_right
     model: foundationstereo_fast
     url: http://127.0.0.1:28093
     rate_hz: 2.0
-  wrist_depth:
-    kind: stereo_depth
-    camera: wrist_right
+  wrist_right:
     left: ir_left
     right: ir_right
     model: foundationstereo_fast

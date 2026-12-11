@@ -3,8 +3,13 @@
 This producer owns no device. It reads two views of one camera from shared
 memory, sends each new pair to a stereo model server (the same
 ``dfc-tool-server`` that ``robot.tools.foundationstereo_fast`` calls) and
-publishes the depth image as ``cam/<camera>/<view>``. It exists only because a
-policy asked for it: see :mod:`dual_flexiv_control.policy_streams`.
+publishes the depth image as ``cam/<camera>/<view>``. The session daemon runs
+one per camera the rig makes depth for (``depth.<camera>``, published as
+``cam/<camera>/depth``), and one per stream a policy asks for itself: see
+:mod:`dual_flexiv_control.policy_streams`.
+
+Its rate can be changed while it runs (``live_rate``, a shared value the daemon
+sets), so a run that needs a faster depth keeps the producer that is running.
 
 The depth is aligned to the left view and carries that frame's timestamp, not
 the time the model finished, so a reader can tell how old the scene is.
@@ -84,8 +89,18 @@ class StereoDepthInterface(StreamProducerNode):
         self._failing = False
         self._fresh_at = time.monotonic()
         self._names: dict[str, str] = {}
+        #: A ``multiprocessing.Value("d")`` the daemon sets to change the rate
+        #: while the producer runs; None keeps ``request.rate_hz``.
+        self.live_rate = None
 
     # -- producer contract ------------------------------------------------------
+
+    def current_rate_hz(self) -> float:
+        rate = getattr(self, "live_rate", None)
+        if rate is None:
+            return self.rate_hz
+        value = float(rate.value)
+        return value if value > 0 else self.rate_hz
 
     def declare_streams(self) -> list[StreamSpec]:
         shape = (int(self.cam.height), int(self.cam.width))
@@ -115,6 +130,15 @@ class StereoDepthInterface(StreamProducerNode):
         }
         if request.focal_length_px > 0:
             self._calibration = (float(request.focal_length_px), float(request.baseline_m))
+        elif getattr(request, "calibration_file", ""):
+            from ..scene_depth import calibration_path
+            from ..scene_depth import stereo_numbers
+
+            path = calibration_path(request, self.runtime_dir)
+            focal, baseline, _size = stereo_numbers(path)
+            self._calibration = (focal, baseline)
+            log.info("[%s] calibration from %s: focal %.2f px, baseline %.2f mm",
+                     self.name, path, focal, baseline * 1e3)
         else:
             names["calibration"] = camera_stream_name(request.camera, STEREO_CALIBRATION)
         registry = StreamRegistry(self.runtime_dir, self.run_id)
@@ -178,6 +202,12 @@ class StereoDepthInterface(StreamProducerNode):
             log.info("[%s] stereo model is answering again", self.name)
         self._t_ns = t_ns
         depth = np.ascontiguousarray(result.depth_m, dtype=np.float32)
+        low = float(getattr(self.request, "min_depth_m", 0.0) or 0.0)
+        high = float(getattr(self.request, "max_depth_m", 0.0) or 0.0)
+        if low or high:
+            with np.errstate(invalid="ignore"):
+                outside = (depth < low) | ((depth > high) if high else False)
+            depth = np.where(outside, np.float32(np.nan), depth).astype(np.float32)
         return {self.stream_name: depth.reshape(-1)}
 
     def stamp_ns(self) -> int:

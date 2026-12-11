@@ -1128,7 +1128,7 @@ class StreamPolicyCfg:
     """Collision-check every target in the control service before it is followed:
     arm links, gripper and wrist camera against the arm itself, the mount, the
     table and the keep-out volumes of the rig's calibration file
-    (``scene_depth.calibration_file``). The first target that fails ends the run
+    (the ``calibration_file`` of the rig's ``depth``). The first target that fails ends the run
     with the arm holding the last clear target. Hardware streaming requires a gate."""
 
     workspace_clearance_m: float = 0.005
@@ -1207,6 +1207,15 @@ class PolicyStreamCfg:
     use the camera's own ``cam/<camera>/stereo`` calibration stream (RealSense
     publishes one); set both where the camera publishes none (ZED)."""
 
+    calibration_file: str = ""
+    """Or read them from a stereo calibration JSON (``K`` and ``baseline_m``,
+    relative paths under ``runtime.runtime_dir``) when the producer starts, so
+    a recalibration needs no copy of the numbers anywhere else."""
+
+    min_depth_m: float = 0.0
+    max_depth_m: float = 0.0
+    """Depth outside this range is published as NaN; 0 is no bound."""
+
     def __post_init__(self) -> None:
         if self.kind != "stereo_depth":
             raise ValueError(
@@ -1232,6 +1241,76 @@ class PolicyStreamCfg:
             raise ValueError(
                 "set both policy stream focal_length_px and baseline_m, or neither"
             )
+        if self.calibration_file and self.focal_length_px > 0:
+            raise ValueError(
+                "give the stream's calibration as focal_length_px and baseline_m "
+                "or as calibration_file, not both"
+            )
+        for name in ("min_depth_m", "max_depth_m"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"policy stream {name} must be finite and not negative")
+        if self.max_depth_m and self.min_depth_m >= self.max_depth_m:
+            raise ValueError("policy stream min_depth_m must be below max_depth_m")
+
+
+@dataclass
+class DepthCfg:
+    """How the rig makes one camera's metric depth (``depth.<camera>``).
+
+    The one place that says it: a stereo model matches the camera's rectified
+    ``left``/``right`` pair and the result is published as
+    ``cam/<camera>/depth`` (float32 metres aligned to ``left``, NaN where there
+    is no match, stamped with the pair's capture time). The session daemon runs
+    the producer while the rig is idle; during a run it keeps it only when
+    ``during_runs`` is set or the run's policy asks for ``<camera>/depth``
+    (``policy.depth``), at the rate the policy asks for if it gives one. A
+    producer that is already running is kept, never started twice.
+    """
+
+    left: str = "left"
+    right: str = "right"
+    model: str = "foundationstereo_fast"
+    """``foundationstereo_fast`` (real time) or ``foundationstereo`` (slow, exact)."""
+
+    url: str = ""
+    """Base URL of that model's ``dfc-tool-server``. Required outside sim."""
+
+    rate_hz: float = 2.0
+    """Frames per second when nothing asks for more; never faster than the camera."""
+
+    calibration_file: str = ""
+    """Stereo calibration JSON (``K``, ``baseline_m``, ``image_size``; relative
+    paths under ``runtime.runtime_dir``) for a camera that publishes none (ZED).
+    Empty: the camera's own ``cam/<camera>/stereo`` (RealSense infrared pair).
+    The file is also the rig calibration the workspace gate and the viewer's
+    scene cloud are built from."""
+
+    during_runs: bool = False
+    """Keep producing through every run (the static scene depth that
+    ``robot.scene_depth()`` and the viewer read), not only through runs whose
+    policy asks for it."""
+
+    timeout_s: float = 5.0
+    capacity: int = 4
+    min_depth_m: float = 0.0
+    max_depth_m: float = 0.0
+    """Depth outside this range is published as NaN; 0 is no bound."""
+
+    def stream(self, camera: str, rate_hz: float = 0.0) -> PolicyStreamCfg:
+        """The producer request for ``cam/<camera>/depth`` at ``rate_hz`` (0: ``self.rate_hz``)."""
+        return PolicyStreamCfg(
+            camera=camera, left=self.left, right=self.right, view="depth",
+            model=self.model, url=self.url, timeout_s=self.timeout_s,
+            rate_hz=float(rate_hz or self.rate_hz), capacity=self.capacity,
+            calibration_file=self.calibration_file,
+            min_depth_m=self.min_depth_m, max_depth_m=self.max_depth_m,
+        )
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.rate_hz) or self.rate_hz <= 0:
+            raise ValueError("depth rate_hz must be finite and positive")
+        self.stream("camera")  # the same checks as any stereo depth request
 
 
 @dataclass
@@ -1361,6 +1440,12 @@ class PolicyCfg:
     """Extra streams produced only while this policy runs, keyed by the name
     the policy reads them under (``robot.stream("<key>")``)."""
 
+    depth: Dict[str, float] = field(default_factory=dict)
+    """Cameras whose rig depth (``depth.<camera>``, published as
+    ``cam/<camera>/depth``) this policy reads, with the rate it needs in Hz
+    (0: the rig's own). The control service starts or keeps those producers
+    for the run. A skill run fills it from the skill's ``<camera>/depth`` views."""
+
     # -- request mapping (ACME endpoint adapter) --------------------------------
     acme_image_keys: Dict[str, str] = field(
         default_factory=lambda: {
@@ -1480,29 +1565,6 @@ class RuntimeCfg:
 
 
 @dataclass
-class SceneDepthCfg:
-    """Metric depth from the calibrated static stereo pair, published as a stream.
-
-    A hardware producer of the session: it reads the calibrated camera's two
-    rectified views, asks a dfc-tool-server for disparity and publishes
-    ``cam/<camera>/depth``. Off unless a rig turns it on and names its file.
-    """
-
-    enabled: bool = False
-    # JSON with side, left_camera, right_camera, image_size, K, baseline_m and
-    # T_base_camera (the left eye in that arm's base frame). Relative paths are
-    # under runtime.runtime_dir.
-    calibration_file: str = ""
-    stereo_url: str = "http://127.0.0.1:28093"
-    stereo_tool: str = "foundationstereo_fast"
-    rate_hz: float = 2.0
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.rate_hz) or self.rate_hz <= 0:
-            raise ValueError("scene_depth.rate_hz must be finite and positive")
-
-
-@dataclass
 class Config:
     """Top-level composed configuration."""
 
@@ -1517,12 +1579,9 @@ class Config:
     arms: Dict[str, ArmCfg] = field(default_factory=dict)
     # Likewise camera@cameras.<name> — set per rig.
     cameras: Dict[str, CameraCfg] = field(default_factory=dict)
-    # Stereo depth stream of the calibrated static camera — set per rig.
-    scene_depth: SceneDepthCfg = field(default_factory=SceneDepthCfg)
-    # Extra streams produced while the rig is idle in viewing, so the live
-    # viewer always has them. They stop when a run starts: during a run only the
-    # streams that run's policy asks for (`policy.streams`) exist. Set per rig.
-    viewing_streams: Dict[str, PolicyStreamCfg] = field(default_factory=dict)
+    # How each camera's metric depth (cam/<camera>/depth) is made, keyed by
+    # camera — set per rig. Policies and skills only name `<camera>/depth`.
+    depth: Dict[str, DepthCfg] = field(default_factory=dict)
 
 
 def register_configs() -> None:

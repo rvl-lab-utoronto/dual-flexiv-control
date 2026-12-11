@@ -259,6 +259,80 @@ def test_depth_stream_carries_the_source_frame_time_and_calibration(tmp_path):
     assert camera.registry.get("cam/c/depth_fs") is None  # gone with its producer
 
 
+def test_depth_from_a_calibration_file_reads_its_numbers_and_keeps_the_range(tmp_path):
+    """The rig's static depth: focal length and baseline from the calibration file
+    when the producer starts (no copy of them anywhere else), depth outside
+    ``min_depth_m``/``max_depth_m`` published as NaN."""
+    import json
+
+    cam = SimpleNamespace(height=6, width=8, fps=30.0)
+    camera = _Camera(tmp_path, cam, ("left", "right"))
+    (tmp_path / "calibrations").mkdir()
+    (tmp_path / "calibrations" / "stereo.json").write_text(json.dumps({
+        "K": [[989.5, 0, 4], [0, 989.5, 3], [0, 0, 1]], "baseline_m": 0.12,
+        "image_size": [8, 6]}))
+    calls = []
+
+    def stereo(left, right, *, focal_length_px, baseline_m):
+        calls.append((focal_length_px, baseline_m))
+        depth = np.full(left.shape[:2], 1.0, dtype=np.float32)
+        depth[0, :2] = (0.1, 5.0)  # too near, too far
+        return SimpleNamespace(depth_m=depth)
+
+    request = PolicyStreamCfg(camera="c", view="depth", rate_hz=200.0,
+                              calibration_file="calibrations/stereo.json",
+                              min_depth_m=0.15, max_depth_m=3.0)
+    node = _depth_node(camera, request, stereo)
+    stop, thread = _run(node)
+    try:
+        camera.frame(1)
+        sample, _, _ = _wait_sample(camera.registry, "cam/c/depth")
+        depth = sample.newest.reshape(6, 8)
+        assert np.isnan(depth[0, 0]) and np.isnan(depth[0, 1]) and depth[1, 1] == 1.0
+        assert calls[-1] == (989.5, 0.12)
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+        camera.close()
+
+
+def test_the_rig_says_how_each_cameras_depth_is_made(tmp_path):
+    import json
+
+    from dual_flexiv_control.policy_streams import depth_request
+    from dual_flexiv_control.policy_streams import idle_depth_rates
+    from dual_flexiv_control.policy_streams import run_depth_rates
+
+    cfg = compose_config(["rig=bimanual", "runtime.sim=false", f"runtime.runtime_dir={tmp_path}"])
+    assert sorted(cfg.depth) == ["static", "wrist_left", "wrist_right"]
+    assert idle_depth_rates(cfg) == {"static": 2.0, "wrist_left": 2.0, "wrist_right": 2.0}
+    assert run_depth_rates(cfg) == {"static": 2.0}  # only the scene depth runs through runs
+    wrist = depth_request(cfg, "wrist_right", 10.0)
+    assert (wrist.left, wrist.right, wrist.view, wrist.rate_hz) == ("ir_left", "ir_right",
+                                                                     "depth", 10.0)
+    assert wrist.focal_length_px == 0 and not wrist.calibration_file  # the camera's own
+    with pytest.raises(ValueError, match="static_stereo.json"):
+        depth_request(cfg, "static")  # no calibration file in this runtime
+    (tmp_path / "calibrations").mkdir()
+    (tmp_path / "calibrations" / "static_stereo.json").write_text(json.dumps({
+        "K": [[989.6, 0, 640], [0, 989.6, 360], [0, 0, 1]], "baseline_m": 0.12,
+        "image_size": [1280, 720]}))
+    static = depth_request(cfg, "static")
+    assert static.calibration_file == str(tmp_path / "calibrations" / "static_stereo.json")
+    assert (static.min_depth_m, static.max_depth_m) == (0.15, 3.0)
+    cfg.cameras["static"].width = 640
+    with pytest.raises(ValueError, match="calibrated for 1280x720"):
+        depth_request(cfg, "static")
+    with pytest.raises(ValueError, match="no depth for camera 'overhead'"):
+        depth_request(cfg, "overhead")
+    cfg.depth["wrist_right"].url = ""
+    with pytest.raises(ValueError, match="url is empty"):
+        depth_request(cfg, "wrist_right")
+    cfg.cameras["wrist_left"].views = ["color", "depth", "ir_left", "ir_right"]
+    with pytest.raises(ValueError, match="publishes its own depth"):
+        depth_request(cfg, "wrist_left")
+
+
 def test_infrared_pair_uses_the_cameras_own_calibration(tmp_path):
     cam = SimpleNamespace(height=6, width=8, fps=30.0)
     camera = _Camera(tmp_path, cam, ("ir_left", "ir_right"), calibration=(380.0, 0.05))
@@ -420,32 +494,34 @@ def test_depth_streams_follow_viewing_and_each_runs_policy(tmp_path):
         registry = StreamRegistry(runtime_dir, viewing["run_id"])
 
         static_fs, wrist_fs = depth
+        wrist = "cam/wrist_right/depth"  # the rig's own (`depth.wrist_right`)
 
         def wrist_depth_flows() -> None:
-            sample, entry, _ = _wait_sample(registry, wrist_fs, timeout_s=60.0)
+            sample, entry, _ = _wait_sample(registry, wrist, timeout_s=60.0)
             assert entry.dtype == "float32" and tuple(entry.sample_shape) == (48, 64)
 
         # Viewing: the rig's own streams, the infrared pair among them, and the
-        # rig's viewing stream (wrist stereo depth). Nothing a policy must ask for.
+        # rig's wrist depth. The static camera has no calibration file in this
+        # runtime, so the rig makes no static depth.
         registry.wait_for(["cam/wrist_right/ir_left", "cam/wrist_right/stereo",
                            "cam/static/left", "right/q"], timeout_s=60.0)
-        assert "cam/wrist_right/depth" not in registry.discover()  # RealSense depth is off
         assert viewing["policy_streams"] == []
-        assert viewing["viewing_streams"] == [wrist_fs]
+        assert viewing["depth_streams"] == [wrist]
         wrist_depth_flows()
+        assert "cam/static/depth" not in registry.discover()
         assert static_fs not in registry.discover()
 
-        # A run whose policy asks for nothing: the viewing stream is gone for
-        # as long as it runs, and back afterwards.
+        # A run whose policy reads no depth: the wrist depth (not a `during_runs`
+        # one) is gone for as long as it runs, and back afterwards.
         state = start("stream", "default")
-        assert state["policy_streams"] == [] and state["viewing_streams"] == []
-        assert not set(depth) & set(registry.discover())
+        assert state["policy_streams"] == [] and state["depth_streams"] == []
+        assert not ({*depth, wrist} & set(registry.discover()))
         owner.request({"cmd": "stop"}, timeout_s=30.0)  # no program connects; end it
         state = wait_ended(state["run_seq"])
-        assert state["viewing_streams"] == [wrist_fs]
+        assert state["depth_streams"] == [wrist]
         wrist_depth_flows()
 
-        # Wooden Jenga asks for both; they flow while it runs.
+        # Wooden Jenga starts its own two producers; they flow while it runs.
         state = start("wooden_jenga", "wooden_jenga")
         assert state["policy_streams"] == list(depth), tail()
         for name in depth:
@@ -456,11 +532,11 @@ def test_depth_streams_follow_viewing_and_each_runs_policy(tmp_path):
         owner.request({"cmd": "stop"}, timeout_s=30.0)
         state = wait_ended(state["run_seq"])
 
-        # When it ends only the viewing stream is left, produced by the rig again.
-        assert state["policy_streams"] == [] and state["viewing_streams"] == [wrist_fs]
+        # When it ends its producers are gone and the rig's wrist depth is back.
+        assert state["policy_streams"] == [] and state["depth_streams"] == [wrist]
         wrist_depth_flows()
         found = set(registry.discover())
-        assert static_fs not in found
+        assert not set(depth) & found
         assert {"cam/wrist_right/ir_left", "cam/static/left", "right/q"} <= found
     finally:
         if owner is not None:

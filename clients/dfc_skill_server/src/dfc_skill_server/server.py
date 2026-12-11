@@ -30,7 +30,6 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from . import library as lib
@@ -72,21 +71,20 @@ class Resolution:
                 "summary": self.entry.summary}
 
 
-def _default_rig_factory(rig_name: str, sides, *, task, cameras, parameters, skills, tools):
+def _default_rig_factory(rig_name: str, sides, *, task, cameras, depth, parameters, skills,
+                         tools):
     from .rig import Rig
 
-    return Rig.from_config(rig_name, sides, task=task, cameras=cameras, parameters=parameters,
-                           skills=skills, **tools)
+    return Rig.from_config(rig_name, sides, task=task, cameras=cameras, depth=depth,
+                           parameters=parameters, skills=skills, **tools)
 
 
-def _default_policy_streams(runtime_dir: str, run_id: str, streams: dict):
-    if not streams:
+def _default_policy_streams(runtime_dir: str, run_id: str, names: dict):
+    """A reader of the run's depth streams, by the name ``robot.stream`` takes."""
+    if not names:
         return None
-    from dual_flexiv_control.configs import PolicyStreamCfg
-    from dual_flexiv_control.policy_streams import PolicyStreamReader, policy_stream_names
+    from dual_flexiv_control.policy_streams import PolicyStreamReader
 
-    names = policy_stream_names(SimpleNamespace(
-        streams={key: PolicyStreamCfg(**spec) for key, spec in streams.items()}))
     return PolicyStreamReader(runtime_dir, run_id, names)
 
 
@@ -339,7 +337,8 @@ class SkillServer:
                               "_launch_arguments": resolution.call}
                 tools = {"rate_hz": self.rate_hz, "max_joint_vel": self.max_joint_vel, **self.tools}
                 rig = self._rig_factory(rig_name, self._sides(entry, resolution.parameters),
-                                        task=entry.task, cameras=list(entry.cameras),
+                                        task=entry.task, cameras=entry.images,
+                                        depth=list(entry.stream_names.values()),
                                         parameters=parameters, skills=resolution.skills,
                                         tools=tools)
             except Refused as exc:
@@ -390,9 +389,10 @@ class SkillServer:
         report: dict = {"error": None, "finished": False, "results": {}}
         try:
             try:
-                policy_streams = self._policy_streams_factory(runtime_dir, run_id, entry.streams)
+                policy_streams = self._policy_streams_factory(runtime_dir, run_id,
+                                                              entry.stream_names)
             except Exception as exc:  # noqa: BLE001 - the skill says if it needs them
-                log.warning("perception streams for %s unavailable: %s", entry.name, exc)
+                log.warning("depth streams for %s unavailable: %s", entry.name, exc)
 
             def progress(partial: dict) -> None:
                 results = partial.get("results") or {}

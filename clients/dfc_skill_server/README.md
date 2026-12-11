@@ -20,7 +20,8 @@ LAUNCH = {
         "task": "wooden_jenga_sweep",          # home pose and dataset
         "sides": ["right"],
         "parameters_file": "wooden_jenga_right",  # runtime/calibrations/<name>.parameters.json
-        "streams": {"static_depth": {...}, "wrist_depth": {...}},
+        "cameras": ["static/left", "static/right", "static/depth", "wrist_right/depth"],
+        "rate_hz": {"static/depth": 10.0, "wrist_right/depth": 10.0},
         "arguments": {
             "calibration": {"from": "parameters", "key": "*"},
             "push_m": {"type": "float", "default": 0.03, "min": 0.005, "max": 0.05, "unit": "m"},
@@ -28,6 +29,17 @@ LAUNCH = {
     },
 }
 ```
+
+`cameras` is the one place a skill says what it looks through, as
+`<camera>/<view>`. An image view is in every observation
+(`robot.camera("static_left")`). `<camera>/depth` is the rig's depth of that
+camera (`robot.stream("static_depth")`): how it is made (pair, model, server,
+calibration) is the rig config's `depth.<camera>`, never the skill's, and the
+control service starts or keeps that producer for the run at `rate_hz` when
+given. The catalogue refuses a skill whose code (its own and every library
+function it calls) passes a literal name to `robot.camera`, `robot.stream` or
+`robot.stream_age` that its `cameras` do not cover. `wrist_depth`, the name
+skills read before, still stands for `wrist_right/depth`.
 
 Files are read from the repository's HEAD commit with `git show`, never from the
 working tree: uncommitted edits are reported (`dirty`) and not run. The server

@@ -167,6 +167,10 @@ class StreamProducerNode(ProcessNode):
     def close_source(self) -> None:
         """Disconnect the data source. Override if needed."""
 
+    def current_rate_hz(self) -> float:
+        """The rate to produce at now; a producer whose rate can change overrides it."""
+        return self.rate_hz
+
     def stamp_ns(self) -> int:
         """Timestamp for the sample set :meth:`poll` just returned.
 
@@ -187,7 +191,8 @@ class StreamProducerNode(ProcessNode):
             self.open_source()
             log.info("[%s] source open; producing at %.1f Hz", self.name, self.rate_hz)
 
-            rate = RateLimiter(self.rate_hz)
+            hz = self.current_rate_hz()
+            rate = RateLimiter(hz)
             rate.reset()
             while not stop_event.is_set():
                 sample = self.poll()
@@ -195,6 +200,12 @@ class StreamProducerNode(ProcessNode):
                     t_ns = self.stamp_ns()  # one coherent stamp per tick
                     for stream_name, vec in sample.items():
                         self._writers[stream_name].write(vec, t_ns)
+                if self.current_rate_hz() != hz:
+                    hz = self.current_rate_hz()
+                    log.info("[%s] producing at %.1f Hz", self.name, hz)
+                    rate = RateLimiter(hz)
+                    rate.reset()
+                    continue
                 rate.sleep()
         finally:
             self._teardown(registry)

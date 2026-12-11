@@ -1960,37 +1960,35 @@ def test_eval_start_with_policy_auto_refuses_a_server_it_cannot_place(tmp_path, 
     assert not built and "is not reachable" in daemon.state.message
 
 
-def test_dead_scene_depth_producer_is_respawned_and_never_a_camera_fault(tmp_path, monkeypatch):
-    """The stereo-depth producer is supervised by the daemon like FACTR: a dead
-    process is respawned at the camera pace, and it is never part of the
-    health that blocks or stops a run."""
+def test_dead_depth_producer_is_respawned_and_never_a_camera_fault(tmp_path, monkeypatch):
+    """A rig depth producer is supervised by the daemon: a dead process is
+    respawned at the camera pace, and it is never part of the health that
+    blocks or stops a run."""
     from types import SimpleNamespace
 
     from dual_flexiv_control import session as sess
 
     config, overrides = _compose_config(tmp_path)
     daemon = sess.SessionDaemon(config, overrides)
-    daemon._tend_scene_depth()  # rig without a depth producer: nothing to do
+    assert daemon._tend_depth() is False  # no depth producer running: nothing to do
 
-    node = SimpleNamespace(name="scene-depth")
+    node = SimpleNamespace(name="stream:static_depth", stream_name="cam/static/depth")
     dead = SimpleNamespace(is_alive=lambda: False, exitcode=1)
     alive = SimpleNamespace(is_alive=lambda: True, exitcode=None)
-    daemon.scene_depth = sess._FactrUnit(
-        node=node, proc=dead, stop_event=None, spawned_at=time.monotonic())
-    swept, spawned = [], []
-    monkeypatch.setattr(daemon, "_sweep_node_streams", swept.append)
+    daemon.depth["static"] = sess._PolicyStreamUnit(node=node, proc=dead, stop_event=None)
+    spawned = []
     monkeypatch.setattr(
-        daemon, "_make_factr_unit",
-        lambda n: spawned.append(n) or sess._FactrUnit(
-            node=n, proc=alive, stop_event="fresh", spawned_at=time.monotonic()),
+        daemon, "_make_policy_stream_unit",
+        lambda n: spawned.append(n) or sess._PolicyStreamUnit(
+            node=n, proc=alive, stop_event="fresh"),
     )
 
-    daemon._tend_scene_depth()  # just spawned: paced, not respawned yet
-    assert not spawned and daemon.scene_depth.announced_down
-    daemon.scene_depth.spawned_at -= sess._CAMERA_RESPAWN_S + 1.0
-    daemon._tend_scene_depth()
-    assert spawned == [node] and swept == [node]
-    assert daemon.scene_depth.proc is alive and not daemon.scene_depth.announced_down
-    daemon._tend_scene_depth()  # alive: left alone
+    daemon._tend_depth()  # just spawned: paced, not respawned yet
+    assert not spawned and daemon.depth["static"].announced_down
+    daemon.depth["static"].spawned_at -= sess._CAMERA_RESPAWN_S + 1.0
+    daemon._tend_depth()
+    assert spawned == [node]
+    assert daemon.depth["static"].proc is alive
+    daemon._tend_depth()  # alive: left alone
     assert spawned == [node]
     assert daemon.state.cameras_down == []

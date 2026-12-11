@@ -48,21 +48,26 @@ cameras:
     serial: ""
     auto_serial: true
 
-# Stereo depth of the static camera as a stream (cam/static/depth), from the
-# calibrated left-eye pose in this arm's base frame. The file is local to the
-# rig machine: runtime/calibrations/ under runtime.runtime_dir.
-scene_depth:
-  enabled: true
-  calibration_file: calibrations/static_stereo.json
-
-# Fast-FoundationStereo depth of the wrist camera (cam/wrist_right/depth_fs),
-# produced while the rig is idle in viewing so the 3D viewer always shows it.
-# It stops when a run starts: during a run it exists only if that run's policy
-# asks for it under `policy.streams`.
-viewing_streams:
-  wrist_depth:
-    kind: stereo_depth
-    camera: wrist_right
+# How each camera's metric depth (cam/<camera>/depth) is made: the one place.
+# A policy or skill only names `<camera>/depth`; the session daemon starts or
+# keeps the producer for the run. The static pair's focal length and baseline
+# are read from the calibration file (runtime/calibrations/ under
+# runtime.runtime_dir), which is also the scene the workspace gate is built
+# from; its depth runs through every run. The wrist's is Fast-FoundationStereo
+# on the infrared pair with the camera's own calibration, while idle and in
+# runs that ask for it.
+depth:
+  static:
+    left: left
+    right: right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 2.0
+    calibration_file: calibrations/static_stereo.json
+    during_runs: true
+    min_depth_m: 0.15
+    max_depth_m: 3.0
+  wrist_right:
     left: ir_left
     right: ir_right
     model: foundationstereo_fast

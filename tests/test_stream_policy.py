@@ -933,7 +933,7 @@ def test_stream_policy_end_to_end_in_sim(tmp_path):
         "policy.stream.ready_timeout_s=4",
         # Both arms stream here; the rig's scene calibration covers only the
         # right arm (and is not in this tmp runtime), so run this sim test ungated.
-        "scene_depth.enabled=false", "scene_depth.calibration_file=''",
+        "depth.static.calibration_file=''",
     ]
     log_path = tmp_path / "daemon.log"
     with open(log_path, "w") as logf:

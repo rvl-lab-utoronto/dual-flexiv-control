@@ -309,10 +309,13 @@ def test_a_wrist_camera_with_its_two_imagers_is_drawn_from_stereo_model_depth():
                                        views=["color", "ir_left", "ir_right"]),
         "wrist_left": SimpleNamespace(placement="wrist_left", views=["color"], hfov_deg=69.0),
     }
-    wrist = wrist_cloud.wrist_cameras(cameras)
-    assert list(wrist) == ["wrist_right"]
+    # The rig makes the right wrist's depth from its infrared pair (`depth.wrist_right`).
+    depth = {"wrist_right": SimpleNamespace(left="ir_left", right="ir_right")}
+    assert wrist_cloud.wrist_cameras(cameras) == {}  # no depth made for it, nothing to draw
+    wrist = wrist_cloud.wrist_cameras(cameras, depth)
+    assert list(wrist) == ["wrist_right"] and wrist["wrist_right"]["stereo"]
     names = wrist_cloud.stream_names(wrist)
-    assert names == ["cam/wrist_right/ir_left", "cam/wrist_right/depth_fs"]
+    assert names == ["cam/wrist_right/ir_left", "cam/wrist_right/depth"]
     grey = SimpleNamespace(sample_shape=(4, 4), dim=16, dtype="uint8")
     depth_entry = SimpleNamespace(sample_shape=(4, 4), dim=16, dtype="float32")
     assert schema.entry_matches(schema.parse_stream_name(names[0]), grey)
@@ -335,7 +338,7 @@ def test_wrist_cloud_needs_a_calibrated_pose_and_back_projects_in_the_camera_fra
     }
     wrist = wrist_cloud.wrist_cameras(cameras)
     assert wrist == {"wrist_right": {"side": "right", "hfov_deg": 90.0,
-                                     "image": "color", "depth": "depth"}}
+                                     "image": "color", "depth": "depth", "stereo": False}}
     assert wrist_cloud.stream_names(wrist) == ["cam/wrist_right/color", "cam/wrist_right/depth"]
 
     path = tmp_path / "static_stereo.json"

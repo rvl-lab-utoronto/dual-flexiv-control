@@ -1,10 +1,13 @@
-# Streams a policy asks for
+# Depth the rig makes, and streams a policy asks for
 
-Two kinds of stream exist.
+Three kinds of stream exist.
 
 - **The rig's own streams** always run: arm proprioception, every camera view,
   the FACTR leaders. The persistent hardware nodes produce them whether or not
   anything is running.
+- **The rig's depth** (`cam/<camera>/depth`): how each camera's metric depth is
+  made is said once, in the rig config under `depth.<camera>`. A policy or
+  skill only names the cameras whose depth it reads. See below.
 - **Policy streams** run only while a run of the policy that asked for them is
   active. The session daemon starts their producers with the run and stops them
   when it ends. Idle viewing, collection and skill replay never start them, and
@@ -13,9 +16,48 @@ Two kinds of stream exist.
 The code is in `dual_flexiv_control/policy_streams.py`; the one kind so far,
 stereo-model depth, is produced by `interfaces/stereo_depth.py`.
 
-## Asking for one
+## The rig's depth
 
-A policy lists them under `streams` in its config (`conf/policy/<name>.yaml`):
+```yaml
+depth:                       # conf/rig/<rig>.yaml, keyed by camera
+  static:
+    left: left               # the rectified pair to match
+    right: right
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 2.0             # when nothing asks for more
+    calibration_file: calibrations/static_stereo.json  # focal length + baseline
+    during_runs: true        # keep it through every run
+    min_depth_m: 0.15        # outside this range: NaN
+    max_depth_m: 3.0
+  wrist_right:
+    left: ir_left
+    right: ir_right          # no calibration_file: the camera's own cam/<camera>/stereo
+    model: foundationstereo_fast
+    url: http://127.0.0.1:28093
+    rate_hz: 2.0
+```
+
+The session daemon runs one producer per camera: all of them while idle; during
+a run the `during_runs` ones and those the run reads, at the rate it asks for (a
+running producer is kept and its rate changed in place, never started twice).
+The static camera's `calibration_file` is also the scene the workspace gate and
+the viewer's static cloud are built from, and its depth is what
+`robot.scene_depth()` reads. A run that reads depth the rig cannot make (no
+entry, no calibration, no server) is refused at start.
+
+A policy reads it through `policy.depth` (`{camera: rate_hz}`, 0 for the rig's
+rate). A skill lists `<camera>/depth` among its `cameras` in `LAUNCH`, with an
+optional `rate_hz`, and reads it as `robot.stream("<camera>_depth")`; the
+control service fills `policy.depth` from that list.
+
+`session.json` lists the depth being made now as `depth_streams`.
+
+## Asking for a policy stream
+
+A policy can also start its own producers, under `streams` in its config
+(`conf/policy/<name>.yaml`). Prefer the rig's depth above: a request here
+repeats how depth is made, and a recalibration leaves its numbers stale.
 
 ```yaml
 streams:
@@ -66,9 +108,9 @@ dies is reported in `session.json` (`policy_streams_down`) and the run goes on.
   the call, unlike `robot.camera()`, which returns the chunk's observation.
 - An external streaming policy: by registry name, like any other stream
   (`streams.image("cam/static/depth_fs")` in `dfc_policy_client`).
-- The live viewer draws `depth_fs` as the camera's point cloud while it exists,
-  in place of the camera's own depth view. Only cameras with a `left` colour
-  view are drawn, so the wrist RealSense's infrared-aligned depth is not.
+- The live viewer draws the rig's depth as the camera's point cloud while it
+  exists: the static one in the scene, a wrist one on its arm (aligned to the
+  pair's left view, `ir_left`).
 
 ## Cameras and their pairs
 
