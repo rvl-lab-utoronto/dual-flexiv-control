@@ -150,7 +150,8 @@ def build_depth_node(config, camera: str, run_id: str, rate_hz: float = 0.0):
 
 def idle_depth_rates(config) -> dict[str, float]:
     """``camera -> Hz`` of the depth the rig makes while idle: all of it, at its own rate."""
-    return {str(camera): float(depth.rate_hz) for camera, depth in (config.depth or {}).items()}
+    rig = getattr(config, "depth", None) or {}
+    return {str(camera): float(depth.rate_hz) for camera, depth in rig.items()}
 
 
 def run_depth_rates(config) -> dict[str, float]:
@@ -161,7 +162,7 @@ def run_depth_rates(config) -> dict[str, float]:
     slower than the rig's own for a ``during_runs`` one. Raises ``ValueError``
     when the policy reads a camera the rig makes no depth for.
     """
-    rig = config.depth or {}
+    rig = getattr(config, "depth", None) or {}
     rates = {str(camera): float(depth.rate_hz) for camera, depth in rig.items()
              if depth.during_runs}
     if config.runtime.phase != "eval":
