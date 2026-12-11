@@ -71,6 +71,51 @@ def test_task_box_clearance_is_per_call(rig, arm):
     mc.ArmCollisionWorld(rig, "right", boxes=[])
 
 
+def _nearest(made, name):
+    """The right arm's distance to static object ``name`` at HOME."""
+    import pinocchio as pin
+
+    pin.updateGeometryPlacements(made.model, made.data, made.geom_model, made.geom_data,
+                                 made._vector({"right": HOME}))
+    return min(pin.computeDistance(made.geom_model, made.geom_data, k).min_distance
+               for k, (a, b) in enumerate(made._pairs)
+               if name in (made._static_name[a], made._static_name[b]))
+
+
+def test_the_floor_holds_for_all_but_the_table_and_task_boxes(arm):
+    """A table and a post the same 1 cm away: with a 2 cm floor only the post is too near."""
+    pose = rig_model.base_in_mount("right") @ arm.link_poses(HOME)["link5"]
+    pose[2, 3] += 0.3
+
+    def build(floor, z):
+        at = pose.copy()
+        at[2, 3] = z
+        made = mc.RigCollision(arm, tools={"right": mc.Tool()}, sides=("right",), clearance_m=0.005,
+                               pedestal=False, floor_m=floor,
+                               boxes=[(name, at, [0.05, 0.05, 0.05]) for name in ("table", "post")])
+        made.set_q("right", HOME)
+        return made
+
+    z = pose[2, 3]
+    for _ in range(3):           # lower both boxes until they are 1 cm from the arm
+        z -= _nearest(build(0.0, z), "post") - 0.01
+    assert _nearest(build(0.0, z), "post") == pytest.approx(0.01, abs=1e-3)
+    assert build(0.0, z).check({"right": HOME})
+    floored = build(0.02, z)
+    assert not floored.check({"right": HOME}) and "post" in floored.last_collision
+    margins = {}
+    for k, (a, b) in enumerate(floored._pairs):
+        if floored._pair_slot[k] >= 0:
+            continue                                    # task boxes: checked below
+        names = {floored._static_name[a], floored._static_name[b]} - {None}
+        margins.setdefault(names.pop() if names else "self", set()).add(round(float(floored._margin[k]), 6))
+    assert margins["table"] == {0.005} and margins["post"] == {0.02} and margins["self"] == {0.02}
+    world = mc.ArmCollisionWorld(floored, "right", boxes=[{"pose": np.eye(4).tolist(), "size": [0.01] * 3}],
+                                 clearance_m=0.005)
+    assert {round(float(floored._margin[k]), 6) for k in np.flatnonzero(floored._pair_slot >= 0)} == {0.005}
+    world.close()
+
+
 def test_too_many_or_malformed_task_boxes_are_refused(rig):
     box = {"pose": np.eye(4).tolist(), "size": [0.1, 0.1, 0.1]}
     with pytest.raises(mc.MeshCollisionError, match="at most"):

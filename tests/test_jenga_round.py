@@ -42,13 +42,15 @@ def no_mount(request, monkeypatch):
     The tower stands where the rig's static camera sees it. On the real rig the
     arm cannot reach it there without folding into its own mount (see
     ``test_the_mount_rules_out_the_tower_where_the_camera_sees_it``), so the
-    tests of the round's mechanics leave the mount out.
+    tests of the round's mechanics leave the mount out, and the planner's 2 cm
+    floor too: reaching it there folds link 5 to within 2 cm of the arm's base.
     """
     from dual_flexiv_control.tools.planning import RobotPlanning
 
     if request.node.name.startswith("test_the_mount_rules_out"):
         return
     monkeypatch.setattr(RobotPlanning, "mount", False)
+    monkeypatch.setattr(RobotPlanning, "floor_m", 0.0)
 
 
 class Tower(World):

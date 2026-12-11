@@ -197,6 +197,9 @@ class RigCollision:
     bracket. ``static_margins``: extra clearance by static object name (the
     static camera's calibrated pose is known only to a few centimetres).
     ``pedestal=False`` leaves the pedestal out (a simulated world without one).
+    ``floor_m``: the least clearance kept by every pair except those with a
+    ``floor_exempt`` static object (default: the table) and the task boxes,
+    whatever ``clearance_m`` is; the static margins still go on top.
 
     Task objects a program names per call (a tower, a box to place into) go in
     with :meth:`set_boxes`: up to ``task_box_slots`` boxes per arm, held in a
@@ -206,7 +209,8 @@ class RigCollision:
 
     def __init__(self, arm, *, tools: dict, static_camera=None, boxes=(), clearance_m=0.005,
                  static_margins=None, hulls_path: str | Path = HULLS, sides=("left", "right"),
-                 task_box_slots: int = 16, pedestal: bool = True):
+                 task_box_slots: int = 16, pedestal: bool = True, floor_m: float = 0.0,
+                 floor_exempt=("table",)):
         import pinocchio as pin
 
         from . import rig_model
@@ -218,6 +222,10 @@ class RigCollision:
         self.hulls_path = Path(hulls_path)
         library = load_library(self.hulls_path)
         static_margins = dict(static_margins or {})
+        floor = float(floor_m)
+        if not math.isfinite(floor) or floor < 0:
+            raise MeshCollisionError("floor_m must be finite and not negative")
+        floor_exempt = frozenset(map(str, floor_exempt))
         self.last_collision = self.last_collision_details = None
 
         # ---- kinematics: two copies of the arm's Pinocchio model at their mounts
@@ -344,6 +352,9 @@ class RigCollision:
         self._pairs = np.array([(p.first, p.second) for p in gm.collisionPairs], dtype=int)
         self._margin = np.full(len(self._pairs), self.clearance)
         for k, (a, b) in enumerate(self._pairs):
+            exempt = any(g in self._slot_side or self._static_name[g] in floor_exempt for g in (a, b))
+            if not exempt:
+                self._margin[k] = max(self.clearance, floor)
             for g in (a, b):
                 if self._static_name[g] is not None:
                     self._margin[k] += static_margins.get(self._static_name[g], 0.0)
@@ -615,7 +626,7 @@ class ArmCollisionWorld:
 # --------------------------------------------------------------------------- the rig from its calibration
 
 def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=None,
-                  mount: bool = True, task_box_slots: int = 16) -> RigCollision:
+                  mount: bool = True, task_box_slots: int = 16, floor_m: float = 0.0) -> RigCollision:
     """The rig's collision scene from its calibration: the one builder for every user
     (the control service's workspace gate, and programs' planning).
 
@@ -624,7 +635,8 @@ def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=
     [side]}``, as ``workspace_gate.load_scene`` gives it. ``gripper_sides``: arms
     carrying the GN01 (default: all of ``sides``). ``mount=False`` leaves out the
     pedestal, the static camera and its bracket: for a simulated world that has
-    none of them.
+    none of them. ``floor_m``: the least clearance from everything but the table
+    and task boxes (see :class:`RigCollision`); the planner keeps one, the gate none.
     """
     from . import rig_model
 
@@ -644,6 +656,6 @@ def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=
     tools = {s: Tool(gripper=s in grippers, wrist_camera=s in wrist) for s in sides}
     return RigCollision(
         arm, tools=tools, static_camera=static_camera, boxes=boxes, clearance_m=clearance_m,
-        sides=tuple(sides), task_box_slots=task_box_slots, pedestal=mount,
+        sides=tuple(sides), task_box_slots=task_box_slots, pedestal=mount, floor_m=floor_m,
         # The static camera's calibrated pose is known to a few centimetres.
         static_margins={"static camera": rig_model.CAMERA_PAD_M})

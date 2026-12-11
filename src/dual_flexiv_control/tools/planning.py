@@ -561,6 +561,12 @@ class JointPlanner:
             return JointPlan(np.asarray(path), velocity, acceleration, resolution, coverage)
 
 
+#: The least clearance a planned move keeps from everything but the table and the
+#: program's task boxes: the pedestal, the static camera and its stand, the other
+#: arm and the arm itself, whatever ``clearance_m`` a program asks for.
+PLANNING_FLOOR_M = 0.02
+
+
 class RobotPlanning:
     """Planning for the arms a program drives, against the rig's mesh collision scene.
 
@@ -577,6 +583,10 @@ class RobotPlanning:
     * the other arm at its measured joint positions, when the robot drives it
       (else at ``other_arms[0]["q"]`` if a program gives one, else it is left out).
 
+    Every pair but the table and the task boxes keeps at least
+    ``PLANNING_FLOOR_M`` (2 cm), whatever ``clearance_m`` asks; the table and
+    the task boxes keep ``clearance_m``.
+
     The mount, the static camera and the table are always in it: no argument
     leaves them out. ``tool_boxes`` are not used: the gripper and the wrist
     camera are their meshes. Set ``mount`` to False only for a simulated world
@@ -584,6 +594,7 @@ class RobotPlanning:
     """
 
     mount = True
+    floor_m = PLANNING_FLOOR_M
 
     def __init__(self, kinematics):
         self.kinematics = kinematics
@@ -635,11 +646,12 @@ class RobotPlanning:
         from .mesh_collision import rig_for_scene
 
         scene = self._scene()
-        key = (side, others, clearance, bool(self.mount), scene["source"])
+        key = (side, others, clearance, bool(self.mount), float(self.floor_m), scene["source"])
         rig = self._rigs.get(key)
         if rig is None:
             rig = self._rigs[key] = rig_for_scene(self.kinematics.model, scene, sides=(side, *others),
-                                                  clearance_m=clearance, mount=bool(self.mount))
+                                                  clearance_m=clearance, mount=bool(self.mount),
+                                                  floor_m=float(self.floor_m))
         return rig
 
     def _scene(self):
