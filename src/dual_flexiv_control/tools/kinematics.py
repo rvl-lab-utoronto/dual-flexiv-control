@@ -16,7 +16,7 @@ import pinocchio
 from pink import Configuration, solve_ik
 from pink.exceptions import PinkError
 from pink.limits import ConfigurationLimit
-from pink.tasks import FrameTask
+from pink.tasks import FrameTask, PostureTask
 
 from .transport import ToolError
 
@@ -81,6 +81,14 @@ class IKResult:
     position_error_m: float
     orientation_error_rad: float
     evaluations: int
+
+
+@dataclass(frozen=True)
+class IKGoal:
+    """A joint goal for one of several equally good TCP targets (see ``ArmKinematics.nearest_ik``)."""
+    q: np.ndarray
+    target: int          # index of the target it reaches
+    sweep_m: float       # how far the elbow, wrist and TCP travel getting there from the start
 
 
 class ArmKinematics:
@@ -251,8 +259,16 @@ class ArmKinematics:
         q = self.validate_q(q)
         return self._tcp_jacobian(q, np.eye(4) if tool is None else self._tool(tool))[1]
 
+    #: Joints whose signs are the arm's configuration: shoulder, elbow and wrist, the
+    #: pitch joints of this 7-joint arm (as KUKA's Status bits are the iiwa's A2, A4, A6).
+    #: Changing one swings the arm through a singularity to its mirror posture.
+    CONFIGURATION_JOINTS = (1, 3, 5)
+    #: Links whose travel, with the TCP's, is the cost of a joint move.
+    SWEEP_LINKS = ("link4", "link6")
+
     def ik(self, target, seed, *, tool=None, max_joint_delta=0.75,
-           position_tolerance_m=1e-4, orientation_tolerance_rad=1e-3, max_evaluations=300):
+           position_tolerance_m=1e-4, orientation_tolerance_rad=1e-3, max_evaluations=300,
+           posture_cost=1e-3):
         """Joint angles reaching TCP ``target`` from ``seed``, inside the joint bounds.
 
         pink's differential IK (a small QP per step, joint bounds as hard
@@ -261,6 +277,12 @@ class ArmKinematics:
         with ``max_joint_delta``, that distance from the seed. It gives up when
         the error stops falling (a bound or the reach is in the way) or after
         ``max_evaluations`` steps.
+
+        ``posture_cost`` (0: none) adds pink's posture task toward the seed: the
+        arm's redundant direction, which the TCP target leaves free, is pulled
+        back to the seed instead of drifting. Near the target (or when the two
+        tasks stall each other) the posture task is dropped and the TCP task
+        alone finishes, so it never holds the TCP off the target.
         """
         target = transform(target, "IK target")
         seed = self.validate_q(seed, bounded=True)
@@ -272,6 +294,9 @@ class ArmKinematics:
             raise KinematicsError("IK distance and tolerances must be finite and positive")
         if not isinstance(max_evaluations, int) or max_evaluations <= 0:
             raise KinematicsError("max_evaluations must be a positive integer")
+        posture_cost = float(posture_cost or 0.0)
+        if not np.isfinite(posture_cost) or posture_cost < 0:
+            raise KinematicsError("posture_cost must be finite and not negative")
         model, data, limit, task = self._ik_state()
         model.lowerPositionLimit = self.lower if max_joint_delta is None else np.maximum(self.lower, seed - max_joint_delta)
         model.upperPositionLimit = self.upper if max_joint_delta is None else np.minimum(self.upper, seed + max_joint_delta)
@@ -280,6 +305,10 @@ class ArmKinematics:
             flange_target = np.linalg.inv(self._base_inverse) @ flange_target
         task.set_target(pinocchio.SE3(flange_target))
         configuration = Configuration(model, data, seed, copy_data=False)
+        posture = None
+        if posture_cost > 0:
+            posture = PostureTask(cost=posture_cost)
+            posture.set_target(seed.copy())
 
         def errors():
             pose = self._in_base(data.oMf[self._tip].homogeneous) @ tool
@@ -292,8 +321,9 @@ class ArmKinematics:
         evaluations = 0
         while (position > 0.1 * position_tolerance_m or orientation > 0.1 * orientation_tolerance_rad) \
                 and evaluations < max_evaluations:
+            tasks = [task] if posture is None else [task, posture]
             try:
-                velocity = solve_ik(configuration, [task], 1.0, solver="daqp", limits=[limit])
+                velocity = solve_ik(configuration, tasks, 1.0, solver="daqp", limits=[limit])
             except PinkError:
                 break
             configuration.integrate_inplace(velocity, 1.0)
@@ -303,7 +333,12 @@ class ArmKinematics:
                 best = (configuration.q.copy(), position, orientation)
             history.append(position + 0.25 * orientation)
             # The error fell less than 1 % over the last 10 steps: a bound or the reach is in the way.
-            if len(history) > 10 and history[-1] > 0.99 * history[-11]:
+            stalled = len(history) > 10 and history[-1] > 0.99 * history[-11]
+            if posture is not None and (stalled or (position < 10 * position_tolerance_m
+                                                    and orientation < 10 * orientation_tolerance_rad)):
+                posture, history = None, [history[-1]]       # the TCP task alone finishes
+                continue
+            if stalled:
                 break
         q, position, orientation = best
         if position > position_tolerance_m or orientation > orientation_tolerance_rad:
@@ -311,6 +346,78 @@ class ArmKinematics:
                 f"IK did not reach target within joint/seed bounds: {position:.6g} m, {orientation:.6g} rad"
             )
         return IKResult(np.asarray(q, dtype=float).copy(), position, orientation, evaluations)
+
+    def configuration(self, q, *, tolerance_rad=0.05):
+        """The arm's configuration at ``q``: the signs (-1, 0, 1) of the shoulder, elbow and
+        wrist joints (``CONFIGURATION_JOINTS``); 0 within ``tolerance_rad`` of straight."""
+        q = self.validate_q(q)
+        return tuple(0 if abs(float(q[i])) < tolerance_rad else int(np.sign(q[i]))
+                     for i in self.CONFIGURATION_JOINTS)
+
+    def same_configuration(self, a, b, *, tolerance_rad=0.05):
+        """Whether ``a`` and ``b`` are one configuration (a joint near straight matches either sign)."""
+        return all(x == y or x == 0 or y == 0 for x, y in
+                   zip(self.configuration(a, tolerance_rad=tolerance_rad),
+                       self.configuration(b, tolerance_rad=tolerance_rad)))
+
+    def sweep(self, a, b, *, tool=None, samples=16):
+        """How far the elbow, the wrist and the TCP travel on the straight joint move
+        ``a -> b``, summed [m]: what the move costs in space, where a joint distance
+        weighs a shoulder turn (which swings the whole arm) like a wrist turn."""
+        a, b = self.validate_q(a), self.validate_q(b)
+        if not isinstance(samples, int) or samples < 1:
+            raise KinematicsError("samples must be a positive integer")
+        tool = np.eye(4) if tool is None else self._tool(tool)
+        points = []
+        for u in np.linspace(0.0, 1.0, samples + 1):
+            poses = self.link_poses(a + (b - a) * u)
+            points.append([poses[link][:3, 3] for link in self.SWEEP_LINKS]
+                          + [(poses[self.tip_link] @ tool)[:3, 3]])
+        points = np.asarray(points)
+        return float(np.linalg.norm(np.diff(points, axis=0), axis=2).sum())
+
+    def nearest_ik(self, targets, start, *, tool=None, spread_rad=0.5, keep_configuration=True,
+                   max_joint_delta=None, max_evaluations=600, **kwargs):
+        """Joint goals for ``targets``, the cheapest move from ``start`` first.
+
+        ``targets``: a TCP pose, or a list of poses that are equally good (a
+        parallel gripper turned half a turn grips the same). The usual way to pick
+        a goal for a redundant arm: IK seeded at the present joints, with a
+        posture pull back to them, and at the present joints with each roll joint
+        (1, 3, 5, 7) turned ``spread_rad`` either way, seeds that keep the
+        configuration; with ``keep_configuration`` only solutions in ``start``'s
+        configuration (``same_configuration``) are kept, never a flipped shoulder,
+        elbow or wrist; distinct solutions are ranked by ``sweep`` from ``start``.
+        An empty list: no solution in this configuration.
+        """
+        start = self.validate_q(start, bounded=True)
+        poses = np.asarray(targets, dtype=float)
+        poses = [poses] if poses.shape == (4, 4) else list(poses)
+        if not poses:
+            raise KinematicsError("nearest_ik needs at least one target")
+        seeds = [start]
+        for joint in (0, 2, 4, 6):
+            for sign in (1.0, -1.0):
+                seed = start.copy()
+                seed[joint] = np.clip(seed[joint] + sign * spread_rad, self.lower[joint] + 0.02,
+                                      self.upper[joint] - 0.02)
+                if float(np.max(np.abs(seed - start))) > 1e-6:
+                    seeds.append(seed)
+        found = []
+        for index, pose in enumerate(poses):
+            kept = []
+            for seed in seeds:
+                try:
+                    q = self.ik(pose, seed, tool=tool, max_joint_delta=max_joint_delta,
+                                max_evaluations=max_evaluations, **kwargs).q
+                except KinematicsError:
+                    continue
+                if keep_configuration and not self.same_configuration(start, q):
+                    continue
+                if all(float(np.max(np.abs(q - other))) > 0.05 for other in kept):
+                    kept.append(q)
+            found += [IKGoal(q, index, self.sweep(start, q, tool=tool)) for q in kept]
+        return sorted(found, key=lambda goal: goal.sweep_m)
 
 
 class RobotKinematics:
@@ -332,6 +439,20 @@ class RobotKinematics:
 
     def ik(self, side, target, seed=None, **kwargs):
         return self.model.ik(target, self._q(side, seed), **kwargs)
+
+    def nearest_ik(self, side, targets, start=None, **kwargs):
+        """``ArmKinematics.nearest_ik`` from ``start`` (default: the measured joints)."""
+        return self.model.nearest_ik(targets, self._q(side, start), **kwargs)
+
+    def configuration(self, side, q=None, **kwargs):
+        return self.model.configuration(self._q(side, q), **kwargs)
+
+    def same_configuration(self, side, q, start=None, **kwargs):
+        return self.model.same_configuration(self._q(side, start), q, **kwargs)
+
+    def sweep(self, side, goal, start=None, **kwargs):
+        """How far the elbow, wrist and TCP travel from ``start`` (default: measured) to ``goal``."""
+        return self.model.sweep(self._q(side, start), goal, **kwargs)
 
     def limits(self, side):
         if side not in self.robot.sides:
