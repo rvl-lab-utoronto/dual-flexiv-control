@@ -227,12 +227,13 @@ def test_normalize_gripper_handles_reversed_endpoints():
 
 
 def test_gripper_spec_dim_and_name():
-    """The gripper mailbox is a latest-wins scalar, named cmd/<side>/gripper, and is
-    orthogonal to the joint control kind (adding it never widens the setpoint vector)."""
+    """The gripper mailbox is a latest-wins ``[target, force cap]``, named
+    cmd/<side>/gripper, and is orthogonal to the joint control kind (adding it never
+    widens the setpoint vector)."""
     ctrl = _ctrl("qpos")
     spec = gripper_spec("left", ctrl.channel)
     assert spec.name == gripper_channel_name("left") == "cmd/left/gripper"
-    assert spec.dim == 1
+    assert spec.dim == 2
     assert spec.capacity == ctrl.channel.setpoint_capacity
     assert setpoint_dim(ctrl) == 14  # gripper does NOT ride the joint setpoint vector
 
@@ -252,11 +253,12 @@ def test_gripper_mailbox_round_trip_drives_fake_gripper(tmp_path):
         src.open()
         assert src.setup_gripper(GripperCfg(enabled=True, name="G")) is True
 
-        writer.write(np.array([0.25], dtype=np.float64))
-        writer.write(np.array([0.80], dtype=np.float64))  # latest-wins
+        writer.write(np.array([0.25, np.nan], dtype=np.float64))
+        writer.write(np.array([0.80, 33.0], dtype=np.float64))  # latest-wins
         g = reader.latest()
-        src.send_gripper(float(g.newest[0]))
+        src.send_gripper(float(g.newest[0]), force_n=float(g.newest[1]))
         assert src.last_gripper == pytest.approx(0.80)
+        assert src.last_gripper_force == pytest.approx(33.0)
         np.testing.assert_allclose(src.read_gripper_state(), [0.02, 0.0, 0.0])
         reader.close()
     finally:
@@ -977,3 +979,68 @@ def test_deadman_config_rejects_inverted_or_nonpositive_thresholds():
         ControlChannelCfg(deadman_ms=600.0, deadman_hard_ms=500.0)  # inverted
     with pytest.raises(ValueError):
         ControlChannelCfg(deadman_ms=0.0)  # non-positive
+
+
+def test_flexiv_source_send_gripper_force_cap_is_clamped_and_resends_on_change():
+    """A grip force cap rides on Move, clamped to the gripper's range; NaN/None is
+    the configured force; a changed cap re-sends even inside the width deadband."""
+    pytest.importorskip("flexivrdk")
+    from unittest.mock import MagicMock
+
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    src = FlexivSource("sim", dof=7)
+    handle = MagicMock()
+    src._gripper = handle
+    src._gripper_open_w, src._gripper_closed_w = 0.10, 0.00
+    src._gripper_vel, src._gripper_force = 0.05, 20.0
+    src._gripper_force_range = (5.0, 40.0)
+    period = int(1e9 / 15)
+    src._gripper_min_period_ns = period
+    src._gripper_deadband = 0.02
+
+    src.send_gripper(1.0, now_ns=0, force_n=30.0)
+    assert handle.Move.call_args[0] == pytest.approx((0.0, 0.05, 30.0))
+    src.send_gripper(1.0, now_ns=period + 1, force_n=30.2)  # same width, cap within 0.5 N
+    assert handle.Move.call_count == 1
+    src.send_gripper(1.0, now_ns=2 * period, force_n=12.0)  # same width, new cap -> resend
+    assert handle.Move.call_count == 2
+    assert handle.Move.call_args[0][2] == pytest.approx(12.0)
+    src.send_gripper(1.0, now_ns=3 * period, force_n=500.0)  # clamped to max_force
+    assert handle.Move.call_args[0][2] == pytest.approx(40.0)
+    src.send_gripper(1.0, now_ns=4 * period, force_n=0.1)  # clamped to min_force
+    assert handle.Move.call_args[0][2] == pytest.approx(5.0)
+    src.send_gripper(1.0, now_ns=5 * period, force_n=float("nan"))  # configured force
+    assert handle.Move.call_args[0][2] == pytest.approx(20.0)
+    src.send_gripper(1.0, now_ns=6 * period)  # no cap given: configured force, no resend
+    assert handle.Move.call_count == 5
+
+
+def test_brain_gripper_mailbox_carries_target_and_force_cap():
+    import math
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.brain.brain import Brain
+    from dual_flexiv_control.control import GRIPPER_COMMAND_DIM, gripper_spec
+    from dual_flexiv_control.configs import ControlChannelCfg
+
+    assert gripper_spec("right", ControlChannelCfg()).dim == GRIPPER_COMMAND_DIM == 2
+
+    class Writer:
+        def __init__(self, dim):
+            self.spec = SimpleNamespace(dim=dim)
+            self.samples = []
+
+        def write(self, value):
+            self.samples.append(np.asarray(value).copy())
+
+    brain = Brain.__new__(Brain)
+    wide, narrow = Writer(2), Writer(1)
+    brain._gripper_writers = {"right": wide, "left": narrow}
+    brain.command_gripper("right", 0.7)
+    brain.command_gripper("right", 1.0, 25.0)
+    brain.command_gripper("left", 0.4, 25.0)  # an old 1-wide mailbox gets the target only
+    assert wide.samples[0][0] == pytest.approx(0.7) and math.isnan(wide.samples[0][1])
+    np.testing.assert_allclose(wide.samples[1], [1.0, 25.0])
+    np.testing.assert_allclose(narrow.samples[0], [0.4])
+    brain.command_gripper("missing", 1.0, 5.0)  # no channel: no-op

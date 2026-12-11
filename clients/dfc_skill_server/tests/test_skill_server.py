@@ -335,6 +335,10 @@ def test_the_observation_carries_the_measured_finger_opening(tmp_path):
     rig = Rig(layout, skills=str(tmp_path))
     observation = rig.observation(streams)
     assert observation["observation.gripper.right"] == pytest.approx(0.0998)
+    published["right/gripper"] = np.array([0.021, 48.5, 0.0])
+    assert rig.observation(streams)["observation.gripper_force.right"] == pytest.approx(48.5)
     del published["right/gripper"]
-    assert "observation.gripper.right" not in rig.observation(streams)
+    observation = rig.observation(streams)
+    assert "observation.gripper.right" not in observation
+    assert "observation.gripper_force.right" not in observation
 

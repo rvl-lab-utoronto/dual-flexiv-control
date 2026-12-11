@@ -484,6 +484,11 @@ def run_stream_rollout(loop, stop_event) -> None:
                 for side, value in target.gripper.items():
                     row[layout.gripper_index(side)] = value
                     commanded_grippers.add(side)
+                for side, force in target.gripper_force.items():
+                    if force is None:  # back to the configured force
+                        executor.gripper_forces.pop(side, None)
+                    else:
+                        executor.gripper_forces[side] = force
                 executor.gripper_sides = gripper_allowed & commanded_grippers
                 executor.step(row)
                 last_posted.update(target.q)

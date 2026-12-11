@@ -17,6 +17,7 @@ the two categories never alias during discovery.
 from .channel import COMMAND
 from .channel import DEFAULT_COMMAND_FREQUENCY_HZ
 from .channel import GRIPPER
+from .channel import GRIPPER_COMMAND_DIM
 from .channel import SETPOINT
 from .channel import CommandCursor
 from .channel import action_dim
@@ -68,4 +69,5 @@ __all__ = [
     "COMMAND",
     "DEFAULT_COMMAND_FREQUENCY_HZ",
     "GRIPPER",
+    "GRIPPER_COMMAND_DIM",
 ]

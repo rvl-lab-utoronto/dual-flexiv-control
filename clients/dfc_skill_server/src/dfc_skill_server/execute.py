@@ -186,7 +186,7 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
     cancel = stop
     stop = threading.Event()
     lock = threading.Lock()
-    held: dict = {"q": None, "gripper": None}
+    held: dict = {"q": None, "gripper": None, "gripper_force": None}
     sender_errors: list[str] = []
 
     def sender() -> None:
@@ -196,6 +196,7 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
                 with lock:
                     q = {side: value.copy() for side, value in held["q"].items()}
                     gripper = None if held["gripper"] is None else dict(held["gripper"])
+                    force = None if held["gripper_force"] is None else dict(held["gripper_force"])
                 for side in sides:
                     episode.q(side, max_age_s=0.2)  # never command on frozen telemetry
                 if episode.rejected:
@@ -207,7 +208,10 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
                     episode.done(success=False, note="cancelled by the operator",
                                  error="the skill server was shut down during the run")
                     raise RuntimeError("cancelled by the operator")
-                episode.command(q, gripper)
+                if force:  # only once the program set one: an older service has no such field
+                    episode.command(q, gripper, gripper_force=force)
+                else:
+                    episode.command(q, gripper)
                 rate.sleep()
         except Exception as exc:  # reported to the model; the run ends below
             sender_errors.append(f"{type(exc).__name__}: {exc}" if not str(exc).startswith("cancelled")
@@ -252,6 +256,8 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
             with lock:
                 held["q"] = {side: command[side][rig.layout.field(side)] for side in sides}
                 held["gripper"] = {side: command[side]["gripper"] for side in gripper_sides} or None
+                held["gripper_force"] = {side: force for side, force in getattr(robot, "grip_force_limits", {}).items()
+                                         if side in gripper_sides} or None
             report["rows"] += 1
             rate.sleep()
             observation = rig.observation(episode.streams, task=episode.instruction, depth=depth)

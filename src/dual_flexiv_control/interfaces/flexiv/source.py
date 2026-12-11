@@ -21,6 +21,10 @@ from ...proprio import POSE_SIZE
 
 log = logging.getLogger(__name__)
 
+#: A grip force cap differing from the last sent one by less than this [N] does
+#: not by itself re-send ``Move`` (programs re-assert the cap every row).
+GRIPPER_FORCE_DEADBAND_N = 0.5
+
 
 def _quat_mult(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Hamilton product of two ``[qw, qx, qy, qz]`` quaternions."""
@@ -165,10 +169,12 @@ class FlexivSource:
         self._gripper_open_w: float = 0.0     # width [m] at normalized 0 (fully open)
         self._gripper_closed_w: float = 0.0   # width [m] at normalized 1 (fully closed)
         self._gripper_vel: float = 0.0        # Move velocity [m/s] (clamped to params)
-        self._gripper_force: float = 0.0      # Move force [N] (clamped to params)
+        self._gripper_force: float = 0.0      # default Move force [N] (clamped to params)
+        self._gripper_force_range = (0.0, 0.0)  # the gripper's [min_force, max_force]
         self._gripper_min_period_ns: int = 0  # throttle: 1 / move_rate_hz
         self._gripper_deadband: float = 0.0   # min normalized change to re-send
         self._gripper_last_val: float | None = None   # last commanded normalized value
+        self._gripper_last_force: float | None = None  # force cap [N] of the last Move
         self._gripper_last_send_ns: int = 0
 
     def open(self) -> None:
@@ -640,10 +646,12 @@ class FlexivSource:
         )
         # Clamp the requested Move velocity/force into the gripper's valid range.
         self._gripper_vel = float(np.clip(cfg.velocity, params.min_vel, params.max_vel))
-        self._gripper_force = float(np.clip(cfg.force, params.min_force, params.max_force))
+        self._gripper_force_range = (float(params.min_force), float(params.max_force))
+        self._gripper_force = float(np.clip(cfg.force, *self._gripper_force_range))
         self._gripper_min_period_ns = int(1e9 / max(1e-3, cfg.move_rate_hz))
         self._gripper_deadband = float(cfg.deadband)
         self._gripper_last_val = None
+        self._gripper_last_force = None
         self._gripper_last_send_ns = 0
         self._gripper_init_owed = bool(cfg.init_on_start and read_only and not home)
         self._gripper = gripper
@@ -654,16 +662,32 @@ class FlexivSource:
         )
         return True
 
-    def send_gripper(self, value: float, now_ns: int | None = None) -> None:
+    def gripper_force_limit(self, force_n: float | None) -> float:
+        """The ``Move`` force [N] for a requested cap: the configured force when
+        ``force_n`` is None or not finite, else ``force_n`` clamped to the
+        gripper's own ``[min_force, max_force]``."""
+        if force_n is None or not np.isfinite(force_n):
+            return self._gripper_force
+        return float(np.clip(float(force_n), *self._gripper_force_range))
+
+    def send_gripper(self, value: float, now_ns: int | None = None,
+                     force_n: float | None = None) -> None:
         """Drive the gripper toward normalized ``value`` (0=open, 1=closed).
+
+        ``force_n`` caps the grip force [N] (RDK ``Move`` force limit): the
+        fingers stop pushing at it, so closing on an object squeezes it with that
+        force. None (or NaN) uses ``GripperCfg.force``; any value is clamped to
+        the gripper's reported range.
 
         No-op until :meth:`setup_gripper` has run. Throttled to ``move_rate_hz`` and
         gated by ``deadband`` (against the last *sent* value) so the loop's high tick
-        rate doesn't flood the gripper with ``Move`` commands or dither it.
+        rate doesn't flood the gripper with ``Move`` commands or dither it. A
+        changed force cap re-sends even inside the deadband.
         """
         if self._gripper is None:
             return
         value = float(np.clip(value, 0.0, 1.0))
+        force = self.gripper_force_limit(force_n)
         now_ns = time.monotonic_ns() if now_ns is None else now_ns
         if self._gripper_last_val is not None:
             # After the first command: throttle to move_rate_hz and ignore sub-deadband
@@ -671,11 +695,14 @@ class FlexivSource:
             # leader's current position at session start regardless of timing.
             if now_ns - self._gripper_last_send_ns < self._gripper_min_period_ns:
                 return  # never exceed move_rate_hz
-            if abs(value - self._gripper_last_val) < self._gripper_deadband:
+            same_force = (self._gripper_last_force is not None
+                          and abs(force - self._gripper_last_force) < GRIPPER_FORCE_DEADBAND_N)
+            if abs(value - self._gripper_last_val) < self._gripper_deadband and same_force:
                 return  # no meaningful change since the last command
         width = self._gripper_open_w + value * (self._gripper_closed_w - self._gripper_open_w)
-        self._gripper.Move(float(width), self._gripper_vel, self._gripper_force)
+        self._gripper.Move(float(width), self._gripper_vel, force)
         self._gripper_last_val = value
+        self._gripper_last_force = force
         self._gripper_last_send_ns = now_ns
 
     def read_gripper_state(self) -> np.ndarray | None:
@@ -735,6 +762,8 @@ class FakeFlexivSource:
         #: Gripper sim state (no hardware): whether setup ran + last normalized value.
         self._gripper_ready = False
         self.last_gripper: float | None = None   # introspection hook for tests
+        self.last_gripper_force: float | None = None  # force cap [N] last asked for
+        self._gripper_force = 0.0                # GripperCfg.force (no clamp in sim)
         self.gripper_home_count = 0              # explicit/legacy home requests
         self._gripper_open_w = 0.1
         self._gripper_closed_w = 0.0
@@ -935,16 +964,25 @@ class FakeFlexivSource:
             float(cfg.closed_width) if cfg.closed_width is not None else 0.0
         )
         self._gripper_width = self._gripper_open_w
+        self._gripper_force = float(cfg.force)
         self._gripper_ready = True
         self._gripper_init_owed = bool(cfg.init_on_start and read_only and not home)
         if home or (cfg.init_on_start and not read_only):
             self.gripper_home_count += 1
         return True
 
-    def send_gripper(self, value: float, now_ns: int | None = None) -> None:
-        """Record the latest normalized gripper target (clamped) for introspection."""
+    def gripper_force_limit(self, force_n: float | None) -> float:
+        """Configured force when ``force_n`` is None/NaN, else ``force_n`` (sim: no range)."""
+        if force_n is None or not np.isfinite(force_n):
+            return self._gripper_force
+        return float(force_n)
+
+    def send_gripper(self, value: float, now_ns: int | None = None,
+                     force_n: float | None = None) -> None:
+        """Record the latest normalized gripper target (clamped) and force cap."""
         if self._gripper_ready:
             self.last_gripper = float(np.clip(value, 0.0, 1.0))
+            self.last_gripper_force = self.gripper_force_limit(force_n)
             self._gripper_width = self._gripper_open_w + self.last_gripper * (
                 self._gripper_closed_w - self._gripper_open_w
             )

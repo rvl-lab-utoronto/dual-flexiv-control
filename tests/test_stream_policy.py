@@ -214,6 +214,13 @@ def test_accepted_targets_are_handed_over_newest_first(gw):
     (lambda: _target(HOME, gripper={"right": float("nan")}), "outside [0, 1]"),
     (lambda: _target(HOME, gripper={"right": "closed"}), "not a number"),
     (lambda: _target(HOME, gripper=[1.0]), "gripper must map"),
+    (lambda: _target(HOME, gripper_force={"right": 0.0}), "must be positive and finite"),
+    (lambda: _target(HOME, gripper_force={"right": -5.0}), "must be positive and finite"),
+    (lambda: _target(HOME, gripper_force={"right": float("nan")}), "must be positive and finite"),
+    (lambda: _target(HOME, gripper_force={"right": float("inf")}), "must be positive and finite"),
+    (lambda: _target(HOME, gripper_force={"right": "hard"}), "gripper_force is not a number"),
+    (lambda: _target(HOME, gripper_force={"right": True}), "gripper_force is not a number"),
+    (lambda: _target(HOME, gripper_force=[30.0]), "gripper_force must map"),
     (lambda: b"\xc1", "undecodable"),
     (lambda: _target(HOME + 1.0), "jumps 1.000 rad"),
 ])
@@ -265,8 +272,30 @@ def test_gripper_targets_are_refused_for_an_arm_without_a_commandable_gripper(gw
         ws.send(_target(HOME, gripper={"right": 0.5}))
         status = msgpack.unpackb(ws.recv(timeout=3.0), raw=False)
         assert "no gripper" in status["last_reject"]
+        ws.send(_target(HOME, gripper_force={"right": 30.0}))
+        assert _wait(lambda: gateway.rejected == 2)
+        assert "no gripper" in gateway.last_reject
     finally:
         ws.close()
+
+
+def test_a_grip_force_cap_rides_with_the_target(gw):
+    gateway = gw.make()
+    with gw.client.wait_for_episode(3.0) as episode:
+        episode.command(q={"right": HOME}, gripper={"right": 1.0}, gripper_force={"right": 35})
+        assert _wait(lambda: gateway.accepted == 1)
+        assert gateway.newest().gripper_force == {"right": 35.0}
+        episode.command(q={"right": HOME}, gripper_force={"right": None})  # back to the default
+        assert _wait(lambda: gateway.accepted == 2)
+        assert gateway.newest().gripper_force == {"right": None}
+        episode.command(q={"right": HOME})
+        assert _wait(lambda: gateway.accepted == 3)
+        assert gateway.newest().gripper_force == {}
+        with pytest.raises(ValueError, match="positive number of newtons"):
+            episode.command(q={"right": HOME}, gripper_force={"right": 0})
+        with pytest.raises(ValueError, match="'left'"):
+            episode.command(q={"right": HOME}, gripper_force={"left": 20})
+    assert gateway.rejected == 0
 
 
 def test_jump_guard_scales_with_the_time_since_the_previous_target():
@@ -420,8 +449,11 @@ class _Brain:
         self.commands.append((side, np.asarray(setpoint, dtype=np.float64).copy(),
                               time.perf_counter()))
 
-    def command_gripper(self, side, value):
-        self.gripper_commands.append((side, float(value)))
+    def command_gripper(self, side, value, force_n=None):
+        if force_n is None:
+            self.gripper_commands.append((side, float(value)))
+        else:
+            self.gripper_commands.append((side, float(value), float(force_n)))
 
     def last_q(self, side):
         return next(sp[:7] for s, sp, _t in reversed(self.commands) if s == side)
@@ -771,6 +803,20 @@ def test_gripper_is_untouched_until_the_program_commands_it(rollout):
         assert _wait(lambda: len(run.brain.gripper_commands) > 0)
         assert {side for side, _v in run.brain.gripper_commands} == {"left"}
         assert run.brain.gripper_commands[-1] == ("left", 0.9)  # fractional target is preserved
+    run.join()
+
+
+def test_a_grip_force_cap_reaches_the_gripper_and_holds_until_reset(rollout):
+    run = rollout.make(num_timesteps=10_000)
+    run.start()
+    with rollout.client.wait_for_episode(3.0) as episode:
+        q = {"left": HOME, "right": HOME + 0.1}
+        episode.command(q=q, gripper={"left": 1.0}, gripper_force={"left": 35.0})
+        assert _wait(lambda: run.brain.gripper_commands[-1:] == [("left", 1.0, 35.0)])
+        episode.command(q=q, gripper={"left": 0.5})  # the cap holds until changed
+        assert _wait(lambda: run.brain.gripper_commands[-1:] == [("left", 0.5, 35.0)])
+        episode.command(q=q, gripper={"left": 0.5}, gripper_force={"left": None})
+        assert _wait(lambda: run.brain.gripper_commands[-1:] == [("left", 0.5)])  # configured force
     run.join()
 
 

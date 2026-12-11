@@ -82,3 +82,21 @@ def test_base_pose_maps_between_the_arms(robot):
     np.testing.assert_allclose(right @ point_right, left @ in_left)
     with pytest.raises(CodePolicyError):
         robot.base_pose("middle")
+
+
+def test_grip_force_cap_and_measured_grip_force(robot):
+    assert robot.grip_force_limits == {} and robot.grip_force("right") is None
+    robot.arm("right").set_grip_force("right", 30)  # a view sets it on the robot
+    assert robot.grip_force_limits == {"right": 30.0}
+    robot.set_grip_force("right", None)
+    assert robot.grip_force_limits == {"right": None}
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(CodePolicyError, match="positive number of newtons"):
+            robot.set_grip_force("right", bad)
+    with pytest.raises(CodePolicyError, match="unknown side"):
+        robot.set_grip_force("middle", 10)
+    state = np.zeros(robot.layout.state_slice("right", "q").stop, dtype=np.float32)
+    robot._observe({"observation.state": state, "observation.gripper.right": 0.02,
+                    "observation.gripper_force.right": 48.5})
+    assert robot.grip_force("right") == pytest.approx(48.5)
+    assert robot.gripper_width("right") == pytest.approx(0.02)

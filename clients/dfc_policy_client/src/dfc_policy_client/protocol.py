@@ -49,7 +49,13 @@ Program -> service
 
     {"type": "target", "t_ns": int,           # CLOCK_MONOTONIC at send time
      "q": {side: [float]*dof},                # joint positions [rad]
-     "gripper": {side: float}}                # optional, 0 = open .. 1 = closed
+     "gripper": {side: float},                # optional, 0 = open .. 1 = closed
+     "gripper_force": {side: float | None}}   # optional, grip force cap [N]
+
+  ``gripper_force`` caps how hard that arm's gripper squeezes, from this target
+  until changed; ``None`` goes back to the arm's configured force. The arm
+  clamps it to the gripper's own force range. A service older than this field
+  ignores it (the configured force applies).
 
 ``done`` — the program has finished the episode; the service ends the run and
 saves the recording::

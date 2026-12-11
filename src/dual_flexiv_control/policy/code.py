@@ -303,6 +303,10 @@ class Robot:
         self._looked = False
         self._last_look_ns = -1
         self._wrench: dict[str, np.ndarray] = {}
+        self._gripper: dict[str, float] = {}
+        self._grip_force: dict[str, float] = {}
+        #: ``{side: N or None}`` grip force caps set by :meth:`set_grip_force`.
+        self.grip_force_limits: dict[str, float | None] = {}
         self.tools = tools
         self._policy_streams = None
         self._kinematics_urdf = kinematics_urdf
@@ -354,6 +358,9 @@ class Robot:
         prefix = "observation.gripper."
         self._gripper = {key[len(prefix):]: float(value)
                          for key, value in obs.items() if key.startswith(prefix)}
+        prefix = "observation.gripper_force."
+        self._grip_force = {key[len(prefix):]: float(value)
+                            for key, value in obs.items() if key.startswith(prefix)}
         if self._looked:  # the program looked at the previous observation
             self._last_look_ns = self._observed_ns
         self._observed_ns, self._looked = time.monotonic_ns(), False
@@ -478,6 +485,32 @@ class Robot:
         before relying on the fingers.
         """
         return getattr(self, "_gripper", {}).get(side)
+
+    def grip_force(self, side: str) -> float | None:
+        """Measured grip force of ``side``'s gripper [N], or None if the run supplies none.
+
+        One number for the whole gripper: how hard the jaws squeeze, as the
+        gripper reports it. Near 0 with nothing held, drifting by a newton or two;
+        it says nothing about which finger touches what. Refreshes with the joint
+        state.
+        """
+        return self._grip_force.get(side)
+
+    def set_grip_force(self, side: str, newtons: float | None) -> None:
+        """Cap how hard ``side``'s gripper squeezes, from the next row on.
+
+        The gripper closes toward its target but stops pushing at ``newtons``,
+        so closing (gripper 1) on an object grips it with about that force. The
+        cap holds until set again; ``None`` goes back to the arm's configured
+        force. The arm clamps the value to the gripper's own force range.
+        """
+        if side not in self._q_slices:
+            raise CodePolicyError(f"unknown side {side!r}; driven sides: {list(self.sides)}")
+        if newtons is not None:
+            newtons = float(newtons)
+            if not 0.0 < newtons < math.inf:
+                raise CodePolicyError(f"grip force must be a positive number of newtons, got {newtons}")
+        self.grip_force_limits[side] = newtons
 
     def home(self, side: str) -> np.ndarray:
         """Configured home joint positions of ``side`` (``task.collection.start_qpos``)."""

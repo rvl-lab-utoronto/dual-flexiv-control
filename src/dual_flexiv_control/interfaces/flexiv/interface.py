@@ -825,7 +825,11 @@ class FlexivInterface(StreamProducerNode):
                     g = grip_reader.latest()
                     if g.n:
                         try:
-                            self._source.send_gripper(float(g.newest[0]), t_ns)
+                            # [value, force cap N]; NaN (or an old 1-wide mailbox)
+                            # leaves the configured force.
+                            grip = np.ravel(g.newest)
+                            force = float(grip[1]) if grip.size > 1 else None
+                            self._source.send_gripper(float(grip[0]), t_ns, force_n=force)
                         except Exception:  # noqa: BLE001 - gripper is non-critical to arm motion
                             log.exception("[%s] gripper command failed; disabling for session", self.name)
                             self._source.stop_gripper()

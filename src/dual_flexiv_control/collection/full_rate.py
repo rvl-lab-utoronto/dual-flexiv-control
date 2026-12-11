@@ -32,6 +32,8 @@ def _value_metadata(stream_name: str, dim: int) -> tuple[list[str], list[str]]:
         )
     if stream_name.startswith("cmd/") and signal == "gripper" and dim == 1:
         return ["command"], ["normalized"]
+    if stream_name.startswith("cmd/") and signal == "gripper" and dim == 2:
+        return ["command", "force_cap"], ["normalized", "N"]
     if stream_name.startswith(("factr/", "factr/raw/")):
         return (
             [f"joint_{index}" for index in range(max(0, dim - 1))] + ["gripper"],

@@ -170,3 +170,10 @@ def test_episode_recorder_keeps_lerobot_rows_separate_from_source_rate_samples(t
     assert episode["streams"] == {"left/q": 3}
     table = pq.read_table(tmp_path / episode["path"] / "samples.parquet")
     assert table.num_rows == 3
+
+
+def test_gripper_command_with_force_cap_is_labelled():
+    from dual_flexiv_control.collection.full_rate import _value_metadata
+
+    assert _value_metadata("cmd/right/gripper", 2) == (["command", "force_cap"], ["normalized", "N"])
+    assert _value_metadata("cmd/right/gripper", 1) == (["command"], ["normalized"])

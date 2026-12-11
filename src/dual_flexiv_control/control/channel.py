@@ -32,12 +32,16 @@ DEFAULT_COMMAND_FREQUENCY_HZ = 200.0
 #: Logical leaf names for an arm's control channels. ``setpoint`` (high-rate,
 #: latest-wins joint/cartesian targets) and ``command`` (reliable discrete events)
 #: are always present for a control-enabled arm; ``gripper`` is an optional
-#: latest-wins mailbox carrying the normalized (0..1) gripper target, opened only
+#: latest-wins mailbox carrying ``[target, force_cap_n]``: the normalized (0..1)
+#: gripper target and the grip force cap [N] (NaN: the arm's configured
+#: ``GripperCfg.force``), opened only
 #: when the arm has ``gripper.enabled`` (kept off the joint setpoint vector so the
 #: per-kind control schema stays orthogonal to whether a gripper is attached).
 SETPOINT = "setpoint"
 COMMAND = "command"
 GRIPPER = "gripper"
+#: Width of the gripper mailbox: ``[normalized target, force cap N]``.
+GRIPPER_COMMAND_DIM = 2
 
 
 def control_channel_name(side: str, leaf: str) -> str:
@@ -59,7 +63,7 @@ def gripper_spec(side: str, ch_cfg) -> StreamSpec:
     """
     return StreamSpec(
         name=gripper_channel_name(side),
-        dim=1,
+        dim=GRIPPER_COMMAND_DIM,
         capacity=ch_cfg.setpoint_capacity,
         dtype=ch_cfg.dtype,
         rate_hz=ch_cfg.rate_hz,

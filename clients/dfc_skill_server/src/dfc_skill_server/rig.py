@@ -158,7 +158,10 @@ class Rig:
             except KeyError:
                 gripper = None
             if gripper is not None:
-                observation[f"observation.gripper.{side}"] = float(np.ravel(gripper)[0])
+                gripper = np.ravel(gripper)
+                observation[f"observation.gripper.{side}"] = float(gripper[0])
+                if gripper.size > 1:  # [width_m, force_N, is_moving]: robot.grip_force
+                    observation[f"observation.gripper_force.{side}"] = float(gripper[1])
         for stream, frame in self.frames(streams, max_age_s=max_age_s).items():
             observation[f"observation.images.{camera_key(stream)}"] = frame
         if depth:

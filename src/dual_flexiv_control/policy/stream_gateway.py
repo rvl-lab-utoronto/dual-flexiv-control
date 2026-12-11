@@ -11,7 +11,8 @@ configuration. It exists only while an eval run with ``policy.kind=stream`` is
 live, admits one commanding program, and validates every target before the
 rollout (:mod:`.stream`) is allowed to see it:
 
-* well-formed: known arm, right length, finite, gripper within ``[0, 1]``;
+* well-formed: known arm, right length, finite, gripper within ``[0, 1]``,
+  grip force cap positive and finite (the arm clamps it to the gripper's range);
 * fresh: sent no more than ``max_age_ms`` ago on the shared monotonic clock;
 * reachable: no further from the previous accepted target than the arm's
   velocity cap covers in the time since (the *jump guard*);
@@ -38,11 +39,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import socket
 import threading
 import time
 from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 
@@ -137,6 +140,10 @@ class StreamTarget:
 
     received_ns: int
     """When the gateway accepted it (CLOCK_MONOTONIC ns)."""
+
+    gripper_force: dict = field(default_factory=dict)
+    """``{side: N or None}`` grip force cap from this target on (None: back to the
+    arm's configured force); only the sides the program named."""
 
 
 class StreamGateway:
@@ -541,7 +548,7 @@ class StreamGateway:
         if isinstance(parsed, str):
             self._reject(parsed)
             return
-        q, gripper, t_ns = parsed
+        q, gripper, gripper_force, t_ns = parsed
         if self._drop_if_late(t_ns):
             return
         with self._lock:
@@ -561,7 +568,8 @@ class StreamGateway:
                 for side, target in q.items():
                     self._reference[side] = (target, now)
                 self._newest = StreamTarget(
-                    seq=self.accepted, q=q, gripper=gripper, t_ns=t_ns, received_ns=now
+                    seq=self.accepted, q=q, gripper=gripper, t_ns=t_ns, received_ns=now,
+                    gripper_force=gripper_force,
                 )
                 self.accepted += 1
                 self.last_accept_ns = now
@@ -569,7 +577,7 @@ class StreamGateway:
             self._reject(reason)
 
     def _parse(self, message: dict, now: int):
-        """``(q, gripper, t_ns)`` for a well-formed target; else why it is rejected."""
+        """``(q, gripper, gripper_force, t_ns)`` for a well-formed target; else why it is rejected."""
         t_ns = message.get("t_ns")
         if isinstance(t_ns, bool) or not isinstance(t_ns, int):
             return "target has no integer t_ns timestamp"
@@ -607,7 +615,24 @@ class StreamGateway:
                 if not 0.0 <= value <= 1.0:  # also false for NaN
                     return f"{side}: gripper target {value} is outside [0, 1]"
                 gripper[side] = value
-        return q, gripper, t_ns
+        gripper_force: dict = {}
+        raw_force = message.get("gripper_force")
+        if raw_force is not None:
+            if not isinstance(raw_force, dict):
+                return "gripper_force must map arm -> newtons"
+            for side, value in raw_force.items():
+                if side not in self.gripper_sides:
+                    return f"arm {side!r} has no gripper this run can command"
+                if value is None:  # back to the arm's configured force
+                    gripper_force[side] = None
+                    continue
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return f"{side}: gripper_force is not a number"
+                value = float(value)
+                if not 0.0 < value < math.inf:  # also false for NaN
+                    return f"{side}: gripper_force {value} N must be positive and finite"
+                gripper_force[side] = value
+        return q, gripper, gripper_force, t_ns
 
     def allowed_jump(self, dt_s: float) -> float | None:
         """Largest per-joint step [rad] accepted ``dt_s`` after the previous target."""

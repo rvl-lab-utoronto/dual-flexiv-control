@@ -11,6 +11,7 @@ samples of any signal. It owns no streams of its own; it is a pure consumer.
 from __future__ import annotations
 
 import logging
+import math
 
 import numpy as np
 
@@ -189,16 +190,19 @@ class Brain:
         writer = self._command_writers[side]
         writer.write(command.encode(writer.spec.dim))
 
-    def command_gripper(self, side: str, value: float) -> None:
+    def command_gripper(self, side: str, value: float, force_n: float | None = None) -> None:
         """Post a normalized (0..1) gripper target for one arm (latest-wins).
 
+        ``force_n`` caps the grip force [N]; None leaves the arm's configured
+        ``GripperCfg.force``. The arm clamps it to the gripper's own range.
         No-op for an arm without a gripper channel (gripper disabled) — the caller
         may post unconditionally. The arm maps the fraction to a physical width and
         drives the gripper; see :class:`~dual_flexiv_control.configs.GripperCfg`.
         """
         writer = self._gripper_writers.get(side)
         if writer is not None:
-            writer.write(np.array([float(value)], dtype=np.float64))
+            sample = [float(value), math.nan if force_n is None else float(force_n)]
+            writer.write(np.array(sample[: writer.spec.dim], dtype=np.float64))
 
     @property
     def gripper_sides(self) -> list[str]:

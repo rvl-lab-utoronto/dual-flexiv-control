@@ -195,11 +195,14 @@ class Episode:
 
     # -- commanding -----------------------------------------------------------------
 
-    def command(self, q: dict, gripper: dict | None = None) -> bool:
+    def command(self, q: dict, gripper: dict | None = None,
+                gripper_force: dict | None = None) -> bool:
         """Send one absolute joint target per arm; False once the run has ended.
 
         ``q`` maps side -> joint positions [rad]; arms left out hold their last
         target. ``gripper`` optionally maps side -> 0 (open) .. 1 (closed).
+        ``gripper_force`` optionally maps side -> grip force cap [N] (or None
+        for the arm's configured force); it holds until changed.
         Raises :class:`ValueError` for a target this program could never have
         meant (unknown arm, wrong length, NaN) — those are bugs, not run events.
         """
@@ -225,6 +228,17 @@ class Episode:
                 if not 0.0 <= value <= 1.0:
                     raise ValueError(f"gripper target for {side!r} must be in [0, 1], got {value}")
                 message["gripper"][str(side)] = value
+        if gripper_force:
+            message["gripper_force"] = {}
+            for side, value in gripper_force.items():
+                if not self.has_gripper(side):
+                    raise ValueError(f"arm {side!r} has no gripper to command")
+                if value is not None:
+                    value = float(value)
+                    if not 0.0 < value < float("inf"):
+                        raise ValueError(f"gripper_force for {side!r} must be a positive "
+                                         f"number of newtons, got {value}")
+                message["gripper_force"][str(side)] = value
         message["t_ns"] = time.monotonic_ns()
         return self._send(message)
 

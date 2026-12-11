@@ -731,7 +731,9 @@ class GripperCfg:
     """``Move`` velocity [m/s], clamped to the gripper's reported ``[min,max]_vel``."""
 
     force: float = 20.0
-    """``Move`` force [N], clamped to the gripper's reported ``[min,max]_force``."""
+    """``Move`` force [N], clamped to the gripper's reported ``[min,max]_force``: the
+    default grip force cap. A stream program can set its own per arm
+    (``gripper_force`` in a target, ``robot.set_grip_force``)."""
 
     move_rate_hz: float = 15.0
     """Max ``Move`` command rate. The arm loop is faster (``ArmCfg.rate_hz``);

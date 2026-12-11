@@ -126,6 +126,9 @@ class ActionExecutor:
         self._warned_sides: set[str] = set()
         self._last_commands: dict[str, np.ndarray] = {}
         self._last_grippers: dict[str, float] = {}
+        #: ``{side: N}`` grip force cap sent with that arm's gripper target; an
+        #: arm left out uses its configured ``GripperCfg.force``. Stays until changed.
+        self.gripper_forces: dict[str, float] = {}
 
     def capture_holds(self, snapshot: dict) -> None:
         """Latch measured values required by control kinds such as force."""
@@ -235,4 +238,8 @@ class ActionExecutor:
         for side, setpoint in self._last_commands.items():
             self.brain.command(side, setpoint)
             if side in self._last_grippers:
-                self.brain.command_gripper(side, self._last_grippers[side])
+                force = self.gripper_forces.get(side)
+                if force is None:
+                    self.brain.command_gripper(side, self._last_grippers[side])
+                else:
+                    self.brain.command_gripper(side, self._last_grippers[side], force)
