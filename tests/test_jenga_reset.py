@@ -1,0 +1,218 @@
+"""The Jenga reset's own reasoning (cijntje-skills: skills/jenga_reset.py), without a robot.
+
+Where the tower's slots are, how the tower is read back from what the cameras
+fit, how a block is fitted from depth, and when the gripper has room. The
+library comes from ``DFC_SKILLS_DIR`` (default: the cijntje-skills checkout).
+"""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from dual_flexiv_control.policy.code import load_skill_library
+
+skills = load_skill_library()
+if "jenga_reset_tower" not in skills.names():
+    pytest.skip("the skills checkout has no jenga_reset", allow_module_level=True)
+
+L, W, H = 0.145, 0.0465, 0.03
+#: Table top at z = 0 in a base frame with z up; mount frame = base frame.
+CAL = {"table": {"pose": np.diag([1.0, 1.0, 1.0, 1.0]) + np.array(
+    [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, -0.05], [0, 0, 0, 0]]), "size": [1.6, 1.0, 0.1]},
+       "side": "right"}
+ROBOT = SimpleNamespace(base_pose=lambda side: np.eye(4))
+
+
+def site():
+    return skills.jenga_reset_site(ROBOT, CAL, [0.15, 0.05, H], site_xy=(0.0, 0.5), width_m=W,
+                                   gap_m=0.02)
+
+
+def block_at(top, along, face="flat", tilt=0.0):
+    along = np.asarray(along, float) / np.linalg.norm(along)
+    normal = np.array([0.0, 0.0, 1.0])
+    size = {"flat": [L, W], "side": [L, H], "end": [W, H]}[face]
+    thick = {"flat": H, "side": W, "end": L}[face]
+    top = np.asarray(top, float)
+    return {"face": face, "top": top, "normal": normal, "along": along,
+            "across": np.cross(normal, along), "size_m": size, "thickness_m": thick,
+            "center": top - normal * thick / 2, "height_m": float(top[2]), "tilt_deg": tilt,
+            "covered": 0, "complete": True}
+
+
+def test_slots_alternate_and_outer_blocks_are_laid_out_by_the_gap():
+    s = site()
+    assert np.allclose(s["center"], [0.0, 0.5, 0.0])
+    bottom = skills.jenga_reset_slot(s, 0, 0)
+    assert np.allclose(bottom["top"], [0.0, 0.5, H]) and np.allclose(abs(bottom["along"]), [0, 1, 0])
+    second = skills.jenga_reset_slot(s, 1, 1)
+    assert np.allclose(abs(second["along"]), [1, 0, 0])
+    assert second["top"][2] == pytest.approx(2 * H)
+    laid = skills.jenga_reset_slot(s, 1, 1, laid=True)
+    assert np.linalg.norm(laid["top"] - second["top"]) == pytest.approx(0.02)
+    assert float((laid["top"] - s["center"]) @ second["across"]) == pytest.approx(W + 0.02)
+
+
+def tower_blocks(s, layers, missing=()):
+    out = []
+    for layer in range(layers):
+        for slot in (-1, 0, 1):
+            if (layer, slot) in missing:
+                continue
+            spec = skills.jenga_reset_slot(s, layer, slot)
+            out.append(block_at(spec["top"], spec["along"]))
+    return out
+
+
+def test_tower_is_read_back_layer_by_layer():
+    s = site()
+    state = skills.jenga_reset_tower(s, tower_blocks(s, 2, missing=[(1, -1), (1, 1)]), 6)
+    assert state["layers"] == 1 and state["next"] == (1, -1)
+    assert not state["junk"] and not state["pile_on_site"]
+    assert skills.jenga_reset_tower(s, tower_blocks(s, 6), 6)["next"] is None
+    assert skills.jenga_reset_tower(s, [], 6)["next"] == (0, 0)
+
+
+def test_an_outer_block_still_out_is_loose_until_pushed_in():
+    s = site()
+    blocks = tower_blocks(s, 1, missing=[(0, 1)])
+    laid = skills.jenga_reset_slot(s, 0, 1, laid=True)
+    blocks.append(block_at(laid["top"], laid["along"]))
+    state = skills.jenga_reset_tower(s, blocks, 6)
+    assert (0, 1) in state["slots"] and state["loose"] == [(0, 1)]
+    assert state["next"] == (1, 0)
+
+
+def test_a_block_lying_across_the_place_makes_it_a_pile():
+    s = site()
+    blocks = tower_blocks(s, 1)
+    # A block on top, turned 30 degrees: it fits no slot and lies inside the square.
+    blocks.append(block_at([0.01, 0.5, 2 * H], [math.sin(0.5), math.cos(0.5), 0.0]))
+    state = skills.jenga_reset_tower(s, blocks, 6)
+    assert state["pile_on_site"] and len(state["junk"]) == 4 and state["next"] == (0, 0)
+
+
+def test_a_block_at_layer_height_with_nothing_seen_under_it_is_not_a_tower():
+    s = site()
+    spec = skills.jenga_reset_slot(s, 1, 0)
+    lone = block_at(spec["top"], spec["along"])
+    scene = np.array([[0.3, 0.3, 0.01]])                  # depth, but none inside the square
+    state = skills.jenga_reset_tower(s, [lone], 6, scene=scene)
+    assert state["pile_on_site"] and state["next"] == (0, 0)
+    # The same block with the layer under it seen from the side is the tower's second layer.
+    under = np.array([[x, 0.5 - L / 2 + 0.002, z] for x in np.linspace(-0.07, 0.07, 30)
+                      for z in (0.01, 0.015, 0.02)])
+    state = skills.jenga_reset_tower(s, [lone], 6, scene=under)
+    assert not state["pile_on_site"] and state["layers"] == 1
+
+
+
+def test_after_a_pile_only_layers_seen_or_laid_hold_up_the_next():
+    s = site()
+    outer = skills.jenga_reset_slot(s, 1, 1)
+    leftover = block_at(outer["top"], outer["along"])
+    under = np.array([[x, 0.5 - L / 2 + 0.002, z] for x in np.linspace(-0.07, 0.07, 30)
+                      for z in (0.01, 0.015, 0.02)])         # what is left of the pile
+    state = skills.jenga_reset_tower(s, [leftover], 6, scene=under, built=[])
+    assert not state["slots"] and state["junk"] == [leftover] and state["pile_on_site"]
+    # Layer 0 laid by the run itself: the same block is the second layer's outer one.
+    built = [[0, -1], [0, 0], [0, 1]]
+    state = skills.jenga_reset_tower(s, [leftover], 6, scene=under, built=built)
+    assert (1, 1) in state["slots"] and state["next"] == (1, 0) and not state["junk"]
+
+
+def render_box(camera, frame, size, thick, shape=(480, 640)):
+    """Depth image of a box (top face at ``frame``'s origin, z out of it) on an empty table."""
+    K, T = np.asarray(camera["K"]), np.asarray(camera["T_base_camera"])
+    height, width = shape
+    v, u = np.mgrid[0:height, 0:width]
+    rays = np.linalg.inv(K) @ np.stack([u.ravel(), v.ravel(), np.ones(u.size)])
+    origin, dirs = T[:3, 3], (T[:3, :3] @ rays).T
+    best = np.full(u.size, np.inf)
+    # The table (z = 0)
+    t = -origin[2] / dirs[:, 2]
+    best = np.where(t > 0, t, best)
+    # The box: slab test in its frame
+    R, c = frame[:3, :3], frame[:3, 3]
+    o = R.T @ (origin - c)
+    d = dirs @ R
+    low, high = np.array([-size[0] / 2, -size[1] / 2, -thick]), np.array([size[0] / 2, size[1] / 2, 0])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t1, t2 = (low - o) / d, (high - o) / d
+    near = np.max(np.minimum(t1, t2), axis=1)
+    far = np.min(np.maximum(t1, t2), axis=1)
+    hit = (near <= far) & (near > 0)
+    mask = hit & (near < best)
+    best = np.where(mask, near, best)
+    z = best * (np.linalg.inv(T[:3, :3]) @ dirs.T)[2]
+    return z.reshape(shape).astype(np.float32), mask.reshape(shape)
+
+
+CAMERA = {"K": [[390.0, 0, 320.0], [0, 390.0, 240.0], [0, 0, 1]],
+          # 0.45 m up, looking down and forward at 40 degrees from vertical
+          "T_base_camera": None}
+
+
+def camera():
+    tilt = math.radians(40)
+    R = np.array([[1, 0, 0], [0, -math.cos(tilt), math.sin(tilt)], [0, -math.sin(tilt), -math.cos(tilt)]])
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = [0.0, 0.2, 0.45]
+    return dict(CAL, K=CAMERA["K"], T_base_camera=T)
+
+
+@pytest.mark.parametrize("face,size,thick", [("flat", (L, W), H), ("side", (L, H), W),
+                                             ("end", (W, H), L)])
+def test_a_block_is_fitted_with_the_face_it_shows(face, size, thick):
+    cam = camera()
+    yaw = math.radians(25)
+    frame = np.eye(4)
+    frame[:3, 0] = [math.cos(yaw), math.sin(yaw), 0]
+    frame[:3, 1] = [-math.sin(yaw), math.cos(yaw), 0]
+    frame[:3, 3] = [0.02, 0.5, thick]
+    depth, mask = render_box(cam, frame, size, thick)
+    blocks = skills.jenga_pile_blocks(cam, depth, np.isfinite(depth), [(0.9, mask)],
+                                      [0.15, 0.05, H], erode_px=1)
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert block["face"] == face
+    assert np.linalg.norm(block["top"] - frame[:3, 3]) < 0.006
+    assert block["tilt_deg"] < 3.0     # narrow faces: RANSAC on a 30 mm strip
+    if face != "end":
+        assert abs(float(block["along"] @ frame[:3, 0])) > math.cos(math.radians(3))
+
+
+def face_points(top, along, size, thick, step=0.003):
+    """Points on the top and long sides of a block (as depth would give them)."""
+    along = np.asarray(along, float)
+    across = np.cross([0, 0, 1.0], along)
+    pts = []
+    for a in np.arange(-size[0] / 2, size[0] / 2 + 1e-9, step):
+        for b in np.arange(-size[1] / 2, size[1] / 2 + 1e-9, step):
+            pts.append(top + along * a + across * b)
+        for z in np.arange(0, thick, step):
+            for b in (-size[1] / 2, size[1] / 2):
+                pts.append(top + along * a + across * b - np.array([0, 0, z]))
+    return np.array(pts)
+
+
+def test_a_grip_needs_room_for_the_fingers_beside_the_block():
+    target = block_at([0.0, 0.5, H], [0, 1, 0])
+    up = np.array([0.0, 0.0, 1.0])
+    alone = face_points(target["top"], target["along"], (L, W), H)
+    assert skills.jenga_reset_grips(target, alone, W, H, up=up)
+    # A neighbour touching one long side leaves no room for that finger.
+    touching = np.vstack([alone, face_points(np.array([W, 0.5, H]), [0, 1, 0], (L, W), H)])
+    assert not skills.jenga_reset_grips(target, touching, W, H, up=up)
+    # 4 cm apart, the finger fits between them.
+    apart = np.vstack([alone, face_points(np.array([W + 0.04, 0.5, H]), [0, 1, 0], (L, W), H)])
+    grips = skills.jenga_reset_grips(target, apart, W, H, up=up)
+    assert grips and grips[0]["blocked"] == 0
+    # A block twice as high right beside it: the gripper body would land on it.
+    tall = np.vstack([alone, face_points(np.array([W / 2 + 0.06, 0.5, 3 * H]), [0, 1, 0], (L, W), 3 * H)])
+    assert all(g["open_m"] < 0.09 for g in skills.jenga_reset_grips(target, tall, W, H, up=up))

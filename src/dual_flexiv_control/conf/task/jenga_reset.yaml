@@ -1,0 +1,15 @@
+defaults:
+  - wooden_jenga_handoff
+  - _self_
+
+language_instruction: "Build the Jenga tower again from the blocks on the table: the right arm lays them three to a layer, the left arm only pushes."
+collection:
+  repo_id: dfc/jenga_reset
+  # The hand-off round's starting poses, so a round can start where the reset ends.
+  # Left: its gripper does not work and stays closed. Right: the side view of the tower.
+  start_qpos:
+    left: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
+    right: [0.6747961, -0.34336057, -0.33904409, 1.92398345, 0.09854607, 0.63566744, -1.07569933]
+eval:
+  # 30 min at 15 Hz: about 20 blocks, each a look, a pick and a place (60 to 80 s).
+  num_timesteps: 27000
