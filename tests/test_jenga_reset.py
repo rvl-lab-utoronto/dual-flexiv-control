@@ -300,3 +300,17 @@ def test_a_block_slid_instead_of_carried_gives_its_spot_back():
     assert ctx["spots_taken"] == []
     # Two grips fail, then the block is shoved: the stubborn-block path, not "no free place".
     assert [a["kind"] for a in ctx["report"]["actions"]] == ["pick", "slide", "pick", "slide", "shove"]
+
+
+def test_a_rolled_push_keeps_its_fingertips_and_its_pushing_face():
+    """The roll tried when straight down cannot be planned turns the tool about the push
+    direction through the fingertips: they stay put and the fingers still face the push."""
+    ns = _skill_namespace()
+    d, up = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])
+    start = ns["_pose"](np.array([0.4, 0.1, 0.05]), -up, d)
+    tips = start[:3, 3] + start[:3, 2] * ns["_TIP_M"]
+    for roll in ns["_PUSH_ROLLS_RAD"]:
+        rolled = ns["_tilted"](start, d, roll)
+        np.testing.assert_allclose(rolled[:3, 3] + rolled[:3, 2] * ns["_TIP_M"], tips, atol=1e-12)
+        np.testing.assert_allclose(rolled[:3, 0], d, atol=1e-12)          # closing axis: the push
+        assert math.degrees(math.acos(float(rolled[:3, 2] @ -up))) == pytest.approx(40.0)

@@ -213,3 +213,19 @@ def test_the_viewer_draws_the_cameras_where_the_calibration_puts_them(tmp_path):
     path.write_text(json.dumps({"side": "right"}))
     assert rig.follow(str(path)) and rig.drawn == [] and frame.removed
     assert "none" in rig.summary()
+
+
+def test_a_goal_is_checked_against_the_planners_scene_without_planning(model):
+    facade = planning(model)
+    assert facade.clear("right", HOME) == (True, None)
+    world = facade._world("right", obstacles=[])
+    rng = np.random.default_rng(3)
+    goal = next(q for q in (rng.uniform(model.lower, model.upper) for _ in range(5000))
+                if not world.valid(q) and "static camera" in world.last_collision)
+    ok, touching = facade.clear("right", goal)
+    assert not ok and "static camera" in touching
+    # A task box where the arm stands is part of the check too.
+    flange = model.fk(HOME)
+    box = {"pose": flange.tolist(), "size": [0.05, 0.05, 0.05], "name": "block"}
+    ok, touching = facade.clear("right", HOME, obstacles=[box])
+    assert not ok and "block" in touching

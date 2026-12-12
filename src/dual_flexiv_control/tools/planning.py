@@ -610,6 +610,14 @@ class RobotPlanning:
         return self._call(self.planner.cartesian, self.kinematics._q(side, start), target,
                           obstacles=obstacles, scene=partial(self._world, side), **kwargs)
 
+    def clear(self, side, q, *, obstacles=(), clearance_m=0.005):
+        """``(ok, what it would touch or None)`` for ``side`` standing at joints ``q``: the
+        planner's own check (same scene, same 2 cm floor), without planning a move. For
+        choosing among goals before spending a plan on one."""
+        world = self._world(side, obstacles=obstacles, clearance_m=clearance_m)
+        ok = world.valid(q)
+        return ok, (None if ok else world.last_collision)
+
     def _world(self, side, *, obstacles, other_arms=(), tool_boxes=(), clearance_m=0.005):
         """``side``'s view of the rig scene, with this call's task boxes and the other arm placed."""
         from .mesh_collision import ArmCollisionWorld, MeshCollisionError
