@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("pinocchio")
 
-from dual_flexiv_control.tools.kinematics import ArmKinematics  # noqa: E402
+from dual_flexiv_control.tools.kinematics import POSTURE_COST, ArmKinematics  # noqa: E402
 
 HOME = np.array([0.6748, -0.3434, -0.3390, 1.9240, 0.0985, 0.6357, -1.0757])   # the right arm's task home
 ELBOW_FLIPPED = np.array([1.56, -2.24, 1.37, -1.03, -1.57, -0.20, 2.08])        # reached on 2026-12-11
@@ -25,8 +25,8 @@ def test_posture_keeps_the_redundant_joint_near_the_seed_and_still_reaches(arm):
     for _ in range(12):
         goal = np.clip(HOME + rng.uniform(-0.35, 0.35, 7), arm.lower + 0.1, arm.upper - 0.1)
         target = arm.fk(goal)
-        a = arm.ik(target, HOME, max_joint_delta=None)
-        b = arm.ik(target, HOME, max_joint_delta=None, posture_cost=0)
+        a = arm.ik(target, HOME, max_joint_delta=None, posture_cost=POSTURE_COST)
+        b = arm.ik(target, HOME, max_joint_delta=None)          # plain ik: no posture term
         assert a.position_error_m <= 1e-4 and a.orientation_error_rad <= 1e-3
         with_posture.append(np.linalg.norm(a.q - HOME))
         without.append(np.linalg.norm(b.q - HOME))

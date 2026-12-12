@@ -91,6 +91,9 @@ class IKGoal:
     sweep_m: float       # how far the elbow, wrist and TCP travel getting there from the start
 
 
+#: The posture pull ``nearest_ik`` gives ``ik`` (plain ``ik`` has none by default).
+POSTURE_COST = 1e-3
+
 class ArmKinematics:
     """Serial URDF chain, using soft joint bounds when declared by the vendor.
 
@@ -268,7 +271,7 @@ class ArmKinematics:
 
     def ik(self, target, seed, *, tool=None, max_joint_delta=0.75,
            position_tolerance_m=1e-4, orientation_tolerance_rad=1e-3, max_evaluations=300,
-           posture_cost=1e-3):
+           posture_cost=0.0):
         """Joint angles reaching TCP ``target`` from ``seed``, inside the joint bounds.
 
         pink's differential IK (a small QP per step, joint bounds as hard
@@ -278,7 +281,8 @@ class ArmKinematics:
         the error stops falling (a bound or the reach is in the way) or after
         ``max_evaluations`` steps.
 
-        ``posture_cost`` (0: none) adds pink's posture task toward the seed: the
+        ``posture_cost`` (default 0: none; ``nearest_ik`` uses ``POSTURE_COST``)
+        adds pink's posture task toward the seed: the
         arm's redundant direction, which the TCP target leaves free, is pulled
         back to the seed instead of drifting. Near the target (or when the two
         tasks stall each other) the posture task is dropped and the TCP task
@@ -377,7 +381,7 @@ class ArmKinematics:
         return float(np.linalg.norm(np.diff(points, axis=0), axis=2).sum())
 
     def nearest_ik(self, targets, start, *, tool=None, spread_rad=0.5, keep_configuration=True,
-                   max_joint_delta=None, max_evaluations=600, **kwargs):
+                   max_joint_delta=None, max_evaluations=600, posture_cost=None, **kwargs):
         """Joint goals for ``targets``, the cheapest move from ``start`` first.
 
         ``targets``: a TCP pose, or a list of poses that are equally good (a
@@ -409,7 +413,9 @@ class ArmKinematics:
             for seed in seeds:
                 try:
                     q = self.ik(pose, seed, tool=tool, max_joint_delta=max_joint_delta,
-                                max_evaluations=max_evaluations, **kwargs).q
+                                max_evaluations=max_evaluations,
+                                posture_cost=POSTURE_COST if posture_cost is None else posture_cost,
+                                **kwargs).q
                 except KinematicsError:
                     continue
                 if keep_configuration and not self.same_configuration(start, q):
