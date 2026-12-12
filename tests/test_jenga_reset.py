@@ -216,3 +216,52 @@ def test_a_grip_needs_room_for_the_fingers_beside_the_block():
     # A block twice as high right beside it: the gripper body would land on it.
     tall = np.vstack([alone, face_points(np.array([W / 2 + 0.06, 0.5, 3 * H]), [0, 1, 0], (L, W), 3 * H)])
     assert all(g["open_m"] < 0.09 for g in skills.jenga_reset_grips(target, tall, W, H, up=up))
+
+
+def _skill_namespace():
+    """jenga_reset.py run as the skill server runs it, private helpers included."""
+    from dual_flexiv_control.policy.code import SKILLS_DIR, _namespace
+
+    namespace = _namespace("jenga_reset_test", skills)
+    path = SKILLS_DIR / "jenga_reset.py"
+    exec(compile(path.read_text(), str(path), "exec"), namespace)  # noqa: S102 - the skill's own source
+    return namespace
+
+
+def _drive(generator):
+    try:
+        while True:
+            next(generator)
+    except StopIteration as stop:
+        return stop.value
+
+
+def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
+    """Seen flat from the static camera, on its side by the wrist: clearing turns it.
+
+    Before, the pick's ``turn`` answer was dropped, and the next look brought the
+    same pick back (the repositioning loop of run 2823740_ec75b7ca).
+    """
+    ns = _skill_namespace()
+    junk = block_at([0.0, 0.5, H], [1.0, 0.0, 0.0], tilt=40.0)
+    seen = block_at([0.0, 0.5, W], [1.0, 0.0, 0.0], face="side")
+    calls = []
+
+    def pick(ctx, b, how="width"):
+        calls.append(("pick", how))
+        return {"ok": False, "kind": "pick", "why": "turn", "face": "side", "block_seen": seen}
+        yield  # noqa: unreachable - makes this a generator like the real one
+
+    def turn(ctx, b, face):
+        calls.append(("turn", face, b is seen))
+        return {"ok": True, "kind": "flip"}
+        yield  # noqa: unreachable
+
+    ns["_pick"], ns["_turn"] = pick, turn
+    ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
+    ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
+           "blocks": [junk], "failed": []}
+    state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
+    assert _drive(ns["_step"](ctx, state)) is None
+    assert calls == [("pick", "width"), ("turn", "side", True)]
+    assert [a.get("why") or a["kind"] for a in ctx["report"]["actions"]] == ["turn", "flip"]
