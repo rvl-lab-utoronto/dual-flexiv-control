@@ -301,3 +301,25 @@ def test_a_block_standing_on_its_end_is_left_alone():
     out = _drive(ns["_turn"](ctx, standing, "end"))
     assert out["why"] == "on_end" and not out["ok"]
     assert ns["_failures"](ctx, standing) >= 2          # not tried again
+
+
+def test_the_wrist_view_leaves_out_the_gripper_in_front_of_the_camera():
+    """The fingers hang 6-15 cm in front of the right wrist camera. Depth that near is the
+    gripper: fitted as a block, it made a "block" where the fingers were, and every second
+    look from above was refused for it (run 2823740_ec75b7ca, 20:12). The cut lies past
+    every finger corner, wide open, and short of a block seen from a pick's look 16 cm up."""
+    tilt = np.radians(20.0)                     # a camera on the flange, looking past the fingers
+    flange_camera = np.eye(4)
+    flange_camera[:3, :3] = [[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]]
+    flange_camera[:3, 3] = [0.0, -0.06, 0.03]
+    flange_tcp = np.eye(4)
+    flange_tcp[2, 3] = 0.20
+    cal = {"wrist_cameras": {"wrist_right": {"T_flange_camera": flange_camera.tolist()}},
+           "T_flange_tcp": flange_tcp.tolist(), "gripper_max_open_m": 0.1}
+    cut = skills.gripper_depth_m(cal)
+    to_camera = np.linalg.inv(flange_camera) @ flange_tcp
+    fingers = [to_camera @ np.array([x, y, z, 1.0]) for x in (-0.06, 0.06) for y in (-0.015, 0.015)
+               for z in (-0.10, 0.012)]
+    assert cut > max(f[2] for f in fingers)
+    block_at_pick_look = to_camera @ np.array([0.0, 0.0, 0.16, 1.0])
+    assert cut < block_at_pick_look[2]
