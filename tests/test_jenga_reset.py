@@ -260,7 +260,8 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     ns["_pick"], ns["_turn"] = pick, turn
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
-           "blocks": [junk], "failed": []}
+           "blocks": [junk], "failed": [],
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     assert _drive(ns["_step"](ctx, state)) is None
     assert calls == [("pick", "width"), ("turn", "side", True)]
@@ -283,7 +284,8 @@ def test_clearing_only_grasps_and_stops_on_a_block_it_cannot_grip():
     ns["_pick"] = pick
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
-           "blocks": [junk], "failed": []}
+           "blocks": [junk], "failed": [],
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     for _ in range(2):
         assert _drive(ns["_step"](ctx, state)) is None
@@ -323,3 +325,82 @@ def test_the_wrist_view_leaves_out_the_gripper_in_front_of_the_camera():
     assert cut > max(f[2] for f in fingers)
     block_at_pick_look = to_camera @ np.array([0.0, 0.0, 0.16, 1.0])
     assert cut < block_at_pick_look[2]
+
+
+def _flat_block(top, along=(1.0, 0.0, 0.0)):
+    up = np.array([0.0, 0.0, 1.0])
+    along = np.asarray(along, float)
+    top = np.asarray(top, float)
+    return {"face": "flat", "top": top, "normal": up, "along": along, "across": np.cross(up, along),
+            "size_m": [L, W], "thickness_m": H, "center": top - up * H / 2, "height_m": float(top[2]),
+            "tilt_deg": 0.0, "covered": 0, "complete": True}
+
+
+def _table_around(blocks, extent=0.25, step=0.004):
+    """Table points (z 0) round ``blocks``, and each block's top face, as a depth view gives them."""
+    g = np.mgrid[-extent:extent:step, -extent:extent:step].reshape(2, -1).T
+    pts = np.c_[g, np.zeros(len(g))]
+    keep = np.ones(len(pts), bool)
+    faces = []
+    for b in blocks:
+        rel = pts - b["center"]
+        inside = (np.abs(rel @ b["along"]) < L / 2 + 0.002) & (np.abs(rel @ b["across"]) < W / 2 + 0.002)
+        keep &= ~inside
+        u = np.mgrid[-L / 2:L / 2:step, -W / 2:W / 2:step].reshape(2, -1).T
+        faces.append(b["top"] + u[:, :1] * b["along"] + u[:, 1:] * b["across"])
+        side = np.mgrid[-L / 2:L / 2:step, -H:0:step].reshape(2, -1).T
+        for sign in (-1.0, 1.0):
+            faces.append(b["top"] + side[:, :1] * b["along"] + sign * W / 2 * b["across"]
+                         + side[:, 1:] * b["normal"])
+    return np.vstack([pts[keep]] + faces)
+
+
+def test_the_gripper_seen_from_a_picks_look_no_longer_blocks_every_grip():
+    """Run 2823740_ec75b7ca (20:12): a block lying alone was refused "no clear grip". The
+    wrist camera, 16 cm above it, saw its own fingers; those points, where the gripper's
+    body goes as it grips, blocked every grip. The view's gripper cut leaves them out."""
+    ns = _skill_namespace()
+    block = _flat_block([0.0, 0.0, H])
+    table = _table_around([block])
+    assert ns["jenga_reset_grips"](block, table, W, H)
+    up = block["normal"]
+    look = ns["_pose"](block["top"] + up * 0.16, -up, block["across"])
+    rng = np.random.default_rng(0)
+    fingers = np.vstack([[(look @ np.r_[c + (rng.random(3) * 2 - 1) * h, 1.0])[:3] for _ in range(300)]
+                         for c, h in ns["_gripper_parts"](0.0)])
+    assert ns["jenga_reset_grips"](block, np.vstack([table, fingers]), W, H) == []
+    # The cut, with a wrist camera at the flange looking past the fingers.
+    flange_tcp = np.eye(4)
+    flange_tcp[2, 3] = 0.20
+    flange_camera = np.eye(4)
+    flange_camera[:3, 3] = [0.0, -0.06, 0.03]
+    cal = {"wrist_cameras": {"wrist_right": {"T_flange_camera": flange_camera.tolist()}},
+           "T_flange_tcp": flange_tcp.tolist(), "gripper_max_open_m": 0.1}
+    camera = look @ np.linalg.inv(flange_tcp) @ flange_camera
+    depth = ((fingers - camera[:3, 3]) @ camera[:3, :3])[:, 2]
+    seen = fingers[depth > skills.gripper_depth_m(cal)]
+    assert ns["jenga_reset_grips"](block, np.vstack([table, seen]), W, H)
+
+
+def test_a_block_with_room_for_the_fingers_is_cleared_before_a_higher_one_without():
+    ns = _skill_namespace()
+    hemmed = _flat_block([0.0, 0.5, 2 * H])                   # higher, a block flush either side
+    neighbours = [_flat_block([0.0, 0.5 + s * W, 2 * H]) for s in (-1.0, 1.0)]
+    for n in neighbours:
+        n["covered"] = 1                                      # not themselves to be taken now
+    free = _flat_block([0.3, 0.5, H])
+    picked = []
+
+    def pick(ctx, b, how="width"):
+        picked.append(b)
+        return {"ok": False, "kind": "pick", "why": "unreachable"}
+        yield  # noqa: unreachable
+
+    ns["_pick"] = pick
+    ns["_free_spot"] = lambda ctx, size: (np.array([0.6, 0.0, 0.0]), np.array([1.0, 0.0, 0.0]))
+    ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
+           "blocks": [hemmed, free] + neighbours, "failed": [],
+           "scene": _table_around([hemmed, free] + neighbours), "width_m": W, "p": {}}
+    state = {"junk": [hemmed, free] + neighbours, "next": [0, -1], "slots": {}, "loose": []}
+    assert _drive(ns["_step"](ctx, state)) is None
+    assert picked == [free]
