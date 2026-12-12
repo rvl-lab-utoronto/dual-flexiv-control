@@ -51,6 +51,13 @@ def wave(robot, side, amplitude=0.01):
 
 HOME = [0.0, -0.7, 0.0, 1.57, 0.0, 0.7, 0.0]
 
+EYE = np.eye(4).tolist()
+RIG_CALIBRATION = {
+    "side": "right", "K": [[900.0, 0, 640.0], [0, 900.0, 360.0], [0, 0, 1]], "image_size": [1280, 720],
+    "T_base_camera": EYE, "T_flange_tcp": EYE, "table": {"height_m": 0.0},
+    "wrist_cameras": {"wrist_right": {"T_flange_camera": EYE, "hfov_deg": 80.0}},
+}
+
 
 def _git(repo, *args):
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
@@ -79,9 +86,14 @@ def server(repo, tmp_path):
         made.append((rig_name, list(sides), kwargs))
         return SimpleNamespace(name=rig_name, sides=tuple(sides), **kwargs)
 
+    calibration = tmp_path / "runtime" / "calibrations" / "static_stereo.json"
+    calibration.parent.mkdir(parents=True)
+    calibration.write_text(json.dumps(RIG_CALIBRATION))
     srv = SkillServer(tmp_path / "runtime", skills_dir=repo / "skills", rig="test_rig",
-                      rig_factory=rig_factory, policy_streams_factory=lambda *a: None)
+                      rig_factory=rig_factory, policy_streams_factory=lambda *a: None,
+                      calibration_file=lambda rig, runtime: str(calibration))
     srv.rigs = made
+    srv.calibration = calibration
     return srv
 
 
@@ -163,6 +175,34 @@ def test_operator_arguments_are_checked_and_defaults_filled(server):
         server.resolve("wave", {"amplitude": 0.5})
     with pytest.raises(Exception, match="no operator argument"):
         server.resolve("wave", {"side": "left"})
+
+
+def test_a_skill_gets_calibration_only_from_the_rig_file(server, repo):
+    resolved = server.resolve("wave", {})
+    assert resolved.parameters == RIG_CALIBRATION
+    assert resolved.to_json("resolved")["calibration_file"] == str(server.calibration)
+    # A task parameters file adds its settings; one carrying calibration is refused.
+    params = Path(server.runtime_dir) / "calibrations" / "waving.parameters.json"
+    params.write_text(json.dumps({"speed": 0.5}))
+    (repo / "skills" / "demo.py").write_text(DEMO.replace('"sides": ["right"],',
+                                                          '"sides": ["right"], "parameters_file": "waving",'))
+    _commit(repo)
+    server.refresh()
+    assert server.resolve("wave", {}).parameters == {**RIG_CALIBRATION, "speed": 0.5}
+    params.write_text(json.dumps({"speed": 0.5, "T_base_camera": EYE}))
+    with pytest.raises(Exception, match="T_base_camera.*only in the rig"):
+        server.resolve("wave", {})
+
+
+def test_any_fault_in_the_rig_calibration_refuses_every_skill(server):
+    broken = dict(RIG_CALIBRATION, wrist_cameras={**RIG_CALIBRATION["wrist_cameras"],
+                                                  "wrist_left": {"T_flange_camera": [[1, 0], [0, 1]]}})
+    server.calibration.write_text(json.dumps(broken))
+    with pytest.raises(Exception, match="wrist_left"):          # a right-arm skill, a left-camera fault
+        server.resolve("wave", {})
+    server.calibration.unlink()
+    with pytest.raises(Exception, match="cannot read rig calibration"):
+        server.resolve("wave", {})
 
 
 # -- the protocol ---------------------------------------------------------------------

@@ -30,6 +30,7 @@ from . import wrist_cloud
 from .layers import WRENCH_STREAM
 from .. import last_seen
 from .client import create_live_server
+from .. import camera_geometry
 from ..scene_depth import back_project, load_calibration
 from ..workspace_scene import revision
 from .view import ViserLiveView
@@ -90,7 +91,7 @@ class ViserConsumer(ProcessNode):
         self._geometry_revision = None
         # {name: {"side", "hfov_deg"}}; their poses on the flange come from the calibration file.
         self.wrist_cameras = wrist_cameras or {}
-        self._wrist_extrinsics = wrist_cloud.Extrinsics(scene_geometry_file)
+        self._rig_cameras = camera_geometry.RigCameras(scene_geometry_file)
         self._wrist_t_ns: dict[str, int] = {}
         self._cloud_t_ns = None
         self.runtime_dir = os.path.abspath(runtime_dir)
@@ -262,16 +263,21 @@ class ViserConsumer(ProcessNode):
         """Draw each wrist camera's depth on its arm, where a calibrated pose exists."""
         if not getattr(self, "wrist_cameras", None):
             return
-        extrinsics = self._wrist_extrinsics.current()
+        models = self._rig_cameras.current()
+        if self._rig_cameras.error:             # one fault in the file: none of it is drawn
+            for name in self.wrist_cameras:
+                view.scene.wrist_clouds.hide(name)
+            self._wrist_t_ns.clear()
+            view.wrist_cloud_status = f"wrist clouds not drawn: calibration unusable: {self._rig_cameras.error}"
+            return
         notes = []
         for name, meta in self.wrist_cameras.items():
-            entry = extrinsics.get(name)
+            model = models.get(name)
             color = newest.get(f"cam/{name}/{meta.get('image', 'color')}")
             depth = newest.get(f"cam/{name}/{meta.get('depth', 'depth')}")
-            if entry is None:
+            if model is None or not model.on_arm:
                 view.scene.wrist_clouds.hide(name)
-                notes.append(f"`{name}` not drawn: no `wrist_cameras.{name}.T_flange_camera` "
-                             "in the calibration file")
+                notes.append(f"`{name}` not drawn: no `wrist_cameras.{name}` in the calibration file")
                 continue
             if color is None or depth is None or not view.scene.layers.get("point_cloud", True):
                 view.scene.wrist_clouds.hide(name)
@@ -291,17 +297,14 @@ class ViserConsumer(ProcessNode):
                 continue
             self._wrist_t_ns[name] = depth[1]
             try:
+                z = reshape_stream_frame(depth[0], depth[2])
                 points, colors = wrist_cloud.back_project(
-                    reshape_stream_frame(color[0], color[2]),
-                    reshape_stream_frame(depth[0], depth[2]),
-                    entry["hfov_deg"] or meta["hfov_deg"],
-                    principal_point=entry.get("principal_point"),
-                )
+                    reshape_stream_frame(color[0], color[2]), z, model.intrinsics(np.shape(z)))
             except (TypeError, ValueError) as exc:
                 view.scene.wrist_clouds.hide(name)
                 notes.append(f"`{name}` unusable frame: {exc}")
                 continue
-            view.scene.wrist_clouds.update(name, meta["side"], entry["T_flange_camera"], points, colors, q=q[:7])
+            view.scene.wrist_clouds.update(name, meta["side"], model.T_flange_camera, points, colors, q=q[:7])
             notes.append(f"`{name}` {len(points):,} points")
         if notes:
             view.wrist_cloud_status = " · ".join(notes)
@@ -331,7 +334,7 @@ class ViserConsumer(ProcessNode):
         if (path, version) == self._geometry_revision:
             return
         self._geometry_revision = path, version
-        self._wrist_extrinsics = wrist_cloud.Extrinsics(path)
+        self._rig_cameras = camera_geometry.RigCameras(path)
         self._wrist_t_ns.clear()
         if self._scene_cloud_enabled:
             self._cloud_t_ns = None
@@ -395,22 +398,14 @@ class ViserConsumer(ProcessNode):
                     )
             except (TypeError, ValueError):
                 continue
-            height, width = z_image.shape
-            stride = 4
-            z = z_image[::stride, ::stride]
-            colors = image[::stride, ::stride]
-            vs, us = np.mgrid[0:height:stride, 0:width:stride]
-            valid = np.isfinite(z) & (z > 0.2) & (z <= 5.0)
-            if not valid.any():
+            K = camera_geometry.CameraModel(name=name, side="", hfov_deg=float(cam.hfov_deg)
+                                            ).intrinsics(z_image.shape)
+            points, (rows, cols) = camera_geometry.back_project(z_image, K, stride=4, near_m=0.2, far_m=5.0)
+            if not len(points):
                 continue
-            fx = (width / 2.0) / np.tan(np.deg2rad(float(cam.hfov_deg)) / 2.0)
-            cx, cy = width / 2.0, height / 2.0
-            zv = z[valid]
-            points = np.stack(
-                ((us[valid] - cx) * zv / fx, (vs[valid] - cy) * zv / fx, zv), axis=1
-            ).astype(np.float32)
             rotation, translation = geometry.camera_world_pose(cam)
-            view.scene.update_depth(points @ rotation.T + translation, colors[valid])
+            view.scene.update_depth((points @ rotation.T + translation).astype(np.float32),
+                                    image[rows, cols])
             return
         view.scene.update_depth(None, None)
 

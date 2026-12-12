@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from dual_flexiv_control import rig_calibration
+
 from . import library as lib
 from .catalog import Catalog, Entry, EntryError, load_parameters, sha, status_of
 from .ledger import Ledger
@@ -58,17 +60,28 @@ class Resolution:
     entry: Entry
     call: dict          # keyword arguments for the behaviour
     values: dict        # the operator's values, defaults filled in
-    parameters: dict    # the rig parameters file it read
+    parameters: dict    # the rig calibration file's content plus the skill's task settings
     parameters_path: str | None
     state: lib.LibraryState
     skills: object      # the SkillLibrary at that commit
+    calibration_path: str | None = None   # the rig calibration file the parameters hold
 
     def to_json(self, kind: str) -> dict:
         return {"type": kind, "skill": self.entry.name, "commit": self.state.commit,
                 "dirty": self.state.dirty, "source_sha": self.entry.source_sha,
                 "library_sha": self.skills.digest(), "arguments": copy.deepcopy(self.values),
-                "parameters_file": self.parameters_path, "needs": self.entry.needs,
+                "parameters_file": self.parameters_path, "calibration_file": self.calibration_path,
+                "needs": self.entry.needs,
                 "summary": self.entry.summary}
+
+
+def _default_calibration_file(rig_name: str, runtime_dir: str) -> str | None:
+    """The rig's one calibration file (``depth.<camera>.calibration_file``), under ``runtime_dir``."""
+    from dual_flexiv_control.scene_depth import scene_calibration_file
+    from dual_flexiv_control.session import compose_config
+
+    path = scene_calibration_file(compose_config([f"rig={rig_name}"]).depth, runtime_dir)
+    return None if path is None else str(Path(path).absolute())
 
 
 def _default_rig_factory(rig_name: str, sides, *, task, cameras, depth, parameters, skills,
@@ -117,7 +130,7 @@ class SkillServer:
                  sides=("right",), tools: dict | None = None, rate_hz: float = 100.0,
                  max_joint_vel: float = 1.0, poll_s: float = 2.0,
                  rig_factory=_default_rig_factory, policy_streams_factory=_default_policy_streams,
-                 episode_factory=_default_episode):
+                 episode_factory=_default_episode, calibration_file=_default_calibration_file):
         from dual_flexiv_control.policy.code import SKILLS_DIR
 
         self.runtime_dir = os.path.abspath(os.path.expanduser(str(runtime_dir)))
@@ -129,6 +142,7 @@ class SkillServer:
         self.max_joint_vel = float(max_joint_vel)
         self.poll_s = float(poll_s)
         self._rig_factory = rig_factory
+        self._calibration_file = calibration_file
         self._policy_streams_factory = policy_streams_factory
         self._episode_factory = episode_factory
         self.runs_dir = Path(self.runtime_dir) / "skill_runs"
@@ -250,11 +264,20 @@ class SkillServer:
                           "run was checked; start the run again")
         try:
             entry = catalog.get(str(skill))
-            parameters, path = load_parameters(entry.parameters_file, self.runtime_dir)
-            call, values = entry.resolve(arguments, parameters)
+            task, path = load_parameters(entry.parameters_file, self.runtime_dir)
         except EntryError as exc:
             raise Refused(str(exc)) from None
-        return Resolution(entry, call, values, parameters, path, state, skills)
+        # Calibration comes only from the rig's file, read now; any fault in it refuses the run.
+        calibration_path = self._calibration_file(self._rig_name(), self.runtime_dir)
+        try:
+            calibration = {} if calibration_path is None else rig_calibration.read(calibration_path)
+            parameters = rig_calibration.compose(calibration, task, path or "parameters")
+            call, values = entry.resolve(arguments, parameters)
+        except rig_calibration.CalibrationError as exc:
+            raise Refused(str(exc)) from None
+        except EntryError as exc:
+            raise Refused(str(exc)) from None
+        return Resolution(entry, call, values, parameters, path, state, skills, calibration_path)
 
     def _rig_name(self) -> str:
         from dual_flexiv_control.session import read_state

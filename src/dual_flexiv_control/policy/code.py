@@ -444,6 +444,50 @@ class Robot:
                 self._depth_shot = shot
         return self._depth_shot
 
+    def _camera_models(self) -> dict:
+        """The camera models in ``parameters``: the skill server fills it from the rig's one
+        calibration file at launch (``rig_calibration``), so this is that file's content."""
+        from ..camera_geometry import CameraGeometryError, cameras_from
+
+        try:
+            return cameras_from(self.parameters, "rig calibration")
+        except CameraGeometryError as exc:
+            raise CodePolicyError(str(exc)) from None
+
+    def camera_model(self, name: str, shape=None, q=None) -> dict:
+        """Where camera ``name`` is and how it sees: ``{"name", "side", "K", "image_size",
+        "T_base_camera"}``, with ``T_base_camera`` in ``side``'s arm base frame.
+
+        ``name`` is a camera of the rig calibration (``"static"``, ``"wrist_right"``,
+        ``"wrist_left"``). ``shape`` is the image or depth the pixels belong to
+        (``K`` is for that size; default the calibrated one). A wrist camera is
+        placed by the arm's joints ``q`` (default: measured now; give the joints
+        of the frame's capture time when the arm moved since). What
+        ``skills.pixels_to_base`` takes; the 3D viewer reads the same file
+        through the same ``camera_geometry`` models.
+        """
+        from ..camera_geometry import CameraGeometryError
+
+        models = self._camera_models()
+        model = models.get(str(name))
+        if model is None:
+            raise CodePolicyError(f"camera {name!r} has no calibration; calibrated: {sorted(models)}")
+        if shape is not None and not isinstance(shape, tuple):
+            shape = tuple(np.shape(shape))           # an image or depth array
+        if shape is None:
+            if model.image_size is None:
+                raise CodePolicyError(f"camera {name!r}: give the image shape (no calibrated size)")
+            shape = (model.image_size[1], model.image_size[0])
+        shape = shape[:2]
+        flange = None
+        if model.on_arm:
+            joints = self.q(model.side) if q is None else np.asarray(q, dtype=float)
+            flange = self.kinematics.model.fk(joints)
+        try:
+            return model.view(shape, flange)
+        except CameraGeometryError as exc:
+            raise CodePolicyError(str(exc)) from None
+
     @property
     def task(self) -> str:
         """The run's language instruction."""

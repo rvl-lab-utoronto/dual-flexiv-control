@@ -341,19 +341,23 @@ def test_wrist_cloud_needs_a_calibrated_pose_and_back_projects_in_the_camera_fra
                                      "image": "color", "depth": "depth", "stereo": False}}
     assert wrist_cloud.stream_names(wrist) == ["cam/wrist_right/color", "cam/wrist_right/depth"]
 
+    from dual_flexiv_control.camera_geometry import RigCameras
+
     path = tmp_path / "static_stereo.json"
-    extrinsics = wrist_cloud.Extrinsics(str(path))
-    assert extrinsics.current() == {}                       # no file, no pose: nothing is drawn
+    rig = RigCameras(str(path))
+    assert rig.current() == {} and rig.error              # no file, no pose: nothing is drawn
     path.write_text(json.dumps(CALIBRATION))
-    assert extrinsics.current() == {}
+    assert rig.current() == {} and rig.error is None
     pose_on_flange = pose(0.07, 0.0, 0.05)
+    good = {"T_flange_camera": pose_on_flange, "hfov_deg": 87.0}
     path.write_text(json.dumps(dict(CALIBRATION, wrist_cameras={
-        "wrist_right": {"T_flange_camera": pose_on_flange, "hfov_deg": 87.0},
-        "broken": {"T_flange_camera": [[1, 0], [0, 1]]},
-    })))
+        "wrist_right": good, "wrist_broken": {"T_flange_camera": [[1, 0], [0, 1]]}})))
     os.utime(path, ns=(5, 5))
-    entries = extrinsics.current()
-    assert set(entries) == {"wrist_right"} and entries["wrist_right"]["hfov_deg"] == 87.0
+    assert rig.current() == {} and "wrist_broken" in rig.error   # one fault: none of the file is used
+    path.write_text(json.dumps(dict(CALIBRATION, wrist_cameras={"wrist_right": good})))
+    os.utime(path, ns=(6, 6))
+    entries = rig.current()
+    assert set(entries) == {"wrist_right"} and entries["wrist_right"].hfov_deg == 87.0
 
     # 90 degrees across 8 px: the focal length is 4 px, so a pixel 4 px right of
     # centre at 1 m lies 1 m to the right.
@@ -380,7 +384,7 @@ def test_wrist_cloud_needs_a_calibrated_pose_and_back_projects_in_the_camera_fra
     model = SimpleNamespace(root="/robot/right/measured", chain=chain)
     scene = Scene()
     clouds = wrist_cloud.WristClouds(SimpleNamespace(scene=scene), {"right": model})
-    extrinsic = np.asarray(entries["wrist_right"]["T_flange_camera"])
+    extrinsic = entries["wrist_right"].T_flange_camera
     seen_at = np.deg2rad([20, -30, 10, 90, 0, 40, 0])
     clouds.update("wrist_right", "right", extrinsic, points, colors)        # no joints: not drawn
     assert not scene.added
@@ -429,10 +433,9 @@ def test_wrist_cloud_uses_the_calibrated_lens_centre(tmp_path):
     focal = 3.0   # half the width at a 90 degree field of view
     assert np.allclose(shifted[:, 0] - centred[:, 0], (3.0 - 4.0) / focal)
     assert np.allclose(shifted[:, 1] - centred[:, 1], (2.0 - 1.0) / focal)
-    path = tmp_path / "calibration.json"
+    from dual_flexiv_control.camera_geometry import CameraGeometryError, cameras_from
+
     entry = {"T_flange_camera": np.eye(4).tolist(), "hfov_deg": 79.0, "principal_point": [322.6, 237.19]}
-    path.write_text(json.dumps({"wrist_cameras": {"wrist_right": entry, "wrist_left": {
-        "T_flange_camera": np.eye(4).tolist(), "principal_point": "bad"}}}))
-    read = wrist_cloud.read_extrinsics(str(path))
-    assert read["wrist_right"]["principal_point"] == (322.6, 237.19)
-    assert read["wrist_left"]["principal_point"] is None
+    assert cameras_from({"wrist_cameras": {"wrist_right": entry}})["wrist_right"].principal_point == (322.6, 237.19)
+    with pytest.raises(CameraGeometryError, match="wrist_left"):    # an unusable centre is a fault
+        cameras_from({"wrist_cameras": {"wrist_right": entry, "wrist_left": dict(entry, principal_point="bad")}})

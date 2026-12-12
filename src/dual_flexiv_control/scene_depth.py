@@ -183,18 +183,15 @@ def back_project(
     calibration: SceneCloudCalibration, left: np.ndarray, depth: np.ndarray,
     *, stride: int = PIXEL_STRIDE,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """World-frame points ``(N, 3) float32`` and their colours ``(N, 3) uint8``."""
-    depth = np.asarray(depth, dtype=np.float32)[::stride, ::stride]
-    colors = np.asarray(left)[::stride, ::stride]
-    vs, us = np.mgrid[0:calibration.height:stride, 0:calibration.width:stride]
-    valid = np.isfinite(depth) & (depth > 0)
-    z = depth[valid]
-    camera = np.stack(
-        ((us[valid] - calibration.cx) * z / calibration.fx,
-         (vs[valid] - calibration.cy) * z / calibration.fy, z), axis=1,
-    )
+    """World-frame points ``(N, 3) float32`` and their colours ``(N, 3) uint8``
+    (``camera_geometry.back_project``, the projection every depth user shares)."""
+    from .camera_geometry import back_project as project
+
+    K = np.array([[calibration.fx, 0.0, calibration.cx], [0.0, calibration.fy, calibration.cy],
+                  [0.0, 0.0, 1.0]])
+    camera, (rows, cols) = project(np.asarray(depth, dtype=np.float32), K, stride=stride)
     points = camera @ calibration.rotation_world.T + calibration.translation_world
-    return points.astype(np.float32), colors[valid].astype(np.uint8)
+    return points.astype(np.float32), np.asarray(left)[rows, cols].astype(np.uint8)
 
 
 @dataclass(frozen=True)

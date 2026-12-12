@@ -15,7 +15,6 @@ disguising a dead camera with a synthetic feed.
 
 from __future__ import annotations
 
-import math
 import os
 import threading
 from dataclasses import dataclass
@@ -284,21 +283,13 @@ def depth_point_cloud(
     if depth is None or rgb is None:
         return None
 
-    h, w = depth.shape
-    fx = (w / 2.0) / math.tan(math.radians(float(camera_cfg(camera).hfov_deg)) / 2.0)
-    cx, cy = w / 2.0, h / 2.0
+    from ..camera_geometry import CameraModel, back_project
 
-    d = depth[::stride, ::stride]
-    c = rgb[::stride, ::stride]
-    vs, us = np.mgrid[0:h:stride, 0:w:stride]
-    valid = np.isfinite(d) & (d > 0.2) & (d <= max_depth_m)
-    if not valid.any():
+    K = CameraModel(name=camera, side="", hfov_deg=float(camera_cfg(camera).hfov_deg)).intrinsics(depth.shape)
+    points, (rows, cols) = back_project(depth, K, stride=stride, near_m=0.2, far_m=max_depth_m)
+    if not len(points):
         return None
-    z = d[valid]
-    pts = np.stack(
-        [(us[valid] - cx) * z / fx, (vs[valid] - cy) * z / fx, z], axis=1
-    ).astype(np.float32)
-    return pts, np.ascontiguousarray(c[valid])
+    return points.astype(np.float32), np.ascontiguousarray(rgb[rows, cols])
 
 
 def _to_display(frame: np.ndarray, view: CameraView) -> np.ndarray:
