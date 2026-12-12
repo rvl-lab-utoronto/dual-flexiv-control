@@ -201,21 +201,37 @@ def face_points(top, along, size, thick, step=0.003):
     return np.array(pts)
 
 
+def _robot():
+    """A robot with the platform's planning (the GN01 meshes) on the test calibration."""
+    from dual_flexiv_control.tools.kinematics import DEFAULT_URDF, ArmKinematics
+    from dual_flexiv_control.tools.planning import RobotPlanning
+    from test_jenga_stack_policy import CALIBRATION
+
+    robot = SimpleNamespace(sides=["right"], results={}, q=lambda side: np.zeros(7),
+                            parameters=CALIBRATION)
+    robot.planning = RobotPlanning(SimpleNamespace(model=ArmKinematics(DEFAULT_URDF), robot=robot,
+                                                   _q=lambda side, start: start))
+    return robot
+
+
+MESHES = _robot()
+
+
 def test_a_grip_needs_room_for_the_fingers_beside_the_block():
     target = block_at([0.0, 0.5, H], [0, 1, 0])
     up = np.array([0.0, 0.0, 1.0])
     alone = face_points(target["top"], target["along"], (L, W), H)
-    assert skills.jenga_reset_grips(target, alone, W, H, up=up)
+    assert skills.jenga_reset_grips(MESHES, target, alone, W, H, up=up)
     # A neighbour touching one long side leaves no room for that finger.
     touching = np.vstack([alone, face_points(np.array([W, 0.5, H]), [0, 1, 0], (L, W), H)])
-    assert not skills.jenga_reset_grips(target, touching, W, H, up=up)
+    assert not skills.jenga_reset_grips(MESHES, target, touching, W, H, up=up)
     # 4 cm apart, the finger fits between them.
     apart = np.vstack([alone, face_points(np.array([W + 0.04, 0.5, H]), [0, 1, 0], (L, W), H)])
-    grips = skills.jenga_reset_grips(target, apart, W, H, up=up)
+    grips = skills.jenga_reset_grips(MESHES, target, apart, W, H, up=up)
     assert grips and grips[0]["blocked"] == 0
     # A block twice as high right beside it: the gripper body would land on it.
     tall = np.vstack([alone, face_points(np.array([W / 2 + 0.06, 0.5, 3 * H]), [0, 1, 0], (L, W), 3 * H)])
-    assert all(g["open_m"] < 0.09 for g in skills.jenga_reset_grips(target, tall, W, H, up=up))
+    assert all(g["open_m"] < 0.09 for g in skills.jenga_reset_grips(MESHES, target, tall, W, H, up=up))
 
 
 def _skill_namespace():
@@ -261,7 +277,7 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [junk], "failed": [],
-           "scene": np.zeros((0, 3)), "width_m": W, "p": {}}
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     assert _drive(ns["_step"](ctx, state)) is None
     assert calls == [("pick", "width"), ("turn", "side", True)]
@@ -285,7 +301,7 @@ def test_clearing_only_grasps_and_stops_on_a_block_it_cannot_grip():
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [junk], "failed": [],
-           "scene": np.zeros((0, 3)), "width_m": W, "p": {}}
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     for _ in range(2):
         assert _drive(ns["_step"](ctx, state)) is None
@@ -362,16 +378,13 @@ def test_the_gripper_seen_from_a_picks_look_no_longer_blocks_every_grip():
     ns = _skill_namespace()
     block = _flat_block([0.0, 0.0, H])
     table = _table_around([block])
-    assert ns["jenga_reset_grips"](block, table, W, H)
+    assert ns["jenga_reset_grips"](MESHES, block, table, W, H)
     up = block["normal"]
     look = ns["_pose"](block["top"] + up * 0.16, -up, block["across"])
-    rng = np.random.default_rng(0)
-    fingers = np.vstack([[(look @ np.r_[c + (rng.random(3) * 2 - 1) * h, 1.0])[:3] for _ in range(300)]
-                         for c, h in ns["_gripper_parts"](0.0)])
-    assert ns["jenga_reset_grips"](block, np.vstack([table, fingers]), W, H) == []
+    fingers = MESHES.planning.gripper_vertices("right", look, width_m=0.0)     # the GN01 meshes
+    assert ns["jenga_reset_grips"](MESHES, block, np.vstack([table, fingers]), W, H) == []
     # The cut, with a wrist camera at the flange looking past the fingers.
-    flange_tcp = np.eye(4)
-    flange_tcp[2, 3] = 0.20
+    flange_tcp = np.asarray(MESHES.parameters["T_flange_tcp"], float)
     flange_camera = np.eye(4)
     flange_camera[:3, 3] = [0.0, -0.06, 0.03]
     cal = {"wrist_cameras": {"wrist_right": {"T_flange_camera": flange_camera.tolist()}},
@@ -379,7 +392,7 @@ def test_the_gripper_seen_from_a_picks_look_no_longer_blocks_every_grip():
     camera = look @ np.linalg.inv(flange_tcp) @ flange_camera
     depth = ((fingers - camera[:3, 3]) @ camera[:3, :3])[:, 2]
     seen = fingers[depth > skills.gripper_depth_m(cal)]
-    assert ns["jenga_reset_grips"](block, np.vstack([table, seen]), W, H)
+    assert ns["jenga_reset_grips"](MESHES, block, np.vstack([table, seen]), W, H)
 
 
 def test_a_block_with_room_for_the_fingers_is_cleared_before_a_higher_one_without():
@@ -400,7 +413,8 @@ def test_a_block_with_room_for_the_fingers_is_cleared_before_a_higher_one_withou
     ns["_free_spot"] = lambda ctx, size: (np.array([0.6, 0.0, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [hemmed, free] + neighbours, "failed": [],
-           "scene": _table_around([hemmed, free] + neighbours), "width_m": W, "p": {}}
+           "scene": _table_around([hemmed, free] + neighbours), "width_m": W, "p": {},
+           "robot": MESHES}
     state = {"junk": [hemmed, free] + neighbours, "next": [0, -1], "slots": {}, "loose": []}
     assert _drive(ns["_step"](ctx, state)) is None
     assert picked == [free]

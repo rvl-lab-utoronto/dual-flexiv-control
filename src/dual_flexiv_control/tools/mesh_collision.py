@@ -86,6 +86,19 @@ def _apply(pose: np.ndarray, v: np.ndarray) -> np.ndarray:
     return v @ pose[:3, :3].T + pose[:3, 3]
 
 
+def _hull(v: np.ndarray):
+    """SciPy's convex hull of ``v``; a flat part (CAD plates come as zero-thickness sheets)
+    is given FLAT_THICKNESS_M across its plane, as the mount model did."""
+    from scipy.spatial import ConvexHull, QhullError
+
+    v = np.asarray(v, dtype=float)
+    try:
+        return ConvexHull(v)
+    except QhullError:
+        normal = np.linalg.svd(v - v.mean(axis=0))[2][-1]
+        return ConvexHull(np.vstack([v + normal * FLAT_THICKNESS_M / 2, v - normal * FLAT_THICKNESS_M / 2]))
+
+
 def _convex(v: np.ndarray):
     """A coal convex from the hull of ``v``.
 
@@ -93,18 +106,8 @@ def _convex(v: np.ndarray):
     SciPy the two qhull builds clash and coal's crashes.
     """
     import coal
-    from scipy.spatial import ConvexHull
 
-    from scipy.spatial import QhullError
-
-    v = np.asarray(v, dtype=float)
-    try:
-        hull = ConvexHull(v)
-    except QhullError:
-        # A flat part (CAD plates come as zero-thickness sheets): give it
-        # FLAT_THICKNESS_M across its plane, as the mount model did.
-        normal = np.linalg.svd(v - v.mean(axis=0))[2][-1]
-        hull = ConvexHull(np.vstack([v + normal * FLAT_THICKNESS_M / 2, v - normal * FLAT_THICKNESS_M / 2]))
+    hull = _hull(v)
     used = np.unique(hull.simplices)
     remap = np.full(len(hull.points), -1)
     remap[used] = np.arange(len(used))
@@ -162,6 +165,74 @@ def tool_parts(library: dict, tool: Tool, side: str = "right") -> list[tuple[str
         parts.append(("wrist camera bracket", [_apply(turn, v) for v in _vertices(library["wrist_mount"])]))
         parts.append(("wrist camera", [_apply(turn, v) for v in _vertices(library["wrist_camera"])]))
     return parts
+
+
+@lru_cache(maxsize=64)
+def _tool_halfspaces(path: str, revision: tuple, side: str, tool: Tool) -> tuple:
+    """``(name, lower corner, upper corner, plane equations)`` of each hull of ``tool``, flange frame."""
+    out = []
+    for name, hulls in tool_parts(_library(path, revision), tool, side):
+        for v in hulls:
+            hull = _hull(v)
+            out.append((name, hull.points.min(axis=0), hull.points.max(axis=0), hull.equations))
+    return tuple(out)
+
+
+@lru_cache(maxsize=64)
+def _tool_vertices(path: str, revision: tuple, side: str, tool: Tool) -> np.ndarray:
+    vertices = np.vstack([v for _, hulls in tool_parts(_library(path, revision), tool, side) for v in hulls])
+    vertices.setflags(write=False)
+    return vertices
+
+
+def _hull_file(path: str | Path) -> tuple[str, tuple]:
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise MeshCollisionError(
+            f"collision hulls {path} are unusable ({exc}); build them with scripts/build_collision_hulls.py"
+        ) from exc
+    return str(path), (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+def tool_vertices(tool: Tool, side: str, flange: np.ndarray, *, hulls_path: str | Path = HULLS) -> np.ndarray:
+    """Every hull vertex of ``tool`` with the flange at ``flange``, in the frame ``flange`` is in
+    ((N, 3)): the lowest of them is how low the tool reaches."""
+    try:
+        vertices = _tool_vertices(*_hull_file(hulls_path), side, tool)
+    except (KeyError, ValueError) as exc:
+        raise MeshCollisionError(f"collision hulls {hulls_path} are unusable ({exc})") from exc
+    flange = np.asarray(flange, dtype=float)
+    return vertices @ flange[:3, :3].T + flange[:3, 3]
+
+
+def tool_points(tool: Tool, side: str, flange: np.ndarray, points, *, margin_m: float,
+                hulls_path: str | Path = HULLS) -> dict:
+    """``{part name: count}`` of ``points`` ((N, 3), the frame ``flange`` is in) within about
+    ``margin_m`` of ``tool``'s hulls with the flange at ``flange``. Parts no point comes near
+    are left out.
+
+    "Within" is each hull grown by ``margin_m`` along every face normal: exact on the faces,
+    up to about 0.7 ``margin_m`` further out at its corners (never less than ``margin_m``).
+    """
+    try:
+        parts = _tool_halfspaces(*_hull_file(hulls_path), side, tool)
+    except (KeyError, ValueError) as exc:
+        raise MeshCollisionError(f"collision hulls {hulls_path} are unusable ({exc})") from exc
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    flange = np.asarray(flange, dtype=float)
+    local = (points - flange[:3, 3]) @ flange[:3, :3]
+    margin = float(margin_m)
+    counts: dict = {}
+    for name, low, high, planes in parts:
+        near = local[np.all((local > low - margin) & (local < high + margin), axis=1)]
+        if not len(near):
+            continue
+        inside = int(np.all(near @ planes[:, :3].T + planes[:, 3] <= margin, axis=1).sum())
+        if inside:
+            counts[name] = counts.get(name, 0) + inside
+    return counts
 
 
 _PARKED = np.array([1.0e3, 1.0e3, 1.0e3])         # where an unused task box waits

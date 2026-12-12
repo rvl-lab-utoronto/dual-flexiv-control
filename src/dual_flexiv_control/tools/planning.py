@@ -618,6 +618,45 @@ class RobotPlanning:
         ok = world.valid(q)
         return ok, (None if ok else world.last_collision)
 
+    def _tool_at(self, side, tcp, width_m, tool):
+        """(``mesh_collision.Tool`` for ``side``, flange pose) with the TCP at ``tcp``."""
+        from ..visualization import geometry
+        from .mesh_collision import Tool
+
+        if tool is None:
+            tool = (getattr(self.kinematics.robot, "parameters", None) or {}).get("T_flange_tcp")
+            if tool is None:
+                raise PlanningError("the gripper's meshes need the TCP: T_flange_tcp in the calibration")
+        flange = transform(tcp, "tcp") @ np.linalg.inv(transform(tool, "tool"))
+        cameras = set(self._scene().get("wrist_camera_sides") or ())
+        width = None if width_m is None else \
+            round(float(np.clip(width_m, 0.0, geometry.GRIPPER_OPEN_M)), 3)     # to the mm: cached hulls
+        return Tool(gripper=True, gripper_width_m=width, wrist_camera=side in cameras), flange
+
+    def gripper_touches(self, side, tcp, points, *, width_m, margin_m=0.004, tool=None):
+        """``{part: count}`` of ``points`` ((N, 3), ``side``'s base frame) that ``side``'s tool
+        would touch with its TCP at ``tcp``: within ``margin_m`` of the GN01's meshes, fingers
+        ``width_m`` apart, and of the wrist camera and its bracket on an arm that carries
+        them. The planner's own meshes (one model of the gripper). ``tool``: flange to TCP
+        (default the calibration's ``T_flange_tcp``). For choosing a grip among candidates
+        from a depth view; the move to it is checked by planning it."""
+        from .mesh_collision import tool_points
+
+        margin = float(margin_m)
+        if not (math.isfinite(margin) and margin >= 0.0):
+            raise PlanningError("margin_m must be finite and not negative")
+        part, flange = self._tool_at(side, tcp, width_m, tool)
+        return tool_points(part, side, flange, points, margin_m=margin)
+
+    def gripper_vertices(self, side, tcp, *, width_m=None, tool=None):
+        """The vertices ((N, 3), ``side``'s base frame) of ``side``'s tool meshes with its TCP at
+        ``tcp``: the GN01, fingers ``width_m`` apart (None: everywhere they reach over their
+        travel), and the wrist camera where carried. The lowest is how low the gripper reaches."""
+        from .mesh_collision import tool_vertices
+
+        part, flange = self._tool_at(side, tcp, width_m, tool)
+        return tool_vertices(part, side, flange)
+
     def _world(self, side, *, obstacles, other_arms=(), tool_boxes=(), clearance_m=0.005):
         """``side``'s view of the rig scene, with this call's task boxes and the other arm placed."""
         from .mesh_collision import ArmCollisionWorld, MeshCollisionError

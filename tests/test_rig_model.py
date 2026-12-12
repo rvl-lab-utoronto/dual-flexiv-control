@@ -229,3 +229,25 @@ def test_a_goal_is_checked_against_the_planners_scene_without_planning(model):
     box = {"pose": flange.tolist(), "size": [0.05, 0.05, 0.05], "name": "block"}
     ok, touching = facade.clear("right", HOME, obstacles=[box])
     assert not ok and "block" in touching
+
+
+def test_the_gripper_meshes_answer_what_a_depth_point_would_touch(model):
+    """One gripper model: the planner's GN01 meshes at the asked finger gap, for skills that
+    choose a grip from depth points (no hand-made boxes)."""
+    facade = planning(model)
+    tcp = np.eye(4)
+    tips = facade.gripper_vertices("right", tcp, width_m=0.05)
+    # The fingertips are the deepest part, a few millimetres past the TCP.
+    assert 0.0 < tips[:, 2].max() < 0.012
+    # Opened wider, the parallel linkage lifts them.
+    assert facade.gripper_vertices("right", tcp, width_m=0.1)[:, 2].max() < tips[:, 2].max()
+    # Between the open fingers is free; at a finger is not.
+    assert facade.gripper_touches("right", tcp, np.array([[0.0, 0.0, 0.0]]), width_m=0.05) == {}
+    at_finger = facade.gripper_touches("right", tcp, np.array([[0.035, 0.0, 0.0]]), width_m=0.05)
+    assert any("finger" in part for part in at_finger)
+    # Closed, the same point is clear of the fingers.
+    assert facade.gripper_touches("right", tcp, np.array([[0.035, 0.0, 0.0]]), width_m=0.0) == {}
+    # The margin counts points just off a face.
+    near = np.array([[0.0, 0.0, tips[:, 2].max() + 0.003]])
+    assert facade.gripper_touches("right", tcp, near, width_m=0.0, margin_m=0.0) == {}
+    assert facade.gripper_touches("right", tcp, near, width_m=0.0, margin_m=0.004)
