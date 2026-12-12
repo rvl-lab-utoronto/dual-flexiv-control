@@ -265,3 +265,6 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     assert _drive(ns["_step"](ctx, state)) is None
     assert calls == [("pick", "width"), ("turn", "side", True)]
     assert [a.get("why") or a["kind"] for a in ctx["report"]["actions"]] == ["turn", "flip"]
+    # Nothing was picked, so the put-aside spot it chose is free again. Before, every
+    # failed pick kept one, and the same run stopped: "no free place on the table".
+    assert ctx["spots_taken"] == []
