@@ -143,7 +143,10 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
         assert call["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert "streams.image('cam/static/depth')" in call["tools"][1]["description"]
         assert "Do not hold for extended periods of time." in call["system"]
-        assert call["system"].endswith("exit the episode.")
+        assert ("Sensor data, as well as rig calibration given to you, is authoritative "
+                "and you should assume it is correct.") in call["system"]
+        assert "custom motions, or any behaviours" in call["system"]
+        assert call["system"].endswith("is completable with the tools you have been given.")
         assert "Look at the blocks" not in call["system"]
         assert [tool["name"] for tool in call["tools"]] == ["design", "inspect", "check", "choose"]
         schema = {tool["name"]: tool["input_schema"]["properties"] for tool in call["tools"]}

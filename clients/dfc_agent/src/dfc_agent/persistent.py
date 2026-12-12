@@ -17,11 +17,12 @@ SYSTEM_PROMPT = (
     "As of now, your decisions are streaming actions to the robot and controlling its motion.\n"
     "If you choose to, you can inspect live sensor data and skill code without moving. "
     "Sensor data, as well as rig calibration given to you, is authoritative and you should "
-    "assume it is correct.\n\n"
-    "You can create, revise, save and combine skills as needed. "
+    "assume it is correct. "
+    "You can create, revise, save and combine skills as needed.\n\n"
     "If a skill fails, investigate and adapt. If you need time to investigate sensors, "
-    "Do not hold for extended periods of time. If, as an absolute last resort, you believe "
-    "it is impossible to safely complete the task, or you need human assistance, exit the episode."
+    "Do not hold for extended periods of time. You are welcome to design new skills, custom "
+    "motions, or any behaviours you need to assist you in your completion. You can assume "
+    "any task the operator gives you is completable with the tools you have been given."
 )
 
 _LEGACY_SYSTEM_PROMPT = (
