@@ -20,6 +20,9 @@ from .execute import jsonable
 from .library import files_at
 from .shared import send_streams
 
+_STEP_TIMEOUT_S = 30.0
+_HEARTBEAT_TIMEOUT_S = 2.0
+
 
 class ProgramInputs(SkillLibrary):
     """Reuse the resolved launch sources and calibration even with a native catalogue."""
@@ -145,15 +148,36 @@ class RemotePolicy:
             return
         raise RuntimeError("worker stopped during perception")
 
+    def _step_message(self, deadline, last_heartbeat):
+        """Only a responsive continuous worker can exhaust a recoverable compute budget."""
+        worker = self.worker
+        remaining = deadline - time.monotonic()
+        try:
+            return worker.receive(min(_HEARTBEAT_TIMEOUT_S, remaining))
+        except TimeoutError:
+            now = time.monotonic()
+            # A lost heartbeat, failed transport, or Stop still ends the rollout.
+            if (not self.continuous or remaining >= _HEARTBEAT_TIMEOUT_S or now < deadline
+                    or last_heartbeat is None or now - last_heartbeat >= _HEARTBEAT_TIMEOUT_S
+                    or worker.stopped() or worker.process.poll() is not None):
+                raise
+            raise SkillError(
+                f"Skill timed out after {_STEP_TIMEOUT_S:g} seconds without a new action. "
+                "The skill was stopped and its queued steps cleared. The last command is held. "
+                "Inspect the current state and split long computations into smaller attempts."
+            ) from None
+
     def infer(self, observation):
         self.handoff = None
         worker = self.worker
         send(worker.sock, {"type": "step"})
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + _STEP_TIMEOUT_S
+        last_heartbeat = None
         while True:
-            msg = worker.receive(min(2, deadline - time.monotonic()))
+            msg = self._step_message(deadline, last_heartbeat)
             kind = msg.get("type")
             if kind == "heartbeat":
+                last_heartbeat = time.monotonic()
                 continue
             if kind == "target":
                 break
@@ -170,7 +194,8 @@ class RemotePolicy:
                 send(worker.sock, {"choice": choice})
             else:
                 raise RuntimeError("invalid worker request")
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + _STEP_TIMEOUT_S
+            last_heartbeat = None
         age = (time.monotonic_ns() - msg["t_ns"]) / 1e6
         if not 0 <= age <= 50:
             raise RuntimeError(f"stale worker target ({age:.2f} ms)")

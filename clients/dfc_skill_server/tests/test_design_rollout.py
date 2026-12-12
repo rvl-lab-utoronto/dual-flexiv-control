@@ -148,6 +148,36 @@ def test_design_check_choose_refused_replacement_resume_and_edit(tmp_path, episo
     assert report["attempts"][1]["results"] == {"pixel": 42}
 
 
+def test_step_timeout_returns_to_agent_and_cancels_queue(tmp_path, episode, monkeypatch):
+    from dfc_skill_server import isolated
+
+    monkeypatch.setattr(isolated, "_STEP_TIMEOUT_S", 2.5)
+    slow = """
+def run(robot):
+    yield from robot.hold(0.01)
+    while True:
+        pass
+"""
+    with launch(tmp_path, episode.streams, "timeout") as (events, ep, result):
+        first = next(events)
+        assert first.tool("design", name="slow", source=slow)["ok"]
+        first.respond(["slow", "inspect_block"])
+        recovered = next(events)
+        context = recovered.data["context"]
+        assert context["skill"] == "slow" and context["remaining"] == []
+        assert "timed out after 2.5 seconds" in context["reason"]
+        assert "resume" not in recovered.data["choices"]
+        assert ep.active and not result.done()
+        assert ep.commands and all(np.allclose(q["right"], 0) for q, _, _ in ep.commands)
+        assert recovered.tool("design", name="slow", revision=1, source=QUICK_SCAN)["ok"]
+        recovered.respond("slow")
+        assert next(events).data["context"]["results"]["pixel"] == 42
+    report = result.result(timeout=1)
+    assert [(a["skill"], a["outcome"]) for a in report["attempts"]] == [
+        ("slow", "error"), ("slow", "returned")]
+    assert report["attempts"][0]["error"] == context["reason"]
+
+
 def test_saved_sequence_reopens_and_resumes_remaining_steps(tmp_path, episode):  # noqa: F811
     steps = ["scan", "inspect_block"]
     with launch(tmp_path, episode.streams, "save") as (events, _, saved):

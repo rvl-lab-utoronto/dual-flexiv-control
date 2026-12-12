@@ -1,6 +1,7 @@
 """One synthetic rollout from initial hold through replacements and operator Stop."""
 
 import threading
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,31 @@ from dfc_skill_server.decisions import AgentChannel
 from dfc_skill_server.execute import run_episode
 from dfc_skill_server.rollout import Skill
 from dual_flexiv_control.policy.code import SkillLibrary
+
+
+@pytest.mark.parametrize("fault", ["silence", "early", "stale", "stop", "crash", "standalone"])
+def test_step_deadline_does_not_swallow_worker_or_stop_failures(monkeypatch, fault):
+    from dfc_skill_server import isolated
+
+    # The host is 0.5 s from the step deadline. Unless the worker is healthy
+    # and still sending heartbeats, this must remain a terminal timeout.
+    now = 29.5
+
+    def receive(timeout):
+        nonlocal now
+        assert timeout == 0.5
+        if fault != "early":
+            now += timeout
+        raise TimeoutError("worker timed out")
+
+    monkeypatch.setattr(isolated, "time", SimpleNamespace(monotonic=lambda: now))
+    policy = isolated.RemotePolicy.__new__(isolated.RemotePolicy)
+    policy.continuous = fault != "standalone"
+    policy.worker = SimpleNamespace(receive=receive, stopped=lambda: fault == "stop",
+                                    process=SimpleNamespace(poll=lambda: 1 if fault == "crash" else None))
+    last_heartbeat = {"silence": None, "stale": 28.0}.get(fault, 29.5)
+    with pytest.raises(TimeoutError, match="worker timed out"):
+        policy._step_message(30.0, last_heartbeat)
 
 
 SOURCE = """
