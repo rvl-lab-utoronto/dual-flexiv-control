@@ -268,3 +268,35 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     # Nothing was picked, so the put-aside spot it chose is free again. Before, every
     # failed pick kept one, and the same run stopped: "no free place on the table".
     assert ctx["spots_taken"] == []
+
+
+def test_a_block_slid_instead_of_carried_gives_its_spot_back():
+    """No clear grip, so the block is slid: nothing was laid aside, the spot stays free.
+
+    Run 2823740_ec75b7ca (second try) stopped "no free place on the table" this way.
+    """
+    ns = _skill_namespace()
+    junk = block_at([0.0, 0.5, H], [1.0, 0.0, 0.0])
+
+    def pick(ctx, b, how="width"):
+        return {"ok": False, "kind": "pick", "why": "no_clear_grip", "block_seen": junk}
+        yield  # noqa: unreachable
+
+    def slide(ctx, b):
+        return {"ok": True, "kind": "slide"}
+        yield  # noqa: unreachable
+
+    def shove(ctx, b, toward):
+        return {"ok": True, "kind": "shove"}
+        yield  # noqa: unreachable
+
+    ns["_pick"], ns["_slide"], ns["_shove"] = pick, slide, shove
+    ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
+    ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
+           "blocks": [junk], "failed": []}
+    state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
+    for _ in range(3):
+        assert _drive(ns["_step"](ctx, state)) is None
+    assert ctx["spots_taken"] == []
+    # Two grips fail, then the block is shoved: the stubborn-block path, not "no free place".
+    assert [a["kind"] for a in ctx["report"]["actions"]] == ["pick", "slide", "pick", "slide", "shove"]
