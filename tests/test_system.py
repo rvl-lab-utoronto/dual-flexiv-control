@@ -145,7 +145,7 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             sw.write(setpoint)                      # keep the setpoint fresh (deadman)
-            gw.write(np.array([0.7], dtype=np.float64))
+            gw.write(np.array([0.7, np.nan], dtype=np.float64))  # [target, force cap: configured]
             measured = gripper_state.latest()
             if (
                 source.last_gripper == pytest.approx(0.7)
