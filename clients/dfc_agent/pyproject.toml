@@ -13,10 +13,12 @@ dependencies = [
     "dfc-program-server",
     "numpy>=1.24",
     "opencv-python-headless",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
 claude = ["anthropic"]
+openai = ["openai>=2"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
@@ -25,6 +27,9 @@ dfc-agent-skills = "dfc_agent.mine:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+dfc_agent = ["agents.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

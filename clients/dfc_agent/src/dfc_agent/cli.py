@@ -10,7 +10,8 @@ from pathlib import Path
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dfc-agent", description=__doc__)
+    p = argparse.ArgumentParser(prog="dfc-agent", description=__doc__,
+                                epilog="To answer a running skill's decisions, see dfc-agent attach --help.")
     p.add_argument("task", help="what the robot should do, in plain language")
     p.add_argument("--runtime-dir", default="~/dual-flexiv-control/runtime",
                    help="the running session's runtime directory")
@@ -54,6 +55,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "attach":
+        from .attach import main as attach_main
+
+        return attach_main(argv[1:])
     args = _parser().parse_args(argv)
     from dfc_policy_client import PolicyClient, Streams
 

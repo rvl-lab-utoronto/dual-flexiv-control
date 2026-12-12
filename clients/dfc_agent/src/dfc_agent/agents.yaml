@@ -1,0 +1,14 @@
+# Credentials stay in the decision agent's environment.
+agents:
+  opus:
+    provider: anthropic
+    model: claude-opus-5-5
+    api_key_env: ANTHROPIC_API_KEY
+  fable:
+    provider: anthropic
+    model: claude-fable-5-2
+    api_key_env: ANTHROPIC_API_KEY
+  astra:
+    provider: openai
+    model: gpt-6.2-astra
+    api_key_env: OPENAI_API_KEY

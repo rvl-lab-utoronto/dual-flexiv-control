@@ -18,6 +18,7 @@ from .ring import RingFormatError
 from .ring import RingNotReady
 from .ring import RingReader
 from .ring import Samples
+from .session import Session
 from .streams import StreamInfo
 from .streams import StreamNotFound
 from .streams import Streams
@@ -35,6 +36,7 @@ __all__ = [
     "RingNotReady",
     "RingReader",
     "Samples",
+    "Session",
     "StaleDataError",
     "StreamInfo",
     "StreamNotFound",

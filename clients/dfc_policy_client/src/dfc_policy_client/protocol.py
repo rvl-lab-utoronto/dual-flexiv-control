@@ -100,6 +100,7 @@ DONE = "done"
 END_FINISHED = "finished"          # the run reached its time limit
 END_STOPPED = "stopped"            # the operator (or the session) stopped the run
 END_DONE = "done"                  # the program sent ``done``
+END_AGENT_EXIT = "agent_exit"      # continuous agent explicitly ended this episode
 END_BUSY = "busy"                  # another program is already commanding
 END_PROTOCOL = "protocol"          # incompatible or malformed hello
 END_ERROR = "error"                # the run failed
