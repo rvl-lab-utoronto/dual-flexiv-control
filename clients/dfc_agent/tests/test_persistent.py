@@ -75,7 +75,10 @@ def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch
     assert all("save and combine skills" not in r["system"] for r in requests)
     assert [t["name"] for t in requests[0]["tools"]] == ["choose", "python", "check", "run"]
     history = requests[-1]["messages"]
-    assert history[1]["content"] is calls[0].content
+    assert requests[1]["messages"][1]["content"] is calls[0].content
+    # The legacy schema gained "resume", invalidating the earlier signatures.
+    assert requests[-1]["tools"] != requests[0]["tools"]
+    assert history[1]["content"] == [calls[0].content[-1]]
     assert history[2]["content"][0]["tool_use_id"] == "id-python"
     assert "look again" in history[-1]["content"][1]["text"]
     assert "pixels" in history[-1]["content"][1]["text"]
@@ -135,7 +138,7 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
                         "model": "anthropic:claude-opus-5-5"}
     assert req.data["context"]["options"]["scan"]["revision"] == 1
     calls = [item.kwargs for item in peer.client.messages.create.call_args_list]
-    for index, call in enumerate(calls):
+    for call in calls:
         assert call["system"] == persistent.SYSTEM_PROMPT and 0 < call["timeout"] <= 60
         assert call["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert "streams.image('cam/static/depth')" in call["tools"][1]["description"]
@@ -144,11 +147,10 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
         assert "Look at the blocks" not in call["system"]
         assert [tool["name"] for tool in call["tools"]] == ["design", "inspect", "check", "choose"]
         schema = {tool["name"]: tool["input_schema"]["properties"] for tool in call["tools"]}
-        expected = ["look", "scan"] if index else ["look"]
-        assert schema["choose"]["choice"]["oneOf"][0]["enum"] == ["hold", *expected]
-        assert schema["design"]["steps"]["items"]["enum"] == expected
-        assert schema["check"]["choice"]["oneOf"][0]["enum"] == expected
+        assert call["tools"] == calls[0]["tools"]
+        assert json.loads(call["messages"][0]["content"][0]["text"])["choices"] == ["hold", "look"]
         assert "source" not in schema["check"]
+    assert calls[1]["messages"][1]["content"][0].type == "thinking"
     assert json.loads(calls[1]["messages"][-1]["content"][0]["content"][0]["text"]) == saved
     assert all(not exchange[0][2][0]["is_error"] for exchange in peer.history)
 
@@ -280,4 +282,22 @@ def test_history_trims_complete_exchanges():
     assert len(messages) == 97
     assert "Look at the blocks" in messages[0]["content"][0]["text"]
     for sent, received in zip(messages[1::2], messages[2::2]):
+        assert [block.type for block in sent["content"]] == ["tool_use"]
         assert sent["content"][-1].id == received["content"][0]["tool_use_id"]
+
+
+def test_native_images_and_signed_replay_after_image_budget_trim():
+    peer, req = make_conversation(use("choose", choice="look"), use("inspect", code="show(rgb)"),
+                                  use("inspect", skill="look"), use("choose", choice="look"))
+    peer.send_images = True
+    req.data = offer(tools=DESIGN_TOOLS, images={"left": "A" * (4 << 20)})
+    assert peer.respond(req) == "look"
+    req.data = offer(tools=DESIGN_TOOLS, id="second", images={"left": "B" * (3 << 20)})
+    req.tool.side_effect = [{"image": "WORKSPACE"}, {"source": SOURCE}]
+    assert peer.respond(req) == "look"
+    calls = [call.kwargs for call in peer.client.messages.create.call_args_list]
+    assert calls[1]["messages"][-1]["content"][-1]["source"]["data"] == req.data["images"]["left"]
+    messages = calls[-1]["messages"]
+    assert [b.type for b in messages[1]["content"]] == ["tool_use"]
+    assert messages[2]["content"][0]["content"][1] == persistent._image("WORKSPACE")
+    assert [b.type for b in messages[3]["content"]] == ["thinking", "tool_use"]

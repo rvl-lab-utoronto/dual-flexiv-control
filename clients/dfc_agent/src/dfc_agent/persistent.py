@@ -60,9 +60,9 @@ def _exit_help(choices):
 
 
 def _design_tools(data, send_images):
-    choices = list(data["choices"])
-    names = [c for c in choices if c not in CONTROL_CHOICES]
-    skill = {"type": "string", "enum": names} if names else {"type": "string"}
+    # Signed thinking binds to the tool definitions. Choices change on save
+    # and handoff, so expose them in messages and enforce them in _validate_call.
+    skill = {"type": "string", "description": "An offered or newly saved skill name."}
     steps = {"type": "array", "items": skill, "minItems": 1, "maxItems": 8}
     return [
         _tool("design", "Save a named skill for this profile without moving. Use a public ASCII "
@@ -88,8 +88,8 @@ def _design_tools(data, send_images):
               "checked against a fresh frozen observation before it starts. A normal return advances "
               "on no status, ok, success or explicit profile success. Failure stops the sequence. "
               "A handoff pauses it, and resume continues the skill and remaining steps."
-              + _exit_help(choices),
-              {"choice": {"oneOf": [{"type": "string", "enum": choices}, steps]}}, ["choice"]),
+              + _exit_help(data["choices"]),
+              {"choice": {"oneOf": [{"type": "string"}, steps]}}, ["choice"]),
     ]
 
 
@@ -204,12 +204,14 @@ def _remaining(deadline):
 
 
 class Conversation:
-    """Keep SDK blocks intact, evicting only whole tool exchanges."""
+    """Replay complete exchanges, retaining signed blocks while their prefix is intact."""
 
     def __init__(self, client, model, send_images, *, transcript=None):
         self.client, self.model, self.send_images = client, model, send_images
         self.transcript = transcript
         self.history = deque()
+        self._prefix = None
+        self._unsigned_turns = 0
         self.text_size = self.total_size = 0
         self.run_id = None
 
@@ -225,13 +227,27 @@ class Conversation:
         self.total_size += size
         while (len(self.history) > 48 or self.text_size > 256_000 or self.total_size > 6 << 20):
             _, text, total = self.history.popleft()
+            self._prefix = None
             self.text_size -= text
             self.total_size -= total
 
-    def _messages(self, checkpoint, current):
+    def _messages(self, checkpoint, current, tools):
+        # Trimming changes the prefix even when the new first prompt looks
+        # identical. Keep the transcript intact and omit stale signatures only
+        # on replay. New turns are signed against the new prefix.
+        first = current
+        if self.history:
+            (prompt, _, _), _, _ = self.history[0]
+            first = prompt or current[:1]
+        prefix = (tools, first)
+        if prefix != self._prefix:
+            self._unsigned_turns = len(self.history)
+            self._prefix = prefix
         messages = []
         pending = []
-        for (prompt, content, results), _, _ in self.history:
+        for index, ((prompt, content, results), _, _) in enumerate(self.history):
+            if index < self._unsigned_turns:
+                content = [b for b in content if b.type not in ("thinking", "redacted_thinking")]
             # After trimming, the oldest exchange can start midway through
             # a checkpoint. Restore the task in the first user message.
             messages.append({"role": "user", "content": pending + prompt or current[:1]})
@@ -289,7 +305,7 @@ class Conversation:
             # Saving a design updates this same offer's choices and revisions in the SDK.
             tools = _tools(data, self.send_images)
             available = {tool["name"] for tool in tools}
-            reply = self._reply(tools, self._messages(checkpoint, current), deadline)
+            reply = self._reply(tools, self._messages(checkpoint, current, tools), deadline)
             calls = [block for block in reply.content if block.type == "tool_use"]
             if reply.stop_reason == "end_turn" and not calls:
                 # Plain text never implies an action. Leave this offer unanswered.
