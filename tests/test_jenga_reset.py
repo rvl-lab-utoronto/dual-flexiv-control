@@ -77,7 +77,7 @@ def test_tower_is_read_back_layer_by_layer():
     assert skills.jenga_reset_tower(s, [], 6)["next"] == (0, 0)
 
 
-def test_an_outer_block_still_out_is_loose_until_pushed_in():
+def test_an_outer_block_laid_out_by_the_gap_fills_its_slot():
     s = site()
     blocks = tower_blocks(s, 1, missing=[(0, 1)])
     laid = skills.jenga_reset_slot(s, 0, 1, laid=True)
@@ -270,11 +270,9 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     assert ctx["spots_taken"] == []
 
 
-def test_a_block_slid_instead_of_carried_gives_its_spot_back():
-    """No clear grip, so the block is slid: nothing was laid aside, the spot stays free.
-
-    Run 2823740_ec75b7ca (second try) stopped "no free place on the table" this way.
-    """
+def test_clearing_only_grasps_and_stops_on_a_block_it_cannot_grip():
+    """No clear grip: the block is tried twice, by picks only, and then the run stops and
+    says why. Nothing is slid, shoved or swept (user rule 2026-12-11: grasp only)."""
     ns = _skill_namespace()
     junk = block_at([0.0, 0.5, H], [1.0, 0.0, 0.0])
 
@@ -282,35 +280,24 @@ def test_a_block_slid_instead_of_carried_gives_its_spot_back():
         return {"ok": False, "kind": "pick", "why": "no_clear_grip", "block_seen": junk}
         yield  # noqa: unreachable
 
-    def slide(ctx, b):
-        return {"ok": True, "kind": "slide"}
-        yield  # noqa: unreachable
-
-    def shove(ctx, b, toward):
-        return {"ok": True, "kind": "shove"}
-        yield  # noqa: unreachable
-
-    ns["_pick"], ns["_slide"], ns["_shove"] = pick, slide, shove
+    ns["_pick"] = pick
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [junk], "failed": []}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
-    for _ in range(3):
+    for _ in range(2):
         assert _drive(ns["_step"](ctx, state)) is None
+    assert _drive(ns["_step"](ctx, state)) == ("stuck", "the tower's place holds blocks that cannot be grasped")
+    assert [a["kind"] for a in ctx["report"]["actions"]] == ["pick", "pick"]
     assert ctx["spots_taken"] == []
-    # Two grips fail, then the block is shoved: the stubborn-block path, not "no free place".
-    assert [a["kind"] for a in ctx["report"]["actions"]] == ["pick", "slide", "pick", "slide", "shove"]
+    for gone in ("_push", "_slide", "_shove", "_sweep", "_herd", "_squeeze", "_topple"):
+        assert gone not in ns
 
 
-def test_a_rolled_push_keeps_its_fingertips_and_its_pushing_face():
-    """The roll tried when straight down cannot be planned turns the tool about the push
-    direction through the fingertips: they stay put and the fingers still face the push."""
+def test_a_block_standing_on_its_end_is_left_alone():
     ns = _skill_namespace()
-    d, up = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])
-    start = ns["_pose"](np.array([0.4, 0.1, 0.05]), -up, d)
-    tips = start[:3, 3] + start[:3, 2] * ns["_TIP_M"]
-    for roll in ns["_PUSH_ROLLS_RAD"]:
-        rolled = ns["_tilted"](start, d, roll)
-        np.testing.assert_allclose(rolled[:3, 3] + rolled[:3, 2] * ns["_TIP_M"], tips, atol=1e-12)
-        np.testing.assert_allclose(rolled[:3, 0], d, atol=1e-12)          # closing axis: the push
-        assert math.degrees(math.acos(float(rolled[:3, 2] @ -up))) == pytest.approx(40.0)
+    standing = block_at([0.0, 0.5, L], [1.0, 0.0, 0.0], face="end")
+    ctx = {"report": {"actions": []}, "failed": []}
+    out = _drive(ns["_turn"](ctx, standing, "end"))
+    assert out["why"] == "on_end" and not out["ok"]
+    assert ns["_failures"](ctx, standing) >= 2          # not tried again
