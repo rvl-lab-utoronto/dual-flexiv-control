@@ -82,9 +82,9 @@ def test_a_bad_skill_file_refuses_to_load(tmp_path, files, message):
 
 
 def test_skill_files_have_the_restricted_builtins(tmp_path):
-    lib = library(tmp_path, {"a.py": 'def f():\n    """F."""\n    return open("/etc/passwd")\n'})
-    with pytest.raises(NameError):
-        lib.f()
+    # Refused when the file loads (before: a NameError when f ran).
+    with pytest.raises(code.CodePolicyError, match="uses open"):
+        library(tmp_path, {"a.py": 'def f():\n    """F."""\n    return open("/etc/passwd")\n'})
 
 
 def test_the_digest_follows_the_source(tmp_path):
@@ -348,3 +348,25 @@ def test_the_skill_library_is_its_own_repository_outside_the_package(monkeypatch
     monkeypatch.setattr(code, "SKILLS_DIR", Path("/nonexistent/skills"))
     with pytest.raises(CodePolicyError, match="DFC_SKILLS_DIR"):
         load_skill_library()
+
+
+def test_a_skill_using_a_builtin_skills_do_not_have_is_refused_at_load():
+    """getattr is not among the restricted builtins: found when the file loads, not as a
+    NameError mid-run (jenga_reset at 710aa50 stopped every run at its first look)."""
+    from dual_flexiv_control.policy.code import CodePolicyError, SkillLibrary
+
+    library = SkillLibrary(load=False)
+    bad = 'def probe(robot):\n    """Look."""\n    return getattr(robot, "planning", None)\n'
+    with pytest.raises(CodePolicyError, match="uses getattr"):
+        library.add_source(bad, "bad.py")
+    own = 'def probe(robot, open=None):\n    """Own name."""\n    return [len(x) for x in open]\n'
+    assert library.add_source(own, "own.py") == ["probe"]
+
+
+def test_the_skill_library_uses_only_the_builtins_skills_have():
+    from dual_flexiv_control.policy.code import SKILLS_DIR, _unavailable_builtins
+
+    if not SKILLS_DIR.is_dir():
+        pytest.skip("no skills checkout")
+    for path in sorted(SKILLS_DIR.glob("*.py")):
+        assert _unavailable_builtins(path.read_text(), str(path)) == [], path.name

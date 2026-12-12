@@ -59,6 +59,29 @@ _SAFE_BUILTINS = {
 }
 
 
+def _unavailable_builtins(source: str, filename: str) -> list[str]:
+    """Python builtins ``source`` reads that the restricted namespace does not give
+    (``getattr``, ``open``, ...), unless the file binds the name itself. Found at load
+    time, so the mistake is a load error, not a NameError halfway through a run."""
+    import ast
+
+    tree = ast.parse(source, filename)
+    bound, read = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            (read if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+    given = set(_SAFE_BUILTINS) | set(_namespace("check", None))
+    return sorted(name for name in read - bound - given if hasattr(builtins, name))
+
+
 def _numpy_internal_import(name, globals=None, locals=None, fromlist=(), level=0):
     """NumPy ndarray reductions lazily import this helper using caller builtins.
 
@@ -184,6 +207,10 @@ class SkillLibrary:
 
     def add_source(self, source: str, filename: str) -> list[str]:
         """Load one skill file's source; return the public functions it adds."""
+        missing = _unavailable_builtins(source, filename)
+        if missing:
+            raise CodePolicyError(f"skill file {filename} uses {', '.join(missing)}, which skills "
+                                  "do not have (the restricted builtins)")
         namespace = _namespace("dfc_skill_library", self)
         try:
             exec(compile(source, filename, "exec"), namespace)  # noqa: S102 - by design
