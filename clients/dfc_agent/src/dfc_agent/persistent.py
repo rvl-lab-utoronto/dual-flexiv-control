@@ -46,6 +46,8 @@ def _workspace_help(send_images):
         "streams.image(name, max_age_s=None) for RGB or metric depth. Use the exact name "
         "listed by streams.names(), e.g. streams.image('cam/static/depth') for the "
         "skill camera view 'static/depth'. "
+        "Read-only tools.sam3, tools.foundationstereo and tools.foundationstereo_fast "
+        "accept uint8 RGB images up to 1280x720. See docs(topic='tools'). "
         "np, parameters and skills are available. Inspect skills.names(), skills.files(), "
         "or use docs for robot APIs when available. No motion. 10 s per cell.")
     if send_images:
@@ -100,7 +102,7 @@ def _tools(data, send_images):
         tools = _design_tools(data, send_images)
         if "docs" in available:
             tools.insert(2, _tool("docs", "Get public robot and sandbox API documentation. "
-                "Omit topic to list groups. Pass a group such as robot.tools, robot.planning, "
+                "Omit topic to list groups. Pass a group such as tools (inspect), robot.tools (skills), robot.planning, "
                 "robot.kinematics or streams to list members, or a name like robot.tools.sam3 "
                 "to read its signature and documentation. No tool source.",
                 {"topic": {"type": "string"}}, []))

@@ -17,6 +17,26 @@ about 1 mm on the foam blocks; the largest differences are at depth edges. Use
 it where a program looks often, and the full model where one measurement
 decides a grasp.
 
+## Using perception during inspection
+
+In `inspect(code=...)`, use `tools.sam3`, `tools.foundationstereo`, and
+`tools.foundationstereo_fast` with the same arguments and result fields as
+the skill calls above. Use `docs(topic="tools")` to list them. The host
+forwards only these three calls to its configured services. The workspace
+has no direct network access or motion commands.
+
+```python
+rgb = streams.image("cam/static/left", max_age_s=1.0)
+if rgb is not None:
+    blocks = tools.sam3(rgb, prompt="wooden block", threshold=0.32)
+    show(np.where(blocks.masks.any(axis=0)[..., None], rgb, rgb // 4))
+```
+
+Use uint8 RGB images up to 1280 × 720. For stereo, use a pair from the same
+capture. Pass both `focal_length_px` and `baseline_m` for metric depth.
+For existing depth without new inference use `streams.image("cam/static/depth")`.
+The 10-second cell deadline includes model latency.
+
 ## Running them
 
 Everything lives in `~/dfc-perception`, outside this repository:

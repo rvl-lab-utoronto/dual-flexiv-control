@@ -142,6 +142,8 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
         assert call["system"] == persistent.SYSTEM_PROMPT and 0 < call["timeout"] <= 60
         assert call["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert "streams.image('cam/static/depth')" in call["tools"][1]["description"]
+        assert "tools.sam3" in call["tools"][1]["description"]
+        assert "tools.foundationstereo_fast" in call["tools"][1]["description"]
         assert "Do not hold for extended periods of time." in call["system"]
         assert ("Sensor data, as well as rig calibration given to you, is authoritative "
                 "and you should assume it is correct.") in call["system"]

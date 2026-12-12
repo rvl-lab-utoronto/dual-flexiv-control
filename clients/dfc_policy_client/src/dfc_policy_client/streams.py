@@ -207,7 +207,14 @@ class Streams:
         return self._newest(self._entry(name)[1], max_age_s)
 
     def image(self, name: str, max_age_s: float | None = None) -> np.ndarray | None:
-        """The newest camera frame in its real shape (``(H, W, 3)`` RGB), or None."""
+        """Newest camera sample in its published shape, or None if empty or stale.
+
+        Use an exact registry name from streams.names(). A configured camera
+        view such as static/depth is registered as cam/static/depth. For example,
+        streams.image("cam/static/depth") returns (H, W) metric depth with NaNs
+        for invalid pixels. streams.image("cam/static/left") returns (H, W, 3)
+        RGB. Unknown names raise StreamNotFound. By default there is no age limit.
+        """
         info, reader = self._entry(name)
         flat = self._newest(reader, max_age_s)
         return None if flat is None else flat.reshape(info.sample_shape)

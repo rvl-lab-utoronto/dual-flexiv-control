@@ -118,13 +118,28 @@ class RingReader:
         self.path = os.path.join(shm_dir, self.shm_name)
         fd = os.open(self.path, os.O_RDONLY)
         try:
-            st = os.fstat(fd)
-            if st.st_size < _HEADER_LEN * 8:
-                raise RingNotReady(f"{self.path}: segment is smaller than a ring header")
-            # mmap duplicates the descriptor, so ours can be closed straight away.
-            self._mm = mmap.mmap(fd, 0, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            self._map(fd)
         finally:
             os.close(fd)
+
+    @classmethod
+    def from_fd(cls, fd: int, name: str) -> RingReader:
+        """Map a borrowed descriptor. The caller can close it after this call.
+
+        This reader stays on the received segment for its lifetime. There is
+        no path lookup, even when the producer is replaced.
+        """
+        reader = cls.__new__(cls)
+        reader.shm_name = None
+        reader.path = name  # diagnostic label only
+        reader._map(fd)
+        return reader
+
+    def _map(self, fd: int) -> None:
+        st = os.fstat(fd)
+        if st.st_size < _HEADER_LEN * 8:
+            raise RingNotReady(f"{self.path}: segment is smaller than a ring header")
+        self._mm = mmap.mmap(fd, 0, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
         self._identity = (st.st_dev, st.st_ino)
         try:
             self._bind(st.st_size)
@@ -259,6 +274,8 @@ class RingReader:
         mapping then still points at the old, frozen memory; the caller must
         open a new reader.
         """
+        if self.shm_name is None:
+            return False  # descriptor-backed readers have no path to reattach
         try:
             st = os.stat(self.path)
         except OSError:
