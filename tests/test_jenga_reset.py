@@ -277,7 +277,7 @@ def test_clearing_turns_a_block_the_wrist_sees_on_its_side():
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [junk], "failed": [],
-           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES}
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES, "table_top": np.zeros(3)}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     assert _drive(ns["_step"](ctx, state)) is None
     assert calls == [("pick", "width"), ("turn", "side", True)]
@@ -301,7 +301,7 @@ def test_clearing_only_grasps_and_stops_on_a_block_it_cannot_grip():
     ns["_free_spot"] = lambda ctx, size: (np.array([0.3, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]))
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [junk], "failed": [],
-           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES}
+           "scene": np.zeros((0, 3)), "width_m": W, "p": {}, "robot": MESHES, "table_top": np.zeros(3)}
     state = {"junk": [junk], "next": [0, -1], "slots": {}, "loose": []}
     for _ in range(2):
         assert _drive(ns["_step"](ctx, state)) is None
@@ -414,7 +414,32 @@ def test_a_block_with_room_for_the_fingers_is_cleared_before_a_higher_one_withou
     ctx = {"report": {"actions": []}, "size": np.array([L, W, H]), "site": site(),
            "blocks": [hemmed, free] + neighbours, "failed": [],
            "scene": _table_around([hemmed, free] + neighbours), "width_m": W, "p": {},
-           "robot": MESHES}
+           "robot": MESHES, "table_top": np.zeros(3)}
     state = {"junk": [hemmed, free] + neighbours, "next": [0, -1], "slots": {}, "loose": []}
     assert _drive(ns["_step"](ctx, state)) is None
     assert picked == [free]
+
+
+def test_a_grip_stops_short_of_the_table_and_still_holds_the_block():
+    """Run 2823740_ec75b7ca (20:42): a block seen only 17 mm above the table model was
+    refused "no straight way down": the TCP went 8 mm below its top whatever its height, and
+    the fingertips came within the planner's 4 mm of the table. Now the grip stops 6 mm
+    above it (the gripper's meshes, fingers anywhere in their travel), as long as the
+    closed fingers still hold 8 mm of the block's side."""
+    ns = _skill_namespace()
+    up, top = np.array([0.0, 0.0, 1.0]), np.zeros(3)
+    for height in (H, 0.017):
+        block = _flat_block([0.0, 0.5, height])
+        grips = ns["jenga_reset_grips"](MESHES, block, None, W, H, up=up, table=(top, up))
+        assert grips, height
+        for g in grips:
+            anywhere = MESHES.planning.gripper_vertices("right", g["tcp"])
+            assert float(np.min(anywhere @ up)) >= ns["_TABLE_CLEAR_M"] - 1e-6
+            closed = MESHES.planning.gripper_vertices("right", g["tcp"], width_m=W)
+            assert float(np.max((block["top"] - closed) @ up)) >= ns["_HOLD_M"] - 1e-6
+    # A full-height block keeps the usual depth.
+    assert all(g["depth_m"] == 0.008 for g in
+               ns["jenga_reset_grips"](MESHES, _flat_block([0.0, 0.5, H]), None, W, H, up=up, table=(top, up)))
+    # Seen barely above the table, nothing would be held: no grip, not a grip into the table.
+    assert ns["jenga_reset_grips"](MESHES, _flat_block([0.0, 0.5, 0.008]), None, W, H, up=up,
+                                   table=(top, up)) == []
