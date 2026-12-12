@@ -53,15 +53,31 @@ def _images(observation: dict) -> dict:
     return {key[len(prefix):]: value for key, value in observation.items() if key.startswith(prefix)}
 
 
+def first_target_error(rig, held, robot, row):
+    """Check the transition from a held command, both offline and in a rollout."""
+    for side, command in rig.layout.split(row).items():
+        q = command[rig.layout.field(side)]
+        if np.max(np.abs(q - held["q"][side])) > rig.max_joint_vel / rig.rate_hz + 1e-8:
+            return f"{side} first target jumps from held position"
+        previous = (held["gripper"] or {}).get(side)
+        if previous is not None and abs(command["gripper"] - previous) > 1e-6:
+            return f"{side} first target changes the held gripper"
+        if previous is not None and (held["gripper_force"] or {}).get(side) != (
+                robot.grip_force_limits.get(side)):
+            return f"{side} first target changes the held grip force"
+    return None
+
+
 def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: dict | None = None,
               max_seconds: float = 120.0, wall_timeout_s: float = 600.0,
-              stop_after_rows: int | None = None) -> dict:
+              stop_after_rows: int | None = None, policy_streams=None, held: dict | None = None) -> dict:
     """Run the program to completion without a robot.
 
     The arm is assumed to reach every target exactly and the camera frames stay
     as they were when the check started; perception tools are really called.
     An arm with a ``home`` pose starts there, as it will in a run; any other
-    starts where the observation has it.
+    starts where the observation has it. For a continuous rollout, ``held``
+    seeds the command independently of measured telemetry and configured home.
     Fails if the program does not load, raises, leaves the joint limits, moves a
     joint faster than the rig allows, or does not finish.
 
@@ -82,15 +98,20 @@ def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: 
         run = compile_program(source, filename, skills=rig.skills)
     except CodePolicyError as exc:
         return fail("load", describe_error(exc, filename, source))
-    robot = rig.robot(home)
-    policy = CodePolicy(run, robot, chunk_steps=1, name=Path(filename).stem)
+    robot = rig.robot(home, policy_streams=policy_streams)
+    if held is not None:
+        robot.seed_target(**held)
+    policy = CodePolicy(run, robot, chunk_steps=1, name=Path(filename).stem, continuous=held is not None)
     observation = dict(observation)
     state = np.array(observation["observation.state"], dtype=np.float64)
-    for side, q in (home or {}).items():
-        if side in rig.q_slices:
-            state[rig.q_slices[side]] = np.asarray(q, dtype=np.float64)
+    if held is None:
+        for side, q in (home or {}).items():
+            if side in rig.q_slices:
+                state[rig.q_slices[side]] = np.asarray(q, dtype=np.float64)
+        previous = {side: state[rig.q_slices[side]].copy() for side in rig.sides}
+    else:
+        previous = {side: robot.target(side) for side in rig.sides}
     observation["observation.state"] = state
-    previous = {side: state[rig.q_slices[side]].copy() for side in rig.sides}
     limits = rig.joint_limits(robot)
     dt = 1.0 / rig.rate_hz
     max_rows = int(round(max_seconds * rig.rate_hz))
@@ -105,6 +126,13 @@ def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: 
                 report["results"] = jsonable(robot.results)
             if policy.finished:
                 break
+            if policy.handoff is not None:
+                report["handoff"] = policy.handoff
+                break
+            if held is not None and not report["rows"]:
+                error = first_target_error(rig, held, robot, row)
+                if error:
+                    return fail("first_target", error)
             report["rows"] += 1
             report["seconds"] = report["rows"] * dt
             where = f"row {report['rows']} ({report['seconds']:.2f} s)"
@@ -121,7 +149,8 @@ def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: 
                 j = int(np.argmax(speed - cap))
                 report["peak_joint_speed"] = max(report["peak_joint_speed"], float(speed.max()))
                 if speed[j] > cap[j] * 1.001 + 1e-9:
-                    since = "the measured position" if report["rows"] == 1 else "the previous target"
+                    since = ("the measured position" if held is None and report["rows"] == 1
+                             else "the previous target")
                     return fail("speed", f"{where}: {side} joint {j + 1} target is "
                                          f"{abs(q[j] - previous[side][j]):.4f} rad from {since}, "
                                          f"{speed[j]:.2f} rad/s at {rig.rate_hz:g} Hz; "
@@ -151,16 +180,17 @@ def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: 
 ERROR_LIMIT = 4000
 
 
-def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: float = 0.5,
+def run_episode(episode, rig: Rig, source: str = "", filename: str = "<rollout>", *, settle_s: float = 0.5,
                 policy_streams=None, depth: bool = False, stop: threading.Event | None = None,
-                on_progress=None, success=None) -> dict:
+                on_progress=None, success=None, decisions=None, isolated=None, launch=None,
+                skills=None, origin=None, programs=None, designs=None) -> dict:
     """Drive one live eval run with the program and report what happened.
 
     Rows are produced and sent at ``rig.rate_hz``. A second thread keeps
     re-sending the last target while the program is busy (perception and
     planning take seconds), because the service ends a run that goes silent.
-    The episode is finished here; whether the task succeeded is judged later,
-    unless ``success(report) -> bool | None`` judges it now.
+    With a catalogue of ``skills``, the host owns a continuous rollout, initially
+    holding the measured origin. Standalone programs finish when they return.
 
     ``policy_streams`` is what ``robot.stream()`` reads; ``depth`` hands the
     program the rig's stereo depth (see :meth:`Rig.observation`). Setting
@@ -182,18 +212,24 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
         report["end_reason"] = episode.end_reason
         return report
 
-    policy = None
+    policy = rollout = None
+    exit_sent = False
     cancel = stop
     stop = threading.Event()
     lock = threading.Lock()
     held: dict = {"q": None, "gripper": None, "gripper_force": None}
     sender_errors: list[str] = []
+    # At most one unpublished row. In a continuous rollout the sender sets
+    # the cadence, including the first tick after a long wait for an agent.
+    published = threading.Event()
+    generation = 0
 
     def sender() -> None:
         rate = episode.rate(rig.rate_hz)
         try:
             while episode.active and not stop.is_set():
                 with lock:
+                    sending = generation
                     q = {side: value.copy() for side, value in held["q"].items()}
                     gripper = None if held["gripper"] is None else dict(held["gripper"])
                     force = None if held["gripper_force"] is None else dict(held["gripper_force"])
@@ -206,12 +242,16 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
                     # End the run now, even while the program is busy in a long
                     # perception or planning call: the arm holds its last target.
                     episode.done(success=False, note="cancelled by the operator",
-                                 error="the skill server was shut down during the run")
+                                 error="the skill was cancelled during the run")
                     raise RuntimeError("cancelled by the operator")
                 if force:  # only once the program set one: an older service has no such field
                     episode.command(q, gripper, gripper_force=force)
                 else:
                     episode.command(q, gripper)
+                if skills is not None:
+                    with lock:
+                        if sending == generation:
+                            published.set()
                 rate.sleep()
         except Exception as exc:  # reported to the model; the run ends below
             sender_errors.append(f"{type(exc).__name__}: {exc}" if not str(exc).startswith("cancelled")
@@ -228,44 +268,135 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
             except KeyError:
                 pass
         report["home"] = {side: jsonable(q) for side, q in home.items()}
-        robot = rig.robot(home, policy_streams=policy_streams)
-        policy = CodePolicy(compile_program(source, filename, skills=rig.skills), robot, chunk_steps=1,
-                            name=Path(filename).stem)
-        held["q"] = {side: episode.wait_q(side) for side in sides}
+        measured = {side: episode.wait_q(side) for side in sides}
+        held["q"] = measured
+        if origin is not None:
+            held["q"] = {s: np.asarray(origin[s], dtype=float).copy() for s in sides}
+            if any(q.shape != measured[s].shape or not np.isfinite(q).all()
+                   for s, q in held["q"].items()):
+                raise ValueError("invalid rollout origin")
+        if skills is not None:
+            thread.start()
         report["q_before"] = {side: q.tolist() for side, q in held["q"].items()}
-        observation = rig.observation(episode.streams, task=episode.instruction, depth=depth)
+
+        def observe():
+            return rig.observation(episode.streams, task=episode.instruction, depth=depth)
+
+        observation = observe()
         report["before"] = _images(observation)
-        thread.start()
+
+        def stopped():
+            return (stop.is_set() or not episode.active
+                    or (cancel is not None and cancel.is_set()))
+
+        def decide(decision):
+            from .decisions import request_for
+
+            choice = decisions.ask(request_for(decision), stopped)
+            if not decision.notify and decisions.mode != "shadow":
+                robot._observe(rig.observation(episode.streams, task=episode.instruction, depth=depth))
+            return choice
+
+        if skills is not None:
+            from .rollout import Rollout
+
+            rollout = Rollout(skills, decisions, rig, episode, home, policy_streams, isolated,
+                              held, stopped, report, on_progress, programs=programs, designs=designs)
+        else:
+            robot = rig.robot(home, policy_streams=policy_streams)
+            if decisions:
+                robot.agent.mode = decisions.mode
+            if not isolated:
+                policy = CodePolicy(compile_program(source, filename, skills=rig.skills), robot,
+                                    chunk_steps=1, name=Path(filename).stem,
+                                    **({"decide": decide} if decisions else {}))
+            thread.start()
+        if launch and decisions and decisions.mode in ("directed", "shadow"):
+            # Even an unmodified skill can be selected as one complete operation.
+            answer = decisions.ask({
+                "question": "Execute the selected behaviour?",
+                "context": {"task": episode.instruction, "skill": launch},
+                "choices": [launch, "abort"], "images": {}, "timeout_s": 10,
+                "default": launch if decisions.mode == "shadow" else "abort",
+            }, stopped)
+            if answer != launch:
+                raise RuntimeError("agent declined or timed out before skill execution")
+            if not isolated:
+                observation = rig.observation(episode.streams, task=episode.instruction, depth=depth)
+        if isolated and rollout is None:
+            from .isolated import RemotePolicy
+
+            policy = RemotePolicy(rig, robot, episode, source, filename, home, *isolated,
+                                  decisions, stopped)
         rate = episode.rate(rig.rate_hz)
         gripper_sides = [side for side in sides if episode.has_gripper(side)]
         while episode.active and not stop.is_set():
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("cancelled by the operator")
-            try:
-                row = policy.infer(observation)[0]
-            finally:
-                results = jsonable(robot.results)
-                changed = results != report["results"]
-                report["results"] = results
-                if changed and on_progress is not None:
-                    on_progress(report)
-            if policy.finished:
+            if rollout is not None:
+                row = rollout.step(observe)
+                if rollout.exit_requested:
+                    break
+                if row is None:
+                    continue
+                robot = rollout.robot
+            else:
+                try:
+                    row = policy.infer(observation)[0]
+                finally:
+                    results = jsonable(robot.results)
+                    changed = results != report["results"]
+                    report["results"] = results
+                    if changed and on_progress is not None:
+                        on_progress(report)
+            if stopped():
+                break
+            if policy is not None and policy.finished:
                 report["finished"] = True
                 break
             command = rig.layout.split(row)
+            grips = gripper_sides if rollout is None else (
+                set(gripper_sides) & robot.commanded_grippers)
             with lock:
-                held["q"] = {side: command[side][rig.layout.field(side)] for side in sides}
-                held["gripper"] = {side: command[side]["gripper"] for side in gripper_sides} or None
+                generation += 1
+                published.clear()
+                held["q"] = {side: command[side][rig.layout.field(side)].copy() for side in sides}
+                held["gripper"] = {side: command[side]["gripper"] for side in grips} or None
                 held["gripper_force"] = {side: force for side, force in getattr(robot, "grip_force_limits", {}).items()
-                                         if side in gripper_sides} or None
+                                         if side in grips} or None
             report["rows"] += 1
-            rate.sleep()
-            observation = rig.observation(episode.streams, task=episode.instruction, depth=depth)
+            if rollout is not None:
+                while not stopped() and not published.wait(0.01):
+                    pass
+            else:
+                rate.sleep()
+                if not isolated:
+                    observation = observe()
         if sender_errors:
             raise RuntimeError(sender_errors[0])
-        if report["finished"]:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("cancelled by operator or agent")
+        if rollout is not None and rollout.exit_requested and not stopped():
+            # Finish the stream before tearing down a suspended worker. Never
+            # publish another row or wait for the ordinary program settle.
+            stop.set()
+            thread.join(timeout=2.0)
+            if thread.is_alive() or sender_errors:
+                raise RuntimeError(sender_errors[0] if sender_errors else "sender did not stop")
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("cancelled by the operator")
+            if episode.active:
+                exit_sent = True
+                episode.done(agent_exit=True, note="Agent requested exit")
+            if episode.end_reason not in ("agent_exit", "stopped"):
+                raise RuntimeError(f"controller did not confirm agent exit: {episode.end_reason} "
+                                   f"{episode.end_detail}".strip())
+            report["finished"] = True
+        elif report["finished"]:
             time.sleep(settle_s)  # the sender is still holding the last target
             report["after"] = _images(rig.observation(episode.streams, task=episode.instruction))
+        elif rollout is not None and episode.end_reason == "stopped":
+            report["finished"] = True
         elif not episode.active:
             report["error"] = (f"the run ended before the program finished: "
                                f"{episode.end_reason} {episode.end_detail}".strip())
@@ -275,8 +406,16 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
         stop.set()
         if thread.is_alive():
             thread.join(timeout=2.0)
+        if rollout is not None:
+            rollout.close()
+        if report["finished"] and (sender_errors or (cancel is not None and cancel.is_set())):
+            report["finished"] = False
+            report["error"] = sender_errors[0] if sender_errors else "cancelled during settle"
         if policy is not None:
             policy.close()
+            if isolated and policy.latencies:
+                report["target_ipc_ms"] = dict(zip(("median", "p99", "max"),
+                                                   np.percentile(policy.latencies, [50, 99, 100]).tolist()))
         report["seconds"] = round(time.monotonic() - started, 2)
         if not report["after"]:
             try:  # still worth seeing where things were left
@@ -290,7 +429,7 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
             except Exception:
                 pass
         report["status"] = jsonable(dict(episode.status))
-        if episode.active:
+        if episode.active and not exit_sent:
             judged = None if success is None else success(report)
             note = report["error"] or ("program finished; outcome judged afterwards" if judged is None
                                        else f"program finished; success={judged}")

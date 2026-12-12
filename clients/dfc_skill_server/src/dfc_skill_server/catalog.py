@@ -66,7 +66,7 @@ LEGACY_STREAMS = {"wrist_depth": "wrist_right/depth"}
 _NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _VIEW = re.compile(r"^[a-z][a-z0-9_]*/[a-z][a-z0-9_]*$")
 _KNOWN = {"summary", "task", "sides", "cameras", "rate_hz", "parameters_file",
-          "success_status", "arguments"}
+          "success_status", "arguments", "rollout_group"}
 
 
 class EntryError(ValueError):
@@ -197,6 +197,7 @@ class Entry:
     success_status: list = field(default_factory=list)
     arguments: dict = field(default_factory=dict)
     signature: str = ""
+    rollout_group: str | None = None
 
     @classmethod
     def declare(cls, name: str, filename: str, source: str, spec: dict, function) -> "Entry":
@@ -226,6 +227,9 @@ class Entry:
         rate_hz = _rates(name, filename, spec.get("rate_hz"), cameras)
         status = spec.get("success_status") or []
         status = [status] if isinstance(status, str) else list(status)
+        group = spec.get("rollout_group")
+        if group is not None and (not isinstance(group, str) or not _NAME.fullmatch(group)):
+            raise EntryError(f"{filename}: {name}: invalid rollout_group")
         doc = inspect.getdoc(function) or ""
         entry = cls(
             name=name, filename=filename, source=source,
@@ -233,6 +237,7 @@ class Entry:
             doc=doc, task=spec.get("task"), sides=list(spec.get("sides") or []),
             cameras=cameras, rate_hz=rate_hz,
             parameters_file=spec.get("parameters_file"),
+            rollout_group=group,
             success_status=status,
             arguments={key: Argument(key, value) for key, value in arguments.items()},
             signature=f"{name}{inspect.signature(function)}",
@@ -299,6 +304,7 @@ class Entry:
     def to_json(self) -> dict:
         return {
             "name": self.name, "summary": self.summary, "doc": self.doc,
+            "rollout_group": self.rollout_group,
             "signature": self.signature, "file": Path(self.filename).name, **self.needs,
             "success_status": list(self.success_status),
             "arguments": [argument.to_json() for argument in self.arguments.values()

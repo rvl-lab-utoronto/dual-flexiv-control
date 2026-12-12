@@ -36,9 +36,12 @@ import os
 import re
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from .decisions import Agent, Decision
 
 log = logging.getLogger(__name__)
 
@@ -97,9 +100,24 @@ class CodePolicyError(RuntimeError):
     """A program failed to load or run.
 
     Deliberately *not* a :class:`~.client.PolicyError`: the eval loop retries
-    those as transient server faults, but a broken program is deterministic, so
-    it must end the rollout instead of being retried.
+    those as transient server faults. Never automatically retry a broken program.
     """
+
+
+class SkillError(CodePolicyError):
+    """An exception from skill code. A continuous rollout can discard that skill."""
+
+
+@dataclass(frozen=True)
+class _Handoff:
+    reason: str
+
+
+class _ActionRow(np.ndarray):
+    """Keep explicit gripper requests attached to the row actually yielded."""
+
+    def __array_finalize__(self, source):
+        self.grippers = getattr(source, "grippers", frozenset())
 
 
 # --------------------------------------------------------------------------- #
@@ -321,6 +339,9 @@ class Robot:
         self._home = {side: np.asarray(q, dtype=np.float64).ravel().copy()
                       for side, q in home_q.items()}
         self._state: np.ndarray | None = None
+        self._target: np.ndarray | None = None
+        self.continuous = False
+        self.commanded_grippers: frozenset[str] = frozenset()
         self._task = ""
         self._images: dict[str, np.ndarray] = {}
         self._depth_source = None
@@ -341,6 +362,7 @@ class Robot:
         self._planning = None
         self.parameters: dict = {}
         self.results: dict = {}
+        self.agent = Agent()
         #: Driven sides, in canonical action order.
         self.sides: tuple[str, ...] = tuple(layout.sides)
         #: Seconds per action row (one eval tick).
@@ -599,23 +621,63 @@ class Robot:
 
     # -- actions ---------------------------------------------------------------
 
-    def action(self, q: dict, gripper=0.0) -> np.ndarray:
+    def seed_target(self, q: dict, gripper: dict | None, gripper_force: dict | None) -> None:
+        """Give a fresh skill the command held by its rollout, separate from telemetry."""
+        if self._state is not None or self._target is not None:
+            raise CodePolicyError("seed the target only once, before the first observation")
+        if (set(q) != set(self.sides) or not set(gripper or {}).issubset(self.sides)
+                or not set(gripper_force or {}).issubset(gripper or {})):
+            raise CodePolicyError("incompatible handoff sides")
+        row = self.action(q, gripper)
+        if not np.isfinite(row).all() or any(not 0 <= g <= 1 for g in (gripper or {}).values()):
+            raise CodePolicyError("invalid handoff target")
+        for side, value in (gripper_force or {}).items():
+            self.set_grip_force(side, value)
+        self.commanded_grippers = frozenset(gripper or {})
+        self._target = row
+
+    def target(self, side: str) -> np.ndarray:
+        """Last commanded joints in a continuous rollout, or measured q before any target."""
+        if self._target is None:
+            return self.q(side)
+        return self._target[self._layout.primary_slice(side)].copy()
+
+    def handoff(self, reason: str = "handoff") -> Iterator[_Handoff]:
+        """Offer a switch where holding is acceptable. On resume, recheck the fresh scene.
+
+        Use ``yield from robot.handoff("between transfers")``. Outside continuous
+        rollouts this has no effect.
+        """
+        if self.continuous:
+            if not isinstance(reason, str) or not reason.strip():
+                raise CodePolicyError("a handoff needs a nonempty reason")
+            yield _Handoff(reason[:1000])
+
+    def action(self, q: dict, gripper=None) -> np.ndarray:
         """One canonical action row from per-side joint targets.
 
         ``q`` maps every driven side to its 7 joint targets; ``gripper`` is one
-        value for all sides or a per-side dict (0 = open, 1 = closed).
+        value for all sides or a per-side dict (0 = open, 1 = closed). Omitted
+        grippers keep their targets in continuous rollouts and otherwise default to 0.
+        For continuous rollouts use this method to command a gripper. A plain
+        NumPy row without explicit gripper information controls joints only.
         """
         missing = [side for side in self.sides if side not in q]
         if missing:
             raise CodePolicyError(f"action has no joint targets for {missing}")
-        grippers = (
-            {side: float(gripper.get(side, 0.0)) for side in self.sides}
-            if isinstance(gripper, dict)
-            else {side: float(gripper) for side in self.sides}
-        )
-        return self._layout.pack_action(
-            {side: q[side] for side in self.sides}, grippers, dtype=np.float64
-        )
+        if gripper is None:
+            gripper = {}
+        if not isinstance(gripper, dict):
+            gripper = {side: float(gripper) for side in self.sides}
+        row = self._layout.pack_action(q, gripper, dtype=np.float64)
+        if self.continuous:
+            row = row.view(_ActionRow)
+            row.grippers = frozenset(gripper).intersection(self.sides)
+            if self._target is not None:
+                for side in self.commanded_grippers - row.grippers:
+                    index = self._layout.gripper_index(side)
+                    row[index] = self._target[index]
+        return row
 
     def _repeat(self, row: np.ndarray, seconds) -> Iterator[np.ndarray]:
         if seconds is None:
@@ -624,14 +686,14 @@ class Robot:
         for _ in range(self.steps(seconds)):
             yield row.copy()
 
-    def hold_home(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
+    def hold_home(self, seconds: float | None = None, gripper=None) -> Iterator[np.ndarray]:
         """Command every driven side to its home pose; forever if ``seconds`` is None."""
         row = self.action({side: self.home(side) for side in self.sides}, gripper)
         yield from self._repeat(row, seconds)
 
-    def hold(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
-        """Hold the joints measured when this primitive starts."""
-        row = self.action({side: self.q(side) for side in self.sides}, gripper)
+    def hold(self, seconds: float | None = None, gripper=None) -> Iterator[np.ndarray]:
+        """Hold the continuous target, or the joints measured when this primitive starts."""
+        row = self.action({side: self.target(side) for side in self.sides}, gripper)
         yield from self._repeat(row, seconds)
 
     # -- several arms ------------------------------------------------------------
@@ -656,10 +718,10 @@ class Robot:
         """This robot as if only ``side`` were driven, for one-arm skills in a several-arm program.
 
         The view's rows command ``side`` as the skill asks and every other driven
-        arm at ``hold[other]`` (default: where it is measured now). ``gripper``
+        arm at ``hold[other]`` (default: ``target(other)``). ``gripper``
         pins gripper values per side (``{side: 0..1}``) whatever the skill asks
         for, e.g. a gripper that must stay closed; other arms' grippers are
-        otherwise open (0). Everything else (``q``, ``wrench``, ``kinematics``,
+        otherwise held in continuous rollouts or open (0). Everything else (``q``, ``wrench``, ``kinematics``,
         cameras, streams, ``results`` ...) is this robot's.
         """
         return ArmView(self, side, hold=hold, gripper=gripper)
@@ -679,7 +741,7 @@ class ArmView:
         self._robot = robot
         self._held = {}
         for other in others:
-            q = np.asarray(hold[other] if other in hold else robot.q(other), dtype=np.float64).ravel()
+            q = np.asarray(hold[other] if other in hold else robot.target(other), dtype=np.float64).ravel()
             if q.shape != robot.q(other).shape or not np.isfinite(q).all():
                 raise CodePolicyError(f"arm view of {side!r}: bad hold pose for {other!r}")
             self._held[other] = q.copy()
@@ -698,23 +760,22 @@ class ArmView:
         """Where the view holds ``side`` (an arm other than its own)."""
         return self._held[side].copy()
 
-    def action(self, q: dict, gripper=0.0) -> np.ndarray:
+    def action(self, q: dict, gripper=None) -> np.ndarray:
         """One row: ``q[side]`` for this view's arm, every other arm held where the view holds it."""
         if self.side not in q:
             raise CodePolicyError(f"action has no joint targets for {[self.side]}")
-        asked = float(gripper.get(self.side, 0.0)) if isinstance(gripper, dict) else float(gripper)
-        grippers = {other: 0.0 for other in self._held}
-        grippers[self.side] = asked
+        asked = gripper.get(self.side) if isinstance(gripper, dict) else gripper
+        grippers = {} if asked is None else {self.side: float(asked)}
         grippers.update(self._pinned)
         return self._robot.action({self.side: q[self.side], **self._held}, grippers)
 
-    def hold_home(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
+    def hold_home(self, seconds: float | None = None, gripper=None) -> Iterator[np.ndarray]:
         """This arm to its home pose, the others held."""
         yield from self._robot._repeat(self.action({self.side: self.home(self.side)}, gripper), seconds)
 
-    def hold(self, seconds: float | None = None, gripper=0.0) -> Iterator[np.ndarray]:
-        """This arm where it is measured now, the others held."""
-        yield from self._robot._repeat(self.action({self.side: self.q(self.side)}, gripper), seconds)
+    def hold(self, seconds: float | None = None, gripper=None) -> Iterator[np.ndarray]:
+        """Hold this arm at its continuous target or measured pose, the others held."""
+        yield from self._robot._repeat(self.action({self.side: self.target(self.side)}, gripper), seconds)
 
 
 # --------------------------------------------------------------------------- #
@@ -732,14 +793,22 @@ class CodePolicy:
         *,
         chunk_steps: int = 15,
         name: str = "program",
+        decide=None,
+        continuous: bool = False,
     ) -> None:
         self._run = run
+        self._decide = decide
         self.robot = robot
         self.chunk_steps = max(1, int(chunk_steps))
+        if continuous and self.chunk_steps != 1:
+            raise CodePolicyError("continuous rollouts require chunk_steps=1")
+        self.continuous = self.robot.continuous = continuous
+        self.handoff: str | None = None
         self.robot.chunk_steps = self.chunk_steps
         self.name = name
         self._program: Iterator | None = None
-        self._last_row: np.ndarray | None = None
+        self._last_row: np.ndarray | None = robot._target if continuous else None
+        self._last_force = robot.grip_force_limits.copy() if continuous else {}
         self._failed: Exception | None = None
         #: True once the program has returned; later chunks hold its last target.
         self.finished = False
@@ -747,23 +816,47 @@ class CodePolicy:
     def _next_row(self) -> np.ndarray | None:
         try:
             row = next(self._program)
+            while isinstance(row, Decision):
+                if self._decide is None or self.chunk_steps != 1:
+                    raise CodePolicyError("decisions need a live handler and chunk_steps=1")
+                answer = self._decide(row)
+                if answer not in row.choices:
+                    raise CodePolicyError("unoffered decision")
+                row = self._program.send(answer)
         except StopIteration:
             return None
         except CodePolicyError:
             raise
         except Exception as exc:
-            raise CodePolicyError(f"code policy {self.name!r} raised: {exc!r}") from exc
+            error = SkillError if self.continuous else CodePolicyError
+            raise error(f"code policy {self.name!r} raised: {exc!r}") from exc
+        if self.continuous and isinstance(row, _Handoff):
+            # A set_grip_force call only takes effect when a command is issued.
+            self.robot.grip_force_limits = self._last_force.copy()
+            self.handoff = row.reason
+            return None
         arr = np.asarray(row, dtype=np.float64)
         if arr.shape != (self.robot._layout.dim,) or not np.all(np.isfinite(arr)):
             raise CodePolicyError(
                 f"code policy {self.name!r} yielded an invalid action of shape "
                 f"{arr.shape}; expected finite ({self.robot._layout.dim},)"
             )
+        if self.continuous:
+            # Resolve omission at yield time. Skills can precompute rows or
+            # discard them, and a numeric zero alone must never open a gripper.
+            explicit = row.grippers if isinstance(row, _ActionRow) else frozenset()
+            arr = arr.copy()
+            for side in self.robot.sides:
+                if side not in explicit:
+                    i = self.robot._layout.gripper_index(side)
+                    arr[i] = self._last_row[i] if self._last_row is not None else 0.0
+            self.robot.commanded_grippers |= explicit
         return arr
 
     def infer(self, obs: dict) -> np.ndarray:
         if self._failed is not None:
             raise CodePolicyError(f"code policy {self.name!r} already failed") from self._failed
+        self.handoff = None
         self.robot._observe(obs)
         if self._program is None:
             self._program = self._run(self.robot)
@@ -772,6 +865,8 @@ class CodePolicy:
         try:
             while not self.finished and len(rows) < self.chunk_steps:
                 row = self._next_row()
+                if self.handoff is not None:
+                    break
                 if row is None:
                     self.finished = True
                     log.info("code policy %r finished; holding its last target", self.name)
@@ -782,9 +877,13 @@ class CodePolicy:
             raise
         if rows:
             self._last_row = rows[-1]
+            if self.continuous:
+                self.robot._target = self._last_row.copy()
+                self._last_force = {side: value for side, value in self.robot.grip_force_limits.items()
+                                    if side in self.robot.commanded_grippers}
             return np.stack(rows)
-        # Finished: hold the last commanded target, or the measured pose if the
-        # program never commanded anything.
+        # Finished or suspended. A handoff is not a command. The sender keeps
+        # its existing gripper and force settings until the next real row.
         hold = self._last_row
         if hold is None:
             hold = self.robot.action({side: self.robot.q(side) for side in self.robot.sides})
@@ -794,5 +893,6 @@ class CodePolicy:
     def close(self) -> None:
         if self._program is not None:
             self._program.close()
-        if self.robot._policy_streams is not None:
+        # The continuous rollout owns these readers across successive skills.
+        if not self.continuous and self.robot._policy_streams is not None:
             self.robot._policy_streams.close()
