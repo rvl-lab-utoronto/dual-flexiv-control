@@ -50,9 +50,11 @@ def sandbox(argv):
 def main(argv=None) -> int:
     from . import episodes, refine
     from .real2sim.sysid import __main__ as sysid
+    from .harbor import cli as harbor
 
     parser = argparse.ArgumentParser(prog="dfc", description=__doc__)
-    tools = {"episodes": episodes.main, "sandbox": sandbox, "refine": refine.main, "sysid": sysid.main}
+    tools = {"episodes": episodes.main, "sandbox": sandbox, "refine": refine.main, "sysid": sysid.main,
+             "harbor": harbor.main}
     parser.add_argument("command", choices=tools)
     args = list(sys.argv[1:] if argv is None else argv)
     return tools[parser.parse_args(args[:1]).command](args[1:])

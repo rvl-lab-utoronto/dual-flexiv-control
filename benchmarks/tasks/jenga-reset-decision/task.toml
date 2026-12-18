@@ -1,0 +1,24 @@
+schema_version = "1.4"
+artifacts = ["/app/answers.json"]
+
+[task]
+name = "dfc/jenga-reset-decision"
+
+[metadata]
+category = "robotics"
+version = "1.0"
+source = "examples/refinement/wood_reset/cases.json"
+fixture_sha256 = "25817a933b79ccfff34f42070fb3f15d9d1100b8620583fb053cb62620dd2492"
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 30
+environment_mode = "separate"
+
+[environment]
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+network_mode = "no-network"

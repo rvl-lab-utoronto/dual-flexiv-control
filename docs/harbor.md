@@ -1,0 +1,135 @@
+# Harbor exports
+
+Run `scripts/dfc harbor` from the DFC checkout. The exporters read local files.
+They never attach to a robot, call a model, publish a task or start Harbor.
+The native agent, launch configuration, SQLite transcripts and LeRobot recordings
+stay in place. Every output path must be new.
+
+| Goal | Command | Result |
+| --- | --- | --- |
+| Share a runnable benchmark | `dfc harbor task` | A self-contained Harbor task |
+| Compare recorded decisions | `dfc harbor trajectory` | ATIF v2 JSONL or ATIF v1.8 JSON |
+| Read a published score | `dfc harbor reward` | Harbor reward JSON |
+| Inspect one launch | `dfc harbor export` | Local archive with instruction, trajectory, grades and hashes |
+
+## Share the first task
+
+```bash
+scripts/dfc harbor task jenga-reset-decision --out outputs/aa/jenga-reset-decision
+```
+
+The [checked-in task](../benchmarks/tasks/jenga-reset-decision) and the exported
+directory both follow the [Harbor task format](https://docs.harborframework.com/tasks/overview).
+The alias `jenga_reset` selects this same decision task. It asks whether a tower
+can be certified complete from seven synthetic layouts. It measures neither
+perception nor physical manipulation. Use it to check that another installation
+can run and grade a DFC benchmark before comparing agents.
+
+The exporter regenerates observations and labels from the reviewed
+[wood reset cases](../examples/refinement/wood_reset/cases.json). The task
+configuration includes their SHA-256, version, timeouts, CPU, memory, storage
+and network settings. The environment contains anonymous scene IDs and public
+observations. Only the verifier has the expected labels. Share the entire
+directory with the evaluator. Give the agent only the instruction and the
+environment. The reference answer and tests are included for the evaluator.
+
+The agent writes `/app/answers.json`. A separate verifier reads that artifact as
+data and writes `/logs/verifier/reward.json`. The primary reward requires all
+seven answers to be right. Accuracy is the fraction correct. Invalid, incomplete
+or duplicate-key submissions receive zero. A missing file can trigger a Harbor
+artifact collection warning before the verifier scores it zero.
+
+To repeat the integration checks, use Docker and a disposable Python 3.12
+environment with Harbor 0.29.0. The first build needs the Python base image.
+Neither test uses a provider.
+
+```bash
+HARBOR_TELEMETRY=0 harbor run --path outputs/aa/jenga-reset-decision --agent oracle
+HARBOR_TELEMETRY=0 harbor run --path outputs/aa/jenga-reset-decision --agent nop
+```
+
+The oracle should earn 1 and the no-op agent 0. This checks the task and scoring. Model performance requires separate trials.
+
+## Export a recorded DFC launch
+
+Set `LAUNCH` to the 32-character launch ID in Agent Manager. A session run ID
+can span many launches. The commands below use the default `runtime/` tree.
+Use `--runtime-dir` for another archive.
+
+```bash
+scripts/dfc harbor trajectory --launch "$LAUNCH" --out outputs/aa/trajectory.atif.jsonl
+scripts/dfc harbor trajectory --launch "$LAUNCH" --atif-version 1 --out outputs/aa/trajectory.json
+scripts/dfc harbor reward --launch "$LAUNCH" --out outputs/aa/reward.json
+scripts/dfc harbor export --launch "$LAUNCH" --datasets datasets --out "outputs/aa/$LAUNCH"
+```
+
+The transcript must match the launch report's decision IDs. The exporter
+reads a consistent SQLite snapshot, checks message digests, emits each checkpoint
+once and pairs tool results by call ID. Incomplete or failed requests remain
+visible. Token counts use the provider's cache accounting. Timestamps on agent
+steps refer to request start.
+
+Add `--datasets datasets` to either trajectory or archive export for an optional
+LeRobot reference. The join verifies launch, run, profile and skill commit.
+Multiple matches or inconsistent identities stop export. No match leaves the
+recording reference empty. The original MP4 and Parquet data stay local.
+For accepted choices, the exporter links matching skill attempts within the
+decision's monotonic time window. Older attempts without monotonic timestamps
+remain in the archive manifest without a guessed link. Attempt rows refer to
+the skill rollout. They can differ from LeRobot frame indices.
+
+The archive contains the following files.
+
+- `task/instruction.md` and `task/task.toml` preserve the recorded task and launch
+  identity. This snapshot is marked `archive_only`. Physical launches cannot be
+  rerun from an instruction alone. Use the task command for a runnable benchmark.
+- `agent/trajectory.atif.jsonl` contains the [ATIF v2](https://github.com/harbor-framework/atif)
+  records. DFC-specific fields live under `extensions["org.dfc.robotics"]`.
+  For [Harbor's 1.8 reader](https://docs.harborframework.com/agents/atif),
+  `--atif-version 1` writes `agent/trajectory.json` and uses `extra`.
+- `verifier/report.json` describes the review status, scoring rule and missing axes.
+  A completed four-axis review with known correctness produces `verifier/reward.json`.
+  Each known grade is divided by five. The primary reward equals normalized correctness.
+  This is a reviewer score. It is distinct from the synthetic benchmark's all-correct reward.
+- `manifest.json` records SHA-256 checksums, model, task, attempts, available image
+  and skill revisions, configuration hashes and optional dataset provenance.
+
+The exporter never infers task success from a skill return. A pending or skipped
+review, a legacy precision-only rubric or unknown correctness leaves the archive
+without a primary reward. The standalone reward command fails in this case.
+Unknown secondary axes are omitted. Known zeros remain zero.
+
+## Review before sharing
+
+The default export includes task text, choices, structural tool fields, token
+usage, IDs and available execution references. It omits provider reasoning,
+request headers, system prompts, operator steering blocks, memory context,
+free-form tool output, source code and camera images.
+
+- `--include-content` adds public model text and detailed tool arguments and
+  results. These can include source, tool-returned memories, calibration,
+  diagnostics and private observations. Filtering common credential patterns
+  cannot catch every sensitive value in free text.
+- `--include-images` on the archive command includes transcript JPEGs in
+  `agent/media/` with relative links. Repeated image bytes are stored once.
+
+Inspect the files before sharing, including the instruction, names and any
+opted-in content. The portable synthetic task contains no launch data.
+
+## Validate the formats locally
+
+In a separate environment with `harbor==0.29.0` and `atif[pydantic]==2.0.0rc1`,
+run the following against the example output paths. These packages are optional
+validators, outside the DFC runtime.
+
+```python
+from pathlib import Path
+import atif
+from harbor.models.task.task import Task
+from harbor.models.trajectories.trajectory import Trajectory
+
+root = Path("outputs/aa")
+Task(root / "jenga-reset-decision")
+Trajectory.model_validate_json((root / "trajectory.json").read_bytes())
+assert not atif.validate_bytes((root / "trajectory.atif.jsonl").read_bytes())
+```

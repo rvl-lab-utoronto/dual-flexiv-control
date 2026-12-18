@@ -88,6 +88,10 @@ packages = ["src/dual_flexiv_control"]
 # Ship the Hydra YAML config tree as package data.
 artifacts = ["src/dual_flexiv_control/conf/**/*.yaml"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"benchmarks/tasks/jenga-reset-decision" = "dual_flexiv_control/harbor/templates/jenga-reset-decision"
+"examples/refinement/wood_reset/cases.json" = "dual_flexiv_control/harbor/templates/cases.json"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
