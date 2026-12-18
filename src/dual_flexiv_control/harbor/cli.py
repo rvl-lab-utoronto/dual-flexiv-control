@@ -16,18 +16,22 @@ def _json(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False, ensure_ascii=False) + "\n")
 
 
-def _bundle(out, args, report, episode, reward, reason):
+def write_bundle(
+    out, runtime, report, episode, *, atif_version=2, include_content=False, include_images=False
+):
+    launch = report["launch_id"]
+    reward, reason = verifier.scores(runtime, launch)
     agent, results, snapshot = out / "agent", out / "verifier", out / "task"
     for folder in (agent, results, snapshot):
         folder.mkdir()
-    name = "trajectory.atif.jsonl" if args.atif_version == 2 else "trajectory.json"
+    name = "trajectory.atif.jsonl" if atif_version == 2 else "trajectory.json"
     write_trajectory(
         agent / name,
-        args.runtime_dir,
+        runtime,
         report,
-        version=args.atif_version,
-        content=args.include_content,
-        media=agent / "media" if args.include_images else None,
+        version=atif_version,
+        content=include_content,
+        media=agent / "media" if include_images else None,
         episode=episode,
     )
     if "reward" in reward:
@@ -35,7 +39,7 @@ def _bundle(out, args, report, episode, reward, reason):
     _json(
         results / "report.json",
         {
-            "launch_id": args.launch,
+            "launch_id": launch,
             "source": reason,
             "primary": "correctness / 5",
             "scores": reward,
@@ -55,7 +59,7 @@ def _bundle(out, args, report, episode, reward, reason):
     (snapshot / "instruction.md").write_text(clean(instruction or report["task"]) + "\n")
     (snapshot / "task.toml").write_text(
         'schema_version = "1.4"\n\n[metadata]\narchive_only = true\n'
-        f'dfc_task = {json.dumps(report["task"])}\nlaunch_id = "{args.launch}"\n'
+        f'dfc_task = {json.dumps(report["task"])}\nlaunch_id = "{launch}"\n'
     )
     fields = (
         "launch_id",
@@ -84,9 +88,9 @@ def _bundle(out, args, report, episode, reward, reason):
             "launch": {k: report[k] for k in fields if k in report},
             "recording": episode,
             "attempts": [verifier.attempt_ref(a) for a in report.get("attempts", [])],
-            "atif_version": args.atif_version,
-            "images": args.include_images,
-            "detailed_content": args.include_content,
+            "atif_version": atif_version,
+            "images": include_images,
+            "detailed_content": include_content,
             "sha256": files,
         },
     )
@@ -114,13 +118,24 @@ def _export(args, target):
             episode=episode,
         )
     else:
-        reward, reason = verifier.scores(args.runtime_dir, args.launch)
-        _bundle(target, args, report, episode, reward, reason)
+        write_bundle(
+            target,
+            args.runtime_dir,
+            report,
+            episode,
+            atif_version=args.atif_version,
+            include_content=args.include_content,
+            include_images=args.include_images,
+        )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="dfc harbor", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    auto = commands.add_parser("sync", help="Update private local ZIPs for finished native agent launches")
+    auto.add_argument("--runtime-dir", type=Path, default=Path("runtime"))
+    auto.add_argument("--datasets", type=Path, default=Path("datasets"))
+    auto.add_argument("--out", type=Path, default=Path("outputs/harbor/auto"))
     for cmd, help_text in (
         ("task", "Package the synthetic Jenga reset decision benchmark"),
         ("trajectory", "Export a launch transcript as ATIF"),
@@ -151,6 +166,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     out = args.out.expanduser()
     try:
+        if args.command == "sync":
+            from .sync import sync
+
+            return sync(args.runtime_dir.expanduser(), args.datasets.expanduser(), out)
         if out.exists() or out.is_symlink():
             raise ValueError("output already exists")
         out.parent.mkdir(parents=True, exist_ok=True)

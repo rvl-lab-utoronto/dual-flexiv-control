@@ -3,7 +3,8 @@
 Run `scripts/dfc harbor` from the DFC checkout. The exporters read local files.
 They never attach to a robot, call a model, publish a task or start Harbor.
 The native agent, launch configuration, SQLite transcripts and LeRobot recordings
-stay in place. Every output path must be new.
+stay in place. Manual exports require a new output path. The optional local
+timer manages a separate directory for automatic exports.
 
 | Goal | Command | Result |
 | --- | --- | --- |
@@ -12,6 +13,38 @@ stay in place. Every output path must be new.
 | Read a published score | `dfc harbor reward` | Harbor reward JSON |
 | Inspect one launch | `dfc harbor export` | Local archive with instruction, trajectory, grades and hashes |
 | Run an independent agent | [dfc-stirrup](../clients/dfc_stirrup/README.md) | Separate client on the existing DFC decision socket |
+
+## Automatic launch exports
+
+`scripts/dfc harbor sync` scans finished native DFC launches and writes one
+private ZIP per launch in `outputs/harbor/auto/<launch_id>.zip`. The first scan
+starts with the newest launch that has a report and SQLite transcript. The
+start time in `.start.json` lets later scans catch up across restarts. Use the
+manual export command below for older launches.
+
+The ZIP contains the default ATIF v2 trace, archived task description,
+manifest and verifier files. The exporter checks for a late LeRobot index
+and refreshes the ZIP when a review arrives or changes. Until correctness
+is available, the verifier report explains the missing reward. No review
+is requested. A failed refresh leaves the previous ZIP intact and the
+next scan retries. Copy a ZIP outside the managed directory to keep a
+specific revision. Stirrup writes its own trace separately.
+
+To install the timer for a checkout at `~/dual-flexiv-control`, run these
+commands as the DFC user from the checkout. The timer runs about once per
+minute, independently of the robot services.
+
+```bash
+mkdir -p ~/.config/systemd/user
+install -m 644 deploy/dfc-harbor-export.{timer,service} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now dfc-harbor-export.timer
+systemctl --user list-timers dfc-harbor-export.timer
+```
+
+Check `journalctl --user -u dfc-harbor-export.service` for status. To stop
+future scans, run `systemctl --user disable --now dfc-harbor-export.timer`.
+Existing exports stay on disk. No archives are uploaded.
 
 ## Share the first task
 

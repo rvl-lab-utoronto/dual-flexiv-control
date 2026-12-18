@@ -2,10 +2,12 @@
 
 import base64
 import json
+import os
 import runpy
 import sqlite3
 import tomllib
 from hashlib import sha256
+from zipfile import ZipFile
 
 import pytest
 
@@ -75,7 +77,13 @@ def archive(tmp_path, monkeypatch):
     write(review / "evidence.json", {"report": report})
     write(
         review / "review.json",
-        {"grades": {"correctness": {"score": 4}, "efficiency": {"score": 0}, "smoothness": {"score": None}}},
+        {
+            "grades": {
+                "correctness": {"score": 4},
+                "efficiency": {"score": 0},
+                "smoothness": {"score": None},
+            }
+        },
     )
     skill = {"launch_id": LAUNCH, "profile": "test", "commit": "rev"}
     write(
@@ -210,3 +218,71 @@ def test_export_modes_and_secret_fields(archive, tmp_path):
     with pytest.raises(SystemExit):
         cli.main(["harbor", "trajectory", *opts, "--out", "bad"])
     assert not (tmp_path / "bad").exists()
+
+
+def test_auto_export_follows_late_recording_and_review(archive, tmp_path):
+    cmd = ["harbor", "sync"]
+    out = tmp_path / "outputs/harbor/auto" / f"{LAUNCH}.zip"
+    status = archive / "status.json"
+    write(status, {"launch_id": LAUNCH, "status": "reviewing"})
+    index = tmp_path / "datasets/dfc/test/meta/dfc.json"
+    pending = index.rename(index.with_suffix(".pending"))
+    assert cli.main(cmd) == 0
+    assert out.stat().st_mode & 0o777 == 0o600
+    with ZipFile(out) as z:
+        assert "verifier/reward.json" not in z.namelist()
+        assert not json.loads(z.read("manifest.json"))["recording"]
+        assert b"PRIVATE" not in z.read("agent/trajectory.atif.jsonl")
+        assert not any("media/" in p for p in z.namelist())
+    pending.rename(index)
+    assert cli.main(cmd) == 0
+    with ZipFile(out) as z:
+        assert json.loads(z.read("manifest.json"))["recording"]["episode_index"] == 7
+        assert "verifier/reward.json" not in z.namelist()
+    write(status, {"launch_id": LAUNCH, "status": "completed"})
+    assert cli.main(cmd) == 0
+    with ZipFile(out) as z:
+        assert json.loads(z.read("verifier/reward.json"))["reward"] == 0.8
+        for name, digest in json.loads(z.read("manifest.json"))["sha256"].items():
+            assert sha256(z.read(name)).hexdigest() == digest
+    original = out.stat()
+    assert cli.main(cmd) == 0
+    assert out.stat().st_ino == original.st_ino
+    assert out.stat().st_mtime_ns == original.st_mtime_ns
+    write(archive / "review.json", {"grades": {"correctness": {"score": 9}}})
+    assert cli.main(cmd) == 1
+    assert out.stat().st_ino == original.st_ino
+    write(archive / "review.json", {"grades": {"correctness": {"score": 0}}})
+    assert cli.main(cmd) == 0
+    with ZipFile(out) as z:
+        assert json.loads(z.read("verifier/reward.json"))["reward"] == 0
+
+
+def test_auto_export_start_boundary_and_catch_up(archive, tmp_path):
+    runtime = tmp_path / "runtime"
+    out = tmp_path / "auto"
+    cmd = ["harbor", "sync", "--out", str(out)]
+    original = runtime / "skill_runs" / LAUNCH / "report.json"
+    db = runtime / "agent/transcripts" / f"{LAUNCH}.sqlite3"
+
+    def launch(key, when):
+        path = runtime / "skill_runs" / key / "report.json"
+        write(path, {**json.loads(original.read_bytes()), "launch_id": key})
+        os.utime(path, ns=(when, when))
+        db.with_name(key + ".sqlite3").write_bytes(db.read_bytes())
+
+    start = original.stat().st_mtime_ns
+    launch("b" * 32, start - 1_000_000_000)
+    assert cli.main(cmd) == 0
+    assert [p.stem for p in out.glob("*.zip")] == [LAUNCH]
+    # Two launches arrive between scans. An unrelated ZIP must survive unchanged.
+    launch("c" * 32, start + 1_000_000_000)
+    launch("d" * 32, start + 2_000_000_000)
+    other = out / ("c" * 32 + ".zip")
+    with ZipFile(other, "x") as z:
+        z.writestr("keep", b"manual")
+    assert cli.main(cmd) == 1
+    with ZipFile(other) as z:
+        assert z.read("keep") == b"manual"
+    assert (out / ("d" * 32 + ".zip")).is_file()
+    assert not (out / ("b" * 32 + ".zip")).exists()

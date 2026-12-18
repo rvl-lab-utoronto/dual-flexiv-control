@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh local DFC Harbor archives after runs and reviews
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

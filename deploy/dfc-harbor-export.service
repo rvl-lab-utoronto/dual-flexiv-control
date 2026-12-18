@@ -1,0 +1,12 @@
+[Unit]
+Description=Export finished DFC agent launches to local Harbor archives
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dual-flexiv-control
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ExecStart=%h/dual-flexiv-control/scripts/dfc harbor sync
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
