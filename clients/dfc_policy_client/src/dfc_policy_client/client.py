@@ -94,7 +94,7 @@ class Episode:
         self.streams = Streams(hello["streams_dir"], shm_dir=shm_dir)
         """Direct read access to every live stream."""
         self._arms: dict = hello["arms"]
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._ended = threading.Event()
         self.end_reason: str | None = None
         self.end_detail: str = ""
@@ -142,6 +142,11 @@ class Episode:
     def wait(self, timeout_s: float | None = None) -> bool:
         """Block until the run ends; True if it did within ``timeout_s``."""
         return self._ended.wait(timeout_s)
+
+    def wait_status(self, previous: dict, timeout_s: float) -> None:
+        """Wait for a new status snapshot or the end of the episode."""
+        with self._lock:
+            self._lock.wait_for(lambda: self.status is not previous or not self.active, timeout_s)
 
     # -- reading ------------------------------------------------------------------
 
@@ -196,19 +201,34 @@ class Episode:
     # -- commanding -----------------------------------------------------------------
 
     def command(self, q: dict, gripper: dict | None = None,
-                gripper_force: dict | None = None) -> bool:
+                gripper_force: dict | None = None, *, order: tuple[int, int] | None = None,
+                controllers: dict | None = None) -> bool:
         """Send one absolute joint target per arm; False once the run has ended.
 
         ``q`` maps side -> joint positions [rad]; arms left out hold their last
         target. ``gripper`` optionally maps side -> 0 (open) .. 1 (closed).
         ``gripper_force`` optionally maps side -> grip force cap [N] (or None
         for the arm's configured force); it holds until changed.
+        ``controllers`` maps commanded sides to complete profiles when the
+        service advertises ``dynamic_control=1``. Repeat a zero-wrench profile
+        until ``status["controllers"]`` confirms its normalized settings, then
+        send fresh wrench targets. See :mod:`.protocol`.
         Raises :class:`ValueError` for a target this program could never have
         meant (unknown arm, wrong length, NaN) — those are bugs, not run events.
         """
         if not q:
             raise ValueError("command needs a joint target for at least one arm")
         message: dict = {"type": protocol.TARGET, "q": {}}
+        if controllers:
+            if self.info.get("dynamic_control") != 1:
+                raise ValueError("this run does not support dynamic arm control")
+            if not isinstance(controllers, dict) or not controllers.keys() <= q.keys():
+                raise ValueError("controller profiles require matching arm targets")
+            message["controllers"] = controllers
+        if order is not None:
+            if not self.info.get("lookahead_steps"):
+                raise ValueError("ordered targets require a negotiated skill window")
+            message["order"] = order
         for side, target in q.items():
             dof = self.dof(side)
             arr = np.asarray(target, dtype=np.float64).ravel()
@@ -243,7 +263,7 @@ class Episode:
         return self._send(message)
 
     def done(self, success: bool | None = None, note: str = "", timeout_s: float = 10.0,
-             *, error: str | None = None) -> str | None:
+             *, error: str | None = None, agent_exit: bool = False) -> str | None:
         """Tell the service this episode is finished; returns the end reason.
 
         The service ends the run and saves the recording. ``success`` (optional)
@@ -256,6 +276,10 @@ class Episode:
             "success": None if success is None else bool(success),
             "note": str(note),
         }
+        if agent_exit:
+            if self.info.get("agent_exit") is not True or success is not None or error:
+                raise ValueError("agent exit requires controller support and no verdict or error")
+            message["agent_exit"] = True
         if error:
             message["error"] = str(error)
         self._send(message)
@@ -306,6 +330,7 @@ class Episode:
                 return
             self.end_reason, self.end_detail = reason, detail
             self._ended.set()
+            self._lock.notify_all()
         log.info("episode ended: %s%s", reason, f" ({detail})" if detail else "")
 
     def _receive(self) -> None:
@@ -323,7 +348,9 @@ class Episode:
             kind = message["type"]
             if kind == protocol.STATUS:
                 previous = self.rejected
-                self.status = message
+                with self._lock:
+                    self.status = message
+                    self._lock.notify_all()
                 if self.rejected > previous:
                     log.warning(
                         "control service rejected a target: %s (%d rejected so far)",

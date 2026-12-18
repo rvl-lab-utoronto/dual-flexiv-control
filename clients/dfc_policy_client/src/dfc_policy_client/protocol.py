@@ -22,6 +22,7 @@ Service -> program
      "dry_run": bool,          # true: targets are validated but never actuated
      "max_duration_s": float | None,
      "sides": [str, ...],      # arms this program commands, in order
+     "dynamic_control": 1,     # optional, allows per-arm controller profiles
      "policy": str,            # optional: the eval's policy config name
      "arms": {side: {"dof": int, "home": [float]*dof | None, "gripper": bool}},
      "limits": {"command_rate_hz": float,   # the rate targets are consumed at
@@ -31,7 +32,7 @@ Service -> program
 ``status`` — periodically and whenever a target is rejected::
 
     {"type": "status", "t_ns": int, "accepted": int, "rejected": int,
-     "late": int, "last_reject": str | None}
+     "late": int, "last_reject": str | None, "controllers": {side: profile}}
 
 ``end`` — the run is over (or the connection is refused); the socket closes::
 
@@ -50,12 +51,30 @@ Program -> service
     {"type": "target", "t_ns": int,           # CLOCK_MONOTONIC at send time
      "q": {side: [float]*dof},                # joint positions [rad]
      "gripper": {side: float},                # optional, 0 = open .. 1 = closed
-     "gripper_force": {side: float | None}}   # optional, grip force cap [N]
+     "gripper_force": {side: float | None},   # optional, grip force cap [N]
+     "controllers": {side: profile}}          # optional, needs dynamic_control=1
 
   ``gripper_force`` caps how hard that arm's gripper squeezes, from this target
   until changed; ``None`` goes back to the arm's configured force. The arm
   clamps it to the gripper's own force range. A service older than this field
   ignores it (the configured force applies).
+
+  Each controller profile requires a companion q target for that arm.
+  ``joint_impedance`` takes ``stiffness_scale`` relative to startup (0, 1].
+  ``cartesian_force`` takes a six-vector ``stiffness``, six boolean ``axes``
+  (WORLD translations only, Z by default) and ``wrench=[Fx,Fy,Fz,0,0,0]``
+  up to 10 N total. Both modes accept ``damping_ratio`` in [0.3, 0.8].
+  For example, send ``{"left": {"mode": "cartesian_force"}}`` for entry.
+  On hardware, switching modes stops that arm before the new mode takes
+  effect. A moving arm may stop short of its last target. Changing gains
+  in the current mode does not request a stop.
+  The first target after each settings change always commands zero wrench.
+  Keep sending holds until status includes that side in ``controllers`` with
+  the requested settings (defaults expanded, scalar gains broadcast, wrench
+  excluded). Only then send a fresh force target with the same settings.
+  Keep the q companion fixed through force mode and joint re-entry. Sending
+  q without that arm's profile clears its wrench and retains mode and gains.
+  A wrench expires after the shorter of max_age_ms and 100 ms.
 
 ``done`` — the program has finished the episode; the service ends the run and
 saves the recording::
@@ -78,6 +97,12 @@ Semantics
 * When targets stop arriving the arm holds its last target, and the arm-side
   deadman stops it if the silence persists.
 * The program disconnecting ends the run; the episode recorded so far is saved.
+
+The continuous skill server negotiates an optional ordered mode separately
+on its own connection. With ``lookahead_steps`` in START, targets carry
+``order=[epoch, ticket]`` and STATUS returns the epoch and last ticket posted
+to the controller. See clients/dfc_skill_server/README.md. Ordinary streaming
+clients retain the latest-target semantics above.
 """
 
 from __future__ import annotations

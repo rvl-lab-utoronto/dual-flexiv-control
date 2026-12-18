@@ -50,7 +50,7 @@ class FakeManager:
 
     def start_run(
         self, phase, task, policy=None, host=None, port=None, skill=None,
-        control_enabled=None, ignore_policy_gripper=False,
+        control_enabled=None, ignore_policy_gripper=False, launch=None,
     ):
         self.commands.append(
             ("start", phase, task, policy, host, port, skill, control_enabled)
@@ -59,7 +59,7 @@ class FakeManager:
 
     def switch_run(
         self, phase, task, policy=None, host=None, port=None, skill=None,
-        control_enabled=None, ignore_policy_gripper=False,
+        control_enabled=None, ignore_policy_gripper=False, launch=None,
     ):
         self.commands.append(
             ("switch", phase, task, policy, host, port, skill, control_enabled)
@@ -152,8 +152,8 @@ def test_pedal_starts_selected_collection_when_viewing():
     ]
 
 
-@pytest.mark.parametrize("phase", ("collection", "eval", "skill", "home_pose"))
-def test_pedal_stops_every_active_run_phase(phase):
+@pytest.mark.parametrize("phase", ("collection", "eval", "skill", "home_pose", "moving_home"))
+def test_pedal_stops_every_active_motion(phase):
     registry, mgr = _registry()
     mgr.set_view(state=phase, phase=phase)
     registry.configure_pedal_collection(_task(), "bimanual")
@@ -326,6 +326,17 @@ def test_registry_forwards_explicit_gripper_command():
 
     assert registry.command_gripper("right", "open")
     assert mgr.commands == [("gripper", "right", "open")]
+
+
+def test_zeroing_is_busy_without_becoming_a_switchable_run():
+    registry, mgr = _registry()
+    mgr.set_view(state="zeroing_force", sim=False, eval_next=True)
+    assert mgr.view().busy
+    assert registry.active() is None
+    assert registry.handle_pedal_short_press() == "ignored"
+    with pytest.raises(RuntimeError, match="zeroing"):
+        registry.launch(_task(), "collection", rig="bimanual", switch=True)
+    assert not mgr.commands
 
 
 def test_session_manager_serializes_per_side_leader_controls():
@@ -607,6 +618,18 @@ def test_failed_skill_run_alerts_as_an_error_with_its_error():
     assert failed_run_text(outcome, run_active=True) is None
     assert failed_run_text({**outcome, "outcome": "finished"}, run_active=False) is None
     assert failed_run_text(None, run_active=False) is None
+
+
+def test_unsuccessful_skill_shows_a_persistent_warning_without_a_crash_dialog():
+    from dual_flexiv_control.dashboard.runner import failed_run_text
+
+    registry, mgr = _registry()
+    outcome = dict(run_seq=1, task="jenga_reset", phase="eval", outcome="unsuccessful",
+                   detail="jenga_reset did not reach its goal — short_of_blocks.")
+    mgr.set_view(last_outcome=outcome)
+    alert = registry.take_alert()
+    assert alert["kind"] == "warning" and alert["tail"] is None
+    assert "short_of_blocks" in failed_run_text(outcome, run_active=False)
 
 
 def test_new_outcome_seq_raises_a_new_alert():

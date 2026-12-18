@@ -49,21 +49,32 @@ from ...control import ControlCommand
 from ...control import control_channel_name
 from ...control import gripper_channel_name
 from ...control import slice_streamed
+from ...control.dynamic import APPLIED, APPLIED_DIM, REQUEST, REQUEST_DIM
 from ...process import RateLimiter
 from ...process import StreamProducerNode
 from ...proprio import GRIPPER_STATE_DIM
 from ...proprio import GRIPPER_STATE_RATE_HZ
 from ...proprio import GRIPPER_STATE_SIGNAL
 from ...proprio import streams_to_specs
+from ...run_reports import arm_control_report
 from ...run_reports import arm_fault_report
+from ...run_reports import report_path
 from ...run_reports import write_report
 from ...streams.registry import AttachAborted
 from ...streams.registry import StreamRegistry
+from ...streams.ring import SharedRingBuffer
 from ...streams.stream import StreamReader
 from ...streams.stream import StreamWriter
 from ...streams.spec import StreamSpec
+from .dynamic import ControllerStopped, DynamicArm
+from .force_zero import ZeroFTCommand
+from .home import HomeCommand, move_home
+from .model_service import ModelService
+from .model_service import native_model_channel
+from .models import FlexivModels
 from .native_rt import controller_args
 from .native_rt import find_controller
+from .native_rt import require_dynamic_controller
 from .native_rt import run_controller
 from .source import FakeFlexivSource
 from .source import FlexivSource
@@ -104,7 +115,7 @@ _COMMAND_Q_STREAM = "command/{side}/q_d"
 
 
 def commanded_joint_stream_name(side: str) -> str:
-    """Collection stream carrying the follower's effective joint command."""
+    """Recording stream carrying the follower's effective joint command."""
     return _COMMAND_Q_STREAM.format(side=side)
 
 
@@ -130,19 +141,6 @@ class EnterControl:
     """Controller selected by the run's policy. None preserves spawn-time control
     for backward compatibility with one-shot/stale test messages."""
     phase: str = "collection"  # collection | eval (logging/diagnostics only)
-
-
-@dataclass(frozen=True)
-class HomeCommand:
-    """Move an idle arm to a task's home pose with the MoveJ primitive, then release it.
-
-    The session reads ``task.collection.start_qpos`` for this side; the arm resolves
-    the nearest joint branch, clips to its limits, runs Flexiv's MoveJ there and
-    returns to IDLE.
-    """
-
-    q: tuple[float, ...]
-    task: str = ""
 
 
 @dataclass(frozen=True)
@@ -174,6 +172,8 @@ class FlexivInterface(StreamProducerNode):
     #: daemon builds the node and a respawned process only unpickles it: a
     #: daemon started before this field existed must still give a working node.
     _gripper_attach_next_ns: int = 0
+    _model_service: ModelService | None = None
+    sim_home = None
 
     def __init__(
         self,
@@ -316,7 +316,7 @@ class FlexivInterface(StreamProducerNode):
         if self.sim or dummy:
             if dummy and not self.sim:
                 log.info("[%s] publishing DUMMY (fabricated) proprio — no robot connection", self.name)
-            self._source = FakeFlexivSource(self.arm.serial, dof=self.arm.dof)
+            self._source = FakeFlexivSource(self.arm.serial, dof=self.arm.dof, idle_hold=self.sim_home)
         else:
             self._source = FlexivSource(
                 self.arm.serial,
@@ -325,6 +325,25 @@ class FlexivInterface(StreamProducerNode):
                 verbose=self.arm.verbose_rdk,
             )
         self._source.open()
+        self._start_models()
+
+    def _start_models(self) -> None:
+        if isinstance(self._source, FlexivSource) and (q := self._writers.get(f"{self.side}/q")):
+            self._model_service = ModelService.start(q.shm_name, FlexivModels(self._source._robot))
+
+    def _stop_models(self) -> None:
+        if self._model_service is not None:
+            self._model_service.close()
+            self._model_service = None
+
+    def _ensure_tool(self) -> None:
+        # The RDK model caches the tool parameters. Do not serve a stale model
+        # during a change, even when a switch fails partway through.
+        self._stop_models()
+        try:
+            self._source.ensure_tool(self.arm.tool_name)
+        finally:
+            self._start_models()
 
     def _report_fault(self, reason: str | None, *, cause: str) -> None:
         """Tell the session daemon why this arm left control.
@@ -371,6 +390,7 @@ class FlexivInterface(StreamProducerNode):
         return out
 
     def close_source(self) -> None:
+        self._stop_models()
         if self._source is not None:
             self._source.close()
             self._source = None
@@ -448,13 +468,22 @@ class FlexivInterface(StreamProducerNode):
                 rate = RateLimiter(self.arm.rate_hz)
                 rate.reset()
                 continue
+            if isinstance(msg, ZeroFTCommand):
+                self._control_active = True
+                try:
+                    msg.run(self._source, self.arm.tool_name, stop_event, self._write_telemetry)
+                finally:
+                    self._control_active = False
+                    self._status_next_ns = 0
+                rate.reset()
+                continue
             # Idle only: a control session sets the gripper up itself, and its
             # loop must never block on a retry.
             self._attach_gripper_reader(time.monotonic_ns())
             self._write_telemetry(time.monotonic_ns())
             rate.sleep()
 
-    def _poll_session_q(self) -> EnterControl | GripperCommand | HomeCommand | None:
+    def _poll_session_q(self) -> EnterControl | GripperCommand | HomeCommand | ZeroFTCommand | None:
         """Next session message, or None. Non-blocking; never raises."""
         try:
             msg = self._session_q.get_nowait()
@@ -463,45 +492,50 @@ class FlexivInterface(StreamProducerNode):
         except Exception:  # noqa: BLE001 - a broken queue must not kill telemetry
             log.exception("[%s] session queue read failed", self.name)
             return None
-        if not isinstance(msg, (EnterControl, GripperCommand, HomeCommand)):
+        if not isinstance(msg, (EnterControl, GripperCommand, HomeCommand, ZeroFTCommand)):
             log.error("[%s] unknown session message %r; ignoring", self.name, msg)
             return None
         return msg
 
     def _run_home_command(self, stop_event, command: HomeCommand) -> None:
-        """Drive to ``command.q`` with the MoveJ primitive, then stop control (IDLE).
+        """Only report completion after releasing control, even on refusal."""
+        def stopped():
+            return stop_event.is_set() or command.channel.poll()
 
-        Telemetry keeps flowing through the abort callback, a process shutdown
-        aborts the move, and every exit stops the robot.
-        """
-        target = np.asarray(command.q, dtype=np.float64)
+        def telemetry():
+            return self._write_telemetry(time.monotonic_ns())
+
+        result = "stopped"
         self._control_active = True
         try:
-            self._source.enter_control()
-            self._source.ensure_tool(self.arm.tool_name)
-            rs = self._source.read()
-            log.info(
-                "[%s] operator home to %s: target_q_rad=%s measured_q_rad=%s",
-                self.name, command.task or "task home", target.tolist(),
-                np.asarray(rs.q, dtype=np.float64).tolist(),
-            )
-
-            def abort() -> bool:
-                self._write_telemetry(time.monotonic_ns())
-                return stop_event.is_set()
-
-            reached = self._source.move_home(target, rs, abort=abort)
-            log.info(
-                "[%s] operator home %s", self.name, "reached" if reached else "aborted"
-            )
-        except Exception:  # noqa: BLE001 - a failed home must not kill telemetry
+            if time.monotonic() - command.issued > 1.0:
+                raise RuntimeError("request expired before pickup")
+            if not stopped():
+                if self._source.fault():
+                    raise SafetyHalt("robot fault before home")
+                self._source.enter_control()
+                self._ensure_tool()
+                if not stopped() and move_home(
+                    self.side, self._source, command, StreamRegistry(self.runtime_dir, self.run_id),
+                    self.arm.rate_hz, telemetry, stopped,
+                ):
+                    result = "reached"
+        except Exception as exc:  # A failed plan or motion must not kill telemetry.
             log.exception("[%s] operator home failed", self.name)
+            result = f"failed — {exc}"
         finally:
-            self._control_active = False
             try:
                 self._source.stop()
-            except Exception:  # noqa: BLE001 - teardown must not raise
+            except Exception as exc:  # noqa: BLE001 - teardown must not raise
                 log.exception("[%s] error stopping robot after home", self.name)
+                result = f"failed — could not stop the arm: {exc}"
+            self._control_active = False
+            self._status_next_ns = 0
+            with command.channel:
+                try:
+                    command.channel.send((True, f"{self.side} home {result}"))
+                except OSError:
+                    log.warning("[%s] session closed before home result", self.name)
 
     def _run_gripper_command(self, command: GripperCommand) -> None:
         """Run one explicit dashboard gripper command outside an episode."""
@@ -560,6 +594,9 @@ class FlexivInterface(StreamProducerNode):
         cmd_cursor: CommandCursor | None = None
         grip_reader: StreamReader | None = None
         grip_entry = None
+        requests = applied = None
+        dynamic = None
+        control_halt = None
         command_eef_writer: StreamWriter | None = None
         command_q_writer: StreamWriter | None = None
         command_output_registry: StreamRegistry | None = None
@@ -585,9 +622,30 @@ class FlexivInterface(StreamProducerNode):
                 return  # shutdown while waiting
             sp_name = control_channel_name(self.side, SETPOINT)
             cmd_name = control_channel_name(self.side, COMMAND)
+            report_name = arm_control_report(self.side, entries[sp_name].pid)
             try:
                 sp_reader = StreamReader.attach(entries[sp_name])
                 cmd_cursor = CommandCursor(StreamReader.attach(entries[cmd_name]))
+                # The brain creates both optional streams before the setpoint.
+                # It owns their lifetime. Only this arm writes the applied ring.
+                channels = control_reg.discover()
+                request_entry = channels.get(control_channel_name(self.side, REQUEST))
+                applied_entry = channels.get(control_channel_name(self.side, APPLIED))
+                if request_entry or applied_entry:
+                    if (phase != "eval" or ctrl.kind != "qpos" or self.arm.dof != 7
+                            or ctrl.mode != "NRT_JOINT_IMPEDANCE"
+                            or not request_entry or not applied_entry
+                            or request_entry.pid != entries[sp_name].pid
+                            or applied_entry.pid != entries[sp_name].pid
+                            or request_entry.dim != REQUEST_DIM or applied_entry.dim != APPLIED_DIM
+                            or request_entry.dtype != "float64" or applied_entry.dtype != "float64"):
+                        raise SafetyHalt("inconsistent dynamic controller channels")
+                    if not native_rt:
+                        requests = StreamReader.attach(request_entry)
+                        applied = SharedRingBuffer.attach(applied_entry.shm_name)
+                        if (applied.dim != APPLIED_DIM or applied.dtype.name != "float64"
+                                or applied.capacity != applied_entry.capacity):
+                            raise SafetyHalt("invalid applied controller ring")
                 # Optional gripper mailbox: attach it if this arm has a gripper AND the
                 # brain published the channel for this session (teleop and policy eval
                 # both do). The brain creates it *before* setpoint/command, so by now it
@@ -615,7 +673,7 @@ class FlexivInterface(StreamProducerNode):
 
             # Record the effective follower-side q target, after nearest-branch
             # resolution and limit clipping. The leader streams remain untouched.
-            if phase == "collection" and ctrl.kind in {"qpos", "delta_qpos"}:
+            if phase in {"collection", "eval"} and ctrl.kind in {"qpos", "delta_qpos"}:
                 command_output_registry = StreamRegistry(
                     self.runtime_dir, self.run_id
                 )
@@ -687,6 +745,9 @@ class FlexivInterface(StreamProducerNode):
                     factr_shm,
                     command_eef_writer.shm_name if command_eef_writer is not None else None,
                     command_q_writer.shm_name if command_q_writer is not None else None,
+                    report_name=report_name,
+                    controller_shm=request_entry.shm_name if request_entry else None,
+                    controller_applied_shm=applied_entry.shm_name if applied_entry else None,
                 )
                 return
 
@@ -697,7 +758,7 @@ class FlexivInterface(StreamProducerNode):
             # the hot loop. It enters IDLE, validates the Elements profile, skips
             # an unnecessary switch when already active, and fails closed on any
             # mismatch. The native RT path performs the same preflight itself.
-            self._source.ensure_tool(self.arm.tool_name)
+            self._ensure_tool()
 
             def abort() -> bool:
                 self._write_telemetry(time.monotonic_ns())
@@ -741,6 +802,13 @@ class FlexivInterface(StreamProducerNode):
             ):
                 log.info("[%s] control bootstrap aborted before start", self.name)
                 return
+            # Only a real controller can confirm which coefficients it applied.
+            if isinstance(self._source, FlexivSource) and self._source.applied_control:
+                try:
+                    write_report(self.runtime_dir, self.run_id, report_name,
+                                 self._source.applied_control)
+                except OSError:
+                    log.warning("[%s] cannot publish control settings", self.name, exc_info=True)
             # Enable and map the gripper once, now. Automatic homing is disabled by
             # default; the dashboard sends an explicit idle-time request when it is
             # wanted. If setup fails/declines, drop the reader so the loop skips
@@ -748,6 +816,11 @@ class FlexivInterface(StreamProducerNode):
             if grip_reader is not None and not self._source.setup_gripper(self.arm.gripper):
                 grip_reader.close()
                 grip_reader = None
+            if requests is not None:
+                dynamic = DynamicArm(
+                    self._source, ctrl, coeffs, requests, applied, sp_reader,
+                    lambda: stop_event.is_set() or self._drain_commands(cmd_cursor),
+                )
             log.info(
                 "[%s] control loop started (kind=%s @ %.0f Hz, gripper=%s)",
                 self.name, ctrl.kind, self.arm.rate_hz,
@@ -779,6 +852,10 @@ class FlexivInterface(StreamProducerNode):
 
                 # (d) latest-wins setpoint + deadman
                 s = sp_reader.latest()
+                if (dynamic is not None and dynamic.revision
+                        and (not s.n or not 0 <= time.monotonic_ns() - s.newest_t_ns <= deadman_ns)):
+                    control_halt = ("stale setpoint in dynamic control", "deadman")
+                    break
                 if s.n == 0:
                     # Transient torn read of the single newest slot. After bootstrap
                     # the mailbox always holds >=1 sample, so n==0 is never "no setpoint
@@ -804,16 +881,28 @@ class FlexivInterface(StreamProducerNode):
                 #     send_control against the effective commanded joint target.
                 fields = slice_streamed(ctrl, s.newest)
                 try:
-                    effective_q = self._source.send_control(
-                        ctrl, coeffs, fields, rs, period,
-                        safety_check=self.arm.control_safety_check,
-                        tolerance=self.arm.control_tolerance,
-                    )
+                    if dynamic is not None and requests.write_count:
+                        previous = dynamic.revision
+                        effective_q = dynamic.send(
+                            fields, rs, period, safety_check=self.arm.control_safety_check,
+                            tolerance=self.arm.control_tolerance,
+                        )
+                        if previous != dynamic.revision:
+                            self._status_next_ns = 0
+                            t_ns = time.monotonic_ns()
+                    else:
+                        effective_q = self._source.send_control(
+                            ctrl, coeffs, fields, rs, period,
+                            safety_check=self.arm.control_safety_check,
+                            tolerance=self.arm.control_tolerance,
+                        )
                     if command_q_writer is not None and effective_q is not None:
                         command_q_writer.write(effective_q, t_ns)
+                except ControllerStopped:
+                    break
                 except SafetyHalt as exc:
                     log.error("[%s] %s; halting", self.name, exc)
-                    self._report_fault(str(exc), cause="halt")
+                    control_halt = (str(exc), "halt")
                     break
 
                 # (f) gripper: track the leader's latest normalized target (its own
@@ -837,6 +926,16 @@ class FlexivInterface(StreamProducerNode):
                             grip_reader = None
                 rate.sleep()
         finally:
+            # Never wait on a gripper call or report I/O with an active wrench.
+            stopped = False
+            if dynamic is not None and dynamic.anchor is not None:
+                try:
+                    self._source.stop()
+                    stopped = True
+                except Exception:  # noqa: BLE001 - retry below during teardown
+                    log.exception("[%s] error stopping force control", self.name)
+            if control_halt is not None:
+                self._report_fault(control_halt[0], cause=control_halt[1])
             # Whichever way the session ends, keep the robot's own fault reason:
             # a stop can reach the arm while it still waits for its first
             # setpoint, before the watchdog in the loop could trip.
@@ -847,10 +946,11 @@ class FlexivInterface(StreamProducerNode):
             try:
                 if self._source is not None:
                     self._source.stop_gripper()  # best-effort; never raises
-                    self._source.stop()  # blocking stop -> IDLE; connection retained
+                    if not stopped:
+                        self._source.stop()  # blocking stop -> IDLE; connection retained
             except Exception:  # noqa: BLE001 - teardown must not raise
                 log.exception("[%s] error stopping robot", self.name)
-            for reader in (sp_reader, cmd_cursor, grip_reader):
+            for reader in (sp_reader, cmd_cursor, grip_reader, requests, applied):
                 if reader is not None:
                     try:
                         reader.close()  # readers never unlink (the brain owns the segments)
@@ -899,9 +999,26 @@ class FlexivInterface(StreamProducerNode):
         factr_shm: str | None,
         command_eef_shm: str | None,
         command_q_shm: str | None,
+        *,
+        report_name: str | None = None,
+        controller_shm: str | None = None,
+        controller_applied_shm: str | None = None,
     ) -> None:
         """Hand the robot connection to the configured-rate C++ controller."""
         executable = find_controller()
+        if controller_shm is not None:
+            try:
+                require_dynamic_controller(executable)
+            except RuntimeError as exc:
+                raise SafetyHalt(str(exc)) from exc
+        control_report = None
+        if report_name is not None:
+            path = report_path(self.runtime_dir, self.run_id, report_name)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                control_report = path.absolute()
+            except OSError:
+                log.warning("[%s] cannot prepare control report", self.name, exc_info=True)
         telemetry_shm = {
             signal: self._writers[f"{self.side}/{signal}"].shm_name
             for signal in (*self.arm.streams.keys(), STATUS_SIGNAL)
@@ -923,13 +1040,17 @@ class FlexivInterface(StreamProducerNode):
             factr_shm=factr_shm,
             command_eef_shm=command_eef_shm,
             command_q_shm=command_q_shm,
+            control_report=control_report,
+            controller_shm=controller_shm,
+            controller_applied_shm=controller_applied_shm,
         )
         log.info("[%s] handing robot to native RT controller", self.name)
         # Destroy the Python RDK client before the native process connects. The
         # telemetry SHM writers remain allocated; only their producer changes.
         self.close_source()
         try:
-            run_controller(args, stop_event)
+            with native_model_channel(telemetry_shm["q"]) as model_socket:
+                run_controller(args, stop_event, model_socket=model_socket)
         finally:
             # Return to the long-lived IDLE state even after a native failure.
             self.open_source()

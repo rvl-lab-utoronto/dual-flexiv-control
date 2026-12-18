@@ -25,7 +25,9 @@ session drops back to VIEWING with the hardware untouched.
   ``state.pending``). A start may carry one validated ``"on_success"`` start;
   the daemon queues it only while the first run is healthy, which powers the
   reset-skill → collection workflow. ``{"cmd": "stop"}`` also cancels a pending
-  switch or success continuation. ``{"cmd": "restart"}`` stops and queues an
+  switch or success continuation. ``cancel_eval`` takes the active ``run_id``,
+  ``run_seq`` and local skill server ``launch_id`` and excludes that launch
+  from review before stopping. ``{"cmd": "restart"}`` stops and queues an
   exact replay of the active run command,
   ``{"cmd": "reconnect_arm", "side": "<side>"}`` / ``{"cmd": "respawn_camera",
   "name": "zed:<name>"}`` (replace that hardware node now, when no run needs
@@ -47,6 +49,10 @@ session drops back to VIEWING with the hardware untouched.
   ``{"cmd": "gripper",
   "side": "<side>", "action": "close|open|home"}`` (an explicit idle-time
   follower-gripper action),
+  ``{"cmd": "move_home", "side": "<side>", "task": "<name>"}`` (plan and follow
+  one idle arm's path to its recorded home, cancellable with ``stop``),
+  ``{"cmd": "zero_ft_sensors", "unloaded": true}`` (operator-confirmed stationary
+  tare on both arms, with per-arm outcomes in ``force_zero``),
   ``{"cmd": "shutdown"}``. stdin EOF == shutdown, so a dead dashboard can
   never leave an orphaned daemon holding robots.
 * state — ``<runtime_dir>/session.json``, atomically replaced (same pattern as the
@@ -65,12 +71,10 @@ always user-initiated. An alive-but-stale arm is only *reported* (never
 auto-killed: a wedged RDK handle is indistinguishable from a long Enable/MoveJ);
 the ``reconnect_arm`` command replaces it on demand.
 A **camera** node exit or stall is likewise NOT fatal: the camera is reported
-down (``cameras_down``), runs are refused while any rig camera is down
-(recording needs every view), and the node is respawned periodically — a
-stalled-but-alive node is killed first, because a ZED handle never recovers
-once its device dropped — so a recovered camera (e.g. after a USB replug) is
-picked back up automatically. Arm telemetry and VIEWING are never held hostage
-by a flaky camera.
+down (``cameras_down``), new runs omit its views from recording, and the
+node is respawned periodically. A stalled node is killed first because a ZED
+handle never recovers after its device drops. A replugged camera rejoins
+recording on the next launch.
 The **FACTR-Server processes** (when ``factr.launch.enabled``) are supervised
 by :class:`~dual_flexiv_control.interfaces.factr.FactrServerSupervisor` in the
 same spirit: a dead API relay is respawned (paced), a dead grav-comp teleop is
@@ -95,6 +99,7 @@ import time
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
+from multiprocessing.connection import Connection
 
 import numpy as np
 
@@ -112,6 +117,7 @@ from .policy_streams import run_depth_rates
 from .process import run_node
 from .run_reports import arm_fault_report
 from .run_reports import EVAL_END
+from .review_status import skip_review
 from .run_reports import SAVED_EPISODE
 from .run_reports import read_report
 from .session_socket import DEFAULT_LEASE_TIMEOUT_S
@@ -129,14 +135,19 @@ from .system import build_consumer
 from .system import build_hardware_nodes
 from .system import make_run_id
 from .system import workspace_file
+from .interfaces.flexiv.home import MAX_SAMPLE_AGE_S, HomeCommand
 from .interfaces.flexiv.interface import EnterControl
 from .interfaces.flexiv.interface import GripperCommand
-from .interfaces.flexiv.interface import HomeCommand
+from .interfaces.flexiv.interface import joint_limits_stream_name
+from .interfaces.flexiv.force_zero import ForceZero
+from .interfaces.flexiv.force_zero import SIDES as FORCE_ZERO_SIDES
 
 log = logging.getLogger(__name__)
 
 #: Session states surfaced in ``session.json``.
 VIEWING = "viewing"
+ZEROING_FORCE = "zeroing_force"
+MOVING_HOME = "moving_home"
 COLLECTION = "collection"
 EVAL = "eval"
 SKILL = "skill"
@@ -289,10 +300,12 @@ class SessionState:
     heartbeat_ts: float = 0.0
     #: Transient operator feedback (e.g. a refused start); cleared on the next start.
     message: str | None = None
+    #: Progress or most recent operator-requested force zero, independent of episodes.
+    force_zero: dict | None = None
     #: The most recently finished run: {phase, task, outcome, exitcode, detail}.
     last_outcome: dict | None = None
     #: Camera nodes currently down (crashed / not producing). Non-fatal: VIEWING
-    #: continues on the arms, but runs are refused until every rig camera is back.
+    #: and launch continue with the available views.
     cameras_down: list = field(default_factory=list)
     #: Arm nodes currently down (crashed / not publishing). Non-fatal: a dead arm
     #: is respawned to IDLE telemetry automatically; runs it would feed are
@@ -631,6 +644,13 @@ def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) ->
     resolved = (probe.skill if probe is not None else None) or {}
     if not resolved:
         raise ValueError("no skill was checked with the skill server; choose a skill and retry")
+    launch = getattr(probe, "launch", {}) or {}
+    continuous = resolved.get("agent_mode") == "continuous"
+    if (launch.get("continuous") or run_config.policy.skill.continuous) and not continuous:
+        raise ValueError("the skill server did not confirm a continuous rollout")
+    if continuous and (not resolved.get("profile") or resolved["profile"] != resolved["skill"]
+                       or (launch.get("skill") and resolved["profile"] != launch["skill"])):
+        raise ValueError("the skill server resolved a different continuous profile")
     needs = resolved.get("needs") or {}
     wanted = needs.get("task")
     if wanted and wanted != task:
@@ -658,6 +678,11 @@ def _apply_skill(run_config: Config, probe: "_PolicyProbe | None", task: str) ->
     policy.skill.name = str(resolved["skill"])
     policy.skill.arguments = dict(resolved.get("arguments") or {})
     policy.skill.commit = str(resolved.get("commit") or "")
+    policy.skill.continuous = continuous
+    if continuous:
+        # EvalNode plans its initial move before the gateway connects. A continuous
+        # run must start at the measured pose, even with a task that declares a home.
+        run_config.task.eval.move_to_home = False
     rates = needs.get("rate_hz") or {}
     depth = {}
     for view in needs.get("cameras") or []:
@@ -869,6 +894,10 @@ DEFAULT_ORPHAN_GRACE_S = 10.0
 class SessionDaemon:
     """Owns the hardware processes and the mode state machine; see the module doc."""
 
+    _force_zero: ForceZero | None = None
+    _home: Connection | None = None
+    _sim_home = None
+
     def __init__(
         self,
         config: Config,
@@ -974,6 +1003,12 @@ class SessionDaemon:
             if not hasattr(n, "cam_name") and n.name != "factr"
         ]
         factr_node = next((n for n in nodes if n.name == "factr"), None)
+        if self.config.runtime.sim:
+            # A fake idle arm ordinarily plays a sine wave. Hold both simulated
+            # arms still for planning, subject to the same drift checks as hardware.
+            self._sim_home = self.ctx.Event()
+            for node in arm_nodes:
+                node.sim_home = self._sim_home
         self.arms = [self._make_arm_unit(node) for node in arm_nodes]
         self.cameras = [self._make_camera_unit(node) for node in cam_nodes]
         self.factr = None if factr_node is None else self._make_factr_unit(factr_node)
@@ -1074,6 +1109,8 @@ class SessionDaemon:
                 if self._fatal == "shutdown":
                     break
                 changed |= self._reap_consumer()
+                changed |= self._tend_force_zero()
+                changed |= self._tend_home()
                 changed |= self._tend_pending()
                 changed |= self._tend_owner_lease()
                 now = time.monotonic()
@@ -1108,6 +1145,10 @@ class SessionDaemon:
         return 0
 
     def _teardown(self) -> None:
+        if self._force_zero is not None:
+            self._force_zero.close()
+        if self._home is not None:
+            self._home.close()
         # Stop the run first (the episode gets its save grace), then the hardware
         # (short grace; a wedged RDK handle is force-killed promptly), then sweep shm.
         if self.run is not None:
@@ -1217,12 +1258,22 @@ class SessionDaemon:
                 return changed
 
     def _dispatch_command(self, kind: str | None, cmd: dict) -> None:
-        if kind == "start":
+        if (self._force_zero is not None or self._home is not None) and kind in (
+            "start", "switch", "restart", "next_episode", "gripper", "move_home",
+            "zero_ft_sensors", "reconnect_arm",
+        ):
+            self.state.message = ("Wait for the home move to finish" if self._home is not None
+                                  else "Wait for force zeroing to finish")
+        elif kind == "zero_ft_sensors":
+            self._handle_force_zero(cmd)
+        elif kind == "start":
             self._handle_start(cmd)
         elif kind == "switch":
             self._handle_switch(cmd)
         elif kind == "stop":
             self._handle_stop()
+        elif kind == "cancel_eval":
+            self._handle_cancel_eval(cmd)
         elif kind == "restart":
             self._handle_restart()
         elif kind == "set_eval_success":
@@ -1309,7 +1360,7 @@ class SessionDaemon:
             "no session owner for %.0fs — stopping any run and de-energizing the "
             "leaders (hardware stays up, read-only)", self.orphan_grace_s,
         )
-        if self.run is not None or self.pending is not None:
+        if self.run is not None or self.pending is not None or self._force_zero is not None or self._home is not None:
             self._handle_stop()
         self._orphan_leaders_pending = True
         self.state.message = (
@@ -1324,7 +1375,7 @@ class SessionDaemon:
     def _validate_start(cmd: dict) -> str | None:
         """Why this start/switch command is malformed, or None if well-formed.
 
-        Purely structural: live-state gates (active run, wind-down, cameras/arms
+        Purely structural: live-state gates (active run, wind-down, arms
         down, preflight) stay in :meth:`_handle_start`, where they apply at
         execution time — a queued switch re-passes them when it actually fires.
         """
@@ -1373,6 +1424,8 @@ class SessionDaemon:
             if not (
                 isinstance(skill, str) and skill
                 and all(c.isalnum() or c == "_" for c in skill)
+                and isinstance(launch.get("continuous", False), bool)
+                and (not launch.get("continuous") or phase == EVAL)
                 and isinstance(arguments, dict)
                 and all(isinstance(k, str) and isinstance(v, (bool, int, float, str))
                         for k, v in arguments.items())
@@ -1421,29 +1474,6 @@ class SessionDaemon:
                 f"arm(s) still winding down a control session: {sorted(busy)} — "
                 f"start queued (fires when idle, waits ≤{_PENDING_WINDDOWN_S:.0f}s)"
             )
-            return
-        if self.state.cameras_down and phase != HOME_POSE:
-            # Recording/eval sample every rig camera; a missing view would stall
-            # the run at frame 0 (or record holes). Refuse with the reason —
-            # "still starting" (boot window) reads differently from "down".
-            # Collection, eval, and recorded skill replay sample every rig camera.
-            # Home-pose control alone is camera-independent.
-            names = ", ".join(self.state.cameras_down)
-            booting_only = all(
-                not unit.announced_down
-                for unit in self.cameras
-                if unit.node.name in self.state.cameras_down
-            )
-            if booting_only:
-                self.state.message = (
-                    f"camera(s) still starting: {names} — retry in a few seconds."
-                )
-            else:
-                self.state.message = (
-                    f"camera(s) down: {names} — runs need every rig camera. "
-                    "Fix/replug the camera (it is retried automatically) or pick "
-                    "a rig without it."
-                )
             return
         if self.state.arms_down:
             # Every recording observes every rig arm's task-level proprio, so a
@@ -1551,6 +1581,8 @@ class SessionDaemon:
                     run_config.policy.require_server_contract = True
                 if run_config.policy.kind == "skills":
                     advertised_name = _apply_skill(run_config, probe, task)
+                elif (cmd.get("launch") or {}).get("continuous"):
+                    raise ValueError("a continuous rollout requires a compatible skill server")
                 # Evaluation recordings are policy artifacts, not just task
                 # artifacts. Keeping each selected policy in its own dataset
                 # prevents incompatible action spaces (for example qpos and
@@ -1598,7 +1630,16 @@ class SessionDaemon:
             coeffs = active_coeffs(run_config)
             # For a skill run this also loads the skill file, so a missing/corrupt
             # skill surfaces here as a refused start, not a crashed run.
-            consumer = build_consumer(run_config, self.run_id, task_name=task)
+            # Freeze the recording views after the handshake, at actual start.
+            # Keep the full rig for geometry, policy validation and supervision.
+            unavailable = {
+                unit.node.cam_name for unit in self.cameras
+                if unit.node.name in self.state.cameras_down
+                or not unit.proc.is_alive() or not self._camera_producing(unit)
+            }
+            consumer = build_consumer(
+                run_config, self.run_id, task_name=task, unavailable_cameras=unavailable,
+            )
             # The streams this policy asked for; a request the rig cannot serve
             # refuses the start here, before any arm is touched.
             stream_nodes = build_policy_stream_nodes(run_config, self.run_id)
@@ -1901,6 +1942,7 @@ class SessionDaemon:
                 "success",
                 success,
                 expected_recorded_at=saved.get("recorded_at"),
+                source="operator",
             )
         except Exception as exc:  # noqa: BLE001 - a stale/removed episode is operator feedback
             log.warning("could not relabel the saved eval episode: %s", exc)
@@ -2028,7 +2070,34 @@ class SessionDaemon:
             self._handle_start(p.cmd)
         return True
 
+    def _handle_cancel_eval(self, cmd: dict) -> None:
+        """Reserve the skip before Stop can cause the skill server to publish its report."""
+        if (self.run is None or self.run.phase != EVAL or self.run.stopping
+                or self.state.state != EVAL or cmd.get("run_id") != self.run_id
+                or cmd.get("run_seq") != self.state.run_seq):
+            self.state.message = "That episode is no longer active. Nothing was cancelled."
+            return
+        try:
+            skip_review(self.config.runtime.runtime_dir, cmd.get("launch_id"))
+        except (OSError, ValueError):
+            log.exception("Could not exclude the active episode from review")
+            self.state.message = "Cancel failed. Review exclusion was unavailable. Use Stop to end the episode."
+            return
+        self._handle_stop()
+        self.state.message = "Episode cancelled. Saving the recording and skipping review."
+
     def _handle_stop(self) -> None:
+        if self._home is not None:
+            try:
+                self._home.send("stop")
+            except OSError:
+                pass  # _tend_home will collect the result or report the disconnect.
+            self.state.message = "Stopping home move"
+            return
+        if self._force_zero is not None:
+            self._force_zero.cancel()
+            self.state.message = "Stopping force zeroing"
+            return
         cancelled = self.pending is not None
         if cancelled:
             log.info("queued %s start cancelled", self.pending.cmd.get("phase"))
@@ -2106,6 +2175,60 @@ class SessionDaemon:
         )
         log.info("reconnect_arm %s: node respawned (IDLE, read-only)", side)
 
+    def _force_zero_blocker(self, cmd: dict) -> str | None:
+        if cmd.get("unloaded") is not True:
+            return "Confirm both tools are empty and free of contact"
+        if self.run is not None or self.pending is not None or self.state.state != VIEWING:
+            return "Force zeroing requires an idle session with no queued run"
+        if self.state.sim or set(self.config.arms) != set(FORCE_ZERO_SIDES):
+            return "Force zeroing requires two real arms"
+        if self.state.arms_down:
+            return "Wait for both arms to reconnect"
+        for side in FORCE_ZERO_SIDES:
+            arm = self.config.arms[side]
+            if (not arm.control_enabled or side not in self.session_qs or not arm.tool_name
+                    or all(stream.dummy for stream in arm.streams.values())):
+                return f"Check the {side} arm, control and tool configuration"
+            status = self._arm_status(side, max_age_s=0.5)
+            reason = follower_control_blocker(status)
+            if reason:
+                return f"{side.title()} arm — {reason}"
+            if len(status) < 3 or status[2] != 0:
+                return f"Wait for the {side} arm to return to idle"
+        return None
+
+    def _handle_force_zero(self, cmd: dict) -> None:
+        reason = self._force_zero_blocker(cmd)
+        if reason is None:
+            try:
+                self._force_zero = ForceZero(self.session_qs)
+            except (OSError, ValueError) as exc:
+                reason = f"Could not reach both arms — {exc}"
+        if reason:
+            self.state.force_zero = {"status": "failed", "message": reason}
+        else:
+            self.state.state = ZEROING_FORCE
+            self.state.force_zero = {
+                "status": "running", "message": "Keep both arms still and free of contact",
+            }
+        self.state.message = self.state.force_zero["message"]
+        log.info("Force zero request — %s", self.state.message)
+
+    def _tend_force_zero(self) -> bool:
+        if self._force_zero is None:
+            return False
+        if self.state.arms_down:
+            self._force_zero.cancel()
+        result = self._force_zero.poll()
+        if result is None:
+            return False
+        self._force_zero = None
+        self.state.state = VIEWING
+        self.state.force_zero = result
+        self.state.message = result["message"]
+        log.info("Force zero %s — %s", result["status"], result["message"])
+        return True
+
     def _handle_gripper(self, cmd: dict) -> None:
         """Queue one explicit gripper action for an idle follower arm."""
         side, action = cmd.get("side"), cmd.get("action")
@@ -2162,20 +2285,21 @@ class SessionDaemon:
                 "cannot move to a task home during a run or queued switch — stop it first"
             )
             return
-        if side in self._arms_still_in_control():
-            self.state.message = (
-                f"arm {side} is still winding down a control session — retry shortly"
-            )
+        # The other arm is a stationary obstacle for the entire move.
+        if busy := self._arms_still_in_control():
+            self.state.message = f"arm {busy[0]} is still winding down a control session — retry shortly"
             return
-        if side in self._down_sides():
-            self.state.message = f"arm {side} is down — wait for it to reconnect"
+        if down := self._down_sides():
+            self.state.message = f"arm {sorted(down)[0]} is down — wait for it to reconnect"
             return
         command_q = self.session_qs.get(side)
-        if command_q is None:
+        if command_q is None or not arm.control_enabled:
             self.state.message = f"arm {side} cannot accept home commands"
             return
         try:
-            run_config = compose_config(run_overrides(self.overrides, task, EVAL, []))
+            run_config = compose_config(run_overrides(
+                self.overrides, task, EVAL, ["control@policy.control=qpos"],
+            ))
         except Exception as exc:  # noqa: BLE001 - surface config errors to the operator
             self.state.message = f"could not compose task {task!r}: {exc}"
             return
@@ -2185,22 +2309,79 @@ class SessionDaemon:
                 f"task {task!r} has no collection.start_qpos.{side}; use Record home pose"
             )
             return
-        q = tuple(float(v) for v in homes[side])
+        try:
+            q = tuple(float(v) for v in homes[side])
+        except (TypeError, ValueError):
+            q = ()
         if len(q) != int(arm.dof) or not all(math.isfinite(v) for v in q):
             self.state.message = (
                 f"task {task!r} collection.start_qpos.{side} must be {arm.dof} finite joints"
             )
             return
-        command_q.put(HomeCommand(q=q, task=task))
-        name = str(getattr(arm, "name", "") or side)
-        self.state.message = f"moving {name} ({side}) to the {task} home"
-        log.info("operator requested %s home for %s (%s)", task, name, side)
+        # Fail fast for the operator. The worker uses fresh measurements and
+        # its own controller limits when building the actual plan.
+        measured = self._arm_sample(f"{side}/q", max_age_s=MAX_SAMPLE_AGE_S)
+        limits = self._arm_sample(joint_limits_stream_name(side), max_age_s=MAX_SAMPLE_AGE_S)
+        others = tuple(s for s in self.config.arms if s != side)
+        try:
+            if measured is None or limits is None:
+                raise ValueError("joint positions or limits unavailable")
+            from .tools.planning import controller_goal_bounds
+            controller_goal_bounds(q, measured, limits)
+            if not self.state.workspace_file:
+                raise ValueError("the rig has no workspace calibration")
+            for other in others:
+                peer = self._arm_sample(f"{other}/q", max_age_s=MAX_SAMPLE_AGE_S)
+                if peer is None or peer.shape != measured.shape or not np.isfinite(peer).all():
+                    raise ValueError(f"{other} arm joint positions unavailable")
+            reason = follower_control_blocker(self._arm_status(side, max_age_s=MAX_SAMPLE_AGE_S))
+            if reason:
+                raise ValueError(reason)
+            parent, worker = mp.Pipe()
+            if self._sim_home is not None:
+                self._sim_home.set()
+            command_q.put(HomeCommand(
+                q=q, task=task, workspace_file=self.state.workspace_file, other_sides=others,
+                control=run_config.arms[side].control, coeffs=run_config.task.eval.coeffs,
+                channel=worker, issued=time.monotonic(),
+            ))
+        except (OSError, ValueError) as exc:
+            if self._sim_home is not None:
+                self._sim_home.clear()
+            self.state.message = f"{side} home refused — {exc}"
+            log.warning("%s", self.state.message)
+            return
+        # Reserve both arms from queueing through Stop(), including the gap
+        # before the worker publishes control_active.
+        self._home = parent
+        self.state.state = MOVING_HOME
+        self.state.message = f"Planning {side} arm motion to the {task} home"
+        log.info("%s", self.state.message)
+
+    def _tend_home(self) -> bool:
+        if self._home is None:
+            return False
+        try:
+            if not self._home.poll():
+                return False
+            done, message = self._home.recv()
+        except (OSError, EOFError):
+            done, message = True, "Home move failed — lost connection to the arm"
+        if done:
+            self._home.close()
+            self._home = None
+            if self._sim_home is not None:
+                self._sim_home.clear()
+            self.state.state = VIEWING
+        self.state.message = message
+        log.info("%s", message)
+        return True
 
     def _handle_respawn_camera(self, cmd: dict) -> None:
         """Replace a camera node NOW (the "I replugged it" button).
 
         Skips the ``_CAMERA_RESPAWN_S`` pacing of the automatic watchdog.
-        Refused during collection/eval/skill recording (they sample every camera);
+        Refused during collection/eval/skill recording (avoid detaching active readers);
         home-pose control alone does not block this.
         """
         name = cmd.get("name")
@@ -2724,6 +2905,12 @@ class SessionDaemon:
             skill=None if skill is None else str(skill),
             saved=run.phase == EVAL and self.state.eval_saved_episode is not None,
         )
+        reason = (ended or {}).get("unsuccessful_reason")
+        if outcome == "finished" and skill and reason:
+            outcome = "unsuccessful"
+            detail = f"{skill} did not reach its goal — {reason}."
+            if self.state.eval_saved_episode is not None:
+                detail += " Episode saved."
         fault = self._arm_fault(run, self.state.run_started_ts)
         if fault is not None and fault["reason"]:
             detail = f"{fault['label']} stopped: {fault['reason']}."
@@ -2743,6 +2930,8 @@ class SessionDaemon:
             self.state.last_outcome["error"] = str(failure)
             if skill is not None:
                 self.state.last_outcome["skill"] = str(skill)
+        if outcome == "unsuccessful":
+            self.state.last_outcome.update(skill=str(skill), reason=str(reason))
         continuation = self.pending
         if (
             continuation is not None
@@ -2782,16 +2971,23 @@ class SessionDaemon:
 
     # -- watchdogs ---------------------------------------------------------------
 
-    def _arm_status(self, side: str) -> np.ndarray | None:
+    def _arm_status(self, side: str, *, max_age_s: float | None = None) -> np.ndarray | None:
         """Newest ``<side>/status`` vector, or None (not yet published / torn)."""
-        entry = self._registry.get(f"{side}/status")
+        return self._arm_sample(f"{side}/status", max_age_s=max_age_s)
+
+    def _arm_sample(self, name: str, *, max_age_s: float | None = None) -> np.ndarray | None:
+        """Read one arm stream without retaining a handle across producer restarts."""
+        entry = self._registry.get(name)
         if entry is None:
             return None
         try:
             reader = StreamReader.attach(entry)
             try:
                 s = reader.latest()
-                return np.asarray(s.newest) if s.n > 0 else None
+                if not s.n or (max_age_s is not None and
+                               time.monotonic_ns() - s.newest_t_ns > max_age_s * 1e9):
+                    return None
+                return np.asarray(s.newest)
             finally:
                 reader.close()
         except Exception:  # noqa: BLE001 - racing a producer teardown
@@ -3055,7 +3251,7 @@ class SessionDaemon:
                     unit.announced_down = False
                     log.info("camera node %s recovered — producing again", unit.node.name)
                 if not producing:
-                    down.append(unit.node.name)  # still booting: gate runs, no alarm
+                    down.append(unit.node.name)  # still booting: omit from recording, no alarm
                 continue
             down.append(unit.node.name)
             if not unit.announced_down:

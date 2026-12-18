@@ -7,13 +7,15 @@ process, reads telemetry from shared memory at whatever rate it likes, and
 pushes absolute joint-position targets through the :mod:`.stream_gateway`. This
 module is the rollout that follows them:
 
-* at the command rate (``brain.rate_hz``, 200 Hz) it posts the newest accepted
-  target through the same :class:`~dual_flexiv_control.action_execution.ActionExecutor`
-  every other policy uses, or re-posts the previous one when nothing new came;
+* at the command rate (``brain.rate_hz``, 200 Hz) it posts the next validated
+  skill row or the latest streaming target through the usual ActionExecutor.
+  It re-posts the previous command when no new target is ready.
 * at the task's eval rate (15 Hz) it records one frame, whose action is the
   target in force at that instant, through the unchanged recording hooks.
 
-Lifecycle: the arm first moves to the task home as usual, then holds while the
+Continuous skill rollouts start at the measured joint pose and have no frame
+limit. The operator owns Stop and the stream watchdogs remain active throughout.
+For finite runs the arm can first move to the task home, then holds while the
 run waits ``ready_timeout_s`` for a program to connect. The run ends when the
 horizon is reached, the operator stops it, the program says ``done``, the
 program disconnects, or it goes silent for ``silence_timeout_s`` — in every case
@@ -30,11 +32,15 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 
+from ..configs import StreamPolicyCfg, is_continuous_skill
+from .auto_agent import AutoAgent
 from .client import PolicyError
 from .client import PolicyUnavailable
+from .controller_dispatch import ControllerDispatch
 from .stream_gateway import END_DONE
 from .stream_gateway import END_ERROR
 from .stream_gateway import END_FINISHED
@@ -56,6 +62,10 @@ _SLOW_TICK_PERIODS = 3.0
 _ORIGIN_TIMEOUT_S = 10.0
 
 
+class _OriginRefused(PolicyUnavailable):
+    """The workspace gate rejected the starting pose before a gateway was created."""
+
+
 @dataclass(frozen=True)
 class StreamSession:
     """What a stream policy needs to know about the run it serves."""
@@ -70,10 +80,11 @@ class StreamSession:
     max_joint_vel: float | None = None
     """The eval phase's joint velocity cap [rad/s]; drives the jump guard."""
     workspace_file: str | None = None
-    """The rig's calibration file (table, keep-out volumes, gripper boxes) the
+    """The rig's calibration file (table and camera geometry) the
     workspace gate is built from; None when the rig configures none."""
     simulated: bool = False
     mounted_tool_sides: tuple[str, ...] = ()
+    dynamic_control: bool = False
 
 
 class StreamPolicy:
@@ -94,7 +105,8 @@ class StreamPolicy:
         self.gateway: StreamGateway | None = None
         self.result: dict | None = None
         self.max_command_gap_s = 0.0
-        #: ``(frame index, gap ms)`` for each setpoint posted notably late.
+        self.slow_tick_count = 0
+        #: ``(frame index, gap ms)`` for the first twelve setpoints posted notably late.
         self.slow_ticks: list = []
         #: ``policy.kind=skills``: dial the skill server instead of listening.
         self.skills = getattr(cfg, "kind", "stream") == "skills"
@@ -112,13 +124,17 @@ class StreamPolicy:
     def infer(self, obs: dict):  # pragma: no cover - guarded by EvalLoop.run
         raise PolicyError("a stream policy is not queried; its program pushes targets")
 
+    @property
+    def continuous(self) -> bool:
+        return is_continuous_skill(self.cfg)
+
     def open(self, *, control_sides, gripper_sides, command_rate_hz: float,
-             max_duration_s: float | None, origin: dict) -> StreamGateway:
+             max_duration_s: float | None, origin: dict, before_start=None) -> StreamGateway:
         """Start listening for the program. ``origin`` is what the arm holds now."""
         cfg = self.cfg.stream
         if self.workspace_gate is not None and control_sides:
             if reason := self.workspace_gate.check({side: origin[side] for side in control_sides}):
-                raise PolicyUnavailable(f"workspace gate refused the stream origin: {reason}")
+                raise _OriginRefused(f"workspace gate refused the stream origin: {reason}")
         common = dict(
             sides=list(self.layout.sides),
             dof={side: self.layout.action_dof(side) for side in self.layout.sides},
@@ -133,6 +149,7 @@ class StreamPolicy:
             instruction=self.session.instruction,
             policy=str(getattr(self.cfg, "name", "") or ""),
             dry_run=not control_sides,
+            dynamic_control=self.session.dynamic_control,
             max_duration_s=max_duration_s,
             command_rate_hz=command_rate_hz,
             max_age_ms=cfg.max_age_ms,
@@ -146,11 +163,18 @@ class StreamPolicy:
             self.gateway = SkillGateway(
                 f"ws://{self.cfg.host}:{int(self.cfg.port)}", skill=skill.name,
                 arguments=dict(skill.arguments or {}), commit=skill.commit,
-                connect_timeout_s=skill.connect_timeout_s, **common)
+                connect_timeout_s=skill.connect_timeout_s, continuous=self.continuous,
+                # A session started before this setting existed can still
+                # spawn a fresh eval process with its older config snapshot.
+                lookahead_steps=getattr(cfg, "collision_lookahead_steps",
+                                        StreamPolicyCfg.collision_lookahead_steps), **common)
         else:
             self.gateway = StreamGateway(socket_path(self.session.runtime_dir), **common)
         try:
-            self.gateway.start(origin)
+            if before_start is None:
+                self.gateway.start(origin)
+            else:
+                self.gateway.start(origin, before_start=before_start)
         except SkillRefused as exc:
             raise PolicyUnavailable(str(exc)) from exc
         except ImportError as exc:
@@ -179,6 +203,7 @@ class StreamPolicy:
             # command are placed where they are measured (``observe``).
             gate = WorkspaceGate(control_sides or self.layout.sides, scene,
                                  clearance_m=cfg.workspace_clearance_m, joint_limits=joint_limits,
+                                 fingertip_table_clearance_m=cfg.workspace_fingertip_table_clearance_m,
                                  rig_sides=list(self.layout.sides))
         except WorkspaceGateError as exc:
             if control_sides:
@@ -191,8 +216,8 @@ class StreamPolicy:
 
     @property
     def skill_name(self) -> str | None:
-        """The skill this run asked the skill server for (None: not a skill run)."""
-        if not self.skills:
+        """The single skill requested for a finite launch, if any."""
+        if not self.skills or self.continuous:
             return None
         return str(getattr(getattr(self.cfg, "skill", None), "name", "") or "") or None
 
@@ -215,7 +240,9 @@ class StreamPolicy:
             accepted = gateway.accepted_run or {}
             library = (gateway.server_metadata or {}).get("library") or {}
             skill = {"skill": {
-                "server": gateway.uri, "name": gateway.skill,
+                "server": gateway.uri, "name": self.skill_name,
+                **{k: accepted[k] for k in ("launch_id", "library_sha", "parameters_sha256",
+                                              "agent_mode", "profile", "worker_image") if k in accepted},
                 "commit": accepted.get("commit") or library.get("commit"),
                 "dirty": library.get("dirty"), "source_sha": accepted.get("source_sha"),
                 "arguments": accepted.get("arguments"), "results": gateway.progress,
@@ -241,7 +268,9 @@ class StreamPolicy:
                     gateway.workspace_gate.scene_sha256 if gateway.workspace_gate else None),
                 "workspace_coverage": gateway.workspace_gate.coverage if gateway.workspace_gate else {},
                 "max_command_gap_ms": round(self.max_command_gap_s * 1e3, 2),
-                "slow_command_ticks": len(self.slow_ticks),
+                "slow_command_ticks": self.slow_tick_count,
+                **({"lookahead": gateway.lookahead.stats()}
+                   if isinstance(gateway, SkillGateway) and gateway.lookahead else {}),
             }
         }
 
@@ -280,7 +309,7 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     deadline = time.monotonic() + _ORIGIN_TIMEOUT_S
     for side in layout.sides:
         dof = layout.action_dof(side)
-        q = loop.initial_q.get(side)
+        q = None if loop.policy.continuous else loop.initial_q.get(side)
         controlled = side in loop.control_arms
         while q is None or controlled:
             samples = loop.brain.latest(f"{side}/q")
@@ -304,15 +333,15 @@ def _origin(loop, stop_event) -> tuple[np.ndarray, dict] | None:
     return row, origin
 
 
-def _measured_q(loop, side: str):
+def _measured_q(loop, side: str, *, max_age_s=None):
     """``side``'s newest live joint positions, or None (the gate then refuses)."""
-    from .loop import joint_sample_is_live  # noqa: PLC0415 - loop imports this module lazily
+    from .loop import MAX_JOINT_SAMPLE_AGE_S, joint_sample_is_live
 
     samples = loop.brain.latest(f"{side}/q")
-    if not joint_sample_is_live(samples):
+    if not joint_sample_is_live(samples, MAX_JOINT_SAMPLE_AGE_S if max_age_s is None else max_age_s):
         return None
     q = np.asarray(samples.newest, dtype=np.float64).ravel()[:loop.layout.action_dof(side)]
-    return q if np.all(np.isfinite(q)) else None
+    return q if len(q) == loop.layout.action_dof(side) and np.all(np.isfinite(q)) else None
 
 
 def _home_move_is_clear(loop, stop_event) -> bool:
@@ -349,9 +378,91 @@ def _home_move_is_clear(loop, stop_event) -> bool:
     return True
 
 
+def _prime_controllers(loop, stop_event, row, origin, period):
+    """Post only the measured pose until both native controllers are streaming.
+
+    The first setpoint makes the Python arm node release its RDK connection.
+    Its final IDLE samples, and even the native controller's MoveJ samples,
+    cannot establish that the arm is ready to follow policy targets.
+    """
+    from ..interfaces.flexiv.source import _rdk_mode_code
+    from ..session import follower_control_blocker
+
+    modes = {side: _rdk_mode_code(arm.control.mode) for side, arm in loop.control_arms.items()}
+    gate = loop.policy.workspace_gate
+    # The network handshake can take longer than a telemetry freshness window.
+    # Freeze the pose again after ACCEPT and validate the exact row sent.
+    held = _origin(loop, stop_event)
+    if held is None or stop_event.is_set():
+        return False
+    fresh_row, current = held
+    row[:] = fresh_row
+    origin.update(current)
+    targets = {s: origin[s] for s in modes}
+    if reason := gate.check(targets):
+        raise PolicyUnavailable(f"workspace gate refused the initial hold: {reason}")
+
+    started = time.monotonic_ns()
+    deadline = time.monotonic() + _ORIGIN_TIMEOUT_S
+    waiting = set(modes)
+    first = True
+    while not stop_event.is_set():
+        if not loop._eef_within_bounds():
+            raise PolicyUnavailable(loop.stop_reason)
+        if reason := gate.source_error():
+            raise PolicyUnavailable(f"workspace gate: {reason}")
+        if time.monotonic() >= deadline:
+            raise PolicyUnavailable("controller handover timed out waiting for live joint control on "
+                                    + ", ".join(sorted(waiting)))
+        if stop_event.is_set():
+            return False
+        if first:
+            loop.action_executor.step(row)
+            first = False
+        else:
+            loop.action_executor.repost()
+
+        waiting = set(modes)
+        measured = {}
+        for side, mode in modes.items():
+            status = loop.brain.latest(f"{side}/status")
+            if not status.n or status.newest_t_ns <= started:
+                continue
+            flags = status.newest
+            if len(flags) != 5 or not np.isfinite(flags).all():
+                raise PolicyUnavailable(f"invalid {side} controller status during handover")
+            if blocker := follower_control_blocker(flags):
+                raise PolicyUnavailable(f"{side} controller handover: {blocker}")
+            # The native controller publishes status every 100 ticks. Check
+            # q independently on every tick, including the earlier-ready arm.
+            if (flags[2] != 1 or flags[3] != 1 or flags[4] != mode or mode == 0
+                    or time.monotonic_ns() - status.newest_t_ns > 1_000_000_000):
+                continue
+            sample = loop.brain.latest(f"{side}/q")
+            if not sample.n or sample.newest_t_ns < status.newest_t_ns:
+                continue
+            if not 0 <= time.monotonic_ns() - sample.newest_t_ns < 200_000_000:
+                continue
+            q = np.asarray(sample.newest, dtype=np.float64)
+            if (q.shape != targets[side].shape or not np.isfinite(q).all()
+                    or np.max(np.abs(q - targets[side])) > loop.initial_pose_tolerance):
+                raise PolicyUnavailable(f"{side} controller did not acquire the measured hold")
+            measured[side] = q
+            waiting.remove(side)
+        if not waiting:
+            if reason := gate.check(targets, measured):
+                raise PolicyUnavailable(f"workspace gate refused controller handover: {reason}")
+            log.info("stream rollout: controllers ready on %s after %.3fs, releasing START",
+                     list(modes), (time.monotonic_ns() - started) / 1e9)
+            return not stop_event.is_set()
+        stop_event.wait(period)
+    return False
+
+
 def run_stream_rollout(loop, stop_event) -> None:
     """Drive ``loop`` (an :class:`~.loop.EvalLoop`) from its stream policy's program."""
     policy: StreamPolicy = loop.policy
+    continuous = policy.continuous
     cfg = policy.cfg.stream
     layout = loop.layout
     executor = loop.action_executor
@@ -372,15 +483,15 @@ def run_stream_rollout(loop, stop_event) -> None:
     policy.workspace_gate = policy._workspace_gate(list(loop.control_arms), joint_limits)
     if policy.workspace_gate is not None:
         policy.workspace_gate.observe = lambda side: _measured_q(loop, side)
-    if loop.initial_q and policy.workspace_gate is not None:
+    if not continuous and loop.initial_q and policy.workspace_gate is not None:
         if reason := policy.workspace_gate.check(loop.initial_q):
             raise PolicyUnavailable(f"workspace gate refused the task home: {reason}")
         if not policy.session.simulated and not _home_move_is_clear(loop, stop_event):
             return
-    if not loop._move_to_initial_pose(stop_event):
+    if not continuous and not loop._move_to_initial_pose(stop_event):
         return
     held = _origin(loop, stop_event)
-    if held is None:
+    if held is None or stop_event.is_set():
         return
     row, origin = held
 
@@ -389,15 +500,32 @@ def run_stream_rollout(loop, stop_event) -> None:
     gripper_allowed = set(executor.gripper_sides)
     executor.gripper_sides = set()
     commanded_grippers: set = set()
-    gateway = policy.open(
-        control_sides=list(loop.control_arms),
-        gripper_sides=gripper_allowed,
-        command_rate_hz=loop.command_frequency_hz,
-        max_duration_s=loop.num_timesteps * source_period,
-        origin=origin,
-    )
-    end = (END_ERROR, "the eval run failed")
+    before_start = None
+    if continuous and loop.control_arms and not policy.session.simulated:
+        before_start = partial(_prime_controllers, loop, stop_event, row, origin, command_period)
+
     try:
+        gateway = policy.open(
+            control_sides=list(loop.control_arms),
+            gripper_sides=gripper_allowed,
+            command_rate_hz=loop.command_frequency_hz,
+            max_duration_s=None if continuous else loop.num_timesteps * source_period,
+            origin=origin,
+            before_start=before_start,
+        )
+    except _OriginRefused as exc:
+        # EvalNode releases control and reports policy.failure to the dashboard on clean exit.
+        policy.failure = str(exc)
+        log.error("stream rollout failed: %s", policy.failure)
+        return
+    end = (END_ERROR, "the eval run failed")
+    window = gateway.lookahead if continuous else None
+    agent = None
+    controllers = None
+    try:
+        if stop_event.is_set():
+            end = (END_STOPPED, "the run was stopped during the handshake")
+            return
         executor.step(row)  # hold the validated origin while we wait
         log.info(
             "stream rollout: waiting up to %.0fs for a policy program on %s "
@@ -420,22 +548,29 @@ def run_stream_rollout(loop, stop_event) -> None:
         # The closed-gripper lock runs from the moment the program takes over,
         # not from however long the run waited for it.
         executor.restart_gripper_lock()
+        if continuous and loop.control_arms:
+            agent = AutoAgent.start(policy, gateway, stop_event)
         log.info(
-            "stream rollout: %r commands %s for up to %d frames at %.1f Hz; targets "
+            "stream rollout: %r commands %s (%s) at %.1f Hz; targets "
             "followed at %.0f Hz (max age %.0f ms, jump guard %s)",
-            gateway.client_name, list(layout.sides), loop.num_timesteps, loop.frequency_hz,
+            gateway.client_name, list(layout.sides),
+            "continuous" if continuous else f"up to {loop.num_timesteps} frames", loop.frequency_hz,
             loop.command_frequency_hz, gateway.max_age_ms,
             f"{gateway.max_joint_vel:g} rad/s x {gateway.jump_margin:g}"
             if gateway.max_joint_vel else "off",
         )
         last_seq = -1
         last_posted = origin.copy()
+        controllers = ControllerDispatch(
+            loop.brain, layout, gateway, lambda side: _measured_q(loop, side, max_age_s=0.2),
+            (policy.session.max_joint_vel or 1.0) * command_period,
+        )
         last_post = time.perf_counter()
         next_command = last_post + command_period
         next_source = last_post + source_period
         next_status = last_post + _STATUS_PERIOD_S
         end = (END_FINISHED, "the run reached its time limit")
-        while loop.timesteps_done < loop.num_timesteps:
+        while continuous or loop.timesteps_done < loop.num_timesteps:
             if stop_event.is_set():
                 end = (END_STOPPED, "the run was stopped")
                 break
@@ -443,7 +578,10 @@ def run_stream_rollout(loop, stop_event) -> None:
                 end = (END_STOPPED, str(loop.stop_reason))
                 break
             if gateway.done is not None:
-                if error := gateway.done.get("error"):
+                error = gateway.done.get("error")
+                if continuous and not error:
+                    error = "skill server ended a continuous rollout unexpectedly"
+                if error:
                     loop.stop_reason = f"policy_error: {error}"
                     policy.failure = str(error)
                 else:
@@ -476,7 +614,16 @@ def run_stream_rollout(loop, stop_event) -> None:
                     loop.stop_reason = f"workspace_gate: {reason}"
                     end = (END_STOPPED, loop.stop_reason)
                     break
+            if window is not None and not policy.session.simulated:
+                # A preview can outlive the sample checked by the sender.
+                stale = [s for s in loop.control_arms if _measured_q(loop, s, max_age_s=0.2) is None]
+                if stale:
+                    loop.stop_reason = f"stale joint telemetry during ordered motion: {stale}"
+                    break
+            epoch = window.order[0] if window is not None else None
             target = gateway.for_dispatch(last_seq, last_posted)
+            if window is not None and epoch != window.order[0]:
+                controllers.cancel_wrenches()
             if target is not None:
                 last_seq = target.seq
                 for side, q in target.q.items():
@@ -490,25 +637,46 @@ def run_stream_rollout(loop, stop_event) -> None:
                     else:
                         executor.gripper_forces[side] = force
                 executor.gripper_sides = gripper_allowed & commanded_grippers
-                executor.step(row)
-                last_posted.update(target.q)
+            dynamic = bool(controllers.arms or (target and target.controllers))
+            effective = controllers.prepare(row, target) if dynamic else row
+            if target is not None or dynamic:
+                _, commands = executor.step(effective, post=False)
+                if commands.keys() != loop.control_arms.keys():
+                    loop.stop_reason = "could not pack a complete stream command"
+                    break
+                if stop_event.is_set() or gateway.lost or gateway.blocked or gateway.done is not None:
+                    continue
+                executor.repost()
+                if dynamic:
+                    controllers.publish()
+                    if controllers.status_changed:
+                        next_status = 0
+                if target is not None and window is not None:
+                    window.posted(target)
+                if target is not None:
+                    last_posted.update(target.q)
             else:
                 executor.repost()
             now = time.perf_counter()
             gap = now - last_post
             policy.max_command_gap_s = max(policy.max_command_gap_s, gap)
             if gap > _SLOW_TICK_PERIODS * command_period:
-                policy.slow_ticks.append((loop.timesteps_done, round(gap * 1e3, 1)))
+                policy.slow_tick_count += 1
+                if len(policy.slow_ticks) < 12:
+                    policy.slow_ticks.append((loop.timesteps_done, round(gap * 1e3, 1)))
             last_post = now
 
-            if now >= next_source:
-                _record_frame(loop, row, gateway.accepted)
-                next_source += source_period
+            if now >= next_source or (dynamic and not loop.timesteps_done):
+                _record_frame(loop, effective, gateway.accepted)
+                next_source = min(now, next_source) + source_period
                 now = time.perf_counter()
                 if next_source < now:  # recording overran: do not burst to catch up
                     next_source = now + source_period
             if now >= next_status:
-                gateway.send_status()
+                if window is None:
+                    gateway.send_status()
+                else:
+                    window.send_status()
                 next_status = now + _STATUS_PERIOD_S
 
             next_command += command_period
@@ -517,7 +685,12 @@ def run_stream_rollout(loop, stop_event) -> None:
                 next_command = now
             else:
                 time.sleep(next_command - now)
-        if policy.skills and policy.failure is None and gateway.done is None \
+        if continuous and (policy.failure or loop.stop_reason):
+            # The server treats END_STOPPED as a clean operator stop. A failed
+            # workspace check or stream watchdog must reach its report as a fault.
+            policy.failure = policy.failure or loop.stop_reason
+            end = (END_ERROR, loop.stop_reason or policy.failure)
+        elif policy.skills and policy.failure is None and gateway.done is None \
                 and not stop_event.is_set():
             # The skill server ends every skill it runs with ``done``; any other
             # ending (other than the operator's stop) cut the skill short.
@@ -531,20 +704,29 @@ def run_stream_rollout(loop, stop_event) -> None:
             log.error("stream rollout failed: %s", policy.failure)
     except BaseException as exc:
         end = (END_ERROR, f"{type(exc).__name__}: {exc}")
+        if controllers is not None and controllers.arms:
+            policy.failure = end[1]
         raise
     finally:
+        if controllers is not None and controllers.arms:
+            # Do not wait for a socket flush or agent shutdown with a live
+            # force target. The outer teardown also posts an idempotent STOP.
+            loop.brain.stop_arms()
         gateway.send_status()
         gateway.end(*end)
         # Stop listening at once (not at node teardown, seconds of video saving
         # later): a program reconnecting for the next run must not find this one.
         gateway.close()
+        if agent is not None:
+            agent.close()
         loop.inferences = gateway.accepted
         log.info(
-            "stream rollout finished: %d/%d frames, %d target(s) accepted, %d rejected, "
+            "stream rollout finished: %d/%s frames, %d target(s) accepted, %d rejected, "
             "%d late; longest gap between posted setpoints %.1f ms, %d slow tick(s)%s",
-            loop.timesteps_done, loop.num_timesteps, gateway.accepted, gateway.rejected,
-            gateway.late, policy.max_command_gap_s * 1e3, len(policy.slow_ticks),
-            f" (frame, ms): {policy.slow_ticks[:12]}" if policy.slow_ticks else "",
+            loop.timesteps_done, "continuous" if continuous else loop.num_timesteps,
+            gateway.accepted, gateway.rejected, gateway.late,
+            policy.max_command_gap_s * 1e3, policy.slow_tick_count,
+            f" (frame, ms): {policy.slow_ticks}" if policy.slow_ticks else "",
         )
 
 

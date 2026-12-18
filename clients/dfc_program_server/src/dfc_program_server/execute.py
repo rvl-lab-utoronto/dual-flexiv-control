@@ -230,7 +230,9 @@ def run_episode(episode, rig: Rig, source: str, filename: str, *, settle_s: floa
         gripper_sides = [side for side in sides if episode.has_gripper(side)]
         while episode.active and not stop.is_set():
             if cancel is not None and cancel.is_set():
-                raise RuntimeError("cancelled by the operator")
+                # Use the same cancellation note whichever thread observes it first.
+                report["error"] = "cancelled by the operator"
+                break
             try:
                 row = policy.infer(observation)[0]
             finally:

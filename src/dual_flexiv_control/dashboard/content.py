@@ -1,4 +1,4 @@
-"""The wide right pane: Viewer, Cameras, Storage, Policy Learning, Skills, Logs."""
+"""The wide right pane: Viewer, Cameras, Storage, Policy Learning, Logs."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from . import fold
 from . import stx
 from . import logic
 from .learning import LearningPanel
-from .skill_bank import SkillBankPanel
 from .storage_panel import StoragePanel
 
 if TYPE_CHECKING:
@@ -59,7 +58,6 @@ class ContentPane:
         self.host_header: str | None = None
         self.storage = StoragePanel(page)
         self.learning = LearningPanel(page)
-        self.skill_bank = SkillBankPanel()
 
     def build(self) -> None:
         try:
@@ -94,7 +92,6 @@ class ContentPane:
                     "Cameras": self._build_cameras,
                     "Storage": self._build_storage,
                     "Policy Learning": self._build_learning,
-                    "Skills": self.skill_bank.build,
                     "Logs": self._build_logs,
                 }[name]()
         # Only the visible view streams or tails.
@@ -106,8 +103,6 @@ class ContentPane:
             self.storage.on_show()
         if name == "Policy Learning" and not fresh:
             self.learning.on_show()
-        if name == "Skills" and not fresh:
-            self.skill_bank.refresh()
         # Its progress, pull and server refresh runs only while it is on screen.
         self.learning.set_visible(name == "Policy Learning")
         if self.log_timer is not None:

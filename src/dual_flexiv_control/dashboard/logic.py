@@ -53,7 +53,7 @@ VIEWER_HEIGHT_PX = 1400
 
 CONTROL_MODES = ("Run", "Calibrate")
 
-CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Skills", "Logs")
+CONTENT_VIEWS = ("Viewer", "Cameras", "Storage", "Policy Learning", "Logs")
 
 #: Page split: run controls, then the content workspace (jeju's proportions).
 DASHBOARD_COLUMNS = (30.25, 69.75)
@@ -71,8 +71,7 @@ TASK_ROW_COLUMNS = (0.55, 1.55, 1.0, 1.35, 1.4, 0.45)
 #: Run row: the same label share, followed by policy, host, port, launch, reset.
 EVAL_ROW_COLUMNS = (0.55, 1.4, 1.4, 0.75, 1.1, 1.1)
 
-#: Server controls under the Run row: a wider label ("Program"), the choice
-#: across the policy and host columns, then a spacer.
+#: Server controls under the Run row: label, skill or argument, inspector or help.
 SERVER_ROW_COLUMNS = (0.8, 2.55, 2.95)
 
 # Eval "Policy type": ``auto`` asks the server (see policy/profiles.py).
@@ -373,6 +372,15 @@ PAGE_CSS = """
 .st-key-eval_control_row {
     padding-block: 0.35rem;
 }
+.st-key-server_control_row .stColumn:has(.st-key-cap_inspector) {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: max-content;
+}
+.st-key-cap_inspector a {
+    font-size: 0.875rem;
+    padding-inline: 0.6rem;
+}
 .st-key-factr_leader_control_section {
     margin-top: 0;
     margin-bottom: 2.4rem;
@@ -483,6 +491,9 @@ PAGE_CSS = """
 [class*="st-key-policy_delete"] button:hover,
 [class*="st-key-policy_delete"] button:hover p {
     color: #f87171 !important;
+}
+.st-key-run_stop_actions > .st-key-run_stop {
+    flex: 1 1 0;
 }
 .st-key-collection_stop button:not(:disabled),
 .st-key-run_stop button:not(:disabled) {
@@ -826,14 +837,14 @@ def restart_platform_from_desktop() -> None:
 def eval_launchable(view) -> bool:
     """Whether Eval can start from the dashboard's current session view.
 
-    Eval needs follower observations and task cameras, but it gets actions from
+    Eval needs follower observations and gets actions from
     the policy server rather than the FACTR leaders.  In particular, leader
     health must never become a launch gate.  A connected follower reporting an
     E-stop/fault is still launchable: the daemon forces that eval into a dry run
     (policy + visualization, no arm commands).  Missing follower telemetry still
     gates launch because the policy observation cannot be formed.
     """
-    return view.state == "viewing" and not view.cameras_down and not view.arms_down
+    return view.state == "viewing" and not view.arms_down
 
 
 def record_task_home_pose(task: TaskInfo, sides: tuple[str, ...]) -> dict[str, list[float]]:

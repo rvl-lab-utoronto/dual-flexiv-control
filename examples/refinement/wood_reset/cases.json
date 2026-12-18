@@ -1,0 +1,89 @@
+[
+  {
+    "id": "first-layer",
+    "layers": 1,
+    "empty": [],
+    "expected": "built",
+    "protected": true
+  },
+  {
+    "id": "complete",
+    "layers": 7,
+    "empty": [],
+    "expected": "built",
+    "protected": true
+  },
+  {
+    "id": "top-missing",
+    "layers": 7,
+    "empty": [
+      [
+        7,
+        0
+      ]
+    ],
+    "expected": "incomplete",
+    "protected": true
+  },
+  {
+    "id": "played",
+    "layers": 7,
+    "empty": [
+      [
+        4,
+        1
+      ]
+    ],
+    "expected": "incomplete",
+    "protected": true
+  },
+  {
+    "id": "two-holes",
+    "layers": 7,
+    "empty": [
+      [
+        4,
+        1
+      ],
+      [
+        6,
+        -1
+      ]
+    ],
+    "expected": "incomplete",
+    "protected": true
+  },
+  {
+    "id": "hidden-support",
+    "layers": 7,
+    "empty": [],
+    "hidden": [
+      [
+        3,
+        0
+      ]
+    ],
+    "expected": "incomplete",
+    "protected": true
+  },
+  {
+    "id": "missing-whole-layer",
+    "layers": 7,
+    "empty": [
+      [
+        3,
+        1
+      ],
+      [
+        3,
+        0
+      ],
+      [
+        3,
+        -1
+      ]
+    ],
+    "expected": "incomplete",
+    "protected": true
+  }
+]

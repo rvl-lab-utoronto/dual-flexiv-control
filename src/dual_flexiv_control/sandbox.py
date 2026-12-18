@@ -69,10 +69,10 @@ def image_id(image):
 
 
 def command(name, directory, image, job):
-    # The arbitrary Python inspection process never needs the robot tool package.
-    # Mount over it before Python starts, including on older worker images.
+    # Both workers use compiled kinematics and planning. Only the separate docs
+    # job should read the source index. Old workspaces fail the read_api handshake.
     workspace = job == "workspace"
-    options = (["--tmpfs=/opt/dfc/dual_flexiv_control/tools:ro,noexec,nosuid,nodev,size=4k",
+    options = (["--tmpfs=/opt/dfc/dual_flexiv_control/tools/_reference:ro,noexec,nosuid,nodev,size=4k",
                 "--entrypoint=python"] if workspace else [])
     args = ["-m", "dfc_skill_server.workspace"] if workspace else [job]
     return ["docker", "run", "--rm", "--pull=never", "--name", name,
@@ -149,6 +149,17 @@ class Worker:
         self.temp.cleanup()
 
 
+def respond_model(worker, query, message):
+    """Only bounded numerical predictions are allowed on the model channel."""
+    if set(message) != {"type", "side", "request"} or message["type"] != "model":
+        raise ValueError("invalid model request")
+    try:
+        reply = {"model": query(message["side"], message["request"])}
+    except (ValueError, KeyError, RuntimeError, OSError) as exc:
+        reply = {"model_error": str(exc)[:500]}
+    send(worker.sock, reply)
+
+
 def offline(image, files, job, timeout_s):
     if job not in ("probe", "catalog", "check", "docs") or not 0 < timeout_s < math.inf:
         raise ValueError("invalid offline job or timeout")
@@ -156,7 +167,18 @@ def offline(image, files, job, timeout_s):
     deadline = time.monotonic() + timeout_s
     worker = Worker(digest, files, job, timeout_s)
     try:
-        return {**worker.receive(deadline - time.monotonic()), "image_id": digest}
+        query = None
+        while True:
+            reply = worker.receive(deadline - time.monotonic())
+            if job != "check" or reply.get("type") != "model":
+                return {**reply, "image_id": digest}
+            if query is None:
+                import json
+                from .interfaces.flexiv.studio_service import model_router
+
+                # No sensor rings, live service, or worker-selected addresses.
+                query = model_router(json.loads(files["check.json"])["sides"])
+            respond_model(worker, query, reply)
     finally:
         worker.close()
 

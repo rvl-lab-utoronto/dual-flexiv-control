@@ -1,0 +1,18 @@
+[Unit]
+Description=DFC dual GN01 read-only J7 force drift estimates
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+Environment=PYTHONPATH=src:clients/dfc_policy_client/src
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/dual-flexiv-control/.venv/bin/python scripts/publish_wrist_drift.py runtime
+Restart=on-failure
+RestartSec=5
+Nice=10
+NoNewPrivileges=yes
+UMask=0077
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target

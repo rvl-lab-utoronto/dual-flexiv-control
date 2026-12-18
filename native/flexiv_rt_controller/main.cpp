@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+#include "control_report.hpp"
+#include "dynamic_control.hpp"
+#include "model_queries.hpp"
+
 namespace {
 
 constexpr std::int64_t kRingMagic = 0x4446425252494e47LL & 0x7fffffffffffffffLL;
@@ -345,6 +349,37 @@ struct Telemetry
             };
             status.Append(value, now_ns);
         }
+    }
+};
+
+// Dedicated rings keep the existing joint setpoint protocol and its deadman
+// intact. Each arm has a separate native owner, handshake and motion envelope.
+struct ControllerChannels
+{
+    Ring requests;
+    Ring applied;
+    dynamic_control::Limits limits;
+
+    ControllerChannels(const Args& args, std::size_t dof)
+    : requests(args.get("--controller-shm"))
+    , applied(args.get("--controller-applied-shm"))
+    {
+        if (dof != 7 || requests.dim() != dynamic_control::kRequestSize
+            || applied.dim() != dynamic_control::Applied{}.size()) {
+            throw std::invalid_argument("dynamic controller ring dimension mismatch");
+        }
+        if (args.has("--max-contact-wrench")) {
+            const auto contact = args.numbers("--max-contact-wrench");
+            if (contact.size() != limits.contact.size()) {
+                throw std::invalid_argument("max contact wrench requires six values");
+            }
+            std::copy(contact.begin(), contact.end(), limits.contact.begin());
+        }
+        limits.linear_vel = args.number("--max-linear-vel", limits.linear_vel);
+        limits.angular_vel = args.number("--max-angular-vel", limits.angular_vel);
+        limits.linear_acc = args.number("--max-linear-acc", limits.linear_acc);
+        limits.angular_acc = args.number("--max-angular-acc", limits.angular_acc);
+        limits.Bound();
     }
 };
 
@@ -789,6 +824,10 @@ int Run(const Args& args)
     if (setpoints.dim() < dof) {
         throw std::runtime_error("setpoint ring is narrower than robot DoF");
     }
+    std::optional<ControllerChannels> channels;
+    if (args.has("--controller-shm") || args.has("--controller-applied-shm")) {
+        channels.emplace(args, dof);
+    }
     std::unique_ptr<Ring> command_q;
     if (args.has("--command-q-shm")) {
         command_q = std::make_unique<Ring>(args.get("--command-q-shm"));
@@ -798,6 +837,9 @@ int Run(const Args& args)
     }
 
     flexiv::rdk::Robot robot(args.get("--serial"), {}, args.boolean("--verbose", false));
+    // Stop the robot before joining any model work, then release the connection.
+    std::jthread model_worker;
+    std::unique_ptr<GripperWorker> gripper;
     RobotStopGuard stop_guard(robot);
     const auto robot_info = robot.info();
     if (robot_info.DoF != dof) {
@@ -824,6 +866,23 @@ int Run(const Args& args)
     // Deterministic payload/TCP selection happens once, while stationary in
     // IDLE, before reading the first target or issuing any motion command.
     EnsureConfiguredTool(robot, args);
+    if (args.has("--model-fd") && dof == model_queries::kDof) {
+        try {
+            const int fd = std::stoi(args.get("--model-fd"));
+            model_worker = std::jthread([fd, &robot](std::stop_token stop) {
+                try {
+                    model_queries::Serve(stop, fd, [&robot] {
+                        return std::make_unique<flexiv::rdk::Model>(robot);
+                    });
+                } catch (...) {
+                    // This optional service must never terminate the control process.
+                }
+                ::close(fd);
+            });
+        } catch (const std::exception& e) {
+            std::cerr << "Flexiv model service unavailable: " << e.what() << '\n';
+        }
+    }
     CommandEefPublisher command_eef(robot, args, dof);
 
     std::vector<double> setpoint;
@@ -878,7 +937,6 @@ int Run(const Args& args)
         }
     }
 
-    std::unique_ptr<GripperWorker> gripper;
     try {
         gripper = std::make_unique<GripperWorker>(robot, args);
     } catch (const std::exception& error) {
@@ -916,6 +974,10 @@ int Run(const Args& args)
         throw std::invalid_argument("joint impedance vectors do not match robot DoF");
     }
     robot.SetJointImpedance(stiffness, damping);
+    std::optional<dynamic_control::Controller> controller;
+    if (channels) {
+        controller.emplace(stiffness, damping, robot_info.K_x_nom, channels->limits);
+    }
     // Deliberately publish nothing until MoveJ has reached the configured home
     // target. Collection treats the first commanded-EEF sample as proof that the
     // follower bootstrap completed before evaluating leader/home alignment.
@@ -935,16 +997,25 @@ int Run(const Args& args)
     if (max_joint_vel <= 0.0 || max_joint_acc <= 0.0) {
         throw std::invalid_argument("joint velocity/acceleration limits must be positive");
     }
+    if (args.has("--control-report")) {
+        WriteControlReport(args.get("--control-report"), MonotonicNs(), robot_info.K_q_nom,
+            stiffness, damping, max_joint_vel, max_joint_acc);
+    }
     const std::vector<double> max_joint_velocities(dof, max_joint_vel);
     const std::vector<double> max_joint_accelerations(dof, max_joint_acc);
     auto next_tick = std::chrono::steady_clock::now();
     std::uint64_t loop_count = 0;
     auto last_setpoint_time = setpoint_time;
+    dynamic_control::StateClock state_clock;
+    constexpr std::int64_t state_timeout_ns = 200'000'000; // Stream measured-q deadline.
     while (!g_stop.load(std::memory_order_relaxed)) {
         next_tick += loop_period;
         const auto now = MonotonicNs();
-        const auto states = robot.states();
-        telemetry.Publish(states, robot, now, loop_count % 100 == 0);
+        const bool dynamic = channels && channels->requests.write_count() > 0;
+        auto states = robot.states();
+        if (!dynamic || state_clock.Observe(states.timestamp, now, state_timeout_ns)) {
+            telemetry.Publish(states, robot, now, loop_count % 100 == 0);
+        }
         command_eef.PublishLatest();
         if (robot.fault() || StopCommandPending(commands, command_cursor)) {
             break;
@@ -960,33 +1031,88 @@ int Run(const Args& args)
             std::cerr << "hard deadman: setpoint stale for " << age / 1e6 << " ms\n";
             break;
         }
-        if (!newest.empty()) {
-            if (age <= soft_deadman_ns && newest.size() >= dof) {
+        bool returning_to_joint = false;
+        auto publish = [&](const dynamic_control::Applied& row) {
+            channels->applied.Append(row, MonotonicNs());
+        };
+        if (dynamic) {
+            std::vector<double> request;
+            std::int64_t request_time = 0;
+            if (!channels->requests.Latest(request, request_time)) {
+                throw std::runtime_error("cannot read dynamic controller request");
+            }
+            dynamic_control::CheckFresh(MonotonicNs(), request_time, soft_deadman_ns);
+            dynamic_control::CheckFresh(MonotonicNs(), last_setpoint_time, soft_deadman_ns);
+            const bool was_force = controller->force();
+            auto update = [&] {
+                controller->Update(robot, request, flexiv::rdk::CoordType::WORLD, publish);
+            };
+            if (request[0] == controller->revision()) {
+                update();
+            } else {
+                if (was_force) {
+                    controller->CheckTravel(states.tcp_pose);
+                }
+                auto refresh = [&](bool status) {
+                    states = robot.states();
+                    const auto stamp = MonotonicNs();
+                    if (state_clock.Observe(states.timestamp, stamp, state_timeout_ns)) {
+                        telemetry.Publish(states, robot, stamp, status);
+                    }
+                };
+                dynamic_control::WithTelemetry(loop_period, update, [&] { refresh(false); });
+                // SDK gain setters and SwitchMode block. A pending stop or
+                // stale input must take precedence over a new motion command.
+                if (g_stop.load(std::memory_order_relaxed) || robot.fault()
+                    || StopCommandPending(commands, command_cursor)) {
+                    break;
+                }
+                std::vector<double> confirmed;
+                if (!channels->requests.Latest(confirmed, request_time) || confirmed != request
+                    || !setpoints.Latest(newest, last_setpoint_time)) {
+                    throw std::runtime_error("controller changed before acknowledgement");
+                }
+                dynamic_control::CheckFresh(MonotonicNs(), request_time, soft_deadman_ns);
+                dynamic_control::CheckFresh(MonotonicNs(), last_setpoint_time, soft_deadman_ns);
+                refresh(true);
+                returning_to_joint = was_force && !controller->force();
+            }
+        }
+        const bool force = dynamic && controller->force();
+        if (force) {
+            controller->SendForce(robot, states.tcp_pose);
+        } else {
+            if (returning_to_joint) {
+                // Never reuse a joint waypoint that predates Cartesian contact.
+                desired_q = ResolveAndClipJointTarget(
+                    states.q, states.q, robot_info.q_min, robot_info.q_max);
+            } else if (age <= soft_deadman_ns && newest.size() >= dof) {
                 newest.resize(dof);
                 desired_q = ResolveAndClipJointTarget(
                     newest, target_q, robot_info.q_min, robot_info.q_max);
             }
-        }
-
-        // RDK's NRT impedance motion generator enforces the configured velocity
-        // and acceleration bounds for each discrete absolute target.
-        target_q = desired_q;
-        if (safety_check) {
-            double worst = 0;
-            for (std::size_t i = 0; i < dof; ++i) {
-                worst = std::max(worst, std::abs(target_q[i] - states.q.at(i)));
+            // RDK's NRT motion generator enforces velocity and acceleration.
+            target_q = desired_q;
+            if (safety_check) {
+                double worst = 0;
+                for (std::size_t i = 0; i < dof; ++i) {
+                    worst = std::max(worst, std::abs(target_q[i] - states.q.at(i)));
+                }
+                if (worst > tolerance) {
+                    std::cerr << "safety halt: joint error " << worst << " rad\n";
+                    break;
+                }
             }
-            if (worst > tolerance) {
-                std::cerr << "safety halt: joint error " << worst << " rad\n";
-                break;
-            }
+            robot.SendJointPosition(target_q, target_dq,
+                max_joint_velocities, max_joint_accelerations);
         }
-        robot.SendJointPosition(target_q, target_dq,
-            max_joint_velocities, max_joint_accelerations);
-        // Publish only after RDK accepted the command. Collection then records
-        // the effective target actually sent, never a rejected attempt.
-        if (command_q) {
-            command_q->Append(target_q, now);
+        // Join the accepted joint target and its applied gains by timestamp.
+        const auto sent = dynamic ? MonotonicNs() : now;
+        if (!force && command_q) {
+            command_q->Append(target_q, sent);
+        }
+        if (dynamic) {
+            channels->applied.Append(controller->applied(), sent);
         }
         ++loop_count;
         std::this_thread::sleep_until(next_tick);
@@ -995,6 +1121,12 @@ int Run(const Args& args)
         }
     }
 
+    if (controller && controller->force()) {
+        // Do not wait for a gripper worker while force is applied.
+        robot.Stop();
+        stop_guard.Disarm();
+        return 0;
+    }
     if (gripper) {
         gripper->Stop();
     }
@@ -1011,6 +1143,10 @@ int main(int argc, char** argv)
     std::signal(SIGTERM, SignalHandler);
     try {
         const Args args(argc, argv);
+        if (args.has("--controller-protocol")) {
+            std::cout << "dfc-dynamic-controller-v1\n";
+            return 0;
+        }
         if (args.has("--validate-joint-clipping")) {
             return ValidateJointClipping();
         }

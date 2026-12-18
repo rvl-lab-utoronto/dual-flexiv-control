@@ -140,6 +140,19 @@ def test_a_skill_run_that_ended_with_an_error_is_recorded_as_failed(tmp_path, mo
     assert daemon.pending is None and "cancelled" in daemon.state.message
 
 
+def test_unsuccessful_reset_keeps_the_episode_and_skips_continuation(tmp_path, monkeypatch):
+    from dual_flexiv_control.run_reports import EVAL_END, SAVED_EPISODE
+
+    daemon = _reaped_eval(tmp_path, monkeypatch, pending=True, reports={
+        EVAL_END: {"skill": "jenga_reset", "failure": None, "unsuccessful_reason": "short_of_blocks"},
+        SAVED_EPISODE: {"episode_index": 12},
+    })
+    outcome = daemon.state.last_outcome
+    assert outcome["outcome"] == "unsuccessful"
+    assert "error" not in outcome and "short_of_blocks" in outcome["detail"]
+    assert daemon.state.eval_saved_episode["episode_index"] == 12 and daemon.pending is None
+
+
 def test_a_rollout_that_did_not_fail_still_finishes(tmp_path, monkeypatch):
     from dual_flexiv_control.run_reports import EVAL_END
 
@@ -593,7 +606,7 @@ def test_session_daemon_full_lifecycle_sim(tmp_path):
         assert _left_control_active(runtime_dir) is False, (
             "left arm must be live and IDLE in viewing"
         )
-        # Launches are gated until every camera streams; wait out the boot window.
+        # This test expects the complete recording schema. Wait for every view.
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline and (read_state(runtime_dir) or {}).get("cameras_down"):
             time.sleep(0.2)
@@ -1096,7 +1109,7 @@ def _left_only_daemon(tmp_path, monkeypatch, *extra):
         name = "eval"
         drive_sides = None
 
-    def _build(run_config, _run_id, *, task_name=None):
+    def _build(run_config, _run_id, *, task_name=None, unavailable_cameras=()):
         built.append(run_config)
         return _Consumer()
 
@@ -1167,6 +1180,32 @@ def test_code_as_policy_with_a_skill_runs_on_the_skill_server(tmp_path, monkeypa
     assert asked == [("127.0.0.1", 28100, "wave", {"amplitude": 0.02})]
     assert len(built) == 1 and built[0].policy.kind == "skills"
     assert built[0].policy.skill.name == "wave" and built[0].policy.name == "wave"
+    assert not built[0].policy.skill.continuous and built[0].task.eval.move_to_home
+
+
+@pytest.mark.parametrize("policy", ["auto", "stream"])
+def test_checked_continuous_profile_skips_home_before_eval_node_build(tmp_path, monkeypatch, policy):
+    from dual_flexiv_control.policy import profiles
+    from dual_flexiv_control.policy import skill_server
+
+    daemon, built = _left_only_daemon(tmp_path, monkeypatch)
+    metadata = {"serving_backend": "dfc-skill-server", "agent": {"mode": "continuous"}}
+    monkeypatch.setattr(profiles, "probe_server", lambda *_: (metadata, "websocket"))
+    resolved = {"skill": "table", "profile": "table", "commit": "c" * 40,
+                "agent_mode": "continuous", "needs": {"sides": ["left"]}}
+    monkeypatch.setattr(skill_server, "check_skill", lambda *a, **k: (metadata, resolved))
+    command = {"cmd": "start", "phase": "eval", "task": "default", "policy": policy,
+               "launch": {"skill": "table", "continuous": True}}
+    daemon._handle_start(command)
+    _finish_start(daemon)
+    assert len(built) == 1 and built[0].policy.skill.continuous
+    assert not built[0].task.eval.move_to_home
+    assert built[0].policy.skill.name == "table" and built[0].policy.name == "table"
+
+    resolved.pop("agent_mode")  # An older endpoint would launch a finite skill.
+    daemon._handle_start(command)
+    _finish_start(daemon)
+    assert len(built) == 1 and "continuous" in daemon.state.message
 
 
 def test_eval_start_reports_a_failed_policy_handshake(tmp_path, monkeypatch):
@@ -1265,7 +1304,7 @@ def test_eval_follower_error_forces_dry_run(tmp_path, monkeypatch):
         name = "eval"
         drive_sides = None
 
-    def _build(run_config, _run_id, *, task_name=None):
+    def _build(run_config, _run_id, *, task_name=None, unavailable_cameras=()):
         assert task_name == "default"
         built.append(run_config)
         return _Consumer()
@@ -1308,7 +1347,7 @@ def test_eval_server_metadata_recomposes_matching_controller(tmp_path, monkeypat
         name = "eval"
         drive_sides = None
 
-    def _build(run_config, _run_id, *, task_name=None):
+    def _build(run_config, _run_id, *, task_name=None, unavailable_cameras=()):
         built.append(run_config)
         return _Consumer()
 
@@ -1582,6 +1621,33 @@ def test_switch_and_pending_lifecycle(tmp_path, monkeypatch):
     assert "cancelled" in daemon.state.message
 
 
+def test_cancel_eval_marks_only_the_active_launch_before_stopping(tmp_path):
+    from dual_flexiv_control import session as sess
+
+    config, overrides = _compose_config(tmp_path)
+    daemon = sess.SessionDaemon(config, overrides)
+    daemon.state.state, daemon.state.run_seq = sess.EVAL, 7
+    launch = "a" * 32
+    cmd = dict(cmd="cancel_eval", run_id=daemon.run_id, run_seq=7, launch_id=launch)
+    root = tmp_path / "runtime" / "agent" / "reflections"
+    status = root / launch / "status.json"
+    stops = []
+
+    def observe_stop():
+        stops.append(json.loads(status.read_text()))
+
+    daemon.run = sess._ActiveRun(phase=sess.EVAL, task="blocks", proc=None,
+                                 stop_event=SimpleNamespace(set=observe_stop), command_sides=[])
+    for change in ({"run_seq": 6}, {"run_id": "other"}, {"launch_id": "../bad"}):
+        daemon._dispatch_command("cancel_eval", {**cmd, **change})
+        assert not status.exists() and not stops and not daemon.run.stopping
+    daemon._dispatch_command("cancel_eval", cmd)
+    assert daemon.run.stopping and daemon.state.state == sess.SAVING
+    assert len(stops) == 1 and stops[0]["status"] == "skipped" and stops[0]["launch_id"] == launch
+    daemon._dispatch_command("cancel_eval", {**cmd, "launch_id": "b" * 32})
+    assert list(root.iterdir()) == [status.parent] and len(stops) == 1
+
+
 def test_restart_replays_exact_active_start_after_stop(tmp_path):
     import threading
 
@@ -1695,7 +1761,8 @@ def test_switch_collection_to_eval_sim(tmp_path):
             120.0, "eval ran after the switch",
         )
         assert raw["last_outcome"]["outcome"] == "finished", raw["last_outcome"]
-        assert (tmp_path / "datasets" / "dfc" / "default").is_dir()
+        # A switch with all cameras online still uses the task's normal dataset.
+        assert (tmp_path / "datasets" / "dfc" / "bimanual").is_dir()
 
         proc.stdin.close()
         proc.wait(timeout=60.0)
@@ -1707,9 +1774,50 @@ def test_switch_collection_to_eval_sim(tmp_path):
 
 
 @pytest.mark.slow
+def test_eval_records_without_any_camera(tmp_path, monkeypatch):
+    """A camera outage must not stall attach, the first observation, or saving."""
+    from dual_flexiv_control import session as sess
+
+    config, overrides = _compose_config(tmp_path, extra=[
+        f"recording.root={tmp_path / 'datasets'}", "policy.kind=hold",
+        "task.eval.num_timesteps=10", "task.eval.move_to_home=false",
+    ])
+    daemon = sess.SessionDaemon(config, overrides)
+    monkeypatch.setattr(sess, "_CAMERA_RESPAWN_S", 120.0)
+    try:
+        daemon.start_hardware()
+        for unit in daemon.cameras:
+            unit.stop_event.set()
+        for unit in daemon.cameras:
+            unit.proc.join(timeout=10)
+            assert not unit.proc.is_alive()
+        daemon._tend_cameras()
+        assert len(daemon.state.cameras_down) == 3
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            daemon._tend_arms()
+            if not daemon.state.arms_down:
+                break
+            time.sleep(0.1)
+
+        daemon._handle_start({"cmd": "start", "phase": "eval", "task": "default"})
+        assert daemon.run is not None, daemon.state.message
+        daemon.run.proc.join(timeout=60)
+        assert daemon._reap_consumer()
+        assert daemon.state.last_outcome["outcome"] == "finished", daemon.state.last_outcome
+        saved = Path(daemon.state.eval_saved_episode["dataset_dir"])
+        assert saved.name.endswith("__without_static__wrist_left__wrist_right")
+        info = json.loads((saved / "meta" / "info.json").read_text())
+        assert info["total_frames"] > 0
+        assert not any(k.startswith("observation.images.") for k in info["features"])
+    finally:
+        daemon._teardown()
+
+
+@pytest.mark.slow
 def test_camera_death_is_not_fatal_and_respawns(tmp_path, monkeypatch):
-    """A dead camera must not kill the session: it reads as down (gating runs,
-    with the reason in ``message``), the arms stay up, and the camera respawns
+    """A dead camera reads as down, launches continue with the other cameras,
+    the arms stay up, and the camera respawns
     and recovers. Exercises the daemon's internals in-process (no subprocess)."""
     from hydra import compose
     from hydra import initialize_config_module
@@ -1762,10 +1870,20 @@ def test_camera_death_is_not_fatal_and_respawns(tmp_path, monkeypatch):
                     "dead camera never reported down")
         assert daemon._arms_alive(), "arms must be unaffected by a camera death"
 
-        # Runs are refused while a camera is down, with the reason.
+        # Reach preflight with a usable recorder while the camera is down.
+        built = []
+        build = sess.build_consumer
+
+        def capture(*args, **kwargs):
+            built.append(build(*args, **kwargs))
+            return built[-1]
+
+        monkeypatch.setattr(sess, "build_consumer", capture)
+        monkeypatch.setattr(sess, "preflight_run", lambda *_: "test stop")
         daemon._handle_start({"cmd": "start", "phase": "collection", "task": "default"})
-        assert daemon.run is None
-        assert "camera(s) down" in (daemon.state.message or "")
+        assert daemon.state.message == "test stop"
+        assert set(built[0].cameras) == set(config.cameras) - {victim.node.cam_name}
+        assert built[0].cfg.repo_id.endswith("__without_" + victim.node.cam_name)
 
         # The camera respawns (paced) and recovers on its own.
         _tend_until(lambda: daemon.state.cameras_down == [], 30.0,

@@ -28,6 +28,7 @@ Primitives currently emit absolute joint targets.
 from __future__ import annotations
 
 import builtins
+import copy
 import inspect
 import json
 import logging
@@ -286,7 +287,7 @@ def load_skill_library(directory: str | Path | None = None) -> SkillLibrary:
     return SkillLibrary(directory)
 
 
-def compile_program(source: str, filename: str = "<code policy>", *, skills=None):
+def compile_program(source: str, filename: str = "<code policy>", *, skills=None, robot=None):
     """Execute program source in a restricted namespace; return its ``run``.
 
     ``skills`` is the :class:`SkillLibrary` the program sees as ``skills``;
@@ -307,6 +308,12 @@ def compile_program(source: str, filename: str = "<code policy>", *, skills=None
             f"code policy program {filename}: run(robot) must be a generator "
             "(yield action rows, e.g. `yield from robot.hold_home()`)"
         )
+    if robot is not None:
+        # A copied inspect cell may use the existing shorthand names. Each
+        # program gets its own bindings, never the persistent inspection state.
+        namespace.setdefault("streams", robot._sensors)
+        namespace.setdefault("tools", robot.tools)
+        namespace.setdefault("parameters", robot.parameters)
     return run
 
 
@@ -315,14 +322,8 @@ def compile_program(source: str, filename: str = "<code policy>", *, skills=None
 # --------------------------------------------------------------------------- #
 
 
-class Robot:
-    """What a code-policy program can see and do.
-
-    Every motion primitive is a generator of canonical action rows; compose them
-    with ``yield from``. Measured state is refreshed at each chunk boundary
-    (every ``chunk_steps`` rows), so a primitive that reads ``q`` sees the
-    latest observation when it starts.
-    """
+class ReadOnlyRobot:
+    """Observation, perception, planning and numerical models shared by inspect and run."""
 
     def __init__(
         self,
@@ -339,9 +340,6 @@ class Robot:
         self._home = {side: np.asarray(q, dtype=np.float64).ravel().copy()
                       for side, q in home_q.items()}
         self._state: np.ndarray | None = None
-        self._target: np.ndarray | None = None
-        self.continuous = False
-        self.commanded_grippers: frozenset[str] = frozenset()
         self._task = ""
         self._images: dict[str, np.ndarray] = {}
         self._depth_source = None
@@ -353,22 +351,39 @@ class Robot:
         self._wrench: dict[str, np.ndarray] = {}
         self._gripper: dict[str, float] = {}
         self._grip_force: dict[str, float] = {}
-        #: ``{side: N or None}`` grip force caps set by :meth:`set_grip_force`.
-        self.grip_force_limits: dict[str, float | None] = {}
         self.tools = tools
         self._policy_streams = None
+        self._sensors = None
+        self._model_query = None
         self._kinematics_urdf = kinematics_urdf
         self._kinematics = None
         self._planning = None
         self.parameters: dict = {}
         self.results: dict = {}
-        self.agent = Agent()
         #: Driven sides, in canonical action order.
         self.sides: tuple[str, ...] = tuple(layout.sides)
         #: Seconds per action row (one eval tick).
         self.dt = 1.0 / float(frequency_hz)
 
     # -- state -----------------------------------------------------------------
+
+    @property
+    def sensors(self):
+        """Read-only Streams shared by inspection and execution. Use names(), value(),
+        last(name, k), timestamps() or image(). Example: robot.sensors.last("right/tau", 50).
+        Live reads are independent of the current observation. Checks use frozen data.
+        Jenga simulations publish synthetic arm data each tick and freeze camera views.
+        """
+        if self._sensors is None:
+            raise CodePolicyError("no sensor history in this environment")
+        return self._sensors
+
+    @property
+    def model(self):
+        """Read-only RDK predictions. Use robot.model.studio for the virtual Rizon."""
+        from .flexiv_model import FlexivModel
+
+        return FlexivModel(self.sides, self._sensors, self._model_query)
 
     @property
     def kinematics(self):
@@ -381,6 +396,20 @@ class Robot:
                 raise CodePolicyError("kinematics model DOF does not match the driven arms")
             self._kinematics = RobotKinematics(self, model)
         return self._kinematics
+
+    @property
+    def curve(self):
+        """Fit and track the 3D centerline of a cable, rope or hose locally."""
+        from ..tools.curve import RobotCurve
+
+        return RobotCurve()
+
+    @property
+    def geometry(self):
+        """Local point clouds, feature fits, grasp proposals and collision geometry."""
+        from ..tools.geometry import RobotGeometry
+
+        return RobotGeometry(self)
 
     @property
     def planning(self):
@@ -511,9 +540,8 @@ class Robot:
         ``"wrist_left"``). ``shape`` is the image or depth the pixels belong to
         (``K`` is for that size; default the calibrated one). A wrist camera is
         placed by the arm's joints ``q`` (default: measured now; give the joints
-        of the frame's capture time when the arm moved since). What
-        ``skills.pixels_to_base`` takes; the 3D viewer reads the same file
-        through the same ``camera_geometry`` models.
+        of the frame's capture time when the arm moved since). The 3D viewer
+        reads the same file through the same ``camera_geometry`` models.
         """
         from ..camera_geometry import CameraGeometryError
 
@@ -547,7 +575,10 @@ class Robot:
         if self._state is None:
             raise CodePolicyError("no observation yet")
         try:
-            return self._state[self._q_slices[side]].copy()
+            q = self._state[self._q_slices[side]]
+            if not np.isfinite(q).all():
+                raise CodePolicyError(f"joint telemetry for {side} is missing, stale or nonfinite")
+            return q.copy()
         except KeyError:
             raise CodePolicyError(
                 f"unknown side {side!r}; driven sides: {list(self.sides)}"
@@ -557,11 +588,11 @@ class Robot:
         """Latest external wrench at the TCP of ``side``: ``[fx, fy, fz, mx, my, mz]``.
 
         Forces [N] and moments [Nm] as the arm estimates them, in its world
-        frame (RDK ``ext_wrench_in_world``: the base frame unless the arm is
-        set up otherwise). The reading carries a constant
-        offset of a few newtons: use the change since a moment when the arm
-        was still and touching nothing, not the value itself. Refreshes with
-        the joint state. Raises if the run supplies no wrench for this arm.
+        frame (RDK ``ext_wrench_in_world``). On the inclined Jenga mounts the
+        controller world is level and joint-angle FK uses the tilted base.
+        Hardware readings can carry a bias of several newtons. Use the change
+        from a stationary, contact-free baseline. Simulated readings have no
+        bias. Refreshes with the joint state. Raises if no wrench is available.
         """
         try:
             return self._wrench[side].copy()
@@ -569,6 +600,72 @@ class Robot:
             raise CodePolicyError(
                 f"no wrench reading for {side!r}: this run does not supply one"
             ) from None
+
+    def wrench_tcp_j7(self, side: str, *, require_quiet: bool = False) -> np.ndarray:
+        """Experimental TCP wrench in local axes, [Fx,Fy,Fz,Mx,My,Mz] in N and Nm.
+
+        Each arm has its own 600 s exponential average of J7 temperature.
+        The host corrects only Fz for estimated drift since that arm's last
+        successful force zero. This reads <side>/wrench_tcp_j7 independently
+        of the observation. The original <side>/wrench_tcp and world-frame
+        wrench() remain available. Raises if the arm is absent, the reference
+        is invalid, or aligned samples are missing or older than 250 ms.
+
+        By default this preserves contact readings. Set require_quiet=True
+        to accept only a quiet <side>/j7_load reading at the same instant.
+        Its fields are [state, median_z_N, step_N, settled_s]. State 0 means
+        unknown, 1 quiet, 2 disturbed and 3 persistent load suspected. Quiet
+        cannot prove absence of contact. Simulation returns the synthetic
+        TCP wrench unchanged and raises if require_quiet is requested.
+        """
+        if side not in ("left", "right") or side not in self.sides:
+            raise CodePolicyError(f"arm {side!r} is unavailable in this launch")
+        sensors = self.sensors
+        simulated = getattr(sensors, "_simulated_j7", False) is True
+        if require_quiet and simulated:
+            raise CodePolicyError(f"require_quiet needs the physical {side}/j7_load monitor")
+
+        def recent(signal, width):
+            name = f"{side}/{signal}"
+            try:
+                batch = sensors.last(name, 64)
+            except KeyError:
+                raise CodePolicyError(f"{name} is unavailable in this run") from None
+            if not batch.n:
+                raise CodePolicyError(f"{name} has no sample with a valid force-zero reference")
+            if batch.newest.shape != (width,) or not np.isfinite(batch.newest).all():
+                raise CodePolicyError(f"invalid {name} sample")
+            now = getattr(sensors, "snapshot_ns", time.monotonic_ns())
+            if not 0 <= now - batch.newest_t_ns <= 250_000_000:
+                raise CodePolicyError(f"{name} sample is stale or has a future timestamp")
+            return batch
+
+        # Both a live publish and a frozen snapshot can straddle adjacent
+        # ticks. Keep the latest common tick, then check newer flags too.
+        samples = recent("wrench_tcp_j7", 6)
+        if simulated:
+            return samples.newest.copy()
+        load = recent("j7_load", 4) if require_quiet else None
+        status = recent("j7_drift", 4)
+        stamps = np.intersect1d(samples.t_ns, status.t_ns)
+        if load is not None:
+            stamps = np.intersect1d(stamps, load.t_ns)
+        now = getattr(sensors, "snapshot_ns", time.monotonic_ns())
+        if not stamps.size or not 0 <= now - int(stamps[-1]) <= 250_000_000:
+            raise CodePolicyError(f"no fresh aligned J7 wrench and force-zero reference for {side}")
+        stamp = stamps[-1]
+        refs = status.data[status.t_ns >= stamp]
+        if (not np.isfinite(refs).all() or np.any(refs[:, 0] != 1)
+                or np.any(refs[:, 2] != refs[0, 2])):
+            raise CodePolicyError(f"{side}/wrench_tcp_j7 has no consistent force-zero reference")
+        if load is not None:
+            states = load.data[load.t_ns >= stamp]
+            if not np.isfinite(states).all() or np.any(states[:, 0] != 1):
+                raise CodePolicyError(f"{side}/j7_load has no confirmed quiet reading")
+        wrench = samples.data[np.searchsorted(samples.t_ns, stamp)]
+        if not np.isfinite(wrench).all():
+            raise CodePolicyError(f"invalid {side}/wrench_tcp_j7 sample")
+        return wrench.copy()
 
     def gripper_width(self, side: str) -> float | None:
         """Measured finger opening of ``side`` in metres, or None if the run supplies none.
@@ -589,6 +686,135 @@ class Robot:
         """
         return self._grip_force.get(side)
 
+    def home(self, side: str) -> np.ndarray:
+        """Configured home joint positions of ``side`` (``task.collection.start_qpos``)."""
+        try:
+            return self._home[side].copy()
+        except KeyError:
+            raise CodePolicyError(
+                f"no home pose for {side!r}: set task.collection.start_qpos.{side} "
+                "(dashboard: Record home pose)"
+            ) from None
+
+    def steps(self, seconds: float) -> int:
+        """Number of action rows spanning ``seconds`` (at least one)."""
+        return max(1, int(round(float(seconds) / self.dt)))
+
+    def base_pose(self, side: str) -> np.ndarray:
+        """4x4 pose of ``side``'s arm base in the rig's mount frame (x right, y forward, z up).
+
+        Each arm's kinematics, planning and calibration data are in its own base
+        frame; ``inv(base_pose(a)) @ base_pose(b)`` maps poses in ``b``'s base
+        frame into ``a``'s.
+        """
+        from ..tools import rig_model
+
+        if side not in self._q_slices:
+            raise CodePolicyError(f"unknown side {side!r}; driven sides: {list(self.sides)}")
+        try:
+            return rig_model.base_in_mount(side)
+        except rig_model.RigModelError as exc:
+            raise CodePolicyError(str(exc)) from None
+
+
+def resting_controllers(profiles: dict) -> dict:
+    """Keep modes and gains across an idle hold, never renew an active wrench."""
+    return {
+        side: ({**profile, "wrench": [0.0] * 6}
+               if profile["mode"] == "cartesian_force" else profile)
+        for side, profile in profiles.items()
+    }
+
+
+class Robot(ReadOnlyRobot):
+    """What a code-policy program can see and do.
+
+    Every motion primitive is a generator of canonical action rows; compose them
+    with ``yield from``. Measured state is refreshed at each chunk boundary
+    (every ``chunk_steps`` rows), so a primitive that reads ``q`` sees the
+    latest observation when it starts.
+    """
+
+    def __init__(self, layout, q_slices, home_q, frequency_hz, *, tools=None, kinematics_urdf=""):
+        super().__init__(layout, q_slices, home_q, frequency_hz,
+                         tools=tools, kinematics_urdf=kinematics_urdf)
+        self._target: np.ndarray | None = None
+        self.continuous = False
+        self.commanded_grippers: frozenset[str] = frozenset()
+        #: ``{side: N or None}`` grip force caps set by :meth:`set_grip_force`.
+        self.grip_force_limits: dict[str, float | None] = {}
+        self._controllers: dict[str, dict] = {}
+        self.agent = Agent()
+
+    @property
+    def controllers(self) -> dict[str, dict]:
+        """Requested profiles, keyed by arm. Omitted arms use startup joint impedance."""
+        return copy.deepcopy(self._controllers)
+
+    def switch_controller(self, side: str, mode: str, **settings) -> None:
+        """Request one arm's controller on the next yielded row.
+
+        Modes are "joint_impedance" (startup gains by default) and
+        "cartesian_force" (WORLD frame, Z force by default). For force control
+        pass axes=[x, y, z, False, False, False] selecting one or more linear
+        axes with booleans. Optionally supply wrench=[Fx, Fy, Fz, 0, 0, 0]
+        (10 N total maximum). Other axes hold the measured entry pose. Supply
+        gains as in set_control_coefficients. The other arm keeps its settings.
+
+        Yield a hold row for the change. On hardware a mode switch stops the
+        switching arm before the new mode takes effect, even if it was moving.
+        Entering force mode calls Stop() explicitly. Returning to joints unloads
+        force and SwitchMode() stops any remaining motion. The skill need not
+        stop the arm first. Changing gains in the same mode skips the mode switch.
+
+        This arm's joint target stays fixed
+        throughout force mode and the first row back in joint mode. Start
+        subsequent joint motion from target(side). Requires single-row streaming.
+        Mode, axis and gain changes pause generation for acknowledgement with
+        both arm wrenches zero. Any active wrench follows on an extra row.
+        """
+        from ..control.dynamic import validate_profile
+
+        if side not in self.sides:
+            raise SkillError(f"unknown side {side!r}; driven sides: {list(self.sides)}")
+        if getattr(self, "chunk_steps", 1) != 1:
+            raise SkillError("controller updates require single-row streaming")
+        try:
+            self._controllers[side] = validate_profile({"mode": mode, **settings})
+        except ValueError as exc:
+            raise SkillError(str(exc)) from exc
+
+    def set_control_coefficients(self, side: str, **settings) -> None:
+        """Update one arm's gains on the next row, preserving mode and target.
+
+        Joint stiffness_scale is a scalar or seven multipliers of startup gains
+        in (0, 1]. Cartesian stiffness is six positive values up to 2000 N/m
+        on each translation and 200 Nm/rad on each rotation. damping_ratio
+        takes values in [0.3, 0.8], scalar or per-axis (seven joint or six
+        Cartesian). Gain changes block for acknowledgment and temporarily
+        clear both arm wrenches. They do not require a stop or mode switch.
+        Wrench changes alone use set_wrench without a gain update.
+        """
+        profile = self._controllers.get(side, {"mode": "joint_impedance"})
+        stiffness = "stiffness_scale" if profile["mode"] == "joint_impedance" else "stiffness"
+        if not settings or set(settings) - {stiffness, "damping_ratio"}:
+            raise SkillError(f"expected {stiffness} and/or damping_ratio")
+        self.switch_controller(side, **{**profile, **settings})
+
+    def set_wrench(self, side: str, wrench) -> None:
+        """Command [Fx,Fy,Fz,0,0,0] in WORLD, in N and Nm, on selected force axes.
+
+        Requires cartesian_force. The target is the wrench sensed at the TCP.
+        For example, a positive Z target can move the arm toward negative Z
+        as it seeks contact. Maximum force norm is 10 N. Keep yielding rows
+        for the requested duration. Yield zeros before leaving contact. A
+        handoff clears the wrench.
+        """
+        profile = self._controllers.get(side, {})
+        if profile.get("mode") != "cartesian_force":
+            raise SkillError(f"{side}: set_wrench requires cartesian_force")
+        self.switch_controller(side, **{**profile, "wrench": wrench})
+
     def set_grip_force(self, side: str, newtons: float | None) -> None:
         """Cap how hard ``side``'s gripper squeezes, from the next row on.
 
@@ -605,23 +831,10 @@ class Robot:
                 raise CodePolicyError(f"grip force must be a positive number of newtons, got {newtons}")
         self.grip_force_limits[side] = newtons
 
-    def home(self, side: str) -> np.ndarray:
-        """Configured home joint positions of ``side`` (``task.collection.start_qpos``)."""
-        try:
-            return self._home[side].copy()
-        except KeyError:
-            raise CodePolicyError(
-                f"no home pose for {side!r}: set task.collection.start_qpos.{side} "
-                "(dashboard: Record home pose)"
-            ) from None
-
-    def steps(self, seconds: float) -> int:
-        """Number of action rows spanning ``seconds`` (at least one)."""
-        return max(1, int(round(float(seconds) / self.dt)))
-
     # -- actions ---------------------------------------------------------------
 
-    def seed_target(self, q: dict, gripper: dict | None, gripper_force: dict | None) -> None:
+    def seed_target(self, q: dict, gripper: dict | None, gripper_force: dict | None,
+                    controllers: dict | None = None) -> None:
         """Give a fresh skill the command held by its rollout, separate from telemetry."""
         if self._state is not None or self._target is not None:
             raise CodePolicyError("seed the target only once, before the first observation")
@@ -633,6 +846,9 @@ class Robot:
             raise CodePolicyError("invalid handoff target")
         for side, value in (gripper_force or {}).items():
             self.set_grip_force(side, value)
+        for side, profile in (controllers or {}).items():
+            self.switch_controller(side, **profile)
+        self._controllers = resting_controllers(self._controllers)
         self.commanded_grippers = frozenset(gripper or {})
         self._target = row
 
@@ -656,12 +872,18 @@ class Robot:
     def action(self, q: dict, gripper=None) -> np.ndarray:
         """One canonical action row from per-side joint targets.
 
-        ``q`` maps every driven side to its 7 joint targets; ``gripper`` is one
+        ``q`` maps each joint-controlled side to its 7 joint targets. Force-
+        controlled arms keep their last joint target. ``gripper`` is one
         value for all sides or a per-side dict (0 = open, 1 = closed). Omitted
         grippers keep their targets in continuous rollouts and otherwise default to 0.
         For continuous rollouts use this method to command a gripper. A plain
         NumPy row without explicit gripper information controls joints only.
         """
+        if self._controllers:
+            q = dict(q)
+            for side, profile in self._controllers.items():
+                if profile["mode"] == "cartesian_force":
+                    q[side] = self.target(side)
         missing = [side for side in self.sides if side not in q]
         if missing:
             raise CodePolicyError(f"action has no joint targets for {missing}")
@@ -697,22 +919,6 @@ class Robot:
         yield from self._repeat(row, seconds)
 
     # -- several arms ------------------------------------------------------------
-
-    def base_pose(self, side: str) -> np.ndarray:
-        """4x4 pose of ``side``'s arm base in the rig's mount frame (x right, y forward, z up).
-
-        Each arm's kinematics, planning and calibration data are in its own base
-        frame; ``inv(base_pose(a)) @ base_pose(b)`` maps poses in ``b``'s base
-        frame into ``a``'s.
-        """
-        from ..tools import rig_model
-
-        if side not in self._q_slices:
-            raise CodePolicyError(f"unknown side {side!r}; driven sides: {list(self.sides)}")
-        try:
-            return rig_model.base_in_mount(side)
-        except rig_model.RigModelError as exc:
-            raise CodePolicyError(str(exc)) from None
 
     def arm(self, side: str, hold: dict | None = None, gripper: dict | None = None) -> "ArmView":
         """This robot as if only ``side`` were driven, for one-arm skills in a several-arm program.
@@ -809,6 +1015,7 @@ class CodePolicy:
         self._program: Iterator | None = None
         self._last_row: np.ndarray | None = robot._target if continuous else None
         self._last_force = robot.grip_force_limits.copy() if continuous else {}
+        self._last_controllers = robot.controllers
         self._failed: Exception | None = None
         #: True once the program has returned; later chunks hold its last target.
         self.finished = False
@@ -833,6 +1040,7 @@ class CodePolicy:
         if self.continuous and isinstance(row, _Handoff):
             # A set_grip_force call only takes effect when a command is issued.
             self.robot.grip_force_limits = self._last_force.copy()
+            self.robot._controllers = resting_controllers(self._last_controllers)
             self.handoff = row.reason
             return None
         arr = np.asarray(row, dtype=np.float64)
@@ -841,6 +1049,17 @@ class CodePolicy:
                 f"code policy {self.name!r} yielded an invalid action of shape "
                 f"{arr.shape}; expected finite ({self.robot._layout.dim},)"
             )
+        if self.robot._controllers:
+            # Keep the joint companion continuous even for precomputed or raw rows.
+            # The arm owner performs the measured-state handover back to joints.
+            arr = arr.copy()
+            for side, profile in self.robot._controllers.items():
+                previous = self._last_controllers.get(side, {})
+                if "cartesian_force" in (profile["mode"], previous.get("mode")):
+                    indices = self.robot._layout.primary_slice(side)
+                    arr[indices] = (self.robot.q(side) if self._last_row is None
+                                    else self._last_row[indices])
+            self._last_controllers = self.robot.controllers
         if self.continuous:
             # Resolve omission at yield time. Skills can precompute rows or
             # discard them, and a numeric zero alone must never open a gripper.
@@ -877,13 +1096,14 @@ class CodePolicy:
             raise
         if rows:
             self._last_row = rows[-1]
-            if self.continuous:
+            if self.continuous or self.robot._controllers:
                 self.robot._target = self._last_row.copy()
+            if self.continuous:
                 self._last_force = {side: value for side, value in self.robot.grip_force_limits.items()
                                     if side in self.robot.commanded_grippers}
             return np.stack(rows)
-        # Finished or suspended. A handoff is not a command. The sender keeps
-        # its existing gripper and force settings until the next real row.
+        # Finished or suspended. The sender keeps grip limits and controller
+        # gains, with zero wrench, until the next real row.
         hold = self._last_row
         if hold is None:
             hold = self.robot.action({side: self.robot.q(side) for side in self.robot.sides})

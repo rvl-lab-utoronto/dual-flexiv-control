@@ -1,4 +1,4 @@
-"""The skill server: publish the skill repository's behaviours, run one per run.
+"""The skill server owns one continuous rollout per operator-started run.
 
 It behaves like a pi0.5 policy server: a long-lived process that listens on a
 port and knows nothing about runs until one connects. Whoever connects gets one
@@ -7,35 +7,43 @@ the checkout is dirty, the catalog digest). The session daemon then sends
 ``check`` (resolve a skill and its arguments, run nothing). The control
 service, at run start, sends ``hello`` with the skill, its arguments and the
 commit it checked; the server answers ``accept`` or ``refused``, waits for
-``start`` and pushes the behaviour's joint targets. Every target is checked by
+``start`` and holds the validated origin. The legacy ``skill`` field identifies
+the resource and argument profile only. A peer can now select compatible
+skills at checkpoints without starting or ending a run. Every target is checked by
 the control service's gates; the server never decides what the arm does.
 
-The same port answers a few plain HTTP reads (``/catalog``, ``/status``,
-``/skills/<name>/source``, ``/runs``). None of them starts or arms anything:
+The same port answers plain HTTP reads (``/catalog``, ``/status``, ``/inspection``,
+``/files/<name>``, ``/skills/<name>/source``, profile and saved skill details, ``/runs``).
+None of them starts or arms anything:
 only a run's websocket can make the server move the arm, and only the control
 service opens one, when a person presses Run.
 
 The catalog follows the repository: ``HEAD`` and the dirty state are checked
-every ``poll_s``, and a new commit is loaded with ``git show``. Runs execute
-committed code only.
+every ``poll_s``, and a new commit is loaded with ``git show``. The optional
+agent image also permits isolated, preflighted programs for this rollout.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
+import re
+import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from dual_flexiv_control import rig_calibration
 
 from . import library as lib
 from .catalog import Catalog, Entry, EntryError, load_parameters, sha, status_of
+from .rollout import compatible_skills
 from .ledger import Ledger
 
 log = logging.getLogger("dfc_skill_server")
@@ -65,11 +73,21 @@ class Resolution:
     state: lib.LibraryState
     skills: object      # the SkillLibrary at that commit
     calibration_path: str | None = None   # the rig calibration file the parameters hold
+    options: dict | None = None
+    calibration: dict | None = None
+    task_arguments: dict | None = None
+
+    @property
+    def parameters_sha256(self):
+        return hashlib.sha256(json.dumps(self.parameters, sort_keys=True).encode()).hexdigest()
 
     def to_json(self, kind: str) -> dict:
         return {"type": kind, "skill": self.entry.name, "commit": self.state.commit,
+                "profile": self.entry.name, "agent_mode": "continuous",
+                "offered_skills": list(self.options or {}),
                 "dirty": self.state.dirty, "source_sha": self.entry.source_sha,
                 "library_sha": self.skills.digest(), "arguments": copy.deepcopy(self.values),
+                "parameters_sha256": self.parameters_sha256,
                 "parameters_file": self.parameters_path, "calibration_file": self.calibration_path,
                 "needs": self.entry.needs,
                 "summary": self.entry.summary}
@@ -107,6 +125,24 @@ def _default_episode(ws, hello: dict):
     return Episode(ws, hello)
 
 
+def _prewarm(tools, names):
+    """Best effort on a background thread. Never delay episode acceptance or target delivery."""
+    from urllib.request import Request, urlopen
+
+    for name in names.split():
+        if name not in tools.names:
+            log.warning("unknown prewarm tool %s", name)
+            continue
+        endpoint = getattr(tools, name)._endpoint
+        if not endpoint.url:
+            continue
+        try:
+            with urlopen(Request(endpoint.url + "/warmup", data=b""), timeout=endpoint.timeout_s):
+                pass
+        except OSError as exc:
+            log.warning("prewarm failed for %s: %s", name, exc)
+
+
 def _encode(message: dict) -> bytes:
     import msgpack
 
@@ -129,12 +165,25 @@ class SkillServer:
     def __init__(self, runtime_dir: str | os.PathLike, *, skills_dir=None, rig: str | None = None,
                  sides=("right",), tools: dict | None = None, rate_hz: float = 100.0,
                  max_joint_vel: float = 1.0, poll_s: float = 2.0,
+                 worker_image=None, agent_image=None, agent_socket=None,
                  rig_factory=_default_rig_factory, policy_streams_factory=_default_policy_streams,
                  episode_factory=_default_episode, calibration_file=_default_calibration_file):
         from dual_flexiv_control.policy.code import SKILLS_DIR
 
         self.runtime_dir = os.path.abspath(os.path.expanduser(str(runtime_dir)))
         self.repo = lib.repo_root(skills_dir or SKILLS_DIR)
+        self.worker_image = worker_image
+        self.agent_image = None
+        if agent_image:
+            from dual_flexiv_control.sandbox import image_id
+            from .tool_docs import source_available
+
+            self.agent_image = image_id(agent_image)
+            source_available(self.agent_image)  # Cache the pinned reference before the first rollout.
+        from .decisions import AgentChannel
+
+        self.agent = AgentChannel(agent_socket or Path(self.runtime_dir) / "agent/agent.sock",
+                                  "continuous", None)
         self.rig_default = rig
         self.sides_default = list(sides)
         self.tools = dict(tools or {})
@@ -156,6 +205,10 @@ class SkillServer:
         self.error: str | None = None
         self.current: dict | None = None
         self.last_run: dict | None = None
+        self._current_decisions = None
+        self._saved_skills = {}
+        self._loaded_scopes = None
+        self._last_decisions: list[dict] = []
         self.started_at = time.time()
         self._stop = threading.Event()
         self._cancel = threading.Event()
@@ -174,13 +227,21 @@ class SkillServer:
                 self.error = str(exc)
             return changed
         with self._lock:
-            if self.state is not None and now.commit == self.state.commit:
+            if (self.state is not None and now.commit == self.state.commit
+                    and not (self.worker_image and self.catalog is None)):
                 changed = now.dirty != self.state.dirty
                 self.state = now
                 return changed
         try:
-            skills = lib.load_at(self.repo, now.commit)
-            catalog = Catalog.build(skills)
+            if self.worker_image:
+                from .isolated import Snapshot
+
+                skills = Snapshot(self.repo, now.commit, self.worker_image)
+                catalog = skills.catalog
+            else:
+                skills = lib.load_at(self.repo, now.commit)
+                catalog = Catalog.build(skills)
+            catalog.add_profiles(lib.profiles_at(self.repo, now.commit))
         except Exception as exc:  # noqa: BLE001 - a broken commit must not kill the server
             log.error("skill library at %s does not load: %s", now.short, exc)
             with self._lock:
@@ -191,7 +252,7 @@ class SkillServer:
             self.state, self.skills, self.catalog, self.error = now, skills, catalog, None
         log.info("skill library %s at %s%s: %d launchable, %d skills", self.repo, now.short,
                  " (dirty: uncommitted edits are not run)" if now.dirty else "",
-                 len(catalog.entries), len(skills.names()))
+                 len(catalog.launches), len(skills.names()))
         for problem in catalog.problems:
             log.warning("catalog: %s", problem)
         return True
@@ -219,12 +280,17 @@ class SkillServer:
     def metadata(self) -> dict:
         with self._lock:
             catalog = self.catalog
+            launches = sorted(catalog.launches) if catalog else []
             return {
                 "serving_backend": SERVING_BACKEND, "protocol": PROTOCOL_VERSION,
+                "ordered_targets": True,
                 "library": {**(self.state.to_json() if self.state else {"repo": str(self.repo)}),
                             "error": self.error},
+                "worker_image": getattr(self.skills, "image", None),
+                "agent_image": self.agent_image,
+                "agent": {**self.agent.metadata(), "skills": launches},
                 "catalog_digest": catalog.digest() if catalog else None,
-                "skills": sorted(catalog.entries) if catalog else [],
+                "skills": launches,
                 "busy": (self.current or {}).get("run_id"),
             }
 
@@ -237,14 +303,93 @@ class SkillServer:
             entries.append({**entry.to_json(), "record": summary.get(entry.name)})
         return {"library": {**(state.to_json() if state else {}), "error": error},
                 "digest": catalog.digest() if catalog else None,
+                "profile_inspection": True,
+                "files": sorted(Path(p).name for p in catalog.skills.files()) if catalog else [],
+                "profiles": [e.to_json() for e in catalog.profiles.values()] if catalog else [],
                 "skills": entries, "helpers": catalog.helpers() if catalog else [],
                 "problems": list(catalog.problems) if catalog else []}
 
-    def status(self) -> dict:
+    def _status_snapshot(self) -> dict:
         with self._lock:
             return {**self.metadata(), "pid": os.getpid(), "started_at": self.started_at,
                     "runtime_dir": self.runtime_dir, "current": copy.deepcopy(self.current),
                     "last_run": copy.deepcopy(self.last_run)}
+
+    def status(self) -> dict:
+        status = self._status_snapshot()
+        if self.agent_image:
+            status["saved_skills"] = self._design_summary()
+        return status
+
+    def inspection(self) -> dict:
+        """Include the decisions for these launches without bloating routine status polls."""
+        with self._lock:
+            status = self._status_snapshot()
+            active, previous = self._current_decisions, self._last_decisions
+        # Read the channel outside the server lock. A newly attached agent can
+        # belong to the next launch, even if the last report is still saving.
+        current = status["current"]
+        if current is not None:
+            current["status"] = status_of(current["results"])
+            if active and active.launch_id == current["launch_id"]:
+                current.update(active.inspection())
+            else:
+                current.update(agent_model=None, agent_attached=False, decisions=[])
+        if status["last_run"] is not None:
+            status["last_run"]["decisions"] = previous
+        if self.agent_image:
+            status["saved_skills"] = self._design_summary()
+        return status
+
+    def _design_scope(self, rig_name, resolution):
+        entry = resolution.entry
+        return {"rig": rig_name, "profile": entry.name, "task": entry.task,
+                "sides": list(self._sides(entry, resolution.parameters)),
+                "cameras": sorted(entry.cameras)}
+
+    def _design_store(self, rig_name, resolution, *, read_only=False):
+        from .designs import DesignStore
+
+        scope = self._design_scope(rig_name, resolution)
+        return DesignStore(Path(self.runtime_dir) / "agent" / "designs", scope,
+                           set(resolution.options), read_only=read_only)
+
+    def _profile_store(self, profile, *, snapshot=None, rig_name=None):
+        """Read the same scope as a rollout without asking for its operator arguments."""
+        if not self.agent_image:
+            raise Refused("This server does not support saved skills or memories")
+        snapshot = snapshot or self._snapshot()
+        rig_name = rig_name or self._rig_name()
+        resolution = self._resources(profile, snapshot, rig_name)
+        resolution.options = compatible_skills(resolution, snapshot[2], self._sides)
+        return self._design_store(rig_name, resolution, read_only=True)
+
+    def _design_summary(self):
+        """Reload saved names after restart without reading source on every UI poll."""
+        try:
+            rig_name = self._rig_name()
+            snapshot = self._snapshot()
+            state, _, catalog = snapshot
+        except Refused:
+            return {}
+        scope = (rig_name, state.commit)
+        with self._lock:
+            if scope == self._loaded_scopes:
+                return copy.deepcopy(self._saved_skills)
+        saved = {}
+        if (Path(self.runtime_dir) / "agent" / "designs" / "designs.sqlite3").is_file():
+            for name in catalog.launches:
+                try:
+                    entries = self._profile_store(name, snapshot=snapshot, rig_name=rig_name).list()
+                except (Refused, ValueError, OSError, sqlite3.Error):
+                    continue
+                if entries:
+                    saved[name] = entries
+        with self._lock:
+            if self.current and self.current.get("designs"):
+                saved[self.current["profile"]] = self.current["designs"]
+            self._loaded_scopes, self._saved_skills = scope, saved
+            return copy.deepcopy(saved)
 
     def source(self, name: str) -> dict:
         _state, _skills, catalog = self._snapshot()
@@ -255,29 +400,83 @@ class SkillServer:
         return {"skill": name, "file": entry.filename, "source": entry.source,
                 "source_sha": entry.source_sha, "commit": _state.commit}
 
+    def profile_source(self, profile: str) -> dict:
+        state, _, catalog = self._snapshot()
+        if profile not in catalog.profile_sources:
+            raise Refused(f"No such task profile {profile!r}")
+        return {"profile": profile, "commit": state.commit, "file": "skills/profiles.json",
+                "source": catalog.profile_sources[profile]}
+
+    def profile_memories(self, profile: str) -> dict:
+        snapshot = self._snapshot()
+        try:
+            memories = self._profile_store(profile, snapshot=snapshot).memories()
+        except (ValueError, OSError, sqlite3.Error):
+            raise Refused("Profile memories unavailable") from None
+        return {"profile": profile, "commit": snapshot[0].commit, "memories": memories}
+
+    def design_source(self, profile: str, name: str, revision: int) -> dict:
+        """Only a named, available skill in this profile, at the selected revision."""
+        snapshot = self._snapshot()
+        try:
+            store = self._profile_store(profile, snapshot=snapshot)
+            available = store.list()
+            if name not in available:
+                raise Refused("Saved skill unavailable")
+            record = store.get(name, revision=revision)
+            if any(step not in available and step not in store.reserved
+                   for step in record.get("steps", ())):
+                raise Refused("Saved sequence unavailable")
+        except (ValueError, OSError, sqlite3.Error):
+            raise Refused("Saved skill or revision unavailable") from None
+        return {"profile": profile, "commit": snapshot[0].commit, **record}
+
+    def file_source(self, name: str) -> dict:
+        """Only files already loaded at this commit, including helper-only modules."""
+        state, skills, _catalog = self._snapshot()
+        for path, source in skills.files().items():
+            if Path(path).name == name:
+                return {"file": name, "source": source, "source_sha": sha(source),
+                        "commit": state.commit}
+        raise Refused(f"No such skill file {name!r}")
+
     # -- resolving a skill ------------------------------------------------------------
 
-    def resolve(self, skill: str, arguments: dict | None, commit: str | None = None) -> Resolution:
-        state, skills, catalog = self._snapshot()
-        if commit and commit != state.commit:
-            raise Refused(f"the skill library moved from {commit[:7]} to {state.short} since this "
-                          "run was checked; start the run again")
+    def _resources(self, skill, snapshot, rig_name) -> Resolution:
+        """Load the profile's resources before binding arguments for an actual launch."""
+        state, skills, catalog = snapshot
         try:
-            entry = catalog.get(str(skill))
+            entry = catalog.profiles.get(str(skill)) or catalog.get(str(skill))
             task, path = load_parameters(entry.parameters_file, self.runtime_dir)
         except EntryError as exc:
             raise Refused(str(exc)) from None
         # Calibration comes only from the rig's file, read now; any fault in it refuses the run.
-        calibration_path = self._calibration_file(self._rig_name(), self.runtime_dir)
+        calibration_path = self._calibration_file(rig_name, self.runtime_dir)
         try:
             calibration = {} if calibration_path is None else rig_calibration.read(calibration_path)
             parameters = rig_calibration.compose(calibration, task, path or "parameters")
-            call, values = entry.resolve(arguments, parameters)
         except rig_calibration.CalibrationError as exc:
             raise Refused(str(exc)) from None
+        return Resolution(entry, {}, {}, parameters, path, state, skills, calibration_path,
+                          calibration=calibration if calibration_path else None)
+
+    def resolve(self, skill: str, arguments: dict | None, commit: str | None = None) -> Resolution:
+        snapshot = self._snapshot()
+        state, _, catalog = snapshot
+        if commit and commit != state.commit:
+            raise Refused(f"the skill library moved from {commit[:7]} to {state.short} since this "
+                          "run was checked; start the run again")
+        profile = self._resources(skill, snapshot, self._rig_name())
+        try:
+            profile.call, profile.values = profile.entry.resolve(arguments, profile.parameters)
         except EntryError as exc:
             raise Refused(str(exc)) from None
-        return Resolution(entry, call, values, parameters, path, state, skills, calibration_path)
+        profile.options = compatible_skills(profile, catalog, self._sides)
+        if profile.entry.name in catalog.profiles:
+            profile.task_arguments = profile.call
+        if not profile.options and not self.agent_image:
+            raise Refused(f"{skill} requires an agent image to design skills")
+        return profile
 
     def _rig_name(self) -> str:
         from dual_flexiv_control.session import read_state
@@ -312,7 +511,9 @@ class SkillServer:
 
     def _check(self, message: dict) -> dict:
         try:
-            return self.resolve(message.get("skill") or "", message.get("arguments")).to_json("resolved")
+            skill = message.get("skill") or ""
+            resolved = self.resolve(skill, message.get("arguments"))
+            return resolved.to_json("resolved")
         except Refused as exc:
             return {"type": "refused", "reason": str(exc)}
 
@@ -356,13 +557,13 @@ class SkillServer:
                 if why:
                     raise Refused(why)
                 entry = resolution.entry
-                parameters = {**copy.deepcopy(resolution.parameters),
-                              "_launch_arguments": resolution.call}
+                if hello.get("agent_mode") != "continuous" or hello.get("profile") != entry.name:
+                    raise Refused("Run requires a continuous rollout profile. Reload the dashboard and session")
                 tools = {"rate_hz": self.rate_hz, "max_joint_vel": self.max_joint_vel, **self.tools}
                 rig = self._rig_factory(rig_name, self._sides(entry, resolution.parameters),
                                         task=entry.task, cameras=entry.images,
                                         depth=list(entry.stream_names.values()),
-                                        parameters=parameters, skills=resolution.skills,
+                                        parameters=copy.deepcopy(resolution.parameters), skills=resolution.skills,
                                         tools=tools)
             except Refused as exc:
                 ws.send(_encode({"type": "refused", "reason": str(exc)}))
@@ -374,13 +575,25 @@ class SkillServer:
                                            f"{type(exc).__name__}: {exc}"}))
                 return
             run_id = str(hello.get("run_id") or time.strftime("run_%Y%m%d_%H%M%S"))
-            ws.send(_encode(resolution.to_json("accept")))
+            launch_id = uuid.uuid4().hex
+            # An omitted arm depends on live measurements at validation time.
+            # Only preview commands specifying the entire rig.
+            ordered = (hello.get("ordered_targets") is True and set(rig.sides) == set(hello["sides"]))
+            timing = {"ordered_rate_hz": rig.rate_hz} if ordered else {}
+            ws.send(_encode({**resolution.to_json("accept"), "launch_id": launch_id, **timing,
+                             "worker_image": getattr(resolution.skills, "image", None)}))
             start = _decode(ws.recv(timeout=START_TIMEOUT_S))
             if (start or {}).get("type") != "start":
                 log.info("run %s ended before it started (%s)", run_id, (start or {}).get("type"))
                 return
+            if ordered and "lookahead_steps" in start:
+                hello = {**hello, "lookahead_steps": start["lookahead_steps"]}
             episode = self._episode_factory(ws, hello)
-            self._run(episode, hello, run_id, resolution, rig)
+            if names := os.environ.get("DFC_TOOL_PREWARM"):
+                threading.Thread(target=_prewarm, args=(rig.tools, names),
+                                 name="tool-prewarm", daemon=True).start()
+            self._run(episode, hello, run_id, resolution, rig, launch_id, self.agent, rig_name,
+                      start["origin"])
         except (ConnectionClosed, TimeoutError):
             log.info("the control service went away before the run started")
         finally:
@@ -391,9 +604,11 @@ class SkillServer:
                     pass
             with self._lock:
                 self.current = None
+                self._current_decisions = None
             self._run_lock.release()
 
-    def _run(self, episode, hello: dict, run_id: str, resolution: Resolution, rig) -> None:
+    def _run(self, episode, hello: dict, run_id: str, resolution: Resolution, rig, launch_id,
+             agent, rig_name, origin) -> None:
         from .execute import ERROR_LIMIT, jsonable, run_episode
 
         entry = resolution.entry
@@ -402,34 +617,63 @@ class SkillServer:
         runtime_dir = str(Path(streams_dir).parent.parent) if streams_dir else self.runtime_dir
         started = time.time()
         with self._lock:
-            self.current = {"run_id": run_id, "skill": entry.name, "commit": resolution.state.commit,
+            self.current = {"run_id": run_id, "launch_id": launch_id, "profile": entry.name,
+                            "skill": None, "commit": resolution.state.commit,
+                            "task": hello.get("task_name") or hello.get("task"),
+                            "agent_mode": agent.mode if agent else "off",
                             "arguments": resolution.values, "started": started, "results": {},
+                            "lookahead_steps": hello.get("lookahead_steps"),
                             "dry_run": bool(hello.get("dry_run"))}
         log.info("run %s: %s at %s %s%s", run_id, entry.name, resolution.state.short,
                  json.dumps(resolution.values), " (dry run)" if hello.get("dry_run") else "")
-        self._cancel.clear()
+        self._cancel = threading.Event()
+        if self._stop.is_set():
+            self._cancel.set()
         policy_streams = None
         report: dict = {"error": None, "finished": False, "results": {}}
+        decisions = None
+        designs = None
         try:
+            if agent:
+                decisions = agent.begin(launch_id, self._cancel)
+                with self._lock:
+                    self._current_decisions = decisions
             try:
-                policy_streams = self._policy_streams_factory(runtime_dir, run_id,
-                                                              entry.stream_names)
+                if not self.worker_image:
+                    policy_streams = self._policy_streams_factory(runtime_dir, run_id, entry.stream_names)
             except Exception as exc:  # noqa: BLE001 - the skill says if it needs them
                 log.warning("depth streams for %s unavailable: %s", entry.name, exc)
 
             def progress(partial: dict) -> None:
                 results = partial.get("results") or {}
+                state = partial.get("rollout")
                 with self._lock:
                     if self.current is not None:
                         self.current["results"] = results
+                        if partial.get("designs"):
+                            self.current["designs"] = partial["designs"]
+                            self._saved_skills[entry.name] = partial["designs"]
+                        if state:
+                            self.current["rollout"] = state
+                            self.current["skill"] = state["skill"] if state["state"] == "running" else None
+                if state:
+                    results = {**results, "_rollout": state}
                 frame = _encode({"type": "progress", "results": results})
                 if len(frame) <= MAX_PROGRESS_BYTES:
                     episode._send({"type": "progress", "results": results})
 
-            source, filename = entry.program()
-            report = run_episode(episode, rig, source, filename, policy_streams=policy_streams,
+            programs = None
+            if self.agent_image:
+                from .isolated import program_rig
+
+                programs = (program_rig(rig, self.agent_image, resolution.calibration), rig_name, entry)
+                designs = self._design_store(rig_name, resolution)
+            report = run_episode(episode, rig, policy_streams=policy_streams,
+                                 programs=programs, designs=designs,
                                  depth=True, stop=self._cancel, on_progress=progress,
-                                 success=entry.judge)
+                                 skills=resolution.options, decisions=decisions, origin=origin,
+                                 task_arguments=resolution.task_arguments,
+                                 isolated=(rig_name, entry) if self.worker_image else None)
         except Exception as exc:  # noqa: BLE001 - a server bug must not leave the run hanging
             log.exception("run %s failed", run_id)
             report = {"error": f"skill server: {type(exc).__name__}: {exc}", "finished": False,
@@ -438,35 +682,60 @@ class SkillServer:
                 episode.done(success=False, note=report["error"][:500],
                              error=report["error"][:ERROR_LIMIT])
         finally:
+            if decisions:
+                decisions.end(str(report.get("error") or report.get("end_reason") or "done"),
+                              report.get("results"))
+                report["decisions"] = decisions.log
             if policy_streams is not None:
                 try:
                     policy_streams.close()
                 except Exception:  # noqa: BLE001
                     pass
+        report["launch_id"] = launch_id
+        report["agent_mode"] = agent.mode if agent else "off"
+        report["agent_model"] = decisions.model if decisions else None
+        if designs is not None and not hello.get("dry_run"):
+            # The independent reviewer may run after the profile or rig has changed.
+            report["memory_scope"] = self._design_scope(rig_name, resolution)
+            try:
+                designs.remember_failure(report)
+            except Exception:  # noqa: BLE001 - the original run report must survive a failed memory write
+                log.exception("Could not save the failure memory for launch %s", launch_id)
         self._record(run_id, hello, resolution, report, started, jsonable)
 
     def _record(self, run_id, hello, resolution: Resolution, report: dict, started: float,
                 jsonable) -> None:
         entry = resolution.entry
         images = {key: report.pop(key, None) for key in ("before", "after")}
-        success = entry.judge(report) if entry.success_status else (
-            False if report.get("error") else None)
+        # Never attribute an attempt's outcome to the operator's profile.
+        attempts = report.get("attempts", [])
+        success = False if report.get("error") else None
         summary = {
-            "t": time.time(), "run_id": run_id, "skill": entry.name,
+            "t": time.time(), "run_id": run_id, "profile": entry.name, "skill": None,
+            "attempt_count": len(attempts),
+            "launch_id": report["launch_id"], "agent_mode": report["agent_mode"],
+            "agent_model": report["agent_model"],
+            "worker_image": getattr(resolution.skills, "image", None),
+            "agent_image": self.agent_image,
+            "parameters_sha256": resolution.parameters_sha256,
             "commit": resolution.state.commit, "dirty": resolution.state.dirty,
             "source_sha": entry.source_sha, "library_sha": resolution.skills.digest(),
             "arguments": resolution.values, "parameters_file": resolution.parameters_path,
             "task": hello.get("task_name") or hello.get("task"), "dry_run": bool(hello.get("dry_run")),
             "started": started, "seconds": round(time.time() - started, 2), "success": success,
-            "status": status_of(report.get("results") or {}), "error": report.get("error"),
+            "status": report.get("end_reason"), "error": report.get("error"),
             "finished": bool(report.get("finished")), "end_reason": report.get("end_reason"),
         }
-        folder = self.runs_dir / run_id
+        folder = self.runs_dir / report["launch_id"]
+        programs = report.pop("programs", {})
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(parents=True, exist_ok=False)
             (folder / "report.json").write_text(json.dumps({**summary, **jsonable(report)},
                                                            indent=2, default=str))
-            (folder / f"{entry.name}.source.py").write_text(entry.source)
+            for name, source in programs.items():
+                (folder / f"{name}.source.py").write_text(source)
+            for name in {a["skill"] for a in attempts if "program_sha256" not in a}:
+                (folder / f"{name}.source.py").write_text(resolution.options[name].entry.source)
             try:
                 import cv2
 
@@ -479,11 +748,18 @@ class SkillServer:
         except OSError as exc:
             log.error("could not save the run report: %s", exc)
         try:
-            self.ledger.append(summary)
+            history = [{k: a.get(k) for k in ("skill", "status", "success", "error", "outcome",
+                                              "source_sha", "arguments", "design_revision",
+                                              "program_sha256")} for a in attempts]
+            self.ledger.append({**summary, "attempts": history})
         except OSError as exc:
             log.error("could not append to the run ledger: %s", exc)
+        decisions = self._current_decisions
+        history = decisions.inspection()["decisions"] if decisions else []
         with self._lock:
-            self.last_run = {**summary, "results": jsonable(report.get("results") or {})}
+            self.last_run = {**summary, "results": jsonable(report.get("results") or {}),
+                             "designs": report.get("designs", {}), "rollout": report.get("rollout")}
+            self._last_decisions = history
         log.info("run %s: %s, success=%s, status=%s%s", run_id,
                  "finished" if summary["finished"] else "ended", success, summary["status"],
                  f", error: {summary['error']}" if summary["error"] else "")
@@ -493,16 +769,31 @@ class SkillServer:
     def http(self, path: str) -> tuple[int, dict]:
         """``(status code, JSON body)`` for a GET; nothing here changes anything."""
         url = urlsplit(path)
-        query = parse_qs(url.query)
         parts = [part for part in url.path.split("/") if part]
         try:
             if parts in ([], ["status"]):
                 return 200, self.status()
+            if parts == ["inspection"]:
+                return 200, self.inspection()
             if parts == ["catalog"]:
                 return 200, self.catalog_json()
+            if len(parts) == 2 and parts[0] == "files":
+                return 200, self.file_source(unquote(parts[1]))
             if len(parts) == 3 and parts[0] == "skills" and parts[2] == "source":
                 return 200, self.source(parts[1])
+            if len(parts) == 3 and parts[0] == "profiles":
+                if parts[2] == "source":
+                    return 200, self.profile_source(unquote(parts[1]))
+                if parts[2] == "memories":
+                    return 200, self.profile_memories(unquote(parts[1]))
+            if (len(parts) == 5 and parts[0] == "profiles" and parts[2] == "designs"
+                    and parts[4] == "source"):
+                revisions = parse_qs(url.query, keep_blank_values=True).get("revision", [])
+                if len(revisions) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", revisions[0]):
+                    raise ValueError("Supply one positive skill revision")
+                return 200, self.design_source(unquote(parts[1]), unquote(parts[3]), int(revisions[0]))
             if parts == ["runs"]:
+                query = parse_qs(url.query)
                 skill = (query.get("skill") or [None])[0]
                 limit = int((query.get("limit") or ["50"])[0])
                 return 200, {"runs": self.ledger.records(skill, limit=max(1, min(limit, 1000)))}
@@ -510,8 +801,10 @@ class SkillServer:
             return 404, {"error": str(exc)}
         except ValueError as exc:
             return 400, {"error": str(exc)}
-        return 404, {"error": f"no such path {url.path!r}; try /catalog, /status, "
-                              "/skills/<name>/source or /runs?skill=<name>"}
+        return 404, {"error": f"no such path {url.path!r}; try /catalog, /status, /inspection, "
+                              "/files/<name>, /skills/<name>/source, /profiles/<profile>/source, "
+                              "/profiles/<profile>/designs/<name>/source?revision=N, "
+                              "/profiles/<profile>/memories or /runs?skill=<name>"}
 
     def process_request(self, connection, request):
         """websockets hook: answer plain HTTP GETs, let websocket upgrades through."""
@@ -525,6 +818,8 @@ class SkillServer:
     def close(self) -> None:
         self._stop.set()
         self._cancel.set()
+        if self.agent:
+            self.agent.close()
 
 
 def serve(server: SkillServer, host: str = "127.0.0.1", port: int = DEFAULT_PORT):
@@ -533,5 +828,7 @@ def serve(server: SkillServer, host: str = "127.0.0.1", port: int = DEFAULT_PORT
 
     with ws_serve(server.handle, host, port, compression=None, max_size=1 << 20,
                   process_request=server.process_request) as ws_server:
+        if server.agent:
+            server.agent.start()
         server.watch()
         ws_server.serve_forever()

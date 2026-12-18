@@ -1,5 +1,7 @@
 # dual-flexiv-control
 
+See [Agent-assisted policy development](docs/agentic-policies.md) for the isolated Docker worker, episode inspection, offline comparisons and optional agent sessions.
+
 Control, visualization, data collection, and online policy evaluation for the RVL **bimanual Flexiv**. Four
 kinds of component, decoupled by zero-copy shared-memory data streams so each runs in its
 own process at its own rate:
@@ -28,6 +30,10 @@ own process at its own rate:
    force-feedback term. At that boundary, RDK's environment-on-follower `tau_ext`
    is negated into FACTR's follower-on-environment convention; FACTR's original
    feedback equation negates it again, preserving the reflected torque direction.
+
+[Jenga real-to-sim](docs/real2sim.md) fits arm tracking and contact response from recorded
+DFC rollouts, scores candidate simulators with AutoSim, and replays pushes into a free
+MuJoCo tower. The workflow runs offline with `python -m dual_flexiv_control.real2sim update`.
 
 ## Architecture
 
@@ -164,6 +170,15 @@ only when it is not already active, and confirms/logs the active parameters.
 Failure aborts control startup instead of moving with an unknown payload model;
 an empty `tool_name` deliberately leaves the Elements-selected tool unchanged.
 
+On a real bimanual rig, **Run → Zero both force sensors** tares both wrists
+in place. Confirm only when the arms are still, the grippers are empty and
+the tools are clear of contact. Stay clear while the servos enable. Both
+arms must report ready with their configured tools before DFC requests
+`ZeroFTSensor`. The dashboard shows each arm's rest force before and after
+zeroing in newtons and flags residuals over 0.5 N for review. Check both
+readings if one arm fails after the other has already zeroed. This action
+leaves tool profiles and gripper positions unchanged. It never runs on startup.
+
 Cameras compose just like arms: `camera@cameras.<name>: <template>` places a
 template at `cameras.<name>`, with per-camera `serial`/`placement` set in the rig
 file. Override resolution/fps/views from the CLI, e.g.
@@ -198,19 +213,68 @@ under `live_visualization/episode-*`; validity and native timestamps remain in
 the episode manifest. The complete stream-to-storage mapping
 lives in `meta/dfc.json` under `dataset.live_visualization`; small mode adapters
 add collection, policy-eval, or skill-specific fields and episode provenance.
-Collection additionally drains every numeric source ring into
-`full_rate_proprio/episode_XXXXXX/samples.parquet`. This source-rate sidecar
-contains both arms' `q`, `dq`, `tau`, `tau_ext`, `tau_interact`, raw flange
-force/torque, TCP wrench/pose/velocity, measured gripper state, converted/raw
-FACTR commands, exact `cmd/<side>/{setpoint,gripper}` inputs, and each controlled
-follower's effective `command/<side>/q_d`.
-Every row retains its native monotonic timestamp and producer sequence index;
-the per-stream shape, dtype, nominal rate, sample count, and any detected drops
-are recorded in the adjacent `manifest.json`. On hardware collection the arm
-signals and accepted `q_d` run at `arm.rate_hz` (200 Hz), and source commands run
-at the matching `brain.rate_hz` default. This does not change the
-LeRobot dataset: camera, state, and action rows remain downsampled/aligned at
-`task.collection.frequency_hz` (15 Hz by default) for policy learning.
+
+Demonstrations and policy evaluations also save native-rate telemetry in
+`full_rate_proprio/episode_XXXXXX/samples.parquet`. Each configured arm
+contributes its state streams, including robot timestamps, joint temperatures
+(seven values in °C on Flexiv), joint positions, velocities and torques, raw
+flange force/torque, TCP pose and velocity, and raw and filtered wrenches.
+These temperatures describe the joints. The wrist force/torque sensor has no
+separate temperature field in this recording. The recorder includes measured
+gripper state and raw and converted FACTR commands when configured, the posted
+`cmd/<side>/{setpoint,gripper}` inputs, and the effective `command/<side>/q_d`
+when published by a joint controller.
+
+Each sample keeps its monotonic timestamp and producer sequence index. The
+adjacent `manifest.json` lists component names, units, shapes, dtypes, rates,
+sample counts and detected drops. Arm state defaults to 200 Hz. Camera, state
+and action rows in LeRobot keep the configured collection or evaluation rate
+(default 15 Hz). When resuming older datasets, check each episode's
+`full_rate_proprio` entry in `meta/dfc.json` for availability. Earlier episodes
+are unchanged.
+
+For replay, read `episodes["<index>"]` in `meta/dfc.json`. New demonstrations,
+evaluations and taught-skill replays include two additional fields.
+
+* `control.coeffs` holds the phase's configured coefficients. Each driven arm
+  in `control.arms` includes the controller configuration, rate, tool, wrench
+  frame and gripper settings. `control.factr_leaders` includes configured leader
+  gains and calibration when present. These settings describe the run at startup.
+* `repositories` records full Git commit IDs and dirty flags for the DFC
+  checkout, the locally launched FACTR server, and the skill library when its
+  server reports a revision. LeRobot and Flexiv RDK include installed versions
+  and Git IDs when available. Local checkouts are sampled once per recording run.
+  A dirty flag indicates that the commit alone cannot reproduce local edits.
+  Missing revision data is null. Add other local checkouts by name under
+  `recording.repository_paths`, for example `{policy: ~/my-policy}`.
+
+Use `control.arms.right.applied` (or `left`) for the values sent to the RDK.
+Joint impedance reports contain the robot's nominal stiffness `K_q_nom`,
+resolved stiffness `K_q` (Nm/rad), damping ratios `Z_q`, and velocity and
+acceleration limits (rad/s and rad/s²). Cartesian reports include impedance,
+motion limits and any configured contact or force settings used by that mode.
+The controller reports once at setup, with a host monotonic `timestamp_ns`.
+Multiple demonstrations in that control session share the report.
+Simulation and missing hardware reports leave `applied` null. Dry runs have no
+driven arms. Rebuild the native controller with
+`native/flexiv_rt_controller/build.sh` when deploying this change.
+
+For an [agent that switches controllers](docs/agentic-policies.md#per-arm-control),
+the startup report stays fixed. `control.events` lists each requested and applied
+mode, gain or axis change by arm, revision, monotonic time and stream sequence
+index. Joint stiffness requests are multipliers of startup gains. Applied
+stiffness is in Nm/rad on hardware and relative to startup in simulation.
+`control.force_limits` records the effective limits. The applied Cartesian
+event includes the entry TCP pose in xyz, wxyz order.
+
+For replay, use `cmd/{side}/controller` and `cmd/{side}/controller_applied` in
+`full_rate_proprio/episode_XXXXXX/samples.parquet`. These include every posted
+and acknowledged wrench target, including changes within one revision. Use
+the adjacent manifest for column order and units. Applied means the arm
+controller sent the command successfully. Compare with measured wrench
+telemetry for the contact response. Camera-aligned action rows retain the
+joint and gripper layout and cannot reconstruct those forces alone.
+
 Each shipped task also declares `collection.start_qpos` as raw per-side follower
 joint positions in radians. At every episode boundary collection holds the
 followers at that pose, shows it as a purple ghost in the 3D viewer, and waits for
@@ -227,6 +291,25 @@ control-only leader session. Position the selected followers, then click **Save
 home pose**; their measured raw qpos and simultaneous RDK TCP pose are written
 atomically to that task's YAML and control stops. This capture does not open a
 recorder or create an episode.
+
+**Go home** (`move_home`) moves one idle arm to the selected task's exact
+`collection.start_qpos`. It uses `RobotPlanning.joint_path` with the rig's
+workspace calibration and fresh positions for every configured arm. The other
+arm must stay still. The planner checks the swept motion against the rig meshes
+and table, and can use OMPL to detour. Objects being manipulated are outside
+this scene. The arm follows the TOPP-RA samples in joint impedance mode.
+Press **Stop home move** or Space to cancel.
+
+Go Home uses the shared joint planner and its timed trajectory checks.
+The planner leaves 2° inside the tighter of the controller
+and URDF soft limits. A joint already in that margin may move back inwards.
+Home uses absolute joint angles, so a planned move may exceed 180° on a joint.
+Each individual command must still reach its planned angle without wrapping or clipping.
+The smallest singular value of the flange Jacobian (metres and radians) must
+be at least 0.02 at the endpoints, at samples spaced at most 0.01 rad per joint
+along each edge, and at each commanded row. A missing calibration, an invalid
+endpoint or a failed search stops the request without a direct MoveJ fallback.
+
 Before a controlled eval, DFC sends each follower to the task's recorded
 `collection.start_qpos` through the normal q-position control channel and waits
 for every arm to converge before the first policy inference. This reuses the
@@ -482,8 +565,12 @@ that phase's controller coefficients and spawns the consumer; when it exits the
 arms `Stop()` and drop back to read-only VIEWING — connections, streams, and
 cameras persist across runs, so runs start fast and status is always live.
 Supervision: an **arm** node dying is session-fatal; a **camera** node dying is
-not — it reads as down (launches are gated until every rig camera streams) and
-is respawned periodically, so a replugged/recovered camera rejoins on its own.
+reported as down and retried automatically. Collection, eval and skill replay
+can start with any subset of cameras, including none. Each run records the
+views available at launch. For example, if both wrist cameras are offline,
+the dataset name ends in `__without_wrist_left__wrist_right` to keep its
+schema separate. Recovered cameras rejoin on the next launch. A policy that
+uses an unavailable view can still fail when it requests that data.
 
 **Detached session daemon** (opt-in: `DFC_SESSION_DETACHED=1`). The daemon is
 then started with `--detached` and reached over a private control socket
@@ -531,7 +618,12 @@ including VIEWING) topped by the teach-and-repeat bar (pick a taught skill,
 (`cam/<camera>/<view>`, streaming continuously while the session is up);
 **💾 Storage** lists demonstration and evaluation episodes with streamed
 per-episode archives (Parquet data, camera MP4s, and an episode manifest), replay,
-and (bulk) delete. Eval rows retain the policy identity,
+move, and bulk delete. Moving a whole recording to a new task preserves the
+original Parquet and video files. Partial moves reindex the selected and remaining
+episodes. Appending or combining recordings merges their data and statistics.
+Local LeRobot readers load only the episode routing fields from Parquet. The
+per-feature statistics stay on disk for operations that need them.
+Eval rows retain the policy identity,
 rollout status, and a metrics object for success/reward annotations. While Eval
 is running, the **Success** and **Failure** buttons below its launch row write the
 chosen result to the episode's DFC-native `metrics.success`; opening OopsieData

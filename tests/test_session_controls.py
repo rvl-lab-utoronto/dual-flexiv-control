@@ -33,7 +33,7 @@ def test_explicit_restart_reloads_same_rig_after_stop(monkeypatch):
 
 
 @pytest.mark.parametrize("state,pending", [
-    ("collection", None), ("saving", None), ("home_pose", None),
+    ("collection", None), ("saving", None), ("home_pose", None), ("zeroing_force", None),
     ("viewing", {"phase": "collection"}),
 ])
 def test_stop_and_restart_refuse_active_or_queued_runs(monkeypatch, state, pending):

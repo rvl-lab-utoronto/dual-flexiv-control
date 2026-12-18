@@ -17,10 +17,10 @@ rollout (:mod:`.stream`) is allowed to see it:
 * reachable: no further from the previous accepted target than the arm's
   velocity cap covers in the time since (the *jump guard*);
 * clear: it does not put the arm, its gripper or wrist camera into itself, the
-  mount, the table or a keep-out volume (the *workspace gate*,
-  :mod:`.workspace_gate`). The first target that fails this blocks the stream
-  for the rest of the run: the arm holds the last target that was clear, and
-  the rollout ends.
+  other arm, the mount or the table (the *workspace gate*,
+  :mod:`.workspace_gate`). Ordered continuous skills can discard a refused
+  preview and restart from the last posted command. Other streams stop
+  because the sender cannot establish which target was posted.
 
 A target that fails is never actuated. Two counters keep the causes apart:
 ``rejected`` for targets that were wrong (malformed, a jump), and ``late`` for
@@ -50,6 +50,9 @@ from dataclasses import field
 import numpy as np
 
 from ..configs import StreamPolicyCfg
+from ..control.dynamic import validate_profile
+from .lookahead import TargetWindow
+from .workspace_gate import TargetRefusal
 
 log = logging.getLogger(__name__)
 
@@ -124,7 +127,7 @@ def socket_path(runtime_dir: str | os.PathLike) -> str:
 
 @dataclass(frozen=True)
 class StreamTarget:
-    """One accepted target: what the program asked for, already validated."""
+    """One parsed row. Only validated targets may leave the gateway for dispatch."""
 
     seq: int
     """Position in the sequence of accepted targets (0-based, gap-free)."""
@@ -139,11 +142,14 @@ class StreamTarget:
     """The program's send time (CLOCK_MONOTONIC ns)."""
 
     received_ns: int
-    """When the gateway accepted it (CLOCK_MONOTONIC ns)."""
+    """When the gateway received it (CLOCK_MONOTONIC ns)."""
 
     gripper_force: dict = field(default_factory=dict)
     """``{side: N or None}`` grip force cap from this target on (None: back to the
     arm's configured force); only the sides the program named."""
+
+    controllers: dict = field(default_factory=dict)
+    """Complete per-side controller profiles accompanying this target."""
 
 
 class StreamGateway:
@@ -164,6 +170,7 @@ class StreamGateway:
         instruction: str = "",
         policy: str = "",
         dry_run: bool = False,
+        dynamic_control: bool = False,
         max_duration_s: float | None = None,
         command_rate_hz: float = 200.0,
         max_age_ms: float = StreamPolicyCfg.max_age_ms,
@@ -227,6 +234,9 @@ class StreamGateway:
         }
 
         self._lock = threading.Lock()
+        self.controllers: dict[str, dict] = {}
+        if dynamic_control and not dry_run:
+            self._hello["dynamic_control"] = 1
         self._send_lock = threading.Lock()
         self._workspace_lock = threading.Lock()
         self._server = None
@@ -363,7 +373,7 @@ class StreamGateway:
             return None
         return target if not self.blocked else None
 
-    def _check_workspace(self, q, previous):
+    def _check_workspace(self, q, previous, *, preview=False):
         with self._workspace_lock:
             if self.blocked:
                 return self.blocked
@@ -371,9 +381,13 @@ class StreamGateway:
                 reason = self.workspace_gate.check(q, previous)
             except Exception as exc:
                 reason = f"workspace check failed: {exc}"
+            if preview and isinstance(reason, TargetRefusal):
+                # Only ordered proposals can be rolled back. A failed check of the
+                # actual pose (e.g. during force control) must still stop the run.
+                return str(reason)
             if reason:
                 with self._lock:
-                    self.blocked = reason
+                    self.blocked = str(reason)
                 log.error("workspace gate blocked the policy stream: %s", reason)
             return reason
 
@@ -394,6 +408,7 @@ class StreamGateway:
 
     def _status_locked(self) -> dict:
         return {
+            **({"controllers": self.controllers} if self.controllers else {}),
             "type": STATUS, "t_ns": int(self._clock()), "accepted": self.accepted,
             "rejected": self.rejected, "late": self.late, "last_reject": self.last_reject,
         }
@@ -548,7 +563,7 @@ class StreamGateway:
         if isinstance(parsed, str):
             self._reject(parsed)
             return
-        q, gripper, gripper_force, t_ns = parsed
+        q, gripper, gripper_force, t_ns, controllers = parsed
         if self._drop_if_late(t_ns):
             return
         with self._lock:
@@ -570,6 +585,7 @@ class StreamGateway:
                 self._newest = StreamTarget(
                     seq=self.accepted, q=q, gripper=gripper, t_ns=t_ns, received_ns=now,
                     gripper_force=gripper_force,
+                    controllers=controllers,
                 )
                 self.accepted += 1
                 self.last_accept_ns = now
@@ -577,7 +593,7 @@ class StreamGateway:
             self._reject(reason)
 
     def _parse(self, message: dict, now: int):
-        """``(q, gripper, gripper_force, t_ns)`` for a well-formed target; else why it is rejected."""
+        """Return a validated target tuple or the reason it was rejected."""
         t_ns = message.get("t_ns")
         if isinstance(t_ns, bool) or not isinstance(t_ns, int):
             return "target has no integer t_ns timestamp"
@@ -632,7 +648,19 @@ class StreamGateway:
                 if not 0.0 < value < math.inf:  # also false for NaN
                     return f"{side}: gripper_force {value} N must be positive and finite"
                 gripper_force[side] = value
-        return q, gripper, gripper_force, t_ns
+        controllers = {}
+        if "controllers" in message:
+            profiles = message["controllers"]
+            if not self._hello.get("dynamic_control"):
+                return "this run does not support dynamic arm control"
+            if not isinstance(profiles, dict) or not profiles or not profiles.keys() <= q.keys():
+                return "controllers must name arms with a matching joint target"
+            for side, profile in profiles.items():
+                try:
+                    controllers[side] = validate_profile(profile)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    return f"{side}: invalid controller: {exc}"
+        return q, gripper, gripper_force, t_ns, controllers
 
     def allowed_jump(self, dt_s: float) -> float | None:
         """Largest per-joint step [rad] accepted ``dt_s`` after the previous target."""
@@ -646,9 +674,16 @@ class StreamGateway:
             return None
         for side, target in q.items():
             previous, since_ns = self._reference[side]
-            dt_s = (now - since_ns) / 1e9
-            allowed = self.allowed_jump(dt_s)
-            step = np.abs(target - previous)
+            if reason := self._jump({side: target}, {side: previous}, (now - since_ns) / 1e9):
+                return reason
+        return None
+
+    def _jump(self, q, previous, dt_s):
+        allowed = self.allowed_jump(dt_s)
+        if allowed is None:
+            return None
+        for side, target in q.items():
+            step = np.abs(target - previous[side])
             joint = int(np.argmax(step))
             if float(step[joint]) > allowed:
                 return (
@@ -670,25 +705,66 @@ class SkillGateway(StreamGateway):
     ``host:port`` like any policy server and reads its metadata frame. It sends
     the stream hello plus the skill, its arguments and the library commit, and
     waits for ``accept``. It then sends ``start`` with the pose the arm holds.
-    From there the server pushes targets exactly as a streaming program does,
-    and each one is checked here the same way.
+    Continuous full-rig skills can negotiate ordered lookahead. Other clients
+    continue to push the latest target as a streaming program does.
     """
 
     def __init__(self, uri: str, *, skill: str, arguments: dict | None = None,
-                 commit: str = "", connect_timeout_s: float = 5.0, **kwargs) -> None:
+                 commit: str = "", connect_timeout_s: float = 5.0,
+                 continuous: bool = False,
+                 lookahead_steps: int = StreamPolicyCfg.collision_lookahead_steps, **kwargs) -> None:
         super().__init__(uri, **kwargs)
         self.uri = str(uri)
         self.skill = str(skill)
         self.arguments = dict(arguments or {})
         self.commit = str(commit or "")
+        self.continuous = continuous
+        self.lookahead: TargetWindow | None = None
+        self._lookahead_steps = lookahead_steps
         self.connect_timeout_s = float(connect_timeout_s)
         #: The server's metadata frame, once connected.
         self.server_metadata: dict = {}
         #: The server's ``accept``: skill, commit, source hash, arguments, needs.
         self.accepted_run: dict | None = None
 
-    def start(self, origin: dict) -> None:
+    def _on_target(self, message: dict) -> None:
+        if self.lookahead is None:
+            return super()._on_target(message)
+        now = self._clock()
+        parsed = self._parse(message, now)
+        order = message.get("order")
+        if isinstance(parsed, str):
+            reason = parsed
+        elif (not isinstance(order, (tuple, list)) or len(order) != 2
+              or any(type(x) is not int for x in order) or order[0] < 0 or order[1] < 1):
+            reason = "invalid skill target order"
+        else:
+            q, gripper, force, stamp, controllers = parsed
+            target = StreamTarget(order[1] - 1, q, gripper, stamp, now, force, controllers)
+            reason = self.lookahead.append(order[0], target)
+        if reason:
+            # Continuing past a missing predecessor would create an unchecked shortcut.
+            self.blocked = self.blocked or reason
+            self._reject(reason)
+
+    def for_dispatch(self, last_seq: int, last_posted: dict) -> StreamTarget | None:
+        if self.lookahead is None:
+            return super().for_dispatch(last_seq, last_posted)
+        return self.lookahead.next_target(last_seq)
+
+    def _status_locked(self):
+        status = super()._status_locked()
+        if self.lookahead is not None:
+            status["order"] = self.lookahead.order
+            status["workspace_rejections"] = self.lookahead.workspace_rejections
+        return status
+
+    def start(self, origin: dict, *, before_start=None) -> None:
         """Connect, have the run accepted, and hand the server the arm.
+
+        A hardware rollout can establish its measured hold after ACCEPT,
+        before START enables the skill server's sender and freshness checks.
+        Returning False from before_start means the operator stopped the run.
 
         Raises :class:`SkillRefused` with the server's reason when it is not
         reachable or refuses; nothing has been sent to the arm by then.
@@ -720,9 +796,16 @@ class SkillGateway(StreamGateway):
                 raise SkillRefused(f"the skill server speaks protocol {metadata.get('protocol')!r}, "
                                    f"this control service {SKILL_PROTOCOL_VERSION}")
             self.server_metadata = metadata
+            profile = ({"agent_mode": "continuous", "profile": self.skill}
+                       if self.continuous else {})
+            gate = self.workspace_gate
+            if (self.continuous and gate is not None
+                    and set(getattr(gate, "sides", ())) == set(self.sides)
+                    and set(getattr(gate, "rig_sides", ())) == set(self.sides)):
+                profile["ordered_targets"] = True
             self._send(ws, {**self._hello, "protocol": SKILL_PROTOCOL_VERSION,
                             "skill": self.skill, "arguments": self.arguments,
-                            "commit": self.commit})
+                            "commit": self.commit, **profile})
             try:
                 # The server reads the rig config and parameters before answering.
                 reply = self._decode(ws.recv(timeout=max(timeout, _SKILL_ACCEPT_TIMEOUT_S)))
@@ -733,6 +816,25 @@ class SkillGateway(StreamGateway):
                 raise SkillRefused(f"the skill server refused {self.skill}: {why}")
             if reply.get("type") != ACCEPT:
                 raise SkillRefused(f"the skill server answered {reply.get('type')!r} to the hello")
+            # The service may have restarted on the same port since preflight.
+            # Refuse a changed contract before sending START or posting a target.
+            if (reply.get("agent_mode") == "continuous") != self.continuous:
+                raise SkillRefused("the skill server changed continuous rollout mode since check")
+            if self.continuous and (
+                reply.get("profile") != self.skill or reply.get("skill") != self.skill
+                or (self.commit and reply.get("commit") != self.commit)
+            ):
+                raise SkillRefused("the skill server changed the checked profile or library commit")
+            if profile.get("ordered_targets") and "ordered_rate_hz" in reply:
+                rate = reply["ordered_rate_hz"]
+                if type(rate) not in (float, int) or not 0 < rate <= self.command_rate_hz:
+                    raise SkillRefused("skill server offered an invalid ordered target rate")
+                # Leave room for validation, the control tick and socket jitter.
+                capacity = min(self._lookahead_steps, max(1, int(self.max_age_ms * rate / 1000) - 2))
+                self.lookahead = TargetWindow(self, origin, rate, capacity)
+            if before_start is not None and not before_start():
+                ws.close()
+                return
         except BaseException:
             try:
                 ws.close()
@@ -740,6 +842,12 @@ class SkillGateway(StreamGateway):
                 pass
             raise
         self.accepted_run = _plain_program(reply, limit=65536) or {}
+        if self.continuous and not self.accepted_run:
+            # A large catalogue or summary must not erase the recording's
+            # identity. Keep the small join keys even when details are omitted.
+            keys = ("launch_id", "profile", "agent_mode", "commit", "library_sha",
+                    "parameters_sha256", "source_sha", "worker_image")
+            self.accepted_run = _plain_program({k: reply[k] for k in keys if k in reply}) or {}
         now = self._clock()
         with self._lock:
             self._reference = {
@@ -753,8 +861,17 @@ class SkillGateway(StreamGateway):
                 key: self.accepted_run.get(key)
                 for key in ("skill", "commit", "dirty", "source_sha", "arguments")
             }
+            if self.continuous:
+                self.client_program.update(skill=None, profile=self.skill,
+                                           launch_id=self.accepted_run.get("launch_id"))
             self.connected_ns = now
-        self._send(ws, {"type": START, "t_ns": int(now),
+        timing = {}
+        if self.lookahead is not None:
+            self.lookahead.start()
+            timing["lookahead_steps"] = self.lookahead.capacity
+            log.info("ordered collision lookahead: %d outstanding at %.1f Hz",
+                     self.lookahead.capacity, rate)
+        self._send(ws, {"type": START, "t_ns": int(now), **timing,
                         "origin": {side: [float(x) for x in q]
                                    for side, (q, _ns) in self._reference.items()}})
         self._connected.set()
@@ -767,5 +884,7 @@ class SkillGateway(StreamGateway):
     def close(self) -> None:
         """End the run on the server and stop reading. Idempotent."""
         self.end(END_STOPPED)
+        if self.lookahead is not None:
+            self.lookahead.close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)

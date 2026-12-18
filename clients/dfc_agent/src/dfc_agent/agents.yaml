@@ -12,3 +12,11 @@ agents:
     provider: openai
     model: gpt-6.2-astra
     api_key_env: OPENAI_API_KEY
+  astra6:
+    provider: openai
+    model: gpt-6-astra
+    api_key_env: OPENAI_API_KEY
+  astra63:
+    provider: openai
+    model: gpt-6.3-astra
+    api_key_env: OPENAI_API_KEY

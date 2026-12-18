@@ -25,6 +25,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sam3-url", default="http://127.0.0.1:28091")
     p.add_argument("--stereo-url", default="http://127.0.0.1:28092")
     p.add_argument("--stereo-fast-url", default="http://127.0.0.1:28093")
+    for tool in ("molmo", "curobo", "cutamp"):
+        p.add_argument(f"--{tool}-url", default="", help=f"DFC service URL (default DFC_{tool.upper()}_URL)")
     p.add_argument("--tool-timeout-s", type=float, default=120.0)
     p.add_argument("--rate-hz", type=float, default=100.0, help="rate targets are sent at")
     p.add_argument("--max-joint-vel", type=float, default=1.0,
@@ -36,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     server = ProgramServer(
         args.runtime_dir, rig=args.rig, sides=args.sides, program_dirs=args.program_dir,
         tools={"sam3_url": args.sam3_url, "stereo_url": args.stereo_url,
+               "molmo_url": args.molmo_url, "curobo_url": args.curobo_url, "cutamp_url": args.cutamp_url,
                "stereo_fast_url": args.stereo_fast_url, "tool_timeout_s": args.tool_timeout_s},
         rate_hz=args.rate_hz, max_joint_vel=args.max_joint_vel,
     )

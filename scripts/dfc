@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Run the checkout's offline tools without reinstalling the platform.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$root/.venv/bin/python" -m dual_flexiv_control.cli "$@"

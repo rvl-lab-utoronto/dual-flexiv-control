@@ -81,6 +81,21 @@ def test_view_from_state_tolerates_a_sparse_push():
     assert view.cameras_down == () and view.pending is None
 
 
+def test_go_home_blocks_launch_and_switch_without_becoming_a_run(monkeypatch):
+    from dual_flexiv_control.dashboard import runner
+
+    view = bus.view_from_state({"state": "moving_home", "rig": "bimanual"}, None)
+    manager = _manager(monkeypatch, detached=False)
+    monkeypatch.setattr(manager, "view", lambda: view)
+    registry = runner.RunRegistry(manager)
+    assert view.busy and not view.run_active and registry.active() is None
+    assert not logic.eval_launchable(view)
+    assert not manager.stop_session() and not manager.restart_session("bimanual", True)
+    for switch in (False, True):
+        with pytest.raises(RuntimeError, match="Go home"):
+            registry.launch(None, "collection", switch=switch)
+
+
 # --- acknowledged commands ---------------------------------------------------------------
 
 
@@ -223,6 +238,86 @@ def test_frame_source_without_a_run_yields_no_frame(monkeypatch, tmp_path):
 # --- pieces that need NiceGUI installed -------------------------------------------------------
 
 
+def test_cancel_next_to_stop_is_bound_to_current_local_eval(monkeypatch):
+    pytest.importorskip("nicegui")
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from dual_flexiv_control.dashboard import page, runner, stx
+
+    manager = _manager(monkeypatch, detached=False)
+    sent, buttons = [], {}
+    monkeypatch.setattr(manager, "send", lambda cmd: sent.append(cmd) or True)
+    monkeypatch.setattr(runner, "_log_event", lambda *args: None)
+    monkeypatch.setattr(stx, "container", lambda **kw: nullcontext())
+    monkeypatch.setattr(stx, "button", lambda label, **kw: buttons.update({kw["key"]: (label, kw)}))
+    view = session.SessionView(state="eval", task="blocks", run_id="session", run_seq=5, run_started_ts=100.)
+    active = SimpleNamespace(phase="eval", status="running")
+    dashboard = page.DashboardPage(SimpleNamespace(
+        registry=runner.RunRegistry(manager), snapshot=bus.Snapshot(view, active=active),
+    ), None, None)
+    dashboard.command = lambda fn, *args: fn(*args)
+    panel = dashboard.skill_panel
+    panel.base = "http://localhost:8000"
+    launch = "a" * 32
+    current = dict(task="blocks", run_id="session", started=101., launch_id=launch, agent_mode="continuous")
+    panel.status = dict(serving_backend="dfc-skill-server", runtime_dir=session._runtime_dir(), current=current)
+    dashboard._build_run_stop()
+    assert list(buttons) == ["run_stop", "run_cancel"]
+    assert buttons["run_cancel"][0] == "Cancel"
+    buttons["run_stop"][1]["on_click"](None)
+    buttons["run_cancel"][1]["on_click"](None)
+    assert sent == [{"cmd": "stop"}, {"cmd": "cancel_eval", "run_id": "session",
+                                      "run_seq": 5, "launch_id": launch}]
+    for mismatch in ({"started": 90.}, {"run_id": "other"}, {"launch_id": "../bad"}, {"task": "other"}):
+        panel.status["current"] = {**current, **mismatch}
+        assert dashboard._review_launch() is None
+    panel.status["current"] = current
+    panel.base = "http://remote:8000"
+    assert dashboard._review_launch() is None
+    panel.base = "http://localhost:8000"
+    buttons.clear()
+    active.status = "stopping"
+    dashboard._build_run_stop()
+    assert list(buttons) == ["run_stop"] and buttons["run_stop"][1]["disabled"]
+
+
+def test_go_home_shows_progress_stop_and_result(monkeypatch):
+    pytest.importorskip("nicegui")
+    from types import SimpleNamespace
+    from dual_flexiv_control.dashboard import page, runner, stx
+
+    manager = _manager(monkeypatch, detached=False)
+    sent, alerts, buttons = [], [], {}
+    monkeypatch.setattr(manager, "send", lambda cmd: sent.append(cmd) or True)
+    monkeypatch.setattr(runner, "_log_event", lambda *args: None)
+    monkeypatch.setattr(stx, "alert", lambda kind, text, *_: alerts.append((kind, text)))
+    monkeypatch.setattr(stx, "button", lambda label, **kw: buttons.update({kw["key"]: kw}))
+    dashboard = page.DashboardPage(SimpleNamespace(
+        registry=runner.RunRegistry(manager), snapshot=bus.Snapshot(session.SessionView(
+            state="moving_home", message="Planning the left arm route home",
+        )),
+    ), None, None)
+    dashboard.command = lambda fn: fn()
+    dashboard._build_home_status()
+    dashboard._build_run_status()
+    assert alerts == [("info", "Planning the left arm route home")]
+    assert dashboard._gripper_disabled() and dashboard._zero_force_disabled()
+    buttons["run_stop"]["on_click"](None)
+    assert sent == [{"cmd": "stop"}]
+    buttons.clear()
+    for message, kind in (
+        ("left home reached", "success"),
+        ("left home stopped", "info"),
+        ("right home refused — static camera", "warning"),
+        ("right home failed — arm disconnected", "error"),
+    ):
+        dashboard.snap = bus.Snapshot(session.SessionView(state="viewing", message=message))
+        dashboard._build_home_status()
+        assert alerts[-1] == (kind, message)
+        assert dashboard._section_message("cameras") is dashboard._section_message("arms") is None
+        assert "run_stop" not in buttons
+
+
 def test_markdown_subset():
     pytest.importorskip("nicegui")
     from dual_flexiv_control.dashboard import stx
@@ -253,8 +348,9 @@ def test_launch_options(monkeypatch):
     pytest.importorskip("nicegui")
     from dual_flexiv_control.dashboard import launch
 
-    monkeypatch.delenv("DFC_SESSION_DETACHED", raising=False)
-    monkeypatch.delenv(launch.RIG_ENV_VAR, raising=False)
+    # Track both assignments even if the parent process has neither variable.
+    monkeypatch.setenv("DFC_SESSION_DETACHED", "0")
+    monkeypatch.setenv(launch.RIG_ENV_VAR, "")
     monkeypatch.setenv(arms.EXTRA_OVERRIDES_ENV_VAR, "runtime.sim=false recording.root=/x")
     args = launch.parse_args(["--rig", "right_wrist", "--sim", "--port", "8600", "--no-pedal"])
     assert (args.port, args.no_pedal, args.host) == (8600, True, "0.0.0.0")

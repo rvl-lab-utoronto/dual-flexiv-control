@@ -14,3 +14,4 @@ image_writer_threads: 4     # async writer threads per camera
 push_to_hub: false          # push to the Hugging Face Hub after each episode
 resume: true                # append to an existing dataset instead of failing
 keyboard: true              # tty keys end/discard/stop episodes (auto-off sans tty)
+repository_paths: {}        # optional name -> local checkout for additional commit IDs

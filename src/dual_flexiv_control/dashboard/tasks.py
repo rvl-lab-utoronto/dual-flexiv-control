@@ -18,11 +18,13 @@ resolve these values, swap :func:`discover_tasks` to use ``hydra.compose``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 from omegaconf import OmegaConf
 import yaml
@@ -34,6 +36,7 @@ CONF_DIR = Path(dual_flexiv_control.__file__).resolve().parent / "conf"
 TASK_GROUP_DIR = CONF_DIR / "task"
 RIG_GROUP_DIR = CONF_DIR / "rig"
 POLICY_GROUP_DIR = CONF_DIR / "policy"
+_write_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,54 @@ def discover_policies(policy_dir: Path = POLICY_GROUP_DIR) -> list[str]:
     return [path.stem for path in sorted(policy_dir.glob("*.yaml")) if selectable(path)]
 
 
+def task_path(task: str) -> Path | None:
+    """Resolve a catalog task to a regular file directly in the local task group."""
+    if not isinstance(task, str) or not re.fullmatch(r"[a-zA-Z0-9_]+", task):
+        return None
+    path = TASK_GROUP_DIR / f"{task}.yaml"
+    return path if path.is_file() and path.resolve() == path else None
+
+
+def _prompt_source(task: str) -> tuple[Path, str, yaml.ScalarNode]:
+    path = task_path(task)
+    if path is None:
+        raise ValueError("Local task file unavailable.")
+    source = path.read_bytes().decode("utf-8")
+    root = yaml.compose(source, Loader=yaml.SafeLoader)
+    if isinstance(root, yaml.MappingNode):
+        fields = [(key, value) for key, value in root.value if key.value == "language_instruction"]
+        if len(fields) == 1:
+            key, node = fields[0]
+            if (isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str"
+                    and node.start_mark.index > key.end_mark.index):
+                return path, source, node
+    raise ValueError("The task needs one explicit text field named language_instruction.")
+
+
+def read_task_prompt(task: str) -> str:
+    return _prompt_source(task)[2].value
+
+
+def save_task_prompt(task: str, prompt: str, *, expected: str) -> None:
+    """Update only the instruction, retaining comments and unrelated edits."""
+    if not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
+        raise ValueError("Enter a non-empty text prompt.")
+    if "${" in prompt or prompt == "???":
+        raise ValueError("Use plain text. Hydra reserves ${…} and ??? for configuration.")
+    path, source, node = _prompt_source(task)
+    if node.value != expected:
+        raise ValueError("The prompt changed elsewhere. Copy your draft and reopen the editor.")
+    start, end = node.start_mark.index, node.end_mark.index
+    # A YAML block scalar can consume the newline before the next key.
+    newline = ""
+    if source[end - 1] == "\n":
+        newline = "\r\n" if source[end - 2:end] == "\r\n" else "\n"
+    rendered = source[:start] + json.dumps(prompt, ensure_ascii=False) + newline + source[end:]
+    if yaml.safe_load(rendered) != {**yaml.safe_load(source), "language_instruction": prompt}:
+        raise ValueError("Could not preserve the task settings. No changes saved.")
+    _write_task(path, source, rendered)
+
+
 def save_start_qpos(
     path: str | Path,
     start_qpos: dict[str, object],
@@ -187,7 +238,7 @@ def save_start_qpos(
     if not start_qpos:
         raise ValueError("at least one arm pose is required")
 
-    source = path.read_text()
+    source = path.read_bytes().decode("utf-8")
     data = yaml.safe_load(source) or {}
     if not isinstance(data, dict):
         raise RuntimeError(f"task config {path.name} is not a YAML object")
@@ -255,20 +306,29 @@ def save_start_qpos(
                 f"in {path.name}"
             )
 
+    _write_task(path, source, rendered)
+    return path
+
+
+def _write_task(path: Path, source: str, rendered: str) -> None:
+    """Atomically replace a task unless another dashboard edit landed first."""
     temp_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w", dir=path.parent, prefix=f".{path.name}.", delete=False
+            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
         ) as tmp:
             temp_path = tmp.name
+            os.fchmod(tmp.fileno(), path.stat().st_mode & 0o777)
             tmp.write(rendered)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(temp_path, path)
+        with _write_lock:
+            if path.is_symlink() or path.read_bytes() != source.encode("utf-8"):
+                raise ValueError("Task settings changed during save. Reopen the task and try again.")
+            os.replace(temp_path, path)
     finally:
         if temp_path is not None and os.path.exists(temp_path):
             os.unlink(temp_path)
-    return path
 
 
 def _replace_start_qpos_block(source: str, poses: dict[str, list[float]], name: str) -> str:

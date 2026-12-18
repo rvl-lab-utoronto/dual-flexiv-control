@@ -147,7 +147,9 @@ def wait_for(predicate, timeout_s=10.0):
 def test_every_package_program_is_an_entry_and_declarations_load_cleanly():
     catalog = Catalog.load()
     programs = {name for name, e in catalog.entries.items() if e.kind == "program"}
-    assert {"hold_home", "wooden_jenga", "jenga_take_block"} <= programs
+    assert {"hold_home", "jenga_stack"} <= programs
+    assert programs.isdisjoint({"wooden_jenga", "wooden_jenga_right",
+                                "wooden_jenga_sweep", "jenga_take_block"})
     assert catalog.problems == []
 
 

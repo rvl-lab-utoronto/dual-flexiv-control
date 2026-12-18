@@ -11,16 +11,16 @@ import time
 
 from dual_flexiv_control.sandbox import Worker, receive, send
 
-from . import inspection_tools
+from . import inspection_tools, model_rpc
 from .shared import receive_streams, send_workspace_streams
 
 _MAX_CODE = 32 << 10
-_MAX_OUTPUT = 12_000
+_MAX_OUTPUT = 64 << 10
 _MAX_ERROR = 3_000
 _MAX_JPEG = 288 << 10
 _MAX_FRAME = inspection_tools.MAX_REQUEST
 _STARTUP_S = 20
-_CELL_S = 10
+_CELL_S = 120
 
 
 def _result(reply):
@@ -42,9 +42,13 @@ def _result(reply):
 class Workspace:
     """Start lazily, keep variables between calls, and never fall back to host execution."""
 
-    def __init__(self, rig, episode, stopped):
+    def __init__(self, rig, episode, stopped, *, depth=None, home=None):
         self.rig = rig
         self.streams = episode.streams
+        self.depth = dict(depth or {})
+        self.home = {side: list(map(float, q)) for side, q in (home or {}).items()}
+        self.instruction = getattr(episode, "instruction", "")
+        self._model_query = model_rpc.host_query(self.streams, rig.sides)
         self.stopped = stopped
         self.worker = None
         self._closed = threading.Event()
@@ -60,10 +64,13 @@ class Workspace:
         deadline = time.monotonic() + _STARTUP_S
         self.worker = Worker(skills.image, skills.inputs(), "workspace",
                              timeout_s=_STARTUP_S, stopped=self._cancelled)
-        send(self.worker.sock, {"digest": skills.digest(), "parameters": self.rig.parameters})
-        send_workspace_streams(self.worker.sock, self.streams, self.rig.sides, self.rig.cameras)
-        if self.worker.receive(deadline - time.monotonic(), max_frame=8192) != {"type": "ready"}:
-            raise RuntimeError("Python workspace did not become ready")
+        send(self.worker.sock, {
+            "digest": skills.digest(), "parameters": self.rig.parameters, "sides": self.rig.sides,
+            "rate_hz": getattr(self.rig, "rate_hz", 100.0), "instruction": self.instruction,
+            "cameras": self.rig.cameras, "home": self.home, "depth": self.depth})
+        send_workspace_streams(self.worker.sock, self.streams, self.rig.sides, self.rig.cameras, self.depth)
+        if self.worker.receive(deadline - time.monotonic(), max_frame=8192) != {"type": "ready", "read_api": 1}:
+            raise RuntimeError("rebuild the worker image for the shared read-only API")
 
     def python(self, code: str) -> dict:
         try:
@@ -82,9 +89,12 @@ class Workspace:
             send(self.worker.sock, {"code": code})
             while True:
                 reply = self.worker.receive(deadline - time.monotonic(), max_frame=_MAX_FRAME)
-                if reply.get("type") != "perception":
+                if reply.get("type") == "model":
+                    model_rpc.respond(self.worker, self._model_query, reply)
+                elif reply.get("type") == "perception":
+                    inspection_tools.respond(self.worker, self.rig.tools, reply, deadline)
+                else:
                     return _result(reply)
-                inspection_tools.respond(self.worker, self.rig.tools, reply, deadline)
         except Exception as exc:
             self._discard()
             return {"output": "", "error": f"Workspace reset: {type(exc).__name__}: {exc}"[:_MAX_ERROR]}
@@ -167,8 +177,14 @@ def _cell(code, namespace):
 
 
 def serve(sock, skills):
-    """Worker entrypoint. Only perception requests and cell results leave the workspace."""
+    """Worker entrypoint with a read-only robot and no action channel."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
     import numpy as np
+
+    from .rig import Rig
+    from .shared import _DepthView
 
     job = receive(sock, timeout=5)
     if job["digest"] != skills.digest():
@@ -176,12 +192,22 @@ def serve(sock, skills):
     sock.settimeout(5)
     streams, _ = receive_streams(sock, {})
     with streams:
-        namespace = {"__name__": "__main__", "np": np, "streams": streams,
-                     "skills": skills, "parameters": job["parameters"],
-                     "tools": inspection_tools.InspectionTools(sock)}
-        send(sock, {"type": "ready"})
+        tools = inspection_tools.InspectionTools(sock)
+        # No action layout or command objects are needed for this rig.
+        layout = SimpleNamespace(sides=job["sides"], action_dof=lambda side: streams.info(f"{side}/q").dim)
+        calibration = Path("/inputs/workspace.json")
+        rig = Rig(layout, cameras=job["cameras"], rate_hz=job["rate_hz"], parameters=job["parameters"],
+                  workspace_file=str(calibration) if calibration.is_file() else None,
+                  tools=tools, skills=skills)
+        robot = rig.robot(job["home"], read_only=True, sensors=streams,
+                          policy_streams=_DepthView(streams, job["depth"]) if job["depth"] else None,
+                          model_query=model_rpc.worker_query(sock, tools._lock))
+        namespace = {"__name__": "__main__", "np": np, "streams": streams, "robot": robot,
+                     "skills": skills, "parameters": robot.parameters, "tools": tools}
+        send(sock, {"type": "ready", "read_api": 1})
         while True:
             request = receive(sock, float("inf"), max_frame=_MAX_CODE + 32)
+            robot._observe(rig.observation(streams, task=job["instruction"], depth=True, partial=True))
             send(sock, _cell(request["code"], namespace))
 
 

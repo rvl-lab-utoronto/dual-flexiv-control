@@ -38,8 +38,23 @@ def run(robot):
 def test_agent_drives_a_simulated_run_through_the_real_service(tmp_path):
     from dfc_policy_client import PolicyClient, Streams
     from dual_flexiv_control.session_socket import SessionClient
+    from dual_flexiv_control.tools.rig_model import base_in_mount
 
     runtime_dir = tmp_path / "runtime"
+    # The simulated gateway also needs a scene. Keep the calibration in
+    # this test's private runtime so it never reads the operator's rig.
+    calibration = runtime_dir / "calibrations" / "static_stereo.json"
+    calibration.parent.mkdir(parents=True)
+    table, camera = np.eye(4), np.diag([1., -1., -1., 1.])
+    # The Rizon bases are tilted. Place the horizontal table in mount coordinates.
+    table[:3, 3] = [0., .65, -.213]
+    camera[:3, 3] = [0., .65, .8]
+    base = np.linalg.inv(base_in_mount("right"))
+    calibration.write_text(json.dumps({
+        "side": "right", "table": {"pose": (base @ table).tolist(), "size": [1.6, .96, .1]},
+        "T_base_camera": (base @ camera).tolist(), "image_size": [64, 48], "baseline_m": .12,
+        "K": [[50, 0, 32], [0, 50, 24], [0, 0, 1]], "T_flange_tcp": np.eye(4).tolist(),
+    }))
     datasets = tmp_path / "datasets"
     overrides = [
         "rig=bimanual", "runtime.sim=true", f"runtime.runtime_dir={runtime_dir}",
@@ -83,7 +98,9 @@ def test_agent_drives_a_simulated_run_through_the_real_service(tmp_path):
             # The camera nodes publish a moment after the session reports viewing.
             cameras, deadline = [], time.monotonic() + 60.0
             while time.monotonic() < deadline:
-                found = sorted(n for n in streams.names() if n.startswith("cam/static"))
+                # Depth now shares the camera prefix. Only RGB views are
+                # synchronized inputs to this JPEG-based program agent.
+                found = sorted(n for n in streams.names() if n in {"cam/static/left", "cam/static/right"})
                 if found and found == cameras:
                     break
                 cameras = found

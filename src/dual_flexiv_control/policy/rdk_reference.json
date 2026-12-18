@@ -1,0 +1,332 @@
+{
+  "entries": {
+    "CoordType": {
+      "doc": "@brief Type of commonly-used reference coordinates.",
+      "signature": "enum class CoordType\n{\n    WORLD, ///< World frame (fixed).\n    TCP,   ///< TCP frame (move with the robot's end effector).\n};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L55-L62"
+    },
+    "Gripper.Move": {
+      "doc": "@brief [Blocking] Move the gripper fingers with position control.\n@param[in] width Target opening width. Valid range: [GripperParams::min_width, GripperParams::max_width]. Unit: \\f$ [m] \\f$.\n@param[in] velocity Closing/opening velocity, cannot be 0. Valid range: [GripperParams::min_vel, GripperParams::max_vel]. Unit: \\f$ [m/s] \\f$.\n@param[in] force_limit Maximum contact force during movement. Valid range: [GripperParams::min_force, GripperParams::max_force]. Unit: \\f$ [N] \\f$.\n@throw std::invalid_argument if any input parameter is outside its valid range.\n@throw std::logic_error if no gripper is enabled.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note This function blocks until the request is successfully delivered.",
+      "signature": "void Move(double width, double velocity, double force_limit);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L133-L146"
+    },
+    "Gripper.params": {
+      "doc": "@brief [Non-blocking] Parameters of the currently enabled gripper.\n@return GripperParams value copy.",
+      "signature": "GripperParams params() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L156-L160"
+    },
+    "Gripper.states": {
+      "doc": "@brief [Non-blocking] Current states data of the enabled gripper.\n@return GripperStates value copy.",
+      "signature": "GripperStates states() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L162-L166"
+    },
+    "GripperParams.max_force": {
+      "doc": "Maximum grasping force [N]",
+      "signature": "double max_force = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L40-L41"
+    },
+    "GripperParams.max_vel": {
+      "doc": "Maximum finger moving velocity [m/s]",
+      "signature": "double max_vel = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L34-L35"
+    },
+    "GripperParams.max_width": {
+      "doc": "Maximum finger opening width [m]",
+      "signature": "double max_width = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L28-L29"
+    },
+    "GripperParams.min_force": {
+      "doc": "Minimum grasping force [N]",
+      "signature": "double min_force = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L37-L38"
+    },
+    "GripperParams.min_vel": {
+      "doc": "Minimum finger moving velocity [m/s]",
+      "signature": "double min_vel = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L31-L32"
+    },
+    "GripperParams.min_width": {
+      "doc": "Minimum finger opening width [m]",
+      "signature": "double min_width = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L25-L26"
+    },
+    "GripperStates.force": {
+      "doc": "Measured finger force. Positive: opening force, negative: closing force. Reads 0 if the enabled gripper has no force sensing capability [N]",
+      "signature": "double force = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L54-L56"
+    },
+    "GripperStates.is_moving": {
+      "doc": "Whether the gripper fingers are moving",
+      "signature": "bool is_moving = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L58-L59"
+    },
+    "GripperStates.width": {
+      "doc": "Measured finger opening width [m]",
+      "signature": "double width = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/gripper.hpp#L51-L52"
+    },
+    "Mode": {
+      "doc": "@enum Mode\n@brief Robot control modes. The robot needs to be switched into the correct control mode before the corresponding commands can be sent. Refer to Flexiv RDK Manual for more details.\n@see Robot::SwitchMode().",
+      "signature": "enum class Mode\n{\n    /** Mode not set */\n    UNKNOWN = 0,\n\n    /**\n     * No operation to execute, the robot holds position and waits for new command.\n     */\n    IDLE,\n\n    /**\n     * Run real-time joint torque control to track continuous commands @1kHz.\n     * @note Real-time (RT) mode.\n     * @see Robot::StreamJointTorque().\n     */\n    RT_JOINT_TORQUE,\n\n    /**\n     * Run real-time joint impedance control to track continuous commands @ 1kHz.\n     * @note Real-time (RT) mode.\n     * @see Robot::StreamJointPosition().\n     */\n    RT_JOINT_IMPEDANCE,\n\n    /**\n     * Run non-real-time joint impedance control to track discrete commands (smoothened by internal\n     * motion generator).\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::SendJointPosition().\n     */\n    NRT_JOINT_IMPEDANCE,\n\n    /**\n     * Run real-time joint position control to track continuous commands @ 1kHz.\n     * @note Real-time (RT) mode.\n     * @see Robot::StreamJointPosition().\n     */\n    RT_JOINT_POSITION,\n\n    /**\n     * Run non-real-time joint position control to track discrete commands (smoothened by internal\n     * motion generator).\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::SendJointPosition().\n     */\n    NRT_JOINT_POSITION,\n\n    /**\n     * Execute pre-configured robot task plans.\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::ExecutePlan().\n     */\n    NRT_PLAN_EXECUTION,\n\n    /**\n     * Execute robot primitives (unit skills).\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::ExecutePrimitive().\n     * @see [Flexiv Primitives](https://www.flexiv.com/primitives/) documentation.\n     */\n    NRT_PRIMITIVE_EXECUTION,\n\n    /**\n     * Run real-time Cartesian motion-force control to track continuous commands @ 1kHz.\n     * @note Real-time (RT) mode.\n     * @see Robot::StreamCartesianMotionForce().\n     */\n    RT_CARTESIAN_MOTION_FORCE,\n\n    /**\n     * Run non-real-time Cartesian motion-force control to track discrete commands, smoothened by\n     * internal motion generator.\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::SendCartesianMotionForce().\n     */\n    NRT_CARTESIAN_MOTION_FORCE,\n\n    /**\n     * Run non-real-time super primitives, i.e. composite tasks that consist of various components\n     * like motion, force, vision, planning, etc.\n     * @note Non-real-time (NRT) mode.\n     * @see Robot::SendCartesianMotionForce().\n     */\n    NRT_SUPER_PRIMITIVE,\n\n    /** Total number of control modes */\n    MODES_CNT,\n};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/mode.hpp#L15-L108"
+    },
+    "Model.C": {
+      "doc": "@brief [Non-blocking] Compute the Coriolis/centripetal matrix in generalized coordinates, i.e. joint space.\n@return Coriolis/centripetal matrix: \\f$ C(q,\\dot{q}) \\in \\mathbb{R}^{n \\times n} \\f$.\n@note Call Update() before this function.",
+      "signature": "Eigen::MatrixXd C();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L89-L95"
+    },
+    "Model.J": {
+      "doc": "@brief [Non-blocking] Compute the Jacobian matrix at the specified frame w.r.t. world frame.\n@param[in] link_name Name of the link whose frame is the specified one.\n@return Jacobian matrix: \\f$ ^{0}J_i \\in \\mathbb{R}^{m \\times n} \\f$.\n@throw std::invalid_argument if [link_name] does not exist.\n@note Call Update() before this function.\n@note Available links can be found in the provided URDF. They are {\"base_link\", \"link1\", \"link2\", \"link3\", \"link4\", \"link5\", \"link6\", \"link7\", \"flange\"}, plus \"tool\" if any flange tool is mounted.",
+      "signature": "Eigen::MatrixXd J(const std::string& link_name);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L115-L125"
+    },
+    "Model.M": {
+      "doc": "@brief [Non-blocking] Compute the mass matrix in generalized coordinates, i.e. joint space.\n@return Symmetric positive definite mass matrix: \\f$ M(q) \\in \\mathbb{S}^{n \\times n}_{++} \\f$. Unit: \\f$ [kgm^2] \\f$.\n@note Call Update() before this function.",
+      "signature": "Eigen::MatrixXd M();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L81-L87"
+    },
+    "Model.Model": {
+      "doc": "@brief [Non-blocking] Instantiate the robot model interface.\n@param[in] robot Reference to the instance of flexiv::rdk::Robot.\n@param[in] gravity_vector Earth's gravity vector in world frame. Default to \\f$ [0.0, 0.0, -9.81]^T \\f$. Unit: \\f$ [m/s^2] \\f$.\n@throw std::runtime_error if the initialization sequence failed.\n@throw std::logic_error if the connected robot does not have an RDK professional license; or the parsed robot model is not supported.",
+      "signature": "Model(const Robot& robot, const Eigen::Vector3d& gravity_vector = Eigen::Vector3d(0.0, 0.0, -9.81));",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L23-L33"
+    },
+    "Model.Reload": {
+      "doc": "@brief [Blocking] Reload (refresh) parameters of the robot model stored locally in this class using the latest data synced from the connected robot. Tool model is also synced.\n@throw std::runtime_error if failed to sync model data.\n@throw std::logic_error if the synced robot model contains invalid data.\n@note This function blocks until the model parameters are synced and reloaded.\n@note This function does not affect the kinematics functions.\n@warning Parameters of the locally-stored robot model must be manually refreshed using this function whenever a physical change is made to the connected robot (e.g. a tool is added or changed). Otherwise the locally computed functions will return incorrect results.",
+      "signature": "void Reload();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L42-L53"
+    },
+    "Model.T": {
+      "doc": "@brief [Non-blocking] Compute the transformation matrix of the specified frame w.r.t. world frame.\n@param[in] link_name Name of the link whose frame is the specified one.\n@return Jacobian matrix: \\f$ ^{0}J_i \\in \\mathbb{R}^{m \\times n} \\f$.\n@throw std::invalid_argument if [link_name] does not exist.\n@note Call Update() before this function.\n@note Available links can be found in the provided URDF. They are {\"base_link\", \"link1\", \"link2\", \"link3\", \"link4\", \"link5\", \"link6\", \"link7\", \"flange\"}, plus \"tool\" if any flange tool is mounted.",
+      "signature": "Eigen::Isometry3d T(const std::string& link_name);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L127-L138"
+    },
+    "Model.Update": {
+      "doc": "@brief [Non-blocking] Update the configuration (posture) of the locally-stored robot model so that the locally computed functions return results based on the updated configuration.\n@param[in] positions Current joint positions: \\f$ q \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad] \\f$.\n@param[in] velocities Current joint velocities: \\f$ \\dot{q} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad/s] \\f$.\n@throw std::invalid_argument if size of any input vector does not match robot DoF.",
+      "signature": "void Update(const std::vector<double>& positions, const std::vector<double>& velocities);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L55-L64"
+    },
+    "Model.c": {
+      "doc": "@brief [Non-blocking] Compute the Coriolis force vector in generalized coordinates, i.e. joint space.\n@return Coriolis force vector: \\f$ c(q,\\dot{q}) \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [Nm] \\f$.\n@note Call Update() before this function.",
+      "signature": "Eigen::VectorXd c();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L105-L112"
+    },
+    "Model.dJ": {
+      "doc": "@brief [Non-blocking] Compute the time derivative of Jacobian matrix at the specified frame w.r.t. world frame.\n@param[in] link_name Name of the link whose frame is the specified one.\n@return Time derivative of the Jacobian matrix: \\f$ ^{0}\\dot{J_i} \\in \\mathbb{R}^{m \\times n} \\f$.\n@throw std::invalid_argument if [link_name] does not exist.\n@note Call Update() before this function.\n@note Available links can be found in the provided URDF. They are {\"base_link\", \"link1\", \"link2\", \"link3\", \"link4\", \"link5\", \"link6\", \"link7\", \"flange\"}, plus \"tool\" if any flange tool is mounted.",
+      "signature": "Eigen::MatrixXd dJ(const std::string& link_name);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L67-L79"
+    },
+    "Model.g": {
+      "doc": "@brief [Non-blocking] Compute the gravity force vector in generalized coordinates, i.e. joint space.\n@return Gravity force vector: \\f$ g(q) \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [Nm] \\f$.\n@note Call Update() before this function.",
+      "signature": "Eigen::VectorXd g();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L97-L103"
+    },
+    "Model.link_names": {
+      "doc": "@brief [Non-blocking] Names of all links in the robot model.\n@return Names vector in the same order as the robot's kinematic chain.",
+      "signature": "std::vector<std::string> link_names() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/model.hpp#L36-L40"
+    },
+    "OperationalStatus": {
+      "doc": "@brief Operational status of the robot. Except for the first two, the other enumerators indicate the cause of the robot being not ready to operate.\n@see Robot::operational_status().",
+      "signature": "enum class OperationalStatus\n{\n    UNKNOWN = 0,        ///< Unkown status.\n    READY,              ///< Ready to be operated.\n    BOOTING,            ///< System still booting, please wait.\n    ESTOP_NOT_RELEASED, ///< E-Stop is not released.\n    NOT_ENABLED,        ///< Not enabled, call Enable() to send the signal.\n    RELEASING_BRAKE,    ///< Brake release in progress, please wait.\n    MINOR_FAULT,        ///< Minor fault occurred, call ClearFault() to try clearing it.\n    CRITICAL_FAULT,     ///< Critical fault occurred, call ClearFault() to try clearing it.\n    IN_REDUCED_STATE,   ///< In reduced state, see reduced().\n    IN_RECOVERY_STATE,  ///< In recovery state, see recovery().\n    IN_MANUAL_MODE,     ///< In Manual mode, need to switch to Auto (Remote) mode.\n    IN_AUTO_MODE,       ///< In regular Auto mode, need to switch to Auto (Remote) mode.\n};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L34-L53"
+    },
+    "Robot.SendCartesianMotionForce": {
+      "doc": "@brief [Non-blocking] Discretely send Cartesian motion and/or force commands for the robot to track using its unified motion-force controller, which allows doing force control in zero or more Cartesian axes and motion control in the rest axes. The robot's internal motion generator will smoothen the discrete commands.\n@param[in] pose Target TCP pose in world frame: \\f$ {^{O}T_{TCP}}_{d} \\in \\mathbb{R}^{7 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ position and \\f$ \\mathbb{R}^{4 \\times 1} \\f$ quaternion: \\f$ [x, y, z, q_w, q_x, q_y, q_z]^T \\f$. Unit: \\f$ [m]:[] \\f$.\n@param[in] wrench Target TCP wrench (force and moment) in the force control reference frame (configured by SetForceControlFrame()): \\f$ ^{0}F_d \\in \\mathbb{R}^{6 \\times 1} \\f$. The robot will track the target wrench using an explicit force controller. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ force and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ moment: \\f$ [f_x, f_y, f_z, m_x, m_y, m_z]^T \\f$. Unit: \\f$ [N]:[Nm] \\f$.\n@param[in] velocity Target TCP velocity (linear and angular) in world frame when reaching the target pose specified above: \\f$ ^{0}\\dot{x}_d \\in \\mathbb{R}^{6 \\times 1} \\f$. Providing properly calculated target velocity can improve the robot's overall tracking performance at the cost of reduced robustness. Leaving this input 0 can maximize robustness at the cost of reduced tracking performance. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ linear and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ angular velocity. Unit: \\f$ [m/s]:[rad/s] \\f$.\n@param[in] max_linear_vel Maximum Cartesian linear velocity when moving to the target pose. A safe value is provided as default. Unit: \\f$ [m/s] \\f$.\n@param[in] max_angular_vel Maximum Cartesian angular velocity when moving to the target pose. A safe value is provided as default. Unit: \\f$ [rad/s] \\f$.\n@param[in] max_linear_acc Maximum Cartesian linear acceleration when moving to the target pose. A safe value is provided as default. Unit: \\f$ [m/s^2] \\f$.\n@param[in] max_angular_acc Maximum Cartesian angular acceleration when moving to the target pose. A safe value is provided as default. Unit: \\f$ [rad/s^2] \\f$.\n@throw std::invalid_argument if any of the last 4 input parameters is not positive.\n@throw std::logic_error if robot is not in the correct control mode.\n@note Applicable control modes: NRT_CARTESIAN_MOTION_FORCE, NRT_SUPER_PRIMITIVE.\n@warning Same as Flexiv Elements, the target wrench is expressed as wrench sensed at TCP instead of wrench exerted by TCP. E.g. commanding f_z = +5 N will make the end-effector move towards -Z direction, so that upon contact, the sensed force will be +5 N.\n@par How to achieve pure motion control? Use SetForceControlAxis() to disable force control for all Cartesian axes to achieve pure motion control. This function does pure motion control by default.\n@par How to achieve pure force control? Use SetForceControlAxis() to enable force control for all Cartesian axes to achieve pure force control, active or passive.\n@par How to achieve unified motion-force control? Use SetForceControlAxis() to enable force control for one or more Cartesian axes and leave the rest axes motion-controlled, then provide target pose for the motion-controlled axes and target wrench for the force-controlled axes.\n@see SetCartesianImpedance(), SetMaxContactWrench(), SetNullSpacePosture(), SetForceControlAxis(), SetForceControlFrame(), SetPassiveForceControl().",
+      "signature": "void SendCartesianMotionForce(const std::array<double, kPoseSize>& pose, const std::array<double, kCartDoF>& wrench = {}, const std::array<double, kCartDoF>& velocity = {}, double max_linear_vel = 0.5, double max_angular_vel = 1.0, double max_linear_acc = 2.0, double max_angular_acc = 5.0);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L620-L669"
+    },
+    "Robot.SendJointPosition": {
+      "doc": "@brief [Non-blocking] Discretely send joint position and velocity commands to the robot. The robot's internal motion generator will smoothen the discrete commands, which are tracked by either the joint impedance controller or the joint position controller, depending on the control mode.\n@param[in] positions Target joint positions: \\f$ q_d \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad] \\f$.\n@param[in] velocities Target joint velocities: \\f$ \\dot{q}_d \\in \\mathbb{R}^{n \\times 1} \\f$. Each joint will maintain this amount of velocity when it reaches the target position. Unit: \\f$ [rad/s] \\f$.\n@param[in] max_vel Maximum joint velocities for the planned trajectory: \\f$ \\dot{q}_{max} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad/s] \\f$.\n@param[in] max_acc Maximum joint accelerations for the planned trajectory: \\f$ \\ddot{q}_{max} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad/s^2] \\f$.\n@throw std::invalid_argument if size of any input vector does not match robot DoF, or [max_vel] or [max_acc] contains any non-positive value.\n@throw std::logic_error if robot is not in the correct control mode.\n@note Applicable control modes: NRT_JOINT_IMPEDANCE, NRT_JOINT_POSITION.\n@warning Calling this function a second time while the motion from the previous call is still ongoing will trigger an online re-planning of the joint trajectory, such that the previous command is aborted and the new command starts to execute.\n@see SetJointImpedance().",
+      "signature": "void SendJointPosition(const std::vector<double>& positions, const std::vector<double>& velocities, const std::vector<double>& max_vel, const std::vector<double>& max_acc);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L490-L515"
+    },
+    "Robot.SetCartesianImpedance": {
+      "doc": "@brief [Blocking] Set impedance properties of the robot's Cartesian motion controller used in the Cartesian motion-force control modes.\n@param[in] K_x Cartesian motion stiffness: \\f$ K_x \\in \\mathbb{R}^{6 \\times 1} \\f$. Setting motion stiffness of a motion-controlled Cartesian axis to 0 will make this axis free-floating. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ linear stiffness and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ angular stiffness: \\f$ [k_x, k_y, k_z, k_{Rx}, k_{Ry}, k_{Rz}]^T \\f$. Valid range: [0, RobotInfo::K_x_nom]. Unit: \\f$ [N/m]:[Nm/rad] \\f$.\n@param[in] Z_x Cartesian motion damping ratio: \\f$ Z_x \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ linear damping ratio and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ angular damping ratio: \\f$ [\\zeta_x, \\zeta_y, \\zeta_z, \\zeta_{Rx}, \\zeta_{Ry}, \\zeta_{Rz}]^T \\f$. Valid range: [0.3, 0.8]. The nominal (safe) value is provided as default.\n@throw std::invalid_argument if [K_x] or [Z_x] contains any value outside the valid range.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note Applicable control modes: RT_CARTESIAN_MOTION_FORCE, NRT_CARTESIAN_MOTION_FORCE, NRT_SUPER_PRIMITIVE.\n@note This function blocks until the request is successfully delivered.\n@warning Changing damping ratio [Z_x] to a non-nominal value may lead to performance and stability issues, please use with caution.",
+      "signature": "void SetCartesianImpedance(const std::array<double, kCartDoF>& K_x, const std::array<double, kCartDoF>& Z_x = {0.7, 0.7, 0.7, 0.7, 0.7, 0.7});",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L671-L693"
+    },
+    "Robot.SetForceControlAxis": {
+      "doc": "@brief [Blocking] Set Cartesian axes to enable force control while in the Cartesian motion-force control modes. Axes not enabled for force control will be motion-controlled.\n@param[in] enabled_axes Flags to enable/disable force control for certain Cartesian axes in the force control reference frame (configured by SetForceControlFrame()). The axis order is \\f$ [X, Y, Z, Rx, Ry, Rz] \\f$.\n@param[in] max_linear_vel For linear Cartesian axes that are enabled for force control, limit the moving velocity to these values as a protection mechanism in case of contact loss. The axis order is \\f$ [X, Y, Z] \\f$. Valid range: [0.005, 2.0]. Unit: \\f$ [m/s] \\f$.\n@throw std::invalid_argument if [max_linear_vel] contains any value outside the valid range.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note Applicable control modes: RT_CARTESIAN_MOTION_FORCE, NRT_CARTESIAN_MOTION_FORCE, NRT_SUPER_PRIMITIVE.\n@note This function blocks until the request is successfully delivered.\n@note If not set, force control is disabled for all Cartesian axes by default.\n@warning The maximum linear velocity protection for force control axes is only effective under active force control (i.e. passive force control disabled), see SetPassiveForceControl().",
+      "signature": "void SetForceControlAxis(const std::array<bool, kCartDoF>& enabled_axes, const std::array<double, kCartDoF / 2>& max_linear_vel = {1.0, 1.0, 1.0});",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L765-L786"
+    },
+    "Robot.SetForceControlFrame": {
+      "doc": "@brief [Blocking] Set reference frame for force control while in the Cartesian motion-force control modes. The force control frame is defined by specifying its transformation with regard to the root coordinate.\n@param[in] root_coord Reference coordinate of [T_in_root].\n@param[in] T_in_root Transformation from [root_coord] to the user-defined force control frame: \\f$ ^{root}T_{force} \\in \\mathbb{R}^{7 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ position and \\f$ \\mathbb{R}^{4 \\times 1} \\f$ quaternion: \\f$ [x, y, z, q_w, q_x, q_y, q_z]^T \\f$. Unit: \\f$ [m]:[] \\f$. If root coordinate is a fixed one (e.g. WORLD), then the force control frame will also be fixed; if root coordinate is a moving one (e.g. TCP), then the force control frame will also be moving with the root coordinate. An identity transformation is provided as default.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note Applicable control modes: RT_CARTESIAN_MOTION_FORCE, NRT_CARTESIAN_MOTION_FORCE, NRT_SUPER_PRIMITIVE.\n@note This function blocks until the request is successfully delivered.\n@note If not set, the robot will use WORLD origin as the force control frame by default.\n@par Force control frame In Cartesian motion-force control modes, the reference frame of motion control is always the world frame, but the reference frame of force control can be an arbitrary one. While the world frame is the commonly used global coordinate, the current TCP frame is a dynamic local coordinate whose transformation with regard to the world frame changes as the robot TCP moves. When using world frame with no transformation as the force control frame, the force-controlled axes and motion-controlled axes are guaranteed to be orthogonal. Otherwise, the force-controlled axes and motion-controlled axes are NOT guaranteed to be orthogonal because different reference frames are used. In this case, it's recommended but not required to set the target pose such that the actual robot motion direction(s) are orthogonal to force direction(s). If they are not orthogonal, the motion control's vector component(s) in the force direction(s) will be eliminated.",
+      "signature": "void SetForceControlFrame(CoordType root_coord, const std::array<double, kPoseSize>& T_in_root = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0});",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L788-L820"
+    },
+    "Robot.SetJointImpedance": {
+      "doc": "@brief [Blocking] Set impedance properties of the robot's joint motion controller used in the joint impedance control modes.\n@param[in] K_q Joint motion stiffness: \\f$ K_q \\in \\mathbb{R}^{n \\times 1} \\f$. Setting motion stiffness of a joint axis to 0 will make this axis free-floating. Valid range: [0, RobotInfo::K_q_nom]. Unit: \\f$ [Nm/rad] \\f$.\n@param[in] Z_q Joint motion damping ratio: \\f$ Z_q \\in \\mathbb{R}^{n \\times 1} \\f$. Valid range: [0.3, 0.8]. The default value 0.7 will be used if left empty.\n@throw std::invalid_argument if [K_q] or [Z_q] contains any value outside the valid range or size of any input vector does not match robot DoF.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note Applicable control modes: RT_JOINT_IMPEDANCE, NRT_JOINT_IMPEDANCE.\n@note This function blocks until the request is successfully delivered.\n@warning Changing damping ratio [Z_q] to a non-nominal value may lead to performance and stability issues, please use with caution.",
+      "signature": "void SetJointImpedance(const std::vector<double>& K_q, const std::vector<double>& Z_q = {});",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L517-L534"
+    },
+    "Robot.SetMaxContactWrench": {
+      "doc": "@brief [Blocking] Set maximum contact wrench for the motion control part of the Cartesian motion-force control modes. The controller will regulate its output to maintain contact wrench (force and moment) with the environment under the set values.\n@param[in] max_wrench Maximum contact wrench (force and moment): \\f$ F_{max} \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ maximum force and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ maximum moment: \\f$ [f_x, f_y, f_z, m_x, m_y, m_z]^T \\f$. Unit: \\f$ [N]:[Nm] \\f$.\n@throw std::invalid_argument if [max_wrench] contains any negative value.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note The maximum contact wrench regulation only applies to the motion control part.\n@note Applicable control modes: RT_CARTESIAN_MOTION_FORCE, NRT_CARTESIAN_MOTION_FORCE, NRT_SUPER_PRIMITIVE.\n@note This function blocks until the request is successfully delivered.\n@warning The maximum contact wrench regulation cannot be enabled if any of the rotational Cartesian axes is enabled for moment control.",
+      "signature": "void SetMaxContactWrench(const std::array<double, kCartDoF>& max_wrench);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L695-L713"
+    },
+    "Robot.SetPassiveForceControl": {
+      "doc": "@brief [Blocking] Enable or disable passive force control for the Cartesian motion-force control modes. When enabled, an open-loop force controller will be used to feed forward the target wrench, i.e. passive force control. When disabled, a closed-loop force controller will be used to track the target wrench, i.e. active force control.\n@param[in] is_enabled True: enable; false: disable. By default, passive force control is disabled and active force control is used.\n@throw std::logic_error if robot is not in the correct control mode.\n@throw std::runtime_error if failed to deliver the request to the connected robot.\n@note Applicable control modes: IDLE.\n@note This function blocks until the request is successfully delivered.\n@note If not set, the passive force control is disabled by default.\n@par Difference between active and passive force control Active force control uses a feedback loop to reduce the error between target wrench and measured wrench. This method results in better force tracking performance, but at the cost of additional Cartesian damping which could potentially decrease motion tracking performance. On the other hand, passive force control simply feeds forward the target wrench. This methods results in worse force tracking performance, but is more robust and does not introduce additional Cartesian damping. The choice of active or passive force control depends on the actual application.",
+      "signature": "void SetPassiveForceControl(bool is_enabled);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L822-L843"
+    },
+    "Robot.Stop": {
+      "doc": "@brief [Blocking] Stop the robot and transit its control mode to IDLE.\n@throw std::runtime_error if failed to stop the robot.\n@note This function blocks until the robot comes to a complete stop.",
+      "signature": "void Stop();",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L207-L212"
+    },
+    "Robot.SwitchMode": {
+      "doc": "@brief [Blocking] Switch the robot to a new control mode and wait for the mode transition to finish.\n@param[in] mode Mode enum.\n@throw std::invalid_argument if the requested mode is invalid or unlicensed.\n@throw std::logic_error if robot is in an unknown control mode or is not operational.\n@throw std::runtime_error if failed to transit the robot into the specified control mode after several attempts.\n@note This function blocks until the robot has successfully transited into the specified control mode.\n@warning If the robot is still moving when this function is called, it will automatically stop before making the mode transition.",
+      "signature": "void SwitchMode(Mode mode);",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L192-L205"
+    },
+    "Robot.estop_released": {
+      "doc": "@brief [Non-blocking] Whether the emergency stop (E-stop) is released.\n@return True: released; false: pressed.",
+      "signature": "bool estop_released() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L149-L153"
+    },
+    "Robot.info": {
+      "doc": "@brief [Non-blocking] General information about the robot.\n@return Value copy of RobotInfo struct.",
+      "signature": "RobotInfo info() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L70-L74"
+    },
+    "Robot.mode": {
+      "doc": "@brief [Non-blocking] Current control mode of the robot.\n@return Mode enum.",
+      "signature": "Mode mode() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L76-L80"
+    },
+    "Robot.operational": {
+      "doc": "@brief [Non-blocking] Whether the robot is ready to be operated, which requires the following conditions to be met: enabled, brakes fully released, in auto mode, no fault, and not in reduced state.\n@return True: operational (operational_status() == READY); false: not operational.\n@warning The robot won't execute any user command until it's ready to be operated.",
+      "signature": "bool operational() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L94-L101"
+    },
+    "Robot.operational_status": {
+      "doc": "@brief [Non-blocking] Current operational status of the robot.\n@return OperationalStatus enum.",
+      "signature": "OperationalStatus operational_status() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L103-L107"
+    },
+    "Robot.states": {
+      "doc": "@brief [Non-blocking] Current states data of the robot.\n@return Value copy of RobotStates struct.",
+      "signature": "RobotStates states() const;",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/robot.hpp#L82-L86"
+    },
+    "RobotInfo.K_q_nom": {
+      "doc": "Nominal motion stiffness of the joint impedance control modes: \\f$ K_q^{nom} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [Nm/rad] \\f$.",
+      "signature": "std::vector<double> K_q_nom = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L137-L139"
+    },
+    "RobotInfo.K_x_nom": {
+      "doc": "Nominal motion stiffness of the Cartesian motion-force control modes: \\f$ K_x^{nom} \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ linear stiffness and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ angular stiffness: \\f$ [k_x, k_y, k_z, k_{Rx}, k_{Ry}, k_{Rz}]^T \\f$. Unit: \\f$ [N/m]:[Nm/rad] \\f$.",
+      "signature": "std::array<double, kCartDoF> K_x_nom = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L131-L135"
+    },
+    "RobotInfo.q_max": {
+      "doc": "Upper software limits of joint positions: \\f$ q_{max} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad] \\f$.",
+      "signature": "std::vector<double> q_max = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L145-L147"
+    },
+    "RobotInfo.q_min": {
+      "doc": "Lower software limits of joint positions: \\f$ q_{min} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [rad] \\f$.",
+      "signature": "std::vector<double> q_min = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L141-L143"
+    },
+    "RobotStates.dq": {
+      "doc": "Measured joint velocities of the full system using link-side encoder: \\f$ \\dot{q} \\in \\mathbb{R}^{n \\times 1} \\f$. This is the direct but more noisy measurement of joint velocities. Unit: \\f$ [rad/s] or [m/s] \\f$.\n@note If a joint has only one encoder, then \\f$ \\dot{\\theta} = \\dot{q} \\f$.",
+      "signature": "std::vector<double> dq = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L189-L195"
+    },
+    "RobotStates.dtheta": {
+      "doc": "Measured joint velocities of the full system using motor-side encoder: \\f$ \\dot{\\theta} \\in \\mathbb{R}^{n \\times 1} \\f$. This is the indirect but less noisy measurement of joint velocities. Unit: \\f$ [rad/s] or [m/s] \\f$.\n@note If a joint has only one encoder, then \\f$ \\dot{\\theta} = \\dot{q} \\f$.",
+      "signature": "std::vector<double> dtheta = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L197-L203"
+    },
+    "RobotStates.ext_wrench_in_tcp": {
+      "doc": "Estimated external wrench w.r.t. TCP frame, applied on TCP: \\f$ ^{TCP}F_{ext} \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ force and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ moment: \\f$ [f_x, f_y, f_z, m_x, m_y, m_z]^T \\f$. Unit: \\f$ [N]:[Nm] \\f$.",
+      "signature": "std::array<double, kCartDoF> ext_wrench_in_tcp = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L279-L285"
+    },
+    "RobotStates.ext_wrench_in_tcp_raw": {
+      "doc": "Unfiltered version of ext_wrench_in_tcp. The data is more noisy but has no filter latency.",
+      "signature": "std::array<double, kCartDoF> ext_wrench_in_tcp_raw = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L295-L298"
+    },
+    "RobotStates.ext_wrench_in_world": {
+      "doc": "Estimated external wrench w.r.t. world frame, applied on TCP: \\f$ ^{0}F_{ext} \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ force and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ moment: \\f$ [f_x, f_y, f_z, m_x, m_y, m_z]^T \\f$. Unit: \\f$ [N]:[Nm] \\f$.",
+      "signature": "std::array<double, kCartDoF> ext_wrench_in_world = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L287-L293"
+    },
+    "RobotStates.ext_wrench_in_world_raw": {
+      "doc": "Unfiltered version of ext_wrench_in_world The data is more noisy but has no filter latency.",
+      "signature": "std::array<double, kCartDoF> ext_wrench_in_world_raw = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L300-L303"
+    },
+    "RobotStates.flange_pose": {
+      "doc": "Measured flange pose w.r.t. world frame: \\f$ ^{O}T_{flange} \\in \\mathbb{R}^{7 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ position and \\f$ \\mathbb{R}^{4 \\times 1} \\f$ quaternion: \\f$ [x, y, z, q_w, q_x, q_y, q_z]^T \\f$. Unit: \\f$ [m]:[] \\f$.",
+      "signature": "std::array<double, kPoseSize> flange_pose = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L264-L269"
+    },
+    "RobotStates.ft_sensor_raw": {
+      "doc": "Force-torque (FT) sensor raw reading in flange frame: \\f$ ^{flange}F_{raw} \\in \\mathbb{R}^{6 \\times 1} \\f$. The value is 0 if no FT sensor is installed. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ force and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ moment: \\f$ [f_x, f_y, f_z, m_x, m_y, m_z]^T \\f$. Unit: \\f$ [N]:[Nm] \\f$.",
+      "signature": "std::array<double, kCartDoF> ft_sensor_raw = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L271-L277"
+    },
+    "RobotStates.q": {
+      "doc": "Measured joint positions of the full system using link-side encoder: \\f$ q \\in \\mathbb{R}^{n \\times 1} \\f$. This is the direct measurement of joint positions. Unit: \\f$ [rad] or [m] \\f$.\n@note If a joint has only one encoder, then \\f$ \\theta = q \\f$.",
+      "signature": "std::vector<double> q = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L173-L178"
+    },
+    "RobotStates.tau": {
+      "doc": "Measured joint torques of the full system: \\f$ \\tau \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [Nm] \\f$.\n@note If a joint has no torque measurement, the corresponding value will be 0.",
+      "signature": "std::vector<double> tau = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L205-L210"
+    },
+    "RobotStates.tau_des": {
+      "doc": "Desired joint torques of the full system: \\f$ \\tau_{d} \\in \\mathbb{R}^{n \\times 1} \\f$. Compensation of nonlinear dynamics (gravity, centrifugal, and Coriolis) is excluded. Unit: \\f$ [Nm] \\f$.\n@note If a joint has no torque control capability, the corresponding value will be 0.",
+      "signature": "std::vector<double> tau_des = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L212-L218"
+    },
+    "RobotStates.tau_dot": {
+      "doc": "Numerical derivative of measured joint torques of the full system: \\f$ \\dot{\\tau} \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [Nm/s] \\f$.\n@note If a joint has no torque measurement, the corresponding value will be 0.",
+      "signature": "std::vector<double> tau_dot = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L220-L225"
+    },
+    "RobotStates.tau_ext": {
+      "doc": "Estimated external joint torques of the full system: \\f$ \\hat \\tau_{ext} \\in \\mathbb{R}^{n \\times 1} \\f$. Produced by any external contact (with robot body or end-effector) that does not belong to the known robot model. Unit: \\f$ [Nm] \\f$.\n@note If a joint has no torque measurement, the corresponding value will be 0.",
+      "signature": "std::vector<double> tau_ext = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L227-L233"
+    },
+    "RobotStates.tau_interact": {
+      "doc": "Estimated interaction joint torques of the full system: \\f$ \\hat \\tau_{int} \\in \\mathbb{R}^{n \\times 1} \\f$. Produced by any interaction forces at the TCP. Unit: \\f$ [Nm] \\f$.\n@note If a joint has no torque measurement, the corresponding value will be 0.",
+      "signature": "std::vector<double> tau_interact = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L235-L240"
+    },
+    "RobotStates.tcp_pose": {
+      "doc": "Measured TCP pose w.r.t. world frame: \\f$ ^{O}T_{TCP} \\in \\mathbb{R}^{7 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ position and \\f$ \\mathbb{R}^{4 \\times 1} \\f$ quaternion: \\f$ [x, y, z, q_w, q_x, q_y, q_z]^T \\f$. Unit: \\f$ [m]:[] \\f$.",
+      "signature": "std::array<double, kPoseSize> tcp_pose = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L249-L254"
+    },
+    "RobotStates.tcp_vel": {
+      "doc": "Measured TCP velocity w.r.t. world frame: \\f$ ^{O}\\dot{X} \\in \\mathbb{R}^{6 \\times 1} \\f$. Consists of \\f$ \\mathbb{R}^{3 \\times 1} \\f$ linear velocity and \\f$ \\mathbb{R}^{3 \\times 1} \\f$ angular velocity: \\f$ [v_x, v_y, v_z, \\omega_x, \\omega_y, \\omega_z]^T \\f$. Unit: \\f$ [m/s]:[rad/s] \\f$.",
+      "signature": "std::array<double, kCartDoF> tcp_vel = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L256-L262"
+    },
+    "RobotStates.temperature": {
+      "doc": "Measured joint temperatures of the full system: \\f$ temp \\in \\mathbb{R}^{n \\times 1} \\f$. Unit: \\f$ [\u00b0C] \\f$.\n@note If a joint has no temperature measurement, the corresponding value will be 0.",
+      "signature": "std::vector<double> temperature = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L242-L247"
+    },
+    "RobotStates.theta": {
+      "doc": "Measured joint positions of the full system using motor-side encoder: \\f$ \\theta \\in \\mathbb{R}^{n \\times 1} \\f$. This is the indirect measurement of joint positions. \\f$ \\theta = q + \\Delta \\f$, where \\f$ \\Delta \\f$ is the joint's internal deflection between motor and link. Unit: \\f$ [rad] or [m] \\f$.\n@note If a joint has only one encoder, then \\f$ \\theta = q \\f$.",
+      "signature": "std::vector<double> theta = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L180-L187"
+    },
+    "RobotStates.timestamp": {
+      "doc": "Current time since epoch of the robot system. The pair consists of {seconds since epoch, nanoseconds since last full second}",
+      "signature": "std::pair<int, int> timestamp = {};",
+      "url": "https://github.com/flexivrobotics/flexiv_rdk/blob/a2dcedc637dc413b0e51c1b6442a614874d60f33/include/flexiv/rdk/data.hpp#L169-L171"
+    }
+  },
+  "notice": "Copyright (C) 2016-2025 Flexiv Ltd. All Rights Reserved. Apache-2.0. Extracted and reformatted from the Flexiv RDK headers by scripts/build_rdk_docs.py. See LICENSE.flexiv-rdk.",
+  "revision": "a2dcedc637dc413b0e51c1b6442a614874d60f33",
+  "version": "1.8.0"
+}

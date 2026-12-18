@@ -65,10 +65,15 @@ def controller_args(
     factr_shm: str | None = None,
     command_eef_shm: str | None = None,
     command_q_shm: str | None = None,
+    control_report: Path | None = None,
+    controller_shm: str | None = None,
+    controller_applied_shm: str | None = None,
 ) -> list[str]:
     """Build the sidecar argv without a shell (values remain literal)."""
     args = [str(executable)]
     _add(args, "--serial", arm.serial)
+    if control_report is not None:
+        _add(args, "--control-report", control_report)
     _add(args, "--dof", arm.dof)
     if arm.tool_name:
         _add(args, "--tool-name", arm.tool_name)
@@ -111,6 +116,19 @@ def controller_args(
     _add(args, "--verbose", int(arm.verbose_rdk))
     _add(args, "--max-joint-vel", coeffs.max_joint_vel)
     _add(args, "--max-joint-acc", coeffs.max_joint_acc)
+    if (controller_shm is None) != (controller_applied_shm is None):
+        raise ValueError("both dynamic controller channels are required")
+    if controller_shm is not None:
+        _add(args, "--controller-shm", controller_shm)
+        _add(args, "--controller-applied-shm", controller_applied_shm)
+        limits = coeffs.max_contact_wrench
+        _add(args, "--max-contact-wrench", _vector(
+            [40.0] * 3 + [12.0] * 3 if limits is None else limits
+        ))
+        _add(args, "--max-linear-vel", coeffs.max_linear_vel)
+        _add(args, "--max-angular-vel", coeffs.max_angular_vel)
+        _add(args, "--max-linear-acc", coeffs.max_linear_acc)
+        _add(args, "--max-angular-acc", coeffs.max_angular_acc)
     _add(args, "--control-mode", control.mode)
     _add(args, "--control-rate", arm.rate_hz)
     if control.mode != "NRT_JOINT_IMPEDANCE":
@@ -150,9 +168,31 @@ def controller_args(
     return args
 
 
-def run_controller(args: list[str], stop_event) -> None:
+def require_dynamic_controller(executable: Path) -> None:
+    """Reject stale binaries which ignore the new channel flags before handoff."""
+    try:
+        result = subprocess.run(
+            [str(executable), "--controller-protocol"],
+            capture_output=True, check=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            "native controller protocol probe failed; rebuild native/flexiv_rt_controller"
+        ) from exc
+    if result.stdout.strip() != b"dfc-dynamic-controller-v1":
+        raise RuntimeError("native controller does not support dynamic control protocol v1")
+
+
+def run_controller(args: list[str], stop_event, *, model_socket=None) -> None:
     """Run until STOP/deadman or process shutdown, then require a clean exit."""
-    process = subprocess.Popen(args)
+    if model_socket is None:
+        process = subprocess.Popen(args)
+    else:
+        # Retain only the parent endpoint after spawn so an exited controller
+        # produces immediate EOF, even while the arm process is polling it.
+        with model_socket:
+            fd = model_socket.fileno()
+            process = subprocess.Popen([*args, "--model-fd", str(fd)], pass_fds=(fd,))
     try:
         while process.poll() is None:
             if stop_event.is_set():

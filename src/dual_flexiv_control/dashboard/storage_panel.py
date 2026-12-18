@@ -769,6 +769,10 @@ class StoragePanel:
         def draw_tail() -> None:
             tail = tail_holder["el"]
             tail.clear()
+            if state.get("moving"):
+                with tail:
+                    stx.caption("Moving and validating the selected recordings…")
+                return
             destinations, name_error = resolve()
             locked = self.recording_locked()
             with tail:
@@ -833,19 +837,27 @@ class StoragePanel:
             draw_tail()
 
         async def move() -> None:
+            # A second click can otherwise queue a second move of the old paths.
+            if state.get("moving"):
+                return
+            state["moving"] = True
             tail_holder["error"] = None
             new = state["mode"] == "New storage path"
+            task_name = state["name"] if new else None
+            existing = None if new else dict(state["existing"])
+            draw_tail()
             self._toast("Building and validating the moved recordings…", "⏳")
             try:
                 result = await run.io_bound(
                     lambda: _storage.move_episodes_to_task(
                         _storage.collection_root(),
                         [(dataset_by_repo[repo], indices) for repo, indices in selections.items()],
-                        state["name"] if new else None,
-                        existing_destinations=None if new else dict(state["existing"]),
+                        task_name,
+                        existing_destinations=existing,
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - keep the dialog open with context
+                state["moving"] = False
                 tail_holder["error"] = f"Could not move selected rollouts: {stx.safe(exc)}"
                 draw_tail()
                 return

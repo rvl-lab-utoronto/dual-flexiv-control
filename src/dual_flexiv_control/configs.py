@@ -309,6 +309,9 @@ class RecordingCfg:
     keyboard: bool = True
     """Use tty keys to end/discard/stop episodes; auto-disabled when stdin is not a tty."""
 
+    repository_paths: Dict[str, str] = field(default_factory=dict)
+    """Additional local checkouts to identify by Git commit in each recording."""
+
 
 @dataclass
 class CollectionCfg:
@@ -408,7 +411,8 @@ class CollectionCfg:
 class EvalCfg:
     """Evaluation-phase template: online policy rollouts.
 
-    A rollout has no operator to end it, so it is bounded by a fixed horizon.
+    Continuous skill rollouts run under operator control. Other rollouts
+    are bounded by a fixed horizon.
     The eval loop's observation schema mirrors collection by construction (same
     ``state_signals`` + cameras + instruction — see
     :mod:`dual_flexiv_control.policy.observation`), so only rollout-specific
@@ -416,7 +420,7 @@ class EvalCfg:
     """
 
     num_timesteps: int = MISSING
-    """Rollout horizon — max timesteps before an eval episode is cut off."""
+    """Rollout horizon for finite evaluations. Continuous profiles ignore it."""
 
     repo_id: Optional[str] = None
     """LeRobot dataset id for recorded evaluations. When omitted, evals are
@@ -428,8 +432,8 @@ class EvalCfg:
     move_to_home: bool = True
     """Before policy inference, move each controlled follower to the task's
     configured :attr:`CollectionCfg.start_qpos`. Both qpos and delta_qpos use the
-    same absolute joint setpoint for this bootstrap. Disable only for
-    observation-only/debug evals or controllers without a joint-space bootstrap."""
+    same absolute joint setpoint for this bootstrap. Continuous skill profiles
+    always start at the measured pose and skip this move."""
 
     home_tolerance: float = 0.05
     """[rad] L-inf convergence tolerance for the configured follower home pose."""
@@ -1127,16 +1131,27 @@ class StreamPolicyCfg:
     workspace_gate: bool = True
     """Collision-check every target in the control service before it is followed:
     arm links, gripper and wrist camera against the arm itself, the mount, the
-    table and the keep-out volumes of the rig's calibration file
+    table in the rig's calibration file
     (the ``calibration_file`` of the rig's ``depth``). The first target that fails ends the run
     with the arm holding the last clear target. Hardware streaming requires a gate."""
 
     workspace_clearance_m: float = 0.005
-    """The distance the workspace gate keeps between those bodies."""
+    """Base clearance for the workspace gate, except for fingertips against the table."""
+
+    collision_lookahead_steps: int = 3
+    """Maximum outstanding rows for ordered continuous skills, including the
+    next dispatch. The gateway also bounds this by target freshness."""
+
+    workspace_fingertip_table_clearance_m: float = 0.002
+    """Clearance only between either gripper's fingertip hulls and the calibrated table."""
 
     def __post_init__(self) -> None:
+        if type(self.collision_lookahead_steps) is not int or self.collision_lookahead_steps < 1:
+            raise ValueError("policy.stream.collision_lookahead_steps must be a positive integer")
         if not 0 < self.workspace_clearance_m <= 0.1:
             raise ValueError("policy.stream.workspace_clearance_m must be within (0, 0.1] m")
+        if not 0 < self.workspace_fingertip_table_clearance_m <= 0.1:
+            raise ValueError("policy.stream.workspace_fingertip_table_clearance_m must be within (0, 0.1] m")
         if not self.ready_timeout_s > 0:
             raise ValueError("policy.stream.ready_timeout_s must be positive")
         if not self.max_age_ms > 0:
@@ -1151,12 +1166,15 @@ class StreamPolicyCfg:
 
 @dataclass
 class PolicyToolsCfg:
-    """Perception service base URLs; empty disables calls, not policy startup."""
+    """Perception and planning service URLs. Optional GPU clients also accept host environment defaults."""
 
     sam3_url: str = ""
     foundationstereo_url: str = ""
     foundationstereo_fast_url: str = ""
     timeout_s: float = 60.0
+    molmo_url: str = ""
+    curobo_url: str = ""
+    cutamp_url: str = ""
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
@@ -1326,7 +1344,7 @@ class SkillPolicyCfg:
     """
 
     name: str = ""
-    """The behaviour to run (a name in the server's ``/catalog``)."""
+    """The checked skill or continuous profile in the server's ``/catalog``."""
     arguments: Dict[str, Any] = field(default_factory=dict)
     """Operator argument values; anything left out takes the skill's default."""
     commit: str = ""
@@ -1334,6 +1352,14 @@ class SkillPolicyCfg:
     if its checkout has moved since. Empty: whatever the server has now."""
     connect_timeout_s: float = 5.0
     """How long to wait for the server to answer the connection and the hello."""
+    continuous: bool = False
+    """The checked profile streams from the measured pose until operator Stop or a fault."""
+
+
+def is_continuous_skill(policy) -> bool:
+    """An unchecked or older skill configuration retains its finite rollout."""
+    return (getattr(policy, "kind", None) == "skills"
+            and getattr(getattr(policy, "skill", None), "continuous", False) is True)
 
 
 @dataclass

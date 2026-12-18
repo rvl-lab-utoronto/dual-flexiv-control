@@ -35,7 +35,10 @@ class Ledger:
                 record = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(record, dict) and (skill is None or record.get("skill") == skill):
+            if not isinstance(record, dict):
+                continue
+            if (skill is None or record.get("skill") == skill
+                    or any(a.get("skill") == skill for a in record.get("attempts", []))):
                 out.append(record)
         return out[-limit:] if limit else out
 
@@ -45,7 +48,14 @@ class Ledger:
         Dry runs are counted apart (``dry_runs``): they never touched the tower.
         """
         out: dict[str, dict] = {}
-        for record in self.records():
+        def attempts():
+            for run in self.records():
+                if "attempts" not in run:
+                    yield run
+                for attempt in run.get("attempts", []):
+                    yield {**run, **attempt}
+
+        for record in attempts():
             name = record.get("skill")
             if not name:
                 continue

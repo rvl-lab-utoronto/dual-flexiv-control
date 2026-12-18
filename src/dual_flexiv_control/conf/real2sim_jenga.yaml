@@ -1,0 +1,8 @@
+# Fixed DFC session groups. Additional sessions go to train. Never split retries.
+val: [2416802_ec7c1bea, 2483741_9302d2ac, "2720403_19911135", 2678445_871914d4]
+test: [2535343_1a85caa4]
+# The Jenga skill's wooden blocks and GN01 fingertip dimensions, in metres.
+block_size: [0.150, 0.050, 0.030]
+finger_size: [0.009, 0.0145, 0.035]
+# Assumption, not separately identifiable from contact loads.
+block_mass_kg: 0.12

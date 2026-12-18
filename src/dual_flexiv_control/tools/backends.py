@@ -7,7 +7,8 @@ dependencies out of the robot/dashboard environment.
 from pathlib import Path
 import sys
 
-from .perception import segmentation_inputs, stereo_inputs
+from .perception import stereo_inputs
+from .sam_tracking import Sessions
 
 
 class SAM3Backend:
@@ -21,30 +22,17 @@ class SAM3Backend:
         self.device = device
         # Explicit checkpoint avoids an unexpected model download at service start.
         model = build_sam3_image_model(
-            checkpoint_path=str(checkpoint), load_from_HF=False, device="cpu",
+            checkpoint_path=str(checkpoint), load_from_HF=False, device="cpu", enable_inst_interactivity=True,
         ).to(device).eval()
         self.processor = Sam3Processor(model, device=device)
 
-    def __call__(self, arrays: dict, parameters: dict) -> dict:
-        from PIL import Image
+        self.sessions = Sessions()
 
-        image, prompt, threshold = segmentation_inputs(
-            arrays["image"], parameters["prompt"], parameters.get("threshold", 0.5)
-        )
+    def __call__(self, arrays: dict, parameters: dict) -> dict:
         torch = self.torch
-        # Upstream's image encoder computes in bfloat16 and relies on autocast
-        # to keep the layers around it in step, as its own predictors do.
-        autocast = torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda"))
-        with torch.inference_mode(), autocast:
-            self.processor.set_confidence_threshold(threshold)
-            # PIL preserves H/W semantics in SAM3's image processor.
-            state = self.processor.set_image(Image.fromarray(image))
-            result = self.processor.set_text_prompt(state=state, prompt=prompt)
-            return {
-                "masks": result["masks"][:, 0].detach().cpu().numpy().astype(bool),
-                "boxes": result["boxes"].detach().float().cpu().numpy(),
-                "scores": result["scores"].detach().float().cpu().numpy(),
-            }
+        with torch.inference_mode(), torch.autocast(
+                "cuda", dtype=torch.bfloat16, cache_enabled=False, enabled=self.device.startswith("cuda")):
+            return self.sessions.infer(self.processor, torch, arrays, parameters)
 
 
 class FoundationStereoBackend:

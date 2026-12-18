@@ -1,0 +1,18 @@
+[Unit]
+Description=DFC offline episode reviews
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+Environment=DFC_REVIEW_MODE=--local
+ExecStart=%h/dual-flexiv-control/scripts/dfc-reflect --watch ${DFC_REVIEW_MODE}
+UMask=0077
+Nice=12
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

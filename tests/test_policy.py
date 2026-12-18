@@ -37,6 +37,7 @@ from dual_flexiv_control.policy import policy_contract_from_metadata
 from dual_flexiv_control.policy import validate_runtime_policy_contract
 from dual_flexiv_control.policy_artifact import canonical_dfc_policy_contract
 from dual_flexiv_control.policy.loop import _configured_visualization_stream_names
+from dual_flexiv_control.policy.loop import _recording_stream_names
 from dual_flexiv_control.policy.recording import LiveVisualizationSidecar
 from dual_flexiv_control.streams.ring import Samples
 from dual_flexiv_control.visualization import default_stream_names
@@ -1295,6 +1296,16 @@ def test_eval_node_uses_task_home_without_reading_demo_dataset(tmp_path):
     )
 
 
+def test_eval_records_depth_requested_by_resolved_profile():
+    policy = _config().policy
+    views = ["cam/static/left"]
+    assert _recording_stream_names(views, policy) == views
+    policy.depth = {"static": 10., "wrist_right": 10.}
+    names = _recording_stream_names(views, policy)
+    assert names == ["cam/static/left", "cam/static/depth", "cam/wrist_right/depth"]
+    assert _recording_stream_names(names, policy) == names
+
+
 def test_eval_node_selected_success_tolerates_pre_reload_instance():
     """A node created before the result field existed must still tear down."""
     node = object.__new__(EvalNode)
@@ -1477,6 +1488,24 @@ def test_eval_selects_every_configured_live_visualization_producer_stream():
     assert "cam/static/left" in names
     assert "cam/static/depth" in names
     assert "cam/static/right" not in names  # not consumed by either live viz backend
+
+
+def test_depth_encoder_failure_never_commits_incomplete_episode(tmp_path, monkeypatch):
+    name = "cam/static/depth"
+    metadata = {name: SimpleNamespace(sample_shape=(2, 3), dtype="float32")}
+    writer = LiveVisualizationSidecar(tmp_path, 0, metadata, "broken")
+
+    def fail(*args):
+        raise BrokenPipeError("ffmpeg exited")
+
+    monkeypatch.setattr(writer, "_write_all", fail)
+    try:
+        writer.add_frame({name: _samples(np.ones(6), np.float32)}, 10)
+        with pytest.raises(RuntimeError, match="FFV1 encoder"):
+            writer.commit()
+    finally:
+        writer.discard()
+    assert not writer.temp_dir.exists() and not writer.final_dir.exists()
 
 
 def test_eval_depth_sidecar_is_uint16_ffv1_aligned_and_rollback_safe(tmp_path):

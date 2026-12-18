@@ -1,0 +1,20 @@
+[Unit]
+Description=DFC live FastFoundationStereo depth
+Before=dfc-skill-server.service
+
+[Service]
+WorkingDirectory=%h/dual-flexiv-control
+Environment=PYTHONPATH=%h/dual-flexiv-control/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/dfc-perception/venv/bin/python -m dual_flexiv_control.tools.server \
+    --tool foundationstereo_fast --host 127.0.0.1 --port 28093 --device cuda:0 \
+    --checkpoint %h/dfc-perception/weights/fast_foundationstereo/model_best_bp2_serialize.pth \
+    --repo %h/dfc-perception/repos/Fast-FoundationStereo \
+    --scale 0.5 --max-disp 256 --iters 8 --warmup 720x1280
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:%h/dfc-perception/logs/foundationstereo_fast.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

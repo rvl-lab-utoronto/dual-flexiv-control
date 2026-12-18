@@ -16,8 +16,9 @@ from pathlib import Path
 from dual_flexiv_control.collection.dataset_metadata import read_dataset_metadata
 from dual_flexiv_control.collection.dataset_metadata import write_dataset_metadata
 
+from ..lerobot_local import local_dataset_tools
+from ..lerobot_local import local_lerobot
 from .storage import DatasetInfo
-from .storage import _hub_offline
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -324,14 +325,11 @@ def compile_training_datasets(
     with _COMPILE_LOCK:
         compiled_root.mkdir(parents=True, exist_ok=True)
         try:
-            with _hub_offline():
-                from lerobot.datasets import dataset_tools
-                from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
+            with local_dataset_tools() as (open_dataset, dataset_tools):
                 sources = []
                 loaded_sources = []
                 for dataset in ordered:
-                    source = LeRobotDataset(dataset.repo_id, root=dataset.path)
+                    source = open_dataset(dataset.repo_id, root=dataset.path)
                     if int(source.meta.total_episodes) != dataset.num_episodes:
                         raise RuntimeError(
                             f"dataset {dataset.repo_id!r} changed while Policy "
@@ -350,7 +348,7 @@ def compile_training_datasets(
                     projected_root = normalized_root / f"{ordinal:04d}"
                     _project_source_for_training(source, projected_root)
                     sources.append(
-                        LeRobotDataset(source.repo_id, root=projected_root)
+                        open_dataset(source.repo_id, root=projected_root)
                     )
 
                 building_destination.parent.mkdir(parents=True, exist_ok=True)
@@ -390,10 +388,8 @@ def compile_training_datasets(
             )
             # Reload from disk before promotion so a broken aggregation never
             # becomes visible as a launch target.
-            with _hub_offline():
-                from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-                checked = LeRobotDataset(
+            with local_lerobot() as open_dataset:
+                checked = open_dataset(
                     compiled_repo_id,
                     root=building_destination,
                 )

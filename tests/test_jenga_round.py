@@ -16,9 +16,10 @@ import numpy as np
 import pytest
 
 import test_jenga_stack_policy as stack
+from legacy_jenga import compile_program, load_skill_library, program
 from dual_flexiv_control.layout import DFCStateActionLayout
 from dual_flexiv_control.policy.code import (
-    CodePolicy, CodePolicyError, Robot, compile_program, load_skill_library, resolve_program,
+    CodePolicy, CodePolicyError, Robot,
 )
 from dual_flexiv_control.session import compose_config
 from test_jenga_stack_policy import CALIBRATION, RATE_HZ, World
@@ -580,7 +581,6 @@ def test_blocks_too_low_for_the_gripper_are_not_planned(skills, layout):
 
 def test_the_built_in_program_runs_the_round(layout):
     world = Tower()
-    path = resolve_program("jenga_take_block")
-    report, rows, error, q = rollout(layout, world, source=path.read_text())
+    report, rows, error, q = rollout(layout, world, source=program("jenga_take_block"))
     assert error is None, error
     assert report["status"] == "removed"

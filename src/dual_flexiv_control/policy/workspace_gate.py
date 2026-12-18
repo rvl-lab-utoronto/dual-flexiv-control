@@ -13,6 +13,8 @@ commanded arm's links, or the gripper and wrist camera on its flange, within
 
 or when it lies outside the joint limits. The straight joint-space motion
 from the previous accepted target is certified clear too, not sampled.
+Only the GN01 fingertips against the calibrated table use the separate
+``fingertip_table_clearance_m`` threshold, on both targets and motions.
 
 Everything is the real geometry: convex hulls of the meshes of the arms, the
 GN01 gripper, the wrist camera and its bracket, the pedestal CAD and the ZED
@@ -42,6 +44,10 @@ import numpy as np
 
 from ..configs import StreamPolicyCfg
 from ..workspace_scene import parse_boxes, revision
+
+
+class TargetRefusal(str):
+    """A checked target or segment violates a limit. The gate itself is still usable."""
 
 
 class WorkspaceGateError(RuntimeError):
@@ -82,11 +88,13 @@ class WorkspaceGate:
     """
 
     def __init__(self, sides, scene: dict, *, clearance_m: float = StreamPolicyCfg.workspace_clearance_m,
+                 fingertip_table_clearance_m: float = StreamPolicyCfg.workspace_fingertip_table_clearance_m,
                  urdf=None, joint_limits=None, rig_sides=None, gripper_sides=None) -> None:
         from ..tools import mesh_collision, rig_model
         from ..tools.kinematics import DEFAULT_URDF, ArmKinematics
 
         self.clearance_m = float(clearance_m)
+        self.fingertip_table_clearance_m = float(fingertip_table_clearance_m)
         self.sides = [str(s) for s in sides]
         self.rig_sides = list(dict.fromkeys([*(rig_sides or []), *self.sides]))
         self.observe = None
@@ -118,6 +126,7 @@ class WorkspaceGate:
                 self._limits[side] = (lower, upper)
             self.rig = mesh_collision.rig_for_scene(
                 model, scene, sides=self.rig_sides, clearance_m=self.clearance_m,
+                fingertip_table_clearance_m=self.fingertip_table_clearance_m,
                 gripper_sides=gripper_sides)
             self.model = model
             if reason := self.source_error():
@@ -159,8 +168,15 @@ class WorkspaceGate:
             target = np.asarray(target, dtype=float)
             if target.shape != lower.shape or not np.isfinite(target).all():
                 return f"{side}: malformed joint target"
-            if np.any(target < lower) or np.any(target > upper):
-                return f"{side}: outside the joint limits at the target ({self.joint_limit_source})"
+            outside = (target < lower) | (target > upper)
+            if outside.any():
+                details = ", ".join(
+                    f"joint {i + 1} = {target[i]:.9f} rad "
+                    + (f"< lower {lower[i]:.9f} rad" if target[i] < lower[i] else f"> upper {upper[i]:.9f} rad")
+                    for i in np.flatnonzero(outside)
+                )
+                return TargetRefusal(
+                    f"{side}: outside the joint limits at the target ({self.joint_limit_source}): {details}")
             targets[side] = target
         for side in self.rig_sides:
             if side in targets:
@@ -171,11 +187,11 @@ class WorkspaceGate:
             self.rig.set_q(side, measured)
         commanded = ", ".join(targets)
         if not self.rig.check(targets):
-            return self._reason(commanded, on_the_way=False)
+            return TargetRefusal(self._reason(commanded, on_the_way=False))
         start = {side: np.asarray(previous[side], dtype=float)
                  for side in targets if previous is not None and side in previous}
         if start and not self.rig.motion_clear(start, {side: targets[side] for side in start}):
-            return self._reason(commanded, on_the_way=True)
+            return TargetRefusal(self._reason(commanded, on_the_way=True))
         return None
 
     def _reason(self, commanded: str, *, on_the_way: bool) -> str:

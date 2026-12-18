@@ -62,7 +62,7 @@ class _Episode:
 def _rig():
     return SimpleNamespace(
         sides=("right",), rate_hz=200.0, skills=None,
-        robot=lambda home, policy_streams=None: SimpleNamespace(results={}),
+        robot=lambda home, policy_streams=None, native_streams=None: SimpleNamespace(results={}),
         observation=lambda streams, task=None, depth=False: {},
         frames=lambda streams, max_age_s=2.0: {},
         layout=SimpleNamespace(split=lambda row: {"right": {"q": row, "gripper": 0.0}},
@@ -92,7 +92,7 @@ def program(monkeypatch):
     from dual_flexiv_control.policy import code
 
     made = SimpleNamespace(error=None)
-    monkeypatch.setattr(code, "compile_program", lambda source, filename, skills=None: None)
+    monkeypatch.setattr(code, "compile_program", lambda source, filename, skills=None, robot=None: None)
     monkeypatch.setattr(code, "CodePolicy",
                         lambda compiled, robot, chunk_steps=1, name="": _Program(made.error))
     return made

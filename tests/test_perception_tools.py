@@ -73,11 +73,11 @@ def test_each_stereo_tool_only_talks_to_its_own_server(served):
         FastFoundationStereo(url)(left, right)
 
 
-def test_policy_programs_get_all_three_tools_and_a_clear_message_for_an_unset_one():
+def test_policy_programs_get_all_tools_and_a_clear_message_for_an_unset_one():
     cfg = PolicyToolsCfg()
     assert cfg.foundationstereo_fast_url == ""
     tools = build_tools(cfg)
-    assert tools.names == ("sam3", "foundationstereo", "foundationstereo_fast")
+    assert tools.names == ("sam3", "foundationstereo", "foundationstereo_fast", "molmo", "curobo", "cutamp")
     with pytest.raises(ToolUnavailable, match="foundationstereo_fast_url"):
         tools.foundationstereo_fast(*pair())
 

@@ -98,8 +98,7 @@ class CameraModel:
         return np.asarray(flange, dtype=float) @ self.T_flange_camera
 
     def view(self, shape, flange: np.ndarray | None = None) -> dict:
-        """``{"name", "side", "K", "image_size", "T_base_camera"}`` for an image of ``shape``:
-        what ``skills.pixels_to_base`` and the skills' look functions take."""
+        """``{"name", "side", "K", "image_size", "T_base_camera"}`` for an image of ``shape``."""
         shape = tuple(np.shape(shape)) if not isinstance(shape, tuple) else shape
         return {"name": self.name, "side": self.side, "K": self.intrinsics(shape).tolist(),
                 "image_size": [int(shape[1]), int(shape[0])],

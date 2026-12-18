@@ -134,6 +134,23 @@ def resolve_and_clip_joint_target(
     return np.clip(nearest_branch, lower, upper)
 
 
+def _check_planned_target(desired_q, resolved, lower, upper):
+    """Fail before sending if the follower would change a planned command."""
+    desired = np.asarray(desired_q, dtype=float).reshape(-1)
+    # Modulo arithmetic can introduce roundoff on the same branch.
+    changed = (desired < lower) | (desired > upper) | (np.abs(resolved - desired) > 1e-12)
+    if changed.any():
+        i = int(np.flatnonzero(changed)[0])
+        raise SafetyHalt(f"joint {i + 1} planned {desired[i]:.7f} rad, "
+                         f"controller would send {resolved[i]:.7f} rad")
+
+
+def _check_joint_tracking(target, reference, tolerance, kind):
+    err = float(np.max(np.abs(target - np.asarray(reference, dtype=np.float64))))
+    if err > tolerance:
+        raise SafetyHalt(f"L-inf joint error {err:.3f} rad > tol {tolerance:.3f} ({kind})")
+
+
 class FlexivSource:
     """Real ``flexivrdk`` (RDK 1.x) connection to one arm.
 
@@ -158,6 +175,8 @@ class FlexivSource:
         self._robot = None
         self._joint_q_min: np.ndarray | None = None
         self._joint_q_max: np.ndarray | None = None
+        self._nominal_stiffness: list[float] | None = None
+        self.applied_control: dict | None = None
         #: Integrated Cartesian target for eef_vel. Joint-delta accumulation happens
         #: once per policy step before the command reaches this source.
         self._control_target = None
@@ -220,6 +239,7 @@ class FlexivSource:
 
         self._joint_q_min = q_min
         self._joint_q_max = q_max
+        self._nominal_stiffness = list(info.K_q_nom) if hasattr(info, "K_q_nom") else None
         self._robot = robot
         log.info("%s connected", self.serial)
 
@@ -330,6 +350,124 @@ class FlexivSource:
                 raise TimeoutError(f"{self.serial} not operational in time")
             time.sleep(0.01)
 
+    def zero_ft_sensor(self, tool_name: str, *, abort, ready) -> tuple[float, float]:
+        """Tare an unloaded wrist and return the before/after rest force in N.
+
+        The operator must confirm no contact. A stationary load is indistinguishable
+        from bias here. ``abort()`` pumps telemetry and checks cancellation. ``ready()``
+        waits for the peer arm's preflight and raises if the pair cannot proceed.
+        """
+        import flexivrdk
+
+        robot = self._robot
+        mode = flexivrdk.Mode
+
+        def check() -> None:
+            if abort():
+                raise RuntimeError("force zeroing cancelled")
+            if not robot.connected():
+                raise RuntimeError("robot disconnected")
+            if reason := self.fault_reason():
+                raise RuntimeError(reason)
+
+        check()
+        if robot.mode() != mode.IDLE:
+            raise RuntimeError("force zeroing requires IDLE")
+        if not robot.info().has_FT_sensor:
+            raise RuntimeError("no wrist F/T sensor")
+        tool = flexivrdk.Tool(robot)
+        if not tool_name or tool.name() != tool_name:
+            raise RuntimeError(f"configured tool {tool_name!r} must already be active")
+
+        # Robot clocks need not agree with the host. Require advancing RDK
+        # timestamps, allowing a brief duplicate while waiting for a new packet.
+        previous_stamp = tuple(self.read().timestamp)
+        start_width = None
+
+        def sample(*, idle: bool = False) -> np.ndarray:
+            nonlocal previous_stamp, start_width
+            deadline = time.monotonic() + 0.1
+            while True:
+                check()
+                if idle and robot.mode() != mode.IDLE:
+                    raise RuntimeError("robot left IDLE before force zeroing")
+                if not idle and (
+                    not robot.operational() or robot.mode() != mode.NRT_PRIMITIVE_EXECUTION
+                ):
+                    raise RuntimeError("robot left primitive mode during force zeroing")
+                rs = self.read()
+                stamp = tuple(rs.timestamp)
+                if stamp > previous_stamp:
+                    previous_stamp = stamp
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("stale robot states during force zeroing")
+                time.sleep(0.005)
+            dq = np.asarray(rs.dq, dtype=float)
+            wrench = np.asarray(rs.ext_wrench_in_world, dtype=float)
+            raw = np.asarray(rs.ft_sensor_raw, dtype=float)
+            if (
+                dq.shape != (self.dof,) or wrench.shape != (6,) or raw.shape != (6,)
+                or not np.isfinite(dq).all() or not np.isfinite([raw, wrench]).all()
+            ):
+                raise RuntimeError("invalid joint speed or F/T reading")
+            # Same stationary criterion as flexiv_payload_calibrate.py.
+            if np.max(np.abs(dq)) > 0.02:
+                raise RuntimeError("arm is moving during force zeroing")
+            # An earlier manual jaw command can outlive its queue entry. The
+            # GN01 can report is_moving continuously even at a fixed width.
+            gripper = self.read_gripper_state()
+            if gripper is not None:
+                width = float(gripper[0])
+                if start_width is None:
+                    start_width = width
+                if not np.isfinite(width) or abs(width - start_width) > 0.001:
+                    raise RuntimeError("gripper width is unstable during force zeroing")
+            return wrench[:3]
+
+        def rest_force() -> float:
+            samples = []
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline or len(samples) < 5:
+                samples.append(sample())
+                time.sleep(0.005)
+            return float(np.linalg.norm(np.median(samples, axis=0)))
+
+        sample(idle=True)
+        try:
+            # enter_control() clears faults and ensure_tool() may switch tools.
+            # Neither recovery action belongs to a tare.
+            if not robot.operational():
+                robot.Enable()
+                deadline = time.monotonic() + self.connect_timeout_s
+                while not robot.operational():
+                    check()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("robot did not become operational")
+                    time.sleep(0.01)
+                sample(idle=True)
+            robot.SwitchMode(mode.NRT_PRIMITIVE_EXECUTION)
+            rest_force()
+            ready()
+            # The peer may have taken several seconds to enable. Check a full
+            # stationary window again and measure the baseline after the wait.
+            before = rest_force()
+            if tool.name() != tool_name:
+                raise RuntimeError("active tool changed during force zeroing")
+            sample()  # Recheck cancellation, health and motion after the peer wait.
+            robot.ExecutePrimitive("ZeroFTSensor", {})
+            deadline = time.monotonic() + 10.0
+            while True:
+                sample()
+                if int(robot.primitive_states().get("terminated", 0)) == 1:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("ZeroFTSensor did not finish in time")
+                time.sleep(0.01)
+            return before, rest_force()
+        finally:
+            self.stop()
+
     def ensure_tool(self, name: str) -> None:
         """Select and verify ``name`` in IDLE before a control session starts.
 
@@ -432,12 +570,23 @@ class FlexivSource:
         self._apply_coeffs(ctrl_cfg, coeffs)
         return True
 
-    def move_home(self, q_d, rs, abort=None) -> bool:
-        """MoveJ to ``q_d`` (nearest branch, clipped to limits) for an operator home.
+    def reconfigure_control(self, ctrl_cfg, coeffs, *, switch_mode: bool) -> None:
+        """Change an active eval controller in place, without bootstrapping a MoveJ."""
+        import flexivrdk
 
-        Returns ``False`` if ``abort()`` fired mid-move. The caller stops the robot.
-        """
-        return self._bootstrap_movej(self._bounded_joint_target(q_d, rs.q), abort)
+        robot = self._robot
+        if ctrl_cfg.kind == "force":
+            nominal = np.asarray(robot.info().K_x_nom)
+            if (nominal.shape != (6,) or not np.isfinite(nominal).all()
+                    or np.any(nominal < ctrl_cfg.cartesian_impedance.K_x)):
+                raise SafetyHalt("Cartesian stiffness exceeds this arm's nominal stiffness")
+            if switch_mode:
+                # RDK 1.8 only allows selecting active force control while IDLE.
+                robot.Stop()
+                robot.SetPassiveForceControl(False)
+        if switch_mode:
+            robot.SwitchMode(getattr(flexivrdk.Mode, ctrl_cfg.mode))
+        self._apply_coeffs(ctrl_cfg, coeffs)
 
     def _bootstrap_movej(self, q_d_rad: np.ndarray, abort=None) -> bool:
         """Drive smoothly to ``q_d`` (rad) via the MoveJ primitive (RDK 1.x flat form).
@@ -470,22 +619,37 @@ class FlexivSource:
         """
         import flexivrdk
 
+        self.applied_control = None
         robot = self._robot
         if ctrl_cfg.mode == "NRT_CARTESIAN_MOTION_FORCE":
+            applied = {
+                "max_linear_vel": coeffs.max_linear_vel,
+                "max_angular_vel": coeffs.max_angular_vel,
+                "max_linear_acc": coeffs.max_linear_acc,
+                "max_angular_acc": coeffs.max_angular_acc,
+            }
             if ctrl_cfg.cartesian_impedance is not None:
-                robot.SetCartesianImpedance(
-                    ctrl_cfg.cartesian_impedance.K_x, ctrl_cfg.cartesian_impedance.Z_x
-                )
+                imp = ctrl_cfg.cartesian_impedance
+                robot.SetCartesianImpedance(imp.K_x, imp.Z_x)
+                applied.update(K_x=list(imp.K_x), Z_x=list(imp.Z_x))
             if coeffs.max_contact_wrench is not None:
                 robot.SetMaxContactWrench(coeffs.max_contact_wrench)
+                applied["max_contact_wrench"] = list(coeffs.max_contact_wrench)
             if coeffs.null_space_posture is not None:
                 robot.SetNullSpacePosture(coeffs.null_space_posture)
+                applied["null_space_posture"] = list(coeffs.null_space_posture)
             if ctrl_cfg.force_control_axes is not None:
                 mlv = ctrl_cfg.force_axis_max_linear_vel or [1.0, 1.0, 1.0]
                 robot.SetForceControlAxis(ctrl_cfg.force_control_axes, mlv)
+                applied.update(force_control_axes=list(ctrl_cfg.force_control_axes),
+                               force_axis_max_linear_vel=list(mlv))
             if ctrl_cfg.force_control_frame is not None:
                 coord = getattr(flexivrdk.CoordType, ctrl_cfg.force_control_frame.root_coord)
                 robot.SetForceControlFrame(coord, ctrl_cfg.force_control_frame.T_in_root)
+                applied["force_control_frame"] = {
+                    "root_coord": ctrl_cfg.force_control_frame.root_coord,
+                    "T_in_root": list(ctrl_cfg.force_control_frame.T_in_root),
+                }
         elif ctrl_cfg.mode == "NRT_JOINT_IMPEDANCE":
             imp = ctrl_cfg.joint_impedance
             if imp is None:
@@ -498,25 +662,35 @@ class FlexivSource:
             if imp.K_q_fraction is not None:
                 # Fraction of THIS robot's own nominal stiffness, read live —
                 # avoids hard-coding an absolute Nm/rad guess per arm model.
-                nom = robot.info().K_q_nom
+                nom = list(robot.info().K_q_nom)
                 K_q = [
                     scale * float(imp.K_q_fraction) * float(k) for k in nom
                 ]
             else:
+                nom = self._nominal_stiffness
                 K_q = [scale * float(k) for k in imp.K_q]
             robot.SetJointImpedance(K_q, imp.Z_q)
-        elif ctrl_cfg.mode != "NRT_CARTESIAN_MOTION_FORCE":
+            applied = {
+                "K_q_nom": nom, "K_q": K_q, "Z_q": list(imp.Z_q),
+                "max_joint_vel": coeffs.max_joint_vel,
+                "max_joint_acc": coeffs.max_joint_acc,
+            }
+        else:
             raise ValueError(f"unsupported control mode {ctrl_cfg.mode!r}")
+        self.applied_control = {
+            "backend": "python", "timestamp_ns": time.monotonic_ns(), **applied,
+        }
 
     def send_control(
         self, ctrl_cfg, coeffs, fields: dict, rs, dt: float,
-        *, safety_check: bool = False, tolerance: float = 0.5,
+        *, safety_check: bool = False, tolerance: float = 0.5, planned: bool = False,
     ) -> np.ndarray | None:
         """Build and send one command for the active kind (verified 1.8.0 flat forms).
 
         For joint kinds the L-inf safety gate is evaluated against the effective
         absolute ``q_d``. delta_qpos has already been accumulated and filtered at the
-        policy timestep before reaching this controller boundary.
+        policy timestep before reaching this controller boundary. Planned commands
+        always enforce tracking and reject any wrap or clip of the requested sample.
         """
         robot = self._robot
         kind = ctrl_cfg.kind
@@ -526,12 +700,10 @@ class FlexivSource:
             q_d = self._bounded_joint_target(fields["q_d"], rs.q)
             dq_d = np.asarray(fields.get("dq_d", np.zeros(dof)), dtype=np.float64)
             dq_d = self._block_outward_joint_velocity(q_d, dq_d)
-            if safety_check:
-                err = float(np.max(np.abs(q_d - np.asarray(rs.q, dtype=np.float64))))
-                if err > tolerance:
-                    raise SafetyHalt(
-                        f"L-inf joint error {err:.3f} rad > tol {tolerance:.3f} ({kind})"
-                    )
+            if planned:
+                _check_planned_target(fields["q_d"], q_d, self._joint_q_min, self._joint_q_max)
+            if safety_check or planned:
+                _check_joint_tracking(q_d, rs.q, tolerance, kind)
             dq_max = [float(coeffs.max_joint_vel)] * dof
             ddq_max = [float(coeffs.max_joint_acc)] * dof
             # 1.8 flat form: SendJointPosition(positions, velocities, max_vel, max_acc).
@@ -737,8 +909,10 @@ class FlexivSource:
 class FakeFlexivSource:
     """Synthetic states for hardware-free runs. Same shape as ``RobotStates``."""
 
-    def __init__(self, serial: str, *, dof: int = 7, seed: int = 0) -> None:
+    def __init__(self, serial: str, *, dof: int = 7, seed: int = 0, idle_hold=None) -> None:
         self.serial = serial
+        self._idle_hold = idle_hold
+        self._holding = False
         self.dof = dof
         self._t0 = time.monotonic()
         self._rng = np.random.default_rng(seed)
@@ -775,7 +949,11 @@ class FakeFlexivSource:
     def read(self):
         t = time.monotonic() - self._t0
         dof = self.dof
-        if self._ctrl and self._tracked_q is not None:
+        hold = self._idle_hold is not None and self._idle_hold.is_set()
+        if hold and not self._holding:
+            self._tracked_q = 0.5 * np.sin(t + self._phase)
+        self._holding = hold
+        if (self._ctrl or hold) and self._tracked_q is not None:
             # Track the last commanded joint target (+ tiny noise) and pose.
             q = np.asarray(self._tracked_q, dtype=np.float64) + 1e-4 * np.sin(t + self._phase)
             dq = np.zeros(dof)
@@ -880,11 +1058,6 @@ class FakeFlexivSource:
         """Return the simulated follower limits in the real source's wire format."""
         return np.concatenate((self._joint_q_min, self._joint_q_max))
 
-    def move_home(self, q_d, rs, abort=None) -> bool:
-        """Simulated operator home: the follower lands on the bounded target."""
-        self._tracked_q = self._bounded_joint_target(q_d, rs.q)
-        return not (abort is not None and abort())
-
     def start_control(
         self,
         ctrl_cfg,
@@ -912,13 +1085,22 @@ class FakeFlexivSource:
         )
         return True
 
+    def reconfigure_control(self, ctrl_cfg, coeffs, *, switch_mode: bool) -> None:
+        """Keep the measured hold during a simulated mode or coefficient change."""
+        if switch_mode:
+            self._mode_code = _rdk_mode_code(ctrl_cfg.mode)
+
     def send_control(
         self, ctrl_cfg, coeffs, fields: dict, rs, dt: float,
-        *, safety_check: bool = False, tolerance: float = 0.5,
+        *, safety_check: bool = False, tolerance: float = 0.5, planned: bool = False,
     ) -> np.ndarray | None:
         kind = ctrl_cfg.kind
         if kind in ("qpos", "delta_qpos"):
-            self._tracked_q = self._bounded_joint_target(fields["q_d"], rs.q)
+            q_d = self._bounded_joint_target(fields["q_d"], rs.q)
+            if planned:
+                _check_planned_target(fields["q_d"], q_d, self._joint_q_min, self._joint_q_max)
+                _check_joint_tracking(q_d, rs.q, tolerance, kind)
+            self._tracked_q = q_d
             effective_fields = dict(fields, q_d=self._tracked_q.copy())
         elif kind == "eef_vel":
             self._control_target = _integrate_pose(self._control_target, np.asarray(fields["twist_d"]), dt)

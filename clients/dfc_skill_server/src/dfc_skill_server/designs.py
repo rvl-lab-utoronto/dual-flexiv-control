@@ -1,25 +1,74 @@
-"""Append-only, per-profile skill definitions. Source is opaque text on the host."""
+"""Scoped skill revisions, explicit agent notes and the latest recorded run failure."""
 
 from __future__ import annotations
 
 import builtins
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import keyword
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
+import time
 
-from dfc_policy_client.session import CONTROL_CHOICES
+from dfc_policy_client.session import CONTROL_CHOICES, validate_experiments, validate_memory, validate_recall
 
 _MAX_SOURCE = 48 << 10
 _MAX_SUMMARY = 512
 _MAX_DESIGNS = 64
 _MAX_REVISIONS = 256
 _MAX_STEPS = 8
+_MAX_MEMORIES = 16
+# Dots cannot occur in user-supplied keys. Keep automatic summaries out of the quota.
+_FAILURE_KEY = "system.last_failure"
+_REVIEW_KEY = "system.last_review"
+# Final reviews include a 6 KB assessment, four grades, four cited lessons
+# and up to two published revision descriptions. Writable notes stay at 1 KB.
+_MAX_REVIEW_BYTES = 24 << 10
+
+
+def _failure_note(report):
+    """Only carry host facts across runs. Exceptions and skill results can contain arbitrary text."""
+    attempts = report.get("attempts") or []
+    error = report.get("error") or ""
+    if (not attempts or not error or report.get("dry_run")
+            or report.get("end_reason") in ("stopped", "agent_exit")
+            or error.startswith("cancelled")):
+        return None
+    # The peer can already have detached. Use the capabilities of the peer
+    # that made the choice, never those of a subsequent connection.
+    choice = next((d for d in reversed(report.get("decisions", ()))
+                   if d.get("status") == "accepted"), {})
+    if "remember" not in choice.get("tools", ()):
+        return None
+    attempt = attempts[-1]
+    skill = attempt["skill"]
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", skill):
+        skill = "anonymous program"
+    if type(attempt.get("design_revision")) is int:
+        skill += f" revision {attempt['design_revision']}"
+    start, end = attempt.get("start_row"), attempt.get("end_row")
+    rows = f" ({end - start} command rows)" if type(start) is int and type(end) is int and end >= start else ""
+    status = report.get("status")
+    reject = status.get("last_reject") if isinstance(status, dict) and status.get("rejected") else None
+    if reject:
+        reason = "The controller rejected a target."
+        if "workspace gate:" in reject:
+            detail = " ".join(reject.partition("workspace gate:")[2].split())
+            reason = f"Workspace gate rejected a target. It predicted “{detail}”. Physical contact is unconfirmed."
+    elif "StaleObservation" in error or "StaleDataError" in error:
+        reason = "A required observation was stale or unavailable."
+    elif "stale worker target" in error:
+        reason = "The worker target was stale."
+    elif "TimeoutError" in error:
+        reason = "A timeout was reported."
+    else:
+        reason = "The run ended with an error. See the local run report for details."
+    return f"Failed run. Last attempt was {skill}{rows}. {reason}".encode()[:1024].decode(errors="ignore")
 
 
 def _name(value):
@@ -76,7 +125,7 @@ def _read(row):
 class DesignStore:
     """A private SQLite catalogue. The caller supplies the rig/profile scope and native names."""
 
-    def __init__(self, directory: Path, scope: dict, reserved: set[str]):
+    def __init__(self, directory: Path, scope: dict, reserved: set[str], *, read_only=False):
         if not isinstance(scope, dict) or not scope or not all(isinstance(k, str) for k in scope):
             raise ValueError("a nonempty rig/profile scope is required")
         try:
@@ -86,11 +135,11 @@ class DesignStore:
         self.scope = hashlib.sha256(key.encode()).digest()
         self.reserved = frozenset(reserved)
         directory = Path(directory)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("skill designs require a private directory owned by this user (0700)")
         self.path = directory / "designs.sqlite3"
+        self.read_only = read_only
+        if read_only:
+            return
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS designs (
@@ -105,11 +154,297 @@ class DesignStore:
                     CHECK ((source IS NULL) != (steps IS NULL))
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS memories (
+                    scope BLOB NOT NULL,
+                    key TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    launch_id TEXT NOT NULL,
+                    PRIMARY KEY (scope, key)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS reflection_receipts (
+                    scope BLOB NOT NULL,
+                    launch_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    keys_json TEXT NOT NULL,
+                    PRIMARY KEY (scope, launch_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS experiments (
+                    scope BLOB NOT NULL, launch_id TEXT NOT NULL, ended REAL NOT NULL,
+                    episode INTEGER, plan TEXT, skills TEXT NOT NULL, scores TEXT NOT NULL,
+                    review TEXT NOT NULL, PRIMARY KEY (scope, launch_id)
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS recent_experiments ON experiments(scope, ended DESC, launch_id)")
 
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
+        info = self.path.parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("skill designs require a private directory owned by this user (0700)")
+        if self.read_only:
+            db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        else:
+            db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         return db
+
+    @contextmanager
+    def _read_table(self, table):
+        # Browsing a fresh profile or an older database must never initialize it.
+        if self.read_only and not self.path.is_file():
+            yield None
+            return
+        with closing(self._connect()) as db:
+            if self.read_only and not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                yield None
+            else:
+                yield db
+
+    def memories(self) -> list[dict]:
+        """Latest note per key, most recently updated first."""
+        with self._read_table("memories") as db:
+            if db is None:
+                return []
+            return self._memories(db)
+
+    def memory_index(self) -> list[dict]:
+        """Keep the last review and its two predecessors together on the private wire."""
+        with self._read_table("memories") as db:
+            if db is None:
+                return []
+            db.execute("BEGIN")
+            rows = db.execute("""
+                SELECT key, CASE WHEN key=? THEN text END AS text, updated_at, launch_id
+                FROM memories WHERE scope=? ORDER BY updated_at DESC, key
+            """, (_REVIEW_KEY, self.scope))
+            notes = [dict(row) if row["key"] == _REVIEW_KEY else {"key": row["key"]} for row in rows]
+            latest = next((n for n in notes if n["key"] == _REVIEW_KEY), None)
+            if latest and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiments'").fetchone():
+                previous = db.execute("""
+                    SELECT launch_id, review AS text, ended AS updated_at FROM experiments
+                    WHERE scope=? AND ended <= ? AND launch_id != ?
+                    ORDER BY ended DESC, launch_id LIMIT 2
+                """, (self.scope, latest["updated_at"], latest["launch_id"]))
+                latest["earlier_reviews"] = [dict(row) for row in previous]
+            return notes
+
+    def experiments(self, **filters):
+        """Return a bounded index page or a single full public assessment in this scope."""
+        validate_experiments(filters)
+        detail = "launch_id" in filters
+        where, params = ["scope=?"], [self.scope]
+        for key in ("launch_id", "episode"):
+            if key in filters:
+                where.append(f"{key}=?")
+                params.append(filters[key])
+        if "query" in filters:
+            where.append("(instr(lower(plan), ?) OR instr(lower(skills), ?) OR instr(lower(review), ?))")
+            params.extend([filters["query"].strip().lower()] * 3)
+        if "axis" in filters:
+            where.append("json_extract(scores, ?) = ?")
+            params.extend(["$." + filters["axis"], filters["score"]])
+        offset = filters.get("offset", 0)
+        page = 8
+        with self._read_table("experiments") as db:
+            rows = [] if db is None else db.execute(f"""
+                SELECT launch_id, episode, scores, plan, skills {', review' if detail else ''}
+                FROM experiments WHERE {' AND '.join(where)}
+                ORDER BY ended DESC, launch_id LIMIT ? OFFSET ?
+            """, [*params, page + 1, offset]).fetchall()
+        items = []
+        for row in rows[:page]:
+            item = dict(row)
+            for key in ("plan", "scores", "skills"):
+                item[key] = json.loads(item[key]) if item[key] else None
+            if not detail:
+                item["strategy"] = (item.pop("plan") or {}).get("strategy")
+                item["skills"] = item["skills"][:8]
+            items.append(item)
+        if detail:
+            if not items:
+                raise ValueError("Unknown experiment in this profile")
+            return {"experiment": items[0]}
+        return {"experiments": items, "next_offset": offset + page if len(rows) > page else None}
+
+    def _insert_experiment(self, db, launch_id, review, *, ended, episode, plan, skills, scores):
+        if not review or len(review.encode()) > _MAX_REVIEW_BYTES or not math.isfinite(ended):
+            raise ValueError("invalid experiment")
+        db.execute("""
+            INSERT INTO experiments (scope, launch_id, ended, episode, plan, skills, scores, review)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope, launch_id) DO NOTHING
+        """, (self.scope, launch_id, ended, episode, json.dumps(plan, ensure_ascii=False) if plan else None,
+              json.dumps(skills), json.dumps(scores), review))
+
+    def index_archived_review(self, launch_id, review, experiment):
+        """Import a previously published review only with its original scoped receipt."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._receipt(db, launch_id) is None:
+                raise ValueError("missing scoped review receipt")
+            self._insert_experiment(db, launch_id, review, **experiment)
+
+    def recall(self, keys):
+        validate_recall({"keys": keys})
+        with self._read_table("memories") as db:
+            notes = {}
+            if db is not None:
+                params = ",".join("?" for _ in keys)
+                rows = db.execute(f"SELECT key, text, updated_at FROM memories WHERE scope=? AND key IN ({params})",
+                                  (self.scope, *keys))
+                notes = {row["key"]: dict(row) for row in rows}
+        if any(key not in notes for key in keys):
+            raise ValueError("Unknown memory key in this profile. Check memory_index.")
+        return [notes[key] for key in keys]
+
+    def _memories(self, db):
+        rows = db.execute("""
+            SELECT key, text, updated_at, launch_id FROM memories
+            WHERE scope = ? ORDER BY updated_at DESC, key
+        """, (self.scope,))
+        return [dict(row) for row in rows]
+
+    def _write_notes(self, db, changes, launch_id, *, previous=None, started=None):
+        """Check capacity and any optimistic edits under the same write lock."""
+        current = {note["key"]: note for note in self._memories(db)}
+        if len((current.keys() | changes.keys()) - {_FAILURE_KEY, _REVIEW_KEY}) > _MAX_MEMORIES:
+            raise ValueError(f"memory limit of {_MAX_MEMORIES} reached, update an existing key")
+        if previous is not None:
+            for key in changes:
+                note = current.get(key)
+                if note != previous.get(key):
+                    raise ValueError(f"memory {key!r} changed since the reflection snapshot")
+                if note and note["updated_at"] > started and note["launch_id"] != launch_id:
+                    raise ValueError(f"memory {key!r} was updated by another launch after this run started")
+        updated_at = time.time()
+        db.executemany("""
+            INSERT OR REPLACE INTO memories (scope, key, text, updated_at, launch_id)
+            VALUES (?, ?, ?, ?, ?)
+        """, ((self.scope, key, text, updated_at, launch_id) for key, text in changes.items()))
+        return updated_at
+
+    def remember(self, key, text, *, launch_id, commit_guard=nullcontext) -> dict:
+        """Save or correct one note, without changing the available skills."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        validate_memory({"key": key, "text": text})
+        with closing(self._connect()) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            updated_at = self._write_notes(db, {key: text}, launch_id)
+            with commit_guard():
+                db.commit()
+        return {"key": key, "updated_at": updated_at, "launch_id": launch_id}
+
+    def _receipt(self, db, launch_id):
+        row = db.execute("""
+            SELECT updated_at, keys_json FROM reflection_receipts WHERE scope=? AND launch_id=?
+        """, (self.scope, launch_id)).fetchone()
+        if row is None:
+            return None
+        return [{"key": key, "updated_at": row["updated_at"], "launch_id": launch_id}
+                for key in json.loads(row["keys_json"])]
+
+    def reflection_receipt(self, launch_id: str) -> list[dict] | None:
+        """Return committed keys and provenance, including [] for a completed no-op."""
+        with self._read_table("reflection_receipts") as db:
+            return self._receipt(db, launch_id) if db is not None else None
+
+    def apply_reflection(self, notes: list[dict], *, launch_id: str, previous: list[dict],
+                         started: float, summary=None, skill=None, simulation=None, experiment=None) -> list[dict]:
+        """Atomically apply one post-run reflection to its original memory snapshot."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        if not isinstance(launch_id, str) or not launch_id.strip():
+            raise ValueError("reflection requires a launch ID")
+        if type(started) not in (int, float) or not math.isfinite(started):
+            raise ValueError("reflection requires a finite run start time")
+        if not isinstance(notes, list) or len(notes) > 4:
+            raise ValueError("reflection requires at most 4 memory notes")
+        changes = {}
+        for note in notes:
+            validate_memory(note)
+            if note["key"] in changes:
+                raise ValueError("reflection requires distinct memory keys")
+            changes[note["key"]] = note["text"]
+        if not isinstance(previous, list):
+            raise ValueError("reflection requires a memory snapshot")
+        snapshot = {}
+        for note in previous:
+            if (not isinstance(note, dict) or not isinstance(note.get("key"), str)
+                    or note["key"] in snapshot):
+                raise ValueError("invalid memory snapshot")
+            snapshot[note["key"]] = note.copy()
+
+        if summary is not None and (
+                not isinstance(summary, str) or not summary.strip()
+                or len(summary.encode()) > _MAX_REVIEW_BYTES):
+            raise ValueError("invalid or oversized episode review")
+        if simulation is not None:
+            from .simulation_store import SimulationStore
+
+            projects = SimulationStore(self.path.parent, self.scope)
+        with closing(self._connect()) as db:
+            # A review publishes all its revisions, lessons and receipt together.
+            # Both private catalogues use SQLite's default rollback journal.
+            if simulation is not None:
+                db.execute("ATTACH DATABASE ? AS projects", (str(projects.path),))
+            db.execute("BEGIN EXCLUSIVE")
+            receipt = self._receipt(db, launch_id)
+            if receipt is not None:
+                return receipt
+            if skill is not None:
+                self._save(db, **skill)
+            if simulation is not None:
+                projects._save(db, **simulation)
+            if summary is not None:
+                # Replace only this launch's preliminary recap. Keep the end time
+                # so a late review cannot displace a more recent episode.
+                db.execute("""
+                    UPDATE memories SET text=? WHERE scope=? AND key=? AND launch_id=?
+                """, (summary, self.scope, _REVIEW_KEY, launch_id))
+                if experiment is not None:
+                    self._insert_experiment(db, launch_id, summary, **experiment)
+            updated_at = self._write_notes(db, changes, launch_id, previous=snapshot, started=started)
+            db.execute("""
+                INSERT INTO reflection_receipts (scope, launch_id, updated_at, keys_json)
+                VALUES (?, ?, ?, ?)
+            """, (self.scope, launch_id, updated_at, json.dumps(list(changes))))
+            db.commit()
+        return [{"key": key, "updated_at": updated_at, "launch_id": launch_id} for key in changes]
+
+    def remember_failure(self, report):
+        """Record the latest eligible failure after control has ended, even if the peer is gone."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        text = _failure_note(report)
+        if text is None:
+            return
+        self._latest(_FAILURE_KEY, text, report)
+
+    def remember_review(self, report, text):
+        """The most recent completed episode, ordered by end time even for backfills."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        validate_memory({"key": "review", "text": text})
+        self._latest(_REVIEW_KEY, text, report)
+
+    def _latest(self, key, text, report):
+        with closing(self._connect()) as db:
+            db.execute("""
+                INSERT INTO memories (scope, key, text, updated_at, launch_id)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(scope, key) DO UPDATE SET
+                    text=excluded.text, updated_at=excluded.updated_at, launch_id=excluded.launch_id
+                WHERE excluded.updated_at > memories.updated_at
+            """, (self.scope, key, text, report.get("t", time.time()), report["launch_id"]))
+            db.commit()
 
     def _design_name(self, name):
         name = _name(name)
@@ -133,26 +468,41 @@ class DesignStore:
 
     def list(self) -> dict:
         """Current metadata for this scope, without loading any program source."""
-        with closing(self._connect()) as db:
-            return _available(self._list(db), self.reserved)
+        with self._read_table("designs") as db:
+            return _available(self._list(db), self.reserved) if db is not None else {}
 
     def get(self, name, *, revision=None) -> dict:
         """Read the latest definition, or a specific immutable revision."""
         name = self._design_name(name)
         _check_revision(revision)
-        with closing(self._connect()) as db:
-            row = db.execute("""
+        with self._read_table("designs") as db:
+            row = None if db is None else db.execute("""
                 SELECT name, revision, summary, digest, source, steps FROM designs
                 WHERE scope = ? AND name = ? AND (? IS NULL OR revision = ?)
                 ORDER BY revision DESC LIMIT 1
             """, (self.scope, name, revision, revision)).fetchone()
         if row is None:
             raise ValueError(f"unknown skill or revision for {name!r}")
+        payload = row["source"] if row["source"] is not None else row["steps"]
+        if hashlib.sha256(payload.encode()).hexdigest() != row["digest"]:
+            raise ValueError(f"design digest mismatch for {name!r}")
         return _read(row)
 
     def save(self, name, *, source=None, steps=None, summary=None, revision=None,
              commit_guard=nullcontext) -> dict:
         """Create with no revision or zero. Edits require the exact current revision."""
+        if self.read_only:
+            raise ValueError("read-only skill store")
+        with closing(self._connect()) as db:
+            # Wait for readers and other writers before validating the offer at commit.
+            # Closing an uncommitted connection rolls back any refused revision.
+            db.execute("BEGIN EXCLUSIVE")
+            result = self._save(db, name, source=source, steps=steps, summary=summary, revision=revision)
+            with commit_guard():
+                db.commit()
+            return result
+
+    def _save(self, db, name, *, source=None, steps=None, summary=None, revision=None):
         name = self._design_name(name)
         _check_revision(revision)
         if (source is None) == (steps is None):
@@ -170,31 +520,25 @@ class DesignStore:
             encoded_steps = json.dumps(steps, separators=(",", ":"))
         digest = hashlib.sha256((source or encoded_steps).encode()).hexdigest()
 
-        with closing(self._connect()) as db:
-            # Wait for readers and other writers before validating the offer at commit.
-            # Closing an uncommitted connection rolls back any refused revision.
-            db.execute("BEGIN EXCLUSIVE")
-            designs = self._list(db)
-            current = designs.get(name, {})
-            latest = current.get("revision", 0)
-            if (revision or 0) != latest:
-                raise ValueError(f"skill {name!r} requires revision {latest}")
-            if latest >= _MAX_REVISIONS or (not latest and len(designs) >= _MAX_DESIGNS):
-                raise ValueError("skill or revision limit reached for this profile")
-            if summary is None:
-                summary = current.get("summary", "")
-            result = dict(name=name, revision=latest + 1, summary=summary, digest=digest)
-            if source is not None:
-                result["source"] = source
-            else:
-                result["steps"] = steps
-            designs[name] = result
-            if name not in _available(designs, self.reserved):
-                raise ValueError("unknown or unavailable skill in steps")
-            db.execute("""
-                INSERT INTO designs (scope, name, revision, summary, digest, source, steps)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (self.scope, name, latest + 1, summary, digest, source, encoded_steps))
-            with commit_guard():
-                db.commit()
-            return result
+        designs = self._list(db)
+        current = designs.get(name, {})
+        latest = current.get("revision", 0)
+        if (revision or 0) != latest:
+            raise ValueError(f"skill {name!r} requires revision {latest}")
+        if latest >= _MAX_REVISIONS or (not latest and len(designs) >= _MAX_DESIGNS):
+            raise ValueError("skill or revision limit reached for this profile")
+        if summary is None:
+            summary = current.get("summary", "")
+        result = dict(name=name, revision=latest + 1, summary=summary, digest=digest)
+        if source is not None:
+            result["source"] = source
+        else:
+            result["steps"] = steps
+        designs[name] = result
+        if name not in _available(designs, self.reserved):
+            raise ValueError("unknown or unavailable skill in steps")
+        db.execute("""
+            INSERT INTO designs (scope, name, revision, summary, digest, source, steps)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (self.scope, name, latest + 1, summary, digest, source, encoded_steps))
+        return result

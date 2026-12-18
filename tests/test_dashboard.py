@@ -239,7 +239,6 @@ def test_dashboard_separates_control_modes_from_content_views():
         "Cameras",
         "Storage",
         "Policy Learning",
-        "Skills",
         "Logs",
     )
     assert not set(logic.CONTROL_MODES) & set(logic.CONTENT_VIEWS)
@@ -817,7 +816,7 @@ def test_eval_launchability_does_not_depend_on_factr_leaders():
     # Eval still needs live policy observations. Connected followers with an
     # E-stop/fault are handled daemon-side as a dry run, but a down arm has no
     # state stream from which to construct an observation.
-    assert not logic.eval_launchable(replace(ready, cameras_down=("zed:static",)))
+    assert logic.eval_launchable(replace(ready, cameras_down=("zed:static",)))
     assert not logic.eval_launchable(replace(ready, arms_down=("left",)))
     assert not logic.eval_launchable(replace(ready, state="collection"))
 

@@ -191,6 +191,16 @@ class Streams:
         """
         return self._reader(name).timestamps(k)
 
+    def frame_at(self, name: str, stamp_ns: int) -> np.ndarray | None:
+        """Flat private frame at an exact monotonic timestamp, or None if unavailable."""
+        reader = self._reader(name)
+        if isinstance(reader, RingReader):
+            return reader.frame_at(stamp_ns)
+        # The simulator and frozen-sensor adapters use in-memory samples.
+        batch = reader.last(self.info(name).capacity)
+        indices = np.flatnonzero(batch.t_ns == stamp_ns)
+        return batch.data[indices[-1]].copy() if indices.size else None
+
     def rate_hz(self, name: str, window: int = 50) -> float | None:
         """The rate ``name`` is actually being produced at, from its newest samples."""
         t_ns = self._entry(name)[1].timestamps(window)

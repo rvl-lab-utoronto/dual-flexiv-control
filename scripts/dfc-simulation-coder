@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Run from the checkout with the local coding CLI credentials, outside the controller.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="$root/src:$root/clients/dfc_policy_client/src:$root/clients/dfc_skill_server/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$root/.venv/bin/python" -m dfc_skill_server.simulation_coder "$@"

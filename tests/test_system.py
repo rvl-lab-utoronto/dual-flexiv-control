@@ -8,6 +8,7 @@ config is composed by Hydra just like the live system.
 from __future__ import annotations
 
 import glob
+import json
 import multiprocessing as mp
 import threading
 import time
@@ -77,6 +78,36 @@ def test_build_nodes_rejects_bad_phase(tmp_path):
         build_nodes(cfg, make_run_id())
 
 
+def test_eval_records_available_views_and_retains_mount_geometry(tmp_path):
+    from dual_flexiv_control.policy.loop import _recording_stream_names
+    from dual_flexiv_control.policy.observation import ObservationBuilder
+    from dual_flexiv_control.system import build_consumer
+
+    cfg = _make_config(tmp_path, "runtime.phase=eval", "task=jenga_layer_bimanual",
+                       "policy=skills", "task.eval.move_to_home=false")
+    cfg.task.eval.repo_id = "dfc/layer_eval"
+    cfg.policy.depth = {"static": 10.0, "wrist_right": 10.0}
+    offline = {"wrist_right", "wrist_left"}
+    node = build_consumer(cfg, "reduced", unavailable_cameras=offline)
+    assert set(node.observation_cameras) == {"static"}
+    assert node.cameras is cfg.cameras
+    assert node.task.eval.repo_id == "dfc/layer_eval__without_wrist_left__wrist_right"
+    observer = ObservationBuilder(
+        node.arms, node.observation_cameras, node.task.language_instruction,
+        node.task.state_signals, video=node.recording.video,
+    )
+    names = observer.stream_names + _recording_stream_names(
+        node.live_visualization_stream_names, node.policy_cfg, node.unavailable_cameras,
+    )
+    assert {name for name in names if name.startswith("cam/")} == {
+        "cam/static/left", "cam/static/right", "cam/static/depth",
+    }
+    recovered = build_consumer(cfg, "recovered")
+    assert recovered.observation_cameras is cfg.cameras
+    assert recovered.task.eval.repo_id == "dfc/layer_eval"
+    assert recovered.workspace_file == node.workspace_file
+
+
 def test_home_pose_uses_collection_coeffs_and_non_recording_teleop(tmp_path):
     from dual_flexiv_control.system import active_coeffs
     from dual_flexiv_control.system import build_consumer
@@ -89,7 +120,8 @@ def test_home_pose_uses_collection_coeffs_and_non_recording_teleop(tmp_path):
     assert consumer.stream_names == default_stream_names(cfg.arms)
 
 
-def test_control_session_actuates_gripper_from_mailbox(tmp_path):
+@pytest.mark.parametrize("phase", ["collection", "eval"])
+def test_control_session_actuates_gripper_from_mailbox(tmp_path, phase):
     """End-to-end (in-process, sim): a control session discovers the gripper mailbox,
     sets the gripper up during bootstrap, and drives it from posted normalized targets.
 
@@ -99,8 +131,10 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     """
     import threading
 
+    from dual_flexiv_control.collection.full_rate import FullRateSources
     from dual_flexiv_control.configs import ControlCoeffsCfg
     from dual_flexiv_control.control import COMMAND
+    from dual_flexiv_control.control import GRIPPER
     from dual_flexiv_control.control import SETPOINT
     from dual_flexiv_control.control import control_specs
     from dual_flexiv_control.control import gripper_spec
@@ -125,9 +159,12 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     node.open_source()
     source = node._source  # keep a handle (teardown nulls node._source)
 
+    recording = FullRateSources(None, [], registry, {"left": arm})
+    assert not recording.commanded_joints()
     stop = threading.Event()
     th = threading.Thread(
-        target=node._control_session, args=(stop, ControlCoeffsCfg()), daemon=True
+        target=node._control_session, args=(stop, ControlCoeffsCfg()),
+        kwargs={"phase": phase}, daemon=True,
     )
     th.start()
 
@@ -135,11 +172,13 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     specs = control_specs("left", arm.control)
     # Gripper channel FIRST (as brain.open_control does) so it exists once the arm
     # sees setpoint+command and looks it up.
-    gw = StreamWriter.create(gripper_spec("left", arm.control.channel), run_id, creg)
+    specs[GRIPPER] = gripper_spec("left", arm.control.channel)
+    gw = StreamWriter.create(specs[GRIPPER], run_id, creg)
     sw = StreamWriter.create(specs[SETPOINT], run_id, creg)
     cw = StreamWriter.create(specs[COMMAND], run_id, creg)
     gripper_state = StreamReader.attach(registry.get("left/gripper"))
     try:
+        recording.attach_inputs(creg, {"left": specs})
         q_d = np.linspace(0.0, 0.3, 7)
         setpoint = pack_streamed(arm.control, {"q_d": q_d, "dq_d": np.zeros(7)})
         deadline = time.monotonic() + 8.0
@@ -155,6 +194,11 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
                 break
             time.sleep(0.02)
         assert source.last_gripper == pytest.approx(0.7), "gripper mailbox never actuated"
+        readers = recording()
+        assert set(readers) == {"cmd/left/gripper", "cmd/left/setpoint", "command/left/q_d"}
+        np.testing.assert_allclose(readers["cmd/left/setpoint"].latest().newest, setpoint)
+        np.testing.assert_allclose(readers["command/left/q_d"].latest().newest, q_d)
+        assert readers["cmd/left/gripper"].latest().newest[0] == pytest.approx(0.7)
         np.testing.assert_allclose(
             gripper_state.latest().newest,
             [0.03, 0.0, 0.0],
@@ -163,6 +207,7 @@ def test_control_session_actuates_gripper_from_mailbox(tmp_path):
     finally:
         stop.set()
         th.join(timeout=5.0)
+        recording.close()
         gripper_state.close()
         for w in (gw, sw, cw):
             w.close()
@@ -175,6 +220,8 @@ def test_control_session_treats_disappeared_mailboxes_as_start_failure(
     tmp_path, monkeypatch
 ):
     """A producer teardown between manifest discovery and attach is non-fatal."""
+    from types import SimpleNamespace
+
     from dual_flexiv_control.configs import ControlCoeffsCfg
     from dual_flexiv_control.control import COMMAND
     from dual_flexiv_control.control import SETPOINT
@@ -186,8 +233,8 @@ def test_control_session_treats_disappeared_mailboxes_as_start_failure(
     )
     node.open_source()
     entries = {
-        control_channel_name("left", SETPOINT): object(),
-        control_channel_name("left", COMMAND): object(),
+        control_channel_name("left", SETPOINT): SimpleNamespace(pid=123),
+        control_channel_name("left", COMMAND): SimpleNamespace(pid=123),
     }
     monkeypatch.setattr(node, "_await_channels", lambda *_args: entries)
 
@@ -438,7 +485,18 @@ def test_full_system_delta_qpos_eval_homes_then_runs(tmp_path):
     run_system(config, run_id=run_id)
 
     repo_id = config.task.eval.repo_id or f"{config.task.collection.repo_id}_eval"
-    assert (tmp_path / "datasets" / repo_id).is_dir()
+    root = tmp_path / "datasets" / repo_id
+    metadata = json.loads((root / "meta/dfc.json").read_text())
+    sidecar = metadata["episodes"]["0"]["full_rate_proprio"]
+    assert (root / sidecar["path"] / "samples.parquet").is_file()
+    manifest = json.loads((root / sidecar["path"] / "manifest.json").read_text())
+    for side in config.arms:
+        streams = manifest["streams"]
+        assert streams[f"{side}/temperature"]["units"] == ["degC"] * 7
+        assert streams[f"{side}/ft_sensor_raw"]["units"] == ["N"] * 3 + ["N*m"] * 3
+        assert streams[f"{side}/tau"]["units"] == ["N*m"] * 7
+        assert streams[f"cmd/{side}/setpoint"]["names"][0] == "q_d_0"
+        assert streams[f"command/{side}/q_d"]["samples"] > 0
 
 
 # ---------------------------------------------------------------------------

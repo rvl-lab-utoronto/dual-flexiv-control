@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import select
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -13,6 +14,27 @@ from functools import partial
 from pathlib import Path
 
 from .model import ModelError
+from .registry import PERSISTENT_MODELS, load_registry
+
+
+def _system_prompt(socket: Path) -> str | None:
+    """Snapshot the operator override once per local persistent attachment."""
+    if socket.name != "agent.sock":
+        return None
+    directory = socket.parent
+    try:
+        info = directory.stat()
+        if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        path = directory / "system_prompt.txt"
+        if path.is_symlink():
+            raise ValueError("Invalid agent system prompt path")
+        prompt = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if not prompt.strip() or "\x00" in prompt:
+        raise ValueError("Invalid agent system prompt")
+    return prompt
 
 
 def _anthropic(client, model, text, images, schema, timeout):
@@ -53,8 +75,23 @@ def _human(text, images, schema, timeout):
     return json.dumps({"choice": sys.stdin.readline().strip()})
 
 
+def _local_openai_key():
+    """Only the bundled Astra agents can use this operator-managed credential."""
+    path = Path.home() / ".config/dfc/openai.key"
+    try:
+        for entry, check in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+            info = entry.lstat()
+            if not check(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ModelError("DFC requires a private OpenAI key file and directory")
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError):
+        raise ModelError("cannot read the local DFC OpenAI key") from None
+
+
 @contextmanager
-def _backend(spec: str, api_key_env: str | None = None, *, transcript=None):
+def _backend(spec: str, api_key_env: str | None = None, *, transcript=None, bundled=False):
     if spec == "human":
         yield _human, None
         return
@@ -63,8 +100,13 @@ def _backend(spec: str, api_key_env: str | None = None, *, transcript=None):
         raise ModelError("use human, anthropic:<model> or openai:<model>")
     credentials = {}
     if api_key_env is not None:
-        # Never fall back to another account if a registry credential is missing.
-        key = os.environ.get(api_key_env, "").strip()
+        # A custom registry always requires its own environment variable.
+        key = os.environ.get(api_key_env)
+        if (bundled and provider == "openai" and api_key_env == "OPENAI_API_KEY"
+                and key is None and spec in PERSISTENT_MODELS):
+            key = _local_openai_key()
+            credentials["base_url"] = "https://api.openai.com/v1"
+        key = (key or "").strip()
         if not key:
             raise ModelError(f"missing {api_key_env} in the agent environment")
         credentials["api_key"] = key
@@ -151,33 +193,47 @@ def main(argv=None) -> int:
     selection.add_argument("--agent", help="decision agent alias from the registry")
     parser.add_argument("--registry", type=Path, help="YAML file replacing the bundled agent registry")
     parser.add_argument("--send-images", action="store_true",
-                        help="also send checkpoint images and Python show() output to the provider")
+                        help="send checkpoint images and Python show() output to the provider, "
+                             "and enable recording replay for Opus and Astra")
+    parser.add_argument("--sysid-outbox", type=Path, metavar="PATH",
+                        help="let Opus or Astra queue local offline force replay requests in this directory")
     args = parser.parse_args(argv)
     if args.registry is not None and args.agent is None:
         parser.error("--registry requires --agent")
     try:
         spec, api_key_env = args.model, None
         if args.agent is not None:
-            from .registry import load_registry
-
             agent = load_registry(args.registry).get(args.agent)
             if agent is None:
                 raise ModelError(f"unknown agent alias {args.agent!r}")
             spec, api_key_env = agent.spec, agent.api_key_env
+        persistent = spec in PERSISTENT_MODELS
+        if args.sysid_outbox is not None and not persistent:
+            raise ModelError("--sysid-outbox requires an Opus or Astra decision agent")
         launch = {"launch_id": args.launch_id} if args.launch_id is not None else {}
         transcript = None
-        if spec == "anthropic:claude-opus-5-5":
+        if persistent:
             from .transcript import Transcript
 
             transcript = Transcript(args.socket.expanduser())
-        with _backend(spec, api_key_env, transcript=transcript) as (backend, client), Session.attach(
+            launch["memories"] = "indexed"
+            if args.send_images:
+                launch["replay"] = True
+        with _backend(spec, api_key_env, transcript=transcript,
+                      bundled=args.registry is None) as (backend, client), Session.attach(
                 args.socket.expanduser(), model=spec, **launch) as session:
             conversation = None
-            if spec == "anthropic:claude-opus-5-5":
+            if persistent:
                 from .persistent import Conversation
 
-                conversation = Conversation(client, spec.partition(":")[2], args.send_images,
-                                            transcript=transcript)
+                # Retry transient provider failures only. Local tools and robot
+                # commands are outside the SDK's retry loop.
+                outbox = args.sysid_outbox.expanduser() if args.sysid_outbox else None
+                provider, _, model = spec.partition(":")
+                conversation = Conversation(client.with_options(max_retries=2), model,
+                                            args.send_images, provider=provider,
+                                            transcript=transcript, sysid_outbox=outbox,
+                                            system_prompt=_system_prompt(args.socket.expanduser()))
             for request in session.events():
                 if request.data.get("notify") is True and request.data["choices"] == ["ack"]:
                     # An informational event needs no remote inference or operator input.

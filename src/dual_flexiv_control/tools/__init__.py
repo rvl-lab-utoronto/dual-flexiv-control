@@ -1,10 +1,17 @@
-"""Perception tools usable from ordinary Python and ``run(robot)`` programs.
+"""Perception and GPU planning tools usable from ordinary Python and ``run(robot)`` programs.
 
 Importing this package never imports torch or loads model weights.
 """
 
+import os
+
+from .gpu_planning import CuRobo, CuTAMP
+from .molmo import Molmo
 from .perception import FastFoundationStereo, FoundationStereo, SAM3, SegmentationResult, StereoResult
 from .transport import ToolError, ToolUnavailable
+
+
+GPU_CLIENTS = {"molmo": Molmo, "curobo": CuRobo, "cutamp": CuTAMP}
 
 
 class ToolLibrary:
@@ -57,6 +64,9 @@ def build_tools(cfg) -> ToolLibrary:
         "foundationstereo_fast",
         FastFoundationStereo(cfg.foundationstereo_fast_url, timeout_s=cfg.timeout_s),
     )
+    for name, client in GPU_CLIENTS.items():
+        url = getattr(cfg, name + "_url", "") or os.environ.get("DFC_" + name.upper() + "_URL", "")
+        library.register(name, client(url, timeout_s=cfg.timeout_s))
     # A program's call waits its turn: the depth streams share these servers,
     # and a server answers "busy" to a call that overlaps another.
     for name in library.names:
@@ -65,6 +75,6 @@ def build_tools(cfg) -> ToolLibrary:
 
 
 __all__ = [
-    "ToolLibrary", "ToolError", "ToolUnavailable", "SAM3", "FoundationStereo", "FastFoundationStereo",
+    "GPU_CLIENTS", "CuRobo", "CuTAMP", "Molmo", "ToolLibrary", "ToolError", "ToolUnavailable", "SAM3", "FoundationStereo", "FastFoundationStereo",
     "SegmentationResult", "StereoResult", "build_tools",
 ]

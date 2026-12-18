@@ -32,13 +32,22 @@ def arm_fault_report(side: str) -> str:
     return f"arm_fault_{side}"
 
 
-def _report_path(runtime_dir, run_id: str, name: str) -> Path:
+def arm_control_report(side: str, consumer_pid: int) -> str:
+    """The setpoint writer identifies a single run within a persistent session.
+
+    A later consumer can take control while the previous one finishes encoding.
+    Their reports must remain independent even though they share a run_id.
+    """
+    return f"arm_control_{side}_{consumer_pid}"
+
+
+def report_path(runtime_dir, run_id: str, name: str) -> Path:
     return Path(runtime_dir) / run_id / "reports" / f"{sanitize(name)}.json"
 
 
 def write_report(runtime_dir, run_id: str, name: str, payload: dict) -> None:
     """Atomically publish ``payload`` (plus a ``ts`` stamp) as report ``name``."""
-    path = _report_path(runtime_dir, run_id, name)
+    path = report_path(runtime_dir, run_id, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps({**payload, "ts": time.time()}))
@@ -50,7 +59,7 @@ def read_report(
 ) -> dict | None:
     """Return report ``name``, or None when absent, torn, or older than ``since_ts``."""
     try:
-        value = json.loads(_report_path(runtime_dir, run_id, name).read_text())
+        value = json.loads(report_path(runtime_dir, run_id, name).read_text())
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(value, dict):
@@ -67,6 +76,6 @@ def read_report(
 def clear_report(runtime_dir, run_id: str, name: str) -> None:
     """Forget report ``name`` so the next run cannot read a stale one."""
     try:
-        _report_path(runtime_dir, run_id, name).unlink()
+        report_path(runtime_dir, run_id, name).unlink()
     except OSError:
         pass

@@ -1,0 +1,18 @@
+[Unit]
+Description=DFC on-demand model workers
+Before=dfc-skill-server.service
+
+[Service]
+WorkingDirectory=%h/dual-flexiv-control
+Environment=PYTHONPATH=%h/dual-flexiv-control/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=OMP_NUM_THREADS=8
+ExecStart=%h/dual-flexiv-control/.venv/bin/python -m dual_flexiv_control.tools.manager --launcher %h/dual-flexiv-control/scripts/serve_gpu_tool.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

@@ -46,27 +46,22 @@ from ..configs import RecordingCfg
 from ..configs import RuntimeCfg
 from ..configs import TaskCfg
 from ..control import GRIPPER
-from ..control import SETPOINT
 from ..control import action_dim
-from ..control import control_channel_name
 from ..control import control_specs
-from ..control import gripper_channel_name
 from ..control import gripper_spec
 from ..control import pack_streamed
 from ..interfaces.factr import FactrError
 from ..interfaces.factr import FactrClient
-from ..interfaces.factr import factr_stream_name
 from ..interfaces.factr import fresh_leader_positions
 from ..interfaces.factr import leader_stream_names
-from ..interfaces.factr import raw_factr_stream_name
 from ..interfaces.factr import wait_leaders_fresh
 from ..interfaces.flexiv import commanded_joint_stream_name
 from ..interfaces.flexiv import joint_limits_stream_name
 from ..interfaces.flexiv.source import resolve_and_clip_joint_target
 from ..process import ProcessNode
 from ..process import RateLimiter
-from ..proprio import GRIPPER_STATE_SIGNAL
 from ..recording import EpisodeRecorder
+from ..recording import configured_full_rate_stream_names
 from ..recording import configured_visualization_stream_names
 from ..streams.registry import AttachAborted
 from ..streams.registry import StreamRegistry
@@ -75,6 +70,8 @@ from ..streams.stream import StreamReader
 from ..streams.stream import StreamWriter
 from . import keyboard
 from .features import FrameBuilder
+from .full_rate import FullRateSources
+from .provenance import RecordingProvenance
 from .recorder import Recorder
 
 log = logging.getLogger(__name__)
@@ -736,28 +733,7 @@ class CollectionNode(ProcessNode):
         self.live_visualization_stream_names = (
             configured_visualization_stream_names(arms, cameras, factr)
         )
-        # Numeric source-rate streams are drained into a lossless Parquet
-        # sidecar. Camera/policy rows remain at CollectionCfg.frequency_hz.
-        self.full_rate_stream_names = list(dict.fromkeys([
-            *(
-                f"{side}/{signal}"
-                for side, arm in arms.items()
-                for signal in arm.streams
-            ),
-            *(
-                f"{side}/{GRIPPER_STATE_SIGNAL}"
-                for side, arm in arms.items()
-                if arm.gripper.enabled
-            ),
-            *(
-                name
-                for side in arms
-                for name in (
-                    factr_stream_name(side),
-                    raw_factr_stream_name(side),
-                )
-            ),
-        ]))
+        self.full_rate_stream_names = configured_full_rate_stream_names(arms, factr)
 
     def run(self, stop_event) -> None:
         # Record the teleop action for EVERY arm (each has a FACTR leader + a
@@ -765,6 +741,11 @@ class CollectionNode(ProcessNode):
         # are commanded — the rest are recorded but not driven (a warning notes it).
         record_sides = list(self.arms)
         command_sides = [s for s, arm in self.arms.items() if arm.control_enabled]
+        command_arms = {side: self.arms[side] for side in command_sides}
+        provenance = RecordingProvenance(
+            self.runtime, self.run_id, self.recording, command_arms, self.cfg.coeffs,
+            self.factr_cfg,
+        )
         if not command_sides:
             log.warning(
                 "collection: no arm has control_enabled=true — recording teleop "
@@ -888,7 +869,6 @@ class CollectionNode(ProcessNode):
                 specs[GRIPPER] = gripper_spec(side, arm.control.channel)
             specs_by_side[side] = specs
         brain.open_control(control_registry, specs_by_side)
-        command_arms = {side: self.arms[side] for side in command_sides}
         # Leader conversion and gripper normalization already happened at FACTR ingestion.
         conventions = {}
 
@@ -897,24 +877,15 @@ class CollectionNode(ProcessNode):
         # operator can use the target while matching the leaders.
         start_writers: dict[str, StreamWriter] = {}
         commanded_eef_readers: dict[str, StreamReader] = {}
-        commanded_q_readers: dict[str, StreamReader] = {}
-        command_setpoint_readers: dict[str, StreamReader] = {}
+        full_rate_sources = FullRateSources(
+            brain, self.full_rate_stream_names, registry, command_arms
+        )
         latest_collection_visualization: dict[str, tuple[np.ndarray, int]] = {}
         factr_control = FactrClient.from_config(
             self.factr_cfg, sim=self.runtime.sim
         )
         try:
-            for side in command_sides:
-                names = [control_channel_name(side, SETPOINT)]
-                if self.arms[side].gripper.enabled:
-                    names.append(gripper_channel_name(side))
-                for name in names:
-                    entry = control_registry.get(name)
-                    if entry is None:
-                        raise RuntimeError(
-                            f"collection control input stream {name!r} disappeared"
-                        )
-                    command_setpoint_readers[name] = StreamReader.attach(entry)
+            full_rate_sources.attach_inputs(control_registry, specs_by_side)
             for side, target in start_qpos.items():
                 name = start_qpos_stream_name(side)
                 writer = StreamWriter.create(
@@ -955,14 +926,7 @@ class CollectionNode(ProcessNode):
                 return poses
 
             def commanded_q() -> dict[str, np.ndarray]:
-                # Arm-side writers appear only after the control channels open,
-                # so attach lazily just like the commanded-FK stream above.
-                for side in command_sides:
-                    if side in commanded_q_readers:
-                        continue
-                    entry = registry.get(commanded_joint_stream_name(side))
-                    if entry is not None:
-                        commanded_q_readers[side] = StreamReader.attach(entry)
+                commanded_q_readers = full_rate_sources.commanded_joints()
                 now_ns = time.monotonic_ns()
                 max_age_ns = int(float(self.factr_cfg.max_age_s) * 1e9)
                 targets: dict[str, np.ndarray] = {}
@@ -980,23 +944,6 @@ class CollectionNode(ProcessNode):
                 commanded_eef()
                 return dict(latest_collection_visualization)
 
-            def full_rate_sources() -> dict[str, StreamReader]:
-                """Current source-rate telemetry readers for this episode.
-
-                Follower state and FACTR desired commands exist for the whole
-                run. Effective q_d streams appear only after arm control starts,
-                so include their lazily attached readers as they become available.
-                """
-                sources = {
-                    name: brain.reader(name) for name in self.full_rate_stream_names
-                }
-                sources.update({
-                    commanded_joint_stream_name(side): reader
-                    for side, reader in commanded_q_readers.items()
-                })
-                sources.update(command_setpoint_readers)
-                return sources
-
             # LeRobot recorder — raises RecorderUnavailable if lerobot is not installed
             # or an existing dataset's schema doesn't match this rig's features
             # (run_node catches, logs, and brings the system down with a clear message).
@@ -1012,6 +959,7 @@ class CollectionNode(ProcessNode):
                     }
                 },
                 run_id=self.run_id,
+                provenance=provenance,
                 live_stream_metadata=live_stream_metadata,
                 live_stream_aliases=live_aliases,
                 derived_stream_shapes=_collection_visualization_stream_shapes(
@@ -1051,16 +999,7 @@ class CollectionNode(ProcessNode):
                     reader.close()
                 except Exception:  # noqa: BLE001 - teardown must not raise
                     log.exception("error closing collection commanded-EEF reader")
-            for reader in commanded_q_readers.values():
-                try:
-                    reader.close()
-                except Exception:  # noqa: BLE001 - teardown must not raise
-                    log.exception("error closing collection commanded-joint reader")
-            for reader in command_setpoint_readers.values():
-                try:
-                    reader.close()
-                except Exception:  # noqa: BLE001 - teardown must not raise
-                    log.exception("error closing collection setpoint reader")
+            full_rate_sources.close()
             for side, writer in start_writers.items():
                 try:
                     writer.close()

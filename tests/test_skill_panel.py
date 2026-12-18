@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -54,14 +55,18 @@ def _git(repo, *args):
 
 
 @pytest.fixture
-def served(tmp_path):
+def served(tmp_path, request):
     root = tmp_path / "skills-repo"
     (root / "skills").mkdir(parents=True)
     (root / "skills" / "demo.py").write_text(DEMO)
     _git(root, "init", "-q", "-b", "main")
     _git(root, "add", ".")
     _git(root, "commit", "-q", "-m", "demo")
+    # A deep pytest path can exceed the Unix socket name limit.
+    private = tempfile.TemporaryDirectory()
+    request.addfinalizer(private.cleanup)
     server = SkillServer(tmp_path / "runtime", skills_dir=root / "skills", rig="test_rig",
+                         agent_socket=f"{private.name}/agent.sock",
                          rig_factory=lambda *a, **k: None, policy_streams_factory=lambda *a: None)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -116,20 +121,17 @@ def test_the_panel_reads_the_catalog_and_the_library_commit(served, panel):
     assert panel.catalog["library"]["commit"] == server.metadata()["library"]["commit"]
 
 
-def test_run_needs_a_skill_then_sends_it_with_typed_arguments(served, panel):
+def test_run_uses_the_task_profile_and_sends_typed_arguments(served, panel):
     _server, port = served
     panel.point_at("127.0.0.1", port)
     _poll(panel)
-    assert panel.problem() == "choose a skill"
-    assert panel.launch() is None
-    panel.choose("wave")
     assert panel.problem() is None
     # Left blank: the server fills in the defaults.
-    assert panel.launch() == {"skill": "wave", "arguments": {}}
+    assert panel.launch() == {"skill": "wave", "arguments": {}, "continuous": True}
     panel._set_value("wave", "amplitude", "0.02")
     panel._set_value("wave", "repeats", "3")
     panel._set_value("wave", "fast", True)
-    assert panel.launch() == {"skill": "wave",
+    assert panel.launch() == {"skill": "wave", "continuous": True,
                               "arguments": {"amplitude": 0.02, "repeats": 3, "fast": True}}
 
 
@@ -150,7 +152,7 @@ def test_choosing_a_skill_follows_its_task_and_a_mismatch_blocks_run(served, pan
     panel.choose("wave")
     assert panel.page.task_name == "demo_task"
     panel.page.task_name = "other"  # the operator changed it back
-    assert "demo_task" in panel.problem()
+    assert panel.problem() == "choose a rollout profile"
 
 
 def test_no_server_reads_as_unreachable_and_blocks_run(panel):
@@ -166,6 +168,116 @@ def test_no_server_reads_as_unreachable_and_blocks_run(panel):
 def test_a_hidden_panel_asks_nothing_of_run(panel):
     panel.hide()
     assert panel.problem() is None and panel.launch() is None
+
+
+def test_continuous_warning_applies_to_any_profile():
+    agent = {"mode": "continuous", "skill": None, "skills": ["wave", "inspect"], "attached": False}
+    text = skill_panel.continuous_text({"agent": agent}, "wave")
+    assert "No agent attached" in text and "holds the last target" in text and "Stop" in text
+    assert "starts in hold" in text and "first skill" in text
+    assert "can attach automatically" in text and "without further input" in text
+    assert "attached before **Run** takes priority" in text
+    assert skill_panel.continuous_text({"agent": agent}, "inspect") == text
+    assert skill_panel.continuous_text({"agent": agent}, None) is None
+    for mode in ("off", "directed", "shadow", "assisted"):
+        assert skill_panel.continuous_text({"agent": {**agent, "mode": mode}}, "wave") is None
+    assert skill_panel.continuous_text({}, "wave") is None
+
+
+def test_continuous_manual_agent_has_priority_and_escapes_its_model():
+    agent = {"mode": "continuous", "attached": True, "model": "manual<local>[1]"}
+    text = skill_panel.continuous_text({"agent": agent}, "wave")
+    assert "Agent attached · `manual&lt;local>(1)`" in text
+    assert "attached agent takes priority" in text and "attach automatically" not in text
+
+
+def test_continuous_defaults_to_task_profile_only_and_respects_external_program(panel):
+    panel.visible = panel.reachable = True
+    panel.status = {"agent": {"mode": "continuous", "skill": None, "skills": ["wave", "inspect"]}}
+    panel.catalog = {"skills": [{"name": "wave", "task": "demo_task"},
+                                {"name": "inspect", "task": "other"}]}
+    assert panel.problem() is None
+    assert panel.launch() == {"skill": "wave", "arguments": {}, "continuous": True}
+    panel.page.task_name = "other"
+    assert panel.selection() == "inspect"
+    panel.catalog["skills"].append({"name": "inspect2", "task": "other"})
+    assert panel.problem() == "choose a rollout profile" and panel.launch() is None
+    panel.optional = True
+    panel.page.task_name = "demo_task"
+    assert panel.selection() == "wave"
+    panel.choose(None)
+    assert panel.problem() is None and panel.launch() is None
+    panel.optional = False
+    panel.status = {"agent": None}
+    assert panel.problem() == "choose a skill" and panel.launch() is None
+    panel.choose("wave")
+    assert panel.launch() == {"skill": "wave", "arguments": {}}
+
+
+def test_continuous_first_hold_never_claims_the_profile_is_running():
+    from dual_flexiv_control.dashboard import cap
+
+    agent = {"mode": "continuous", "skill": None, "attached": False}
+    current = {"agent_mode": "continuous", "profile": "wave", "skill": None, "run_id": "r1",
+               "rollout": {"state": "holding", "skill": None, "skills": ["inspect", "wave"]}}
+    text = skill_panel.continuous_text({"agent": agent, "current": current}, "wave")
+    assert "Holding initial target" in text and "first skill" in text and "inspect" in text
+    assert "Running" not in text and "None" not in text and "None" not in cap._agent_text(agent)
+    details = cap._run_details(current, True)
+    assert "Waiting for first skill" in details and "Profile · wave" in details
+    assert "Running" not in details and "inspect, wave" in cap._run_metadata(current)
+
+
+@pytest.mark.parametrize("method", ["start_run", "switch_run"])
+def test_continuous_mode_reaches_the_session_daemon(method, monkeypatch):
+    from dual_flexiv_control.dashboard.session import SessionManager
+
+    manager = SessionManager()
+    sent = []
+    monkeypatch.setattr(manager, "send", sent.append)
+    for flag in ({"continuous": True}, {}):
+        launch = {"skill": "wave", "arguments": {"fast": False}, **flag}
+        getattr(manager, method)("eval", "demo_task", launch=launch)
+        assert sent[-1]["launch"] == launch
+
+
+def test_continuous_status_tracks_swaps_and_holds_across_polls(panel, monkeypatch):
+    from dual_flexiv_control.dashboard import cap
+
+    agent = {"mode": "continuous", "skill": None, "attached": True, "model": "anthropic:claude-fable-5-2"}
+    attempt = {"skill": "inspect", "state": "running", "attempt": 2, "reason": ""}
+    current = {"agent_mode": "continuous", "profile": "wave", "skill": "inspect",
+               "run_id": "r1", "rollout": attempt}
+    status = {"serving_backend": "dfc-skill-server", "agent": agent, "current": current}
+    panel.point_at("127.0.0.1", 1234)
+    panel.catalog = {}
+    monkeypatch.setattr(skill_panel, "get", lambda *a, **kw: (200, status))
+    _poll(panel)
+    text = skill_panel.continuous_text(panel.status, "other")
+    assert "Running `inspect`" in text and "attempt 2" in text and "Agent attached" in text
+    assert agent["model"] in text
+    assert "r1" in text and cap._active_label(current) == "Running · inspect"
+    assert "Profile · wave" in cap._run_details(current, True)
+
+    held = {**attempt, "state": "holding", "reason": "<check> failed [depth]"}
+    current = {**current, "skill": None, "rollout": held}
+    status = {**status, "current": current, "agent": {**agent, "attached": False}}
+    _poll(panel)
+    text = skill_panel.continuous_text(panel.status, None)
+    assert "Holding last target" in text and "No agent attached" in text and "Stop" in text
+    assert agent["model"] not in text
+    assert "&lt;check> failed (depth)" in text and "<check>" not in text
+    assert "Running" not in text and "r1" in text
+    details = cap._run_details(current, True)
+    assert "Holding last target · inspect" in details and "&lt;check&gt;" in details
+    assert panel.page.updates == 2
+
+
+def test_continuous_last_run_summarizes_profile_and_attempts():
+    last = {"agent_mode": "continuous", "skill": None, "profile": "wave", "commit": "c5162c22",
+            "end_reason": "stopped", "attempt_count": 2, "success": None}
+    text = skill_panel.last_run_text(last)
+    assert "profile `wave`" in text and "stopped · 2 attempts" in text and "None" not in text
 
 
 def test_a_last_run_that_ended_with_an_error_reads_red_with_the_error():
@@ -192,9 +304,10 @@ def test_code_as_policy_runs_without_a_skill(served, panel):
     panel.optional = True
     panel.point_at("127.0.0.1", port)
     _poll(panel)
+    panel.choose(None)
     assert panel.problem() is None and panel.launch() is None  # waits for a program
     panel.choose("wave")
-    assert panel.launch() == {"skill": "wave", "arguments": {}}
+    assert panel.launch() == {"skill": "wave", "arguments": {}, "continuous": True}
 
 
 def test_code_as_policy_without_a_skill_server_still_runs(panel):
@@ -205,3 +318,17 @@ def test_code_as_policy_without_a_skill_server_still_runs(panel):
     panel.point_at("127.0.0.1", port)
     _poll(panel)
     assert panel.problem() is None and panel.launch() is None
+
+
+def test_design_enabled_panel_shows_sequences_and_failed_preflight():
+    status = {"agent_image": "sha256:example", "agent": {"mode": "continuous"}}
+    text = skill_panel.continuous_text(status, "reset")
+    assert "execute sequences" in text and "Agent Manager" in text
+    assert "Stop" in text and "exit" not in text
+    status["current"] = {"agent_mode": "continuous", "designs": {"scan": {"revision": 1}},
+                         "rollout": {"state": "running", "skill": "scan", "remaining": ["poke", "observe"]}}
+    text = skill_panel.continuous_text(status, "reset")
+    assert "Saved skills 1" in text and "Up next `poke` → `observe`" in text
+    status["current"]["rollout"] = {"state": "holding", "check_error": "bad target <unsafe>"}
+    text = skill_panel.continuous_text(status, "reset")
+    assert "Check failed" in text and "bad target" in text and "<unsafe>" not in text

@@ -1,0 +1,20 @@
+**
+!deploy/sandbox/requirements.txt
+!deploy/sandbox/build_api_sources.py
+!src/dual_flexiv_control
+!clients/dfc_policy_client/src
+!clients/dfc_skill_server/src
+# Keep example policies and offline experiments out of the agent workspace.
+src/dual_flexiv_control/policy/programs
+# The host forwards bounded numerical RPCs. No Studio launcher or service in workers.
+src/dual_flexiv_control/interfaces/flexiv/studio_*.py
+src/dual_flexiv_control/real2sim/**
+!src/dual_flexiv_control/real2sim/__init__.py
+!src/dual_flexiv_control/real2sim/scene.py
+!src/dual_flexiv_control/real2sim/registration.py
+!src/dual_flexiv_control/real2sim/preview.py
+!src/dual_flexiv_control/real2sim/manipulation.py
+!src/dual_flexiv_control/real2sim/dynamics.py
+!src/dual_flexiv_control/real2sim/urdf_dynamics.py
+**/__pycache__
+**/*.pyc

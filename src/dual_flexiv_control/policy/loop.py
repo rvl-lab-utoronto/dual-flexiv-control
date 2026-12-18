@@ -24,8 +24,9 @@ the current chunk keeps executing. Each replacement is guided by the current
 chunk's unexecuted continuous-action tail, delay-aligned, and swapped only at a
 policy-rate boundary.
 
-A rollout has no operator, so it is bounded by :attr:`EvalCfg.num_timesteps`
-(plus the shared stop event). Incomplete observations and transient policy
+Rollouts are bounded by :attr:`EvalCfg.num_timesteps` and the shared stop event.
+Continuous skill rollouts omit the timestep limit and remain under operator
+and watchdog control. Incomplete observations and transient policy
 failures *hold* (no setpoint posted, timestep not counted) — the arms' deadman
 then parks them at the last target, exactly as during a teleop dropout.
 
@@ -51,6 +52,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -58,6 +60,9 @@ from ..action_execution import ActionExecutor
 from ..action_execution import hold_stream_names
 from ..action_execution import interpolate_qpos_action
 from ..brain import Brain
+from ..collection.full_rate import FullRateSources
+from ..collection.provenance import RecordingProvenance
+from ..control.dynamic import controller_specs
 from ..configs import ArmCfg
 from ..configs import BrainCfg
 from ..configs import CameraCfg
@@ -67,6 +72,7 @@ from ..configs import RecordingCfg
 from ..configs import RTCCfg
 from ..configs import RuntimeCfg
 from ..configs import TaskCfg
+from ..configs import is_continuous_skill
 from ..control import DEFAULT_COMMAND_FREQUENCY_HZ
 from ..control import GRIPPER
 from ..control import action_dim
@@ -78,9 +84,11 @@ from ..control import horizon_kind
 from ..control import horizon_signals
 from ..control import pack_action
 from ..layout import DFCStateActionLayout
+from ..policy_streams import depth_stream_name
 from ..process import ProcessNode
 from ..process import RateLimiter
 from ..recording import EpisodeRecorder
+from ..recording import configured_full_rate_stream_names
 from ..recording import configured_visualization_stream_names
 from ..run_reports import EVAL_END
 from ..run_reports import SAVED_EPISODE
@@ -204,6 +212,13 @@ def comm_stream_name() -> str:
 # Historical private name retained for callers/tests while ownership lives in the
 # shared recording module used by collection, eval, and skill replay.
 _configured_visualization_stream_names = configured_visualization_stream_names
+
+
+def _recording_stream_names(visualization, policy, unavailable_cameras=()):
+    # Rig-generated depth isn't a raw camera view. Resolve this in the spawned
+    # eval process, after the selected profile has populated policy.depth.
+    depth = (depth_stream_name(c) for c in policy.depth or {} if c not in unavailable_cameras)
+    return list(dict.fromkeys([*visualization, *depth]))
 
 
 def _eval_visualization_stream_shapes(
@@ -1000,7 +1015,8 @@ class EvalLoop:
                     inference_index=inference_index,
                     chunk_step=chunk_step,
                     step_index=self._executed_steps,
-                    truncated=self._executed_steps + 1 >= self.num_timesteps,
+                    truncated=(not getattr(self.policy, "continuous", False)
+                               and self._executed_steps + 1 >= self.num_timesteps),
                 )
             )
         self._executed_steps += 1
@@ -1087,6 +1103,9 @@ class EvalNode(ProcessNode):
     online must match what it was trained on.
     """
 
+    # An already-running daemon can spawn a consumer from an older config snapshot.
+    unavailable_cameras: frozenset[str] = frozenset()
+
     def __init__(
         self,
         task: TaskCfg,
@@ -1100,6 +1119,7 @@ class EvalNode(ProcessNode):
         factr: FactrCfg | None = None,
         workspace_file: str | None = None,
         task_name: str | None = None,
+        unavailable_cameras: set[str] | frozenset[str] = frozenset(),
     ) -> None:
         #: The rig's calibration file, for a stream run's workspace gate.
         self.workspace_file = workspace_file
@@ -1113,15 +1133,17 @@ class EvalNode(ProcessNode):
         self.recording = recording
         self.run_id = run_id
         self.arms = arms
+        # A silent camera is still physically mounted for workspace checks.
         self.cameras = cameras
+        self.unavailable_cameras = frozenset(unavailable_cameras)
         self.factr = factr
         self.live_visualization_stream_names = _configured_visualization_stream_names(
-            arms, cameras, factr
+            arms, self.observation_cameras, factr
         )
         self.initial_q: dict[str, np.ndarray] = {}
         self._eval_result = None
         control_sides = [side for side, arm in arms.items() if arm.control_enabled]
-        if self.task.eval.move_to_home and control_sides:
+        if self.task.eval.move_to_home and control_sides and not is_continuous_skill(policy):
             incompatible = [
                 side
                 for side in control_sides
@@ -1163,6 +1185,15 @@ class EvalNode(ProcessNode):
                 for side in control_sides
             }
 
+    @property
+    def observation_cameras(self) -> dict[str, CameraCfg]:
+        if not self.unavailable_cameras:
+            return self.cameras
+        return {
+            name: cam for name, cam in self.cameras.items()
+            if name not in self.unavailable_cameras
+        }
+
     def bind_eval_result(self, result) -> None:
         """Bind the session-owned tri-state result shared with the dashboard."""
         self._eval_result = result
@@ -1194,6 +1225,18 @@ class EvalNode(ProcessNode):
             "skill": skill if isinstance(skill, str) and skill else None,
             "stop_reason": stop_reason if isinstance(stop_reason, str) else None,
         }
+        if (
+            payload["skill"] and not payload["failure"]
+            and getattr(policy, "reported_success", None) is False
+        ):
+            # Match the skill catalogue's verdict (first section with a status).
+            # Keep this a valid, unsuccessful trial for the episode recorder.
+            results = getattr(getattr(policy, "gateway", None), "progress", None)
+            sections = results.values() if isinstance(results, dict) else ()
+            section = next((s for s in sections if isinstance(s, dict) and "status" in s), {})
+            status, reason = section.get("status"), section.get("reason")
+            detail = " — ".join(s.strip() for s in (status, reason) if isinstance(s, str) and s.strip())
+            payload["unsuccessful_reason"] = detail[:500] or "no result status reported"
         try:
             write_report(self.runtime.runtime_dir, self.run_id, EVAL_END, payload)
         except Exception:  # noqa: BLE001 - the episode must still be saved
@@ -1206,17 +1249,21 @@ class EvalNode(ProcessNode):
         return failure if isinstance(failure, str) and failure else None
 
     def _episode_success(self, policy) -> bool | None:
-        """The operator's outcome, else the one a streaming program reported.
+        """Return the episode verdict for callers that only need the value."""
+        return EvalNode._episode_outcome(self, policy)[0]
 
-        A failed rollout's episode is not a trial of the task: only the
-        operator labels it.
+    def _episode_outcome(self, policy) -> tuple[bool | None, str | None]:
+        """Read the shared selection once so the label and its origin stay paired.
+
+        Only an operator can label a failed rollout.
         """
         selected = self._selected_success()
         if selected is not None:
-            return selected
+            return selected, "operator"
         if self._rollout_failure(policy) is not None:
-            return None
-        return getattr(policy, "reported_success", None)
+            return None, None
+        reported = getattr(policy, "reported_success", None)
+        return (reported, "policy") if reported is not None else (None, None)
 
     def _selected_success(self) -> bool | None:
         # Streamlit keeps imported classes alive across source reruns.  A node
@@ -1232,6 +1279,11 @@ class EvalNode(ProcessNode):
 
     def run(self, stop_event) -> None:
         control_sides = [s for s, arm in self.arms.items() if arm.control_enabled]
+        control_arms = {side: self.arms[side] for side in control_sides}
+        provenance = RecordingProvenance(
+            self.runtime, self.run_id, self.recording, control_arms, self.task.eval.coeffs,
+            self.factr,
+        )
         # The action layout (what the policy emits) is decoupled from actuation:
         # with no control-enabled arm the rollout is a dry run over ALL arms —
         # the policy is queried and its horizon predictions visualized, but no
@@ -1246,7 +1298,7 @@ class EvalNode(ProcessNode):
                 sorted(self.arms),
             )
         observer = ObservationBuilder(
-            self.arms, self.cameras,
+            self.arms, self.observation_cameras,
             self.task.language_instruction, self.task.state_signals,
             video=self.recording.video,
             wrench_history_stream=self.policy_cfg.openpi.request.wrench_history_stream,
@@ -1282,13 +1334,22 @@ class EvalNode(ProcessNode):
         }
         eef_bound_streams = [f"{side}/eef" for side in eef_bounds]
         limit_streams = []
+        controller_status = []
         if self.policy_cfg.kind in ("stream", "skills") and not self.runtime.sim:
             from ..interfaces.flexiv import joint_limits_stream_name
 
             limit_streams = [joint_limits_stream_name(side) for side in control_sides]
+            if is_continuous_skill(self.policy_cfg):
+                controller_status = [f"{side}/status" for side in control_sides]
+        # Source-rate telemetry is stored separately from the policy features.
+        full_rate_names = configured_full_rate_stream_names(self.arms, self.factr)
+        recording_names = _recording_stream_names(
+            self.live_visualization_stream_names, self.policy_cfg, self.unavailable_cameras,
+        )
         subscribe = list(dict.fromkeys([
             *observer.stream_names, *hold_streams, *viz_streams, *action_streams,
-            *eef_bound_streams, *limit_streams, *self.live_visualization_stream_names,
+            *eef_bound_streams, *limit_streams, *controller_status, *recording_names,
+            *full_rate_names,
         ]))
 
         registry = StreamRegistry(self.runtime.runtime_dir, self.run_id)
@@ -1318,23 +1379,30 @@ class EvalNode(ProcessNode):
             self.runtime.runtime_dir, self.run_id, sub="control"
         )
         specs_by_side = {}
+        dynamic_control = (
+            self.policy_cfg.kind in {"stream", "skills"} and bool(control_arms)
+            and all(arm.dof == 7 and arm.control.kind == "qpos"
+                    and arm.control.mode == "NRT_JOINT_IMPEDANCE" for arm in control_arms.values())
+        )
         for side in control_sides:
             arm = self.arms[side]
             specs = control_specs(side, arm.control)
+            if dynamic_control:
+                specs.update(controller_specs(side, self.brain_cfg.rate_hz, arm_rate_hz=arm.rate_hz))
             if arm.gripper.enabled:
                 specs[GRIPPER] = gripper_spec(side, arm.control.channel)
             specs_by_side[side] = specs
         brain.open_control(control_registry, specs_by_side)
-        control_arms = {side: self.arms[side] for side in control_sides}
-        all_live_stream_metadata = {
-            name: metadata[name] for name in self.live_visualization_stream_names
-        }
+        all_live_stream_metadata = {name: metadata[name] for name in recording_names}
         live_aliases = {
             name: feature
             for name, feature in observer.image_stream_features.items()
             if name in all_live_stream_metadata
         }
-        frame_builder = EvalFrameBuilder(observer, layout, control_arms)
+        # Keep the policy layout's controller columns during a dry run. Missing
+        # commands are recorded as zeros with commanded=0. Only control_arms
+        # below can receive setpoints.
+        frame_builder = EvalFrameBuilder(observer, layout, horizon_arms)
         latest_eval_visualization: dict[str, tuple[np.ndarray, int]] = {}
 
         # Raw policy predictions (viz): one untouched horizon-end action vector
@@ -1441,9 +1509,12 @@ class EvalNode(ProcessNode):
 
         policy = None
         recorder = None
+        video_index = None
         loop = None
         recorded_frames = 0
+        full_rate_sources = FullRateSources(brain, full_rate_names, registry, control_arms)
         try:
+            full_rate_sources.attach_inputs(control_registry, specs_by_side)
             # May block up to policy.connect_timeout_s waiting for the server;
             # raises PolicyUnavailable (bringing the system down with a clear
             # message) if it never appears.
@@ -1459,6 +1530,7 @@ class EvalNode(ProcessNode):
                 },
                 frequency_hz=self.task.eval.frequency_hz,
                 stream_session=StreamSession(
+                    dynamic_control=dynamic_control,
                     runtime_dir=str(self.runtime.runtime_dir),
                     run_id=self.run_id,
                     task=str(self.task.collection.repo_id or ""),
@@ -1490,12 +1562,31 @@ class EvalNode(ProcessNode):
                     },
                 },
                 run_id=self.run_id,
+                provenance=provenance,
                 live_stream_metadata=all_live_stream_metadata,
                 live_stream_aliases=live_aliases,
+                full_rate_sources=full_rate_sources,
                 derived_stream_shapes=_eval_visualization_stream_shapes(
                     layout, self.arms
                 ),
             )
+
+            if is_continuous_skill(self.policy_cfg) and self.policy_cfg.host in {
+                "localhost", "127.0.0.1", "::1",
+            }:
+                from ..collection.live_mp4 import enable_live_mp4
+                from ..collection.video_index import LiveVideoIndex
+
+                encoder = enable_live_mp4(recorder.dataset)
+                if encoder is not None:
+                    video_index = LiveVideoIndex(
+                        Path(self.runtime.runtime_dir) / "agent", encoder,
+                        observer.image_stream_features, int(round(self.task.eval.frequency_hz)),
+                    )
+
+            # Resolve existing follower outputs before the first command tick.
+            # Later publishers will still be attached during capture.
+            full_rate_sources.commanded_joints()
 
             def record_step(
                 observation,
@@ -1523,6 +1614,9 @@ class EvalNode(ProcessNode):
                     tick_timestamp_ns=tick_ns,
                 )
                 recorded_frames += 1
+                if video_index is not None:
+                    launch = policy.gateway.accepted_run or {}
+                    video_index.record(launch.get("launch_id"), live_snapshot, tick_ns)
 
             loop = EvalLoop(
                 brain, observer, policy, layout, control_arms,
@@ -1567,10 +1661,13 @@ class EvalNode(ProcessNode):
                 except Exception:  # noqa: BLE001 - teardown must reach the recorder
                     log.exception("error closing the policy client")
             self._report_rollout_end(policy, loop)
+            if video_index is not None:
+                video_index.close()
             recording_error = None
             if recorder is not None:
                 try:
                     if recorded_frames:
+                        success, success_source = self._episode_outcome(policy)
                         episode_metadata = evaluation_metadata(
                             task=self.task,
                             policy_cfg=self.policy_cfg,
@@ -1581,11 +1678,13 @@ class EvalNode(ProcessNode):
                             inferences=loop.inferences if loop is not None else 0,
                             completed=(
                                 loop is not None
+                                and not is_continuous_skill(self.policy_cfg)
                                 and loop.timesteps_done >= loop.num_timesteps
                                 and error is None
                             ),
                             error=error,
-                            success=self._episode_success(policy),
+                            success=success,
+                            success_source=success_source,
                             moved_to_home=bool(self.initial_q),
                             command_frequency_hz=self.brain_cfg.rate_hz,
                             stop_reason=(
@@ -1600,7 +1699,14 @@ class EvalNode(ProcessNode):
                 except Exception as exc:  # noqa: BLE001 - clean up all IPC before raising
                     recording_error = exc
                 finally:
-                    recorder.finalize()
+                    try:
+                        recorder.finalize()
+                    except Exception as exc:  # noqa: BLE001 - still release IPC
+                        if recording_error is None:
+                            recording_error = exc
+                        else:
+                            log.exception("error finalizing the evaluation recorder")
+            full_rate_sources.close()
             try:
                 comm_writer.close()
                 comm_writer.unlink()

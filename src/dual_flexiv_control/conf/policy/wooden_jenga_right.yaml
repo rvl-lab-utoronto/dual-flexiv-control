@@ -2,5 +2,6 @@ defaults:
   - wooden_jenga
   - _self_
 
-# Run with --program wooden_jenga_right --policy wooden_jenga_right.
+# Historical stream preset for archived single-arm recordings.
+# Use the two bimanual skill launches documented in docs/wooden-jenga.md.
 name: wooden_jenga_right

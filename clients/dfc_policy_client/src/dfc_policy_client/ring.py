@@ -230,6 +230,20 @@ class RingReader:
         """The single newest sample (``n`` is 0 or 1)."""
         return self.last(1)
 
+    def frame_at(self, stamp_ns: int) -> np.ndarray | None:
+        """Copy one exact capture, or return None if it was recycled during the read."""
+        end = self.write_count
+        # The stamp scan is only a hint. Verify both publication and timestamp
+        # inside the sequence checks, including when the producer wraps the ring.
+        for slot in np.flatnonzero(self._t_ns == stamp_ns):
+            seq = int(self._seq[slot])
+            if not max(0, end - self.capacity) <= seq < end or int(self._t_ns[slot]) != stamp_ns:
+                continue
+            frame = self._data[slot].copy()
+            if int(self._seq[slot]) == seq:
+                return frame
+        return None
+
     def timestamps(self, k: int) -> np.ndarray:
         """Timestamps [ns] of up to the newest ``k`` samples, without their payload.
 

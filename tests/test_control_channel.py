@@ -951,6 +951,36 @@ def test_apply_coeffs_scales_joint_stiffness_for_collection():
     src._apply_coeffs(_ctrl("qpos_impedance"), coeffs)
 
     src._robot.SetJointImpedance.assert_called_once_with([300.0] * 7, [0.8] * 7)
+    assert src.applied_control["K_q_nom"] == [900.0] * 7
+    assert src.applied_control["K_q"] == [300.0] * 7
+    assert src.applied_control["Z_q"] == [0.8] * 7
+    assert "max_contact_wrench" not in src.applied_control
+
+
+def test_cartesian_report_records_setters_and_clears_after_failed_setup():
+    pytest.importorskip("flexivrdk")
+    from unittest.mock import MagicMock
+
+    from dual_flexiv_control.configs import compliant_coeffs
+    from dual_flexiv_control.interfaces.flexiv.source import FlexivSource
+
+    src = FlexivSource("sim", dof=7)
+    src._robot = MagicMock()
+    ctrl = _ctrl("force")
+    ctrl.force_axis_max_linear_vel = None
+    coeffs = compliant_coeffs()
+    src._apply_coeffs(ctrl, coeffs)
+    applied = src.applied_control
+    assert applied["K_x"] == ctrl.cartesian_impedance.K_x
+    assert applied["Z_x"] == ctrl.cartesian_impedance.Z_x
+    assert applied["max_contact_wrench"] == coeffs.max_contact_wrench
+    assert applied["force_axis_max_linear_vel"] == [1.0] * 3
+    assert applied["force_control_frame"]["root_coord"] == "WORLD"
+    assert "K_q" not in applied
+    src._robot.SetCartesianImpedance.side_effect = RuntimeError("refused")
+    with pytest.raises(RuntimeError, match="refused"):
+        src._apply_coeffs(ctrl, coeffs)
+    assert src.applied_control is None
 
 
 def test_apply_coeffs_falls_back_to_absolute_K_q_without_a_fraction():
@@ -969,6 +999,7 @@ def test_apply_coeffs_falls_back_to_absolute_K_q_without_a_fraction():
 
     src._robot.info.assert_not_called()  # no live query needed for an absolute K_q
     src._robot.SetJointImpedance.assert_called_once_with([50.0] * 7, [0.7] * 7)
+    assert src.applied_control["K_q"] == [50.0] * 7
 
 
 def test_deadman_config_rejects_inverted_or_nonpositive_thresholds():

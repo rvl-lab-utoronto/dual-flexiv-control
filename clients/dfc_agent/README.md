@@ -1,5 +1,65 @@
 # dfc-agent
 
+From the DFC checkout, `dfc-agent attach --agent fable` resolves the
+[alias registry](src/dfc_agent/agents.yaml) in the agent process. The registry
+contains environment variable names only for credentials. For automatic
+startup on Run, see [automatic attachment](../../docs/agentic-policies.md#automatic-attachment).
+
+Use [dfc-agent attach](../../docs/agentic-policies.md#attach-a-decision-agent) to answer checkpoints in an operator-started skill with a human, Anthropic model or OpenAI model. Use [the Docker sandbox](../../docs/agentic-policies.md#build-and-inspect) for offline development. The direct program loop below uses its own Python environment and does not isolate generated programs.
+
+Use `dfc-agent attach --agent astra63` for GPT-6.3 Astra or `--agent opus`
+for Claude Opus. They share the same
+[local conversation and tools](../../docs/agentic-policies.md#persistent-opus-and-astra-sessions).
+The bundled Astra aliases use `OPENAI_API_KEY` or the
+[private DFC key file](../../docs/agentic-policies.md#attach-a-decision-agent).
+
+The process replays recent history on sequential API requests. Reconnecting
+starts a new conversation. With an agent image configured on the skill server,
+the agent can `design` persistent skills, `inspect` skill source or live sensor data,
+read API documentation via `docs`, `check` a frozen snapshot and `choose` a
+skill or sequence. On calibrated Jenga profiles, [`simulate`](../../docs/real2sim.md#agent-tool)
+previews a scene or runs a saved skill or draft offline. The agent can also choose `hold` or `resume` when offered.
+The operator can end the episode with Stop.
+
+## Persistent simulations
+
+See [simulation projects](../../docs/simulation-projects.md) to save code and assets,
+run a specific revision and ask a local Codex or Claude Code worker for edits.
+The two-way workflow can return a reply during the current decision.
+
+## Queue an offline force replay
+
+To let Opus or Astra flag a contact force discrepancy during a continuous, design-enabled
+rollout, attach from the DFC checkout with
+`dfc-agent attach --agent astra63 --sysid-outbox runtime/agent/sysid-outbox`.
+Without this flag the tool is absent.
+
+`queue_sysid(focus, hypothesis)` writes one local JSON file with the format
+version, launch ID, decision ID, focus and a short physical hypothesis. Focus
+can be `impact`, `release`, `sliding` or `general`. The request leaves the
+decision open. It starts no job, selects no skill and sends no robot commands.
+
+After the episode ends, review the file and run
+`scripts/dfc sysid brief --handoff <request.json>` for a local preview.
+Running `scripts/dfc sysid compare --handoff <request.json>` sends the focus
+and training summaries to model providers. The hypothesis stays local to
+the handoff unless you explicitly include `--share-hypothesis`.
+
+For a single automatic comparison, start
+`scripts/dfc sysid --wait-for-opus runtime/agent/sysid-outbox compare`
+before attaching. The listener ignores old requests, waits for a new request
+and its final rollout report, calls Codex and Fable, then exits. Provider
+usage may incur charges. See the [handoff guide](../../docs/sysid.md#hand-off-an-opus-observation)
+for budgets, privacy and snapshot selection.
+
+Use `code` in place of `compare` to authorize [direct Python simulator
+edits](../../docs/sysid.md#let-codex-and-fable-edit-simulator-source) in private
+copies. This also shares simulator source and potentially training examples
+with the providers. Coding sessions use Docker for experiments and replays.
+The original simulator stays unchanged.
+
+## Legacy program loop
+
 An agent layer for dual-flexiv-control. You give a task in plain language; a
 model writes a `run(robot)` program for it, the program is checked offline, you
 start an eval run to execute it, and the model revises the program from what
@@ -64,8 +124,7 @@ run. After the run the model either writes the next program or ends with
 library on its own: a person adds it with `dfc-agent-skills accept`.
 
 `--runner server` is retired (2026-12-10). The program server it used was replaced
-by the [skill server](../dfc_skill_server/README.md), which runs only skills
-committed to the library. The agent still imports `execute` and `rig` from
+by the [skill server](../dfc_skill_server/README.md), which owns continuous rollouts. The agent still imports `execute` and `rig` from
 `clients/dfc_program_server/src`, so that folder stays on its PYTHONPATH.
 
 `--task` names the task you will start the eval with (default `default`). An

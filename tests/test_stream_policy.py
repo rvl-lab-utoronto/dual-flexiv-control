@@ -545,6 +545,41 @@ def test_the_eval_node_reports_how_the_rollout_ended(tmp_path):
     assert read_report(tmp_path, "run1", EVAL_END)["failure"] is None
 
 
+def test_unsuccessful_skill_reports_status_and_keeps_the_trial(tmp_path):
+    from dual_flexiv_control.policy.loop import EvalNode
+    from dual_flexiv_control.run_reports import EVAL_END, read_report
+
+    node = EvalNode.__new__(EvalNode)
+    node.runtime = SimpleNamespace(runtime_dir=str(tmp_path))
+    node.run_id = "run1"
+    cfg = SimpleNamespace(kind="skills", skill=SimpleNamespace(name="jenga_reset"))
+    policy = StreamPolicy(cfg, DFCStateActionLayout.bimanual_qpos(), StreamSession(str(tmp_path), "run1"))
+    policy.gateway = SimpleNamespace(done={"success": False}, progress={
+        "vision": {"count": 0}, "jenga_reset": {"status": "short_of_blocks"},
+        "other": {"status": "done"},
+    })
+
+    def report():
+        node._report_rollout_end(policy, SimpleNamespace(stop_reason="policy_done"))
+        return read_report(tmp_path, "run1", EVAL_END)
+
+    ended = report()
+    assert ended["unsuccessful_reason"] == "short_of_blocks"
+    assert ended["failure"] is None and node._episode_outcome(policy) == (False, "policy")
+    policy.gateway.progress = {"jenga_reset": {"status": "invalid_observation", "reason": "table off"}}
+    assert report()["unsuccessful_reason"] == "invalid_observation — table off"
+    policy.gateway.progress = None
+    assert report()["unsuccessful_reason"] == "no result status reported"
+    policy.failure = "lost connection"
+    assert "unsuccessful_reason" not in report()
+    policy.failure = None
+    policy.skills = False
+    assert "unsuccessful_reason" not in report()
+    policy.skills = True
+    policy.gateway.done["success"] = True
+    assert "unsuccessful_reason" not in report()
+
+
 def test_a_failed_rollouts_episode_is_labelled_only_by_the_operator():
     from dual_flexiv_control.policy.loop import EvalNode
 
@@ -560,6 +595,22 @@ def test_a_failed_rollouts_episode_is_labelled_only_by_the_operator():
     assert success(SimpleNamespace(reported_success=True)) is True
     assert EvalNode._rollout_failure(None) is None
     assert EvalNode._rollout_failure(SimpleNamespace(failure="")) is None
+
+
+def test_eval_outcome_records_the_source_even_when_both_verdicts_match():
+    from dual_flexiv_control.policy.loop import EvalNode
+
+    policy = SimpleNamespace(reported_success=False)
+    node = EvalNode.__new__(EvalNode)
+    node._eval_result = SimpleNamespace(value=-1)
+    assert node._episode_outcome(policy) == (False, "policy")
+    node._eval_result.value = 0
+    assert node._episode_outcome(policy) == (False, "operator")
+    policy.failure = "lost connection"
+    node._eval_result.value = -1
+    assert node._episode_outcome(policy) == (None, None)
+    node._eval_result.value = 1
+    assert node._episode_outcome(policy) == (True, "operator")
 
 
 def test_build_policy_returns_a_stream_policy_and_requires_joint_position_control(tmp_path):
@@ -1129,41 +1180,75 @@ def skill_server():
     from websockets.exceptions import ConnectionClosed
     from websockets.sync.server import serve
 
-    state = SimpleNamespace(behaviour="error", servers=[])
+    state = SimpleNamespace(behaviour="error", servers=[], accept={}, start_frame=None, end_frame=None,
+                            metadata={}, initial_hold=False)
 
     def handler(ws):
         ws.send(msgpack.packb({"serving_backend": stream_gateway.SKILL_BACKEND,
-                               "protocol": stream_gateway.SKILL_PROTOCOL_VERSION}))
-        hello = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+                               "protocol": stream_gateway.SKILL_PROTOCOL_VERSION, **state.metadata}))
+        state.hello = hello = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+        if state.behaviour == "refuse":
+            ws.send(msgpack.packb({"type": "refused", "reason": "profile unavailable"}))
+            return
         ws.send(msgpack.packb({"type": "accept", "skill": hello["skill"], "commit": "c0ffee",
-                               "arguments": hello.get("arguments") or {}}))
-        start = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+                               "arguments": hello.get("arguments") or {}, **state.accept}))
+        try:
+            state.start_frame = start = msgpack.unpackb(ws.recv(timeout=5.0), raw=False)
+        except ConnectionClosed:
+            return  # The gateway refused a changed contract before START.
 
         def target():
             ws.send(msgpack.packb({"type": "target", "t_ns": time.monotonic_ns(),
                                    "q": start["origin"]}))
 
         try:
-            target()
+            if state.behaviour == "ordered":
+                for i in range(1, start["lookahead_steps"] + 1):
+                    q = {s: (np.asarray(v) + i * 0.001).tolist() for s, v in start["origin"].items()}
+                    ws.send(msgpack.packb({"type": "target", "t_ns": time.monotonic_ns(),
+                                           "order": [0, i], "q": q, "gripper": {"right": i / 10},
+                                           **getattr(state, "extra_target", {})}))
+            else:
+                target()
+            if state.initial_hold:
+                ws.send(msgpack.packb({"type": "progress", "results": {
+                    "_rollout": {"state": "holding", "attempt": 0}}}))
             if state.behaviour == "vanish":
                 return
             if state.behaviour == "error":
                 ws.send(msgpack.packb({"type": "done", "success": False, "note": SKILL_ERROR,
                                        "error": SKILL_ERROR}))
+            if state.behaviour == "done":
+                ws.send(msgpack.packb({"type": "done", "success": True}))
+            if state.behaviour in ("exit", "invalid_exit", "exit_fault"):
+                ws.send(msgpack.packb({"type": "done", "agent_exit": True,
+                                       "success": True if state.behaviour == "invalid_exit" else None,
+                                       "error": SKILL_ERROR if state.behaviour == "exit_fault" else None}))
             while True:
-                if state.behaviour == "hold":
-                    target()
                 try:
                     message = msgpack.unpackb(ws.recv(timeout=0.01), raw=False)
                 except TimeoutError:
+                    if state.behaviour == "hold":
+                        target()
                     continue
                 if message.get("type") == "end":
+                    state.end_frame = message
                     return
+                if message.get("type") == "status" and "order" in message:
+                    if message.get("workspace_rejections") and not hasattr(state, "refusal"):
+                        state.refusal = message
+                        epoch, posted = message["order"]
+                        q = {s: (np.asarray(v) - .001).tolist() for s, v in start["origin"].items()}
+                        ws.send(msgpack.packb({"type": "target", "t_ns": time.monotonic_ns(),
+                                               "order": [epoch, posted + 1], "q": q}))
+                    state.posted = message["order"]
+                    state.controllers = message.get("controllers", {})
         except ConnectionClosed:
             return
 
-    def start(behaviour: str) -> int:
+    def start(behaviour: str, **accept) -> int:
         state.behaviour = behaviour
+        state.accept = accept
         server = serve(handler, "127.0.0.1", 0, compression=None)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         state.servers.append(server)
@@ -1175,14 +1260,470 @@ def skill_server():
         server.shutdown()
 
 
-def _skill_run(rollout, port: int, **make):
+def _skill_run(rollout, port: int, *, continuous=False, **make):
     run = rollout.make(**make)
     run.policy.cfg = SimpleNamespace(
         kind="skills", host="127.0.0.1", port=port, name="skills", stream=run.policy.cfg.stream,
-        skill=SimpleNamespace(name="wooden_jenga_sweep", arguments={"push_m": 0.03}, commit="",
-                              connect_timeout_s=2.0))
+        skill=SimpleNamespace(name="wooden_jenga_sweep", arguments={"push_m": 0.03},
+                              commit="c0ffee", continuous=continuous, connect_timeout_s=2.0))
     run.policy.skills = True
     return run
+
+
+def test_measured_origin_refusal_is_reported_without_starting_a_skill(rollout):
+    from unittest.mock import Mock
+
+    from dual_flexiv_control.policy.loop import EvalNode
+    from dual_flexiv_control.run_reports import EVAL_END, read_report
+    from dual_flexiv_control.session import classify_outcome
+
+    run = _skill_run(rollout, 0, continuous=True, control=("right",))
+    reason = "right: outside the joint limits at the target (controller and URDF soft bounds)"
+    gate = SimpleNamespace(check=Mock(return_value=reason), close=Mock())
+    run.policy._workspace_gate = lambda *_: gate
+    run.start()
+    run.join()
+    assert not run.thread.is_alive() and run.error is None
+    gate.check.assert_called_once()
+    np.testing.assert_array_equal(gate.check.call_args.args[0]["right"], run.brain.q["right"])
+    assert run.policy.gateway is None and not run.frames
+    assert not run.brain.commands and not run.brain.gripper_commands
+
+    run.policy.close()
+    gate.close.assert_called_once()
+    node = EvalNode.__new__(EvalNode)
+    node.runtime = SimpleNamespace(runtime_dir=str(rollout.runtime_dir))
+    node.run_id = "run1"
+    node._report_rollout_end(run.policy, run.loop)
+    report = read_report(rollout.runtime_dir, node.run_id, EVAL_END)
+    assert report["failure"] == f"workspace gate refused the stream origin: {reason}"
+    outcome, detail = classify_outcome("eval", 0, False, report["failure"], saved=False)
+    assert outcome == "failed" and reason in detail
+
+
+def test_auto_agent_skips_remote_manual_and_unconfirmed_rollouts(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from dual_flexiv_control.policy import auto_agent
+
+    policy = SimpleNamespace(cfg=SimpleNamespace(host="other-host"),
+                             session=SimpleNamespace(runtime_dir=tmp_path))
+    peer = {"attached": False}
+    gw = SimpleNamespace(server_metadata={"agent": peer}, accepted_run={"launch_id": "a" * 32},
+                         progress=None, accepted=0, lost=None, done=None)
+    stop = threading.Event()
+    resolve = Mock(return_value=("fable", ["test"]))
+    launch = Mock(side_effect=OSError("process could not start"))
+    monkeypatch.setattr(auto_agent, "_command", resolve)
+    monkeypatch.setattr(auto_agent.subprocess, "Popen", launch)
+    start = auto_agent.AutoAgent.start
+    assert start(policy, gw, stop) is None
+    policy.cfg.host = "localhost"
+    peer["attached"] = True
+    assert start(policy, gw, stop) is None
+    peer["attached"] = False
+    gw.accepted_run = {}
+    assert start(policy, gw, stop) is None
+    resolve.assert_not_called()
+
+    gw.accepted_run = {"launch_id": "a" * 32}
+    handle = start(policy, gw, stop)
+    assert _wait(lambda: resolve.called)
+    gw.progress = {"_rollout": {"state": "holding", "attempt": 0}}
+    handle.close()
+    launch.assert_not_called()
+    gw.accepted = 1
+    handle = start(policy, gw, stop)
+    assert _wait(lambda: launch.called)
+    handle.close()
+    launch.assert_called_once()
+    assert not stop.is_set()
+
+
+def test_auto_agent_answers_once_and_disconnects_on_stop(rollout, skill_server, monkeypatch):
+    """Real eval, gateway, agent subprocess and sockets. Only the provider and rig are fake."""
+    import json
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.server import unix_serve
+
+    launch_id = "b" * 32
+    skill_server.metadata = {"agent": {"mode": "continuous", "attached": False}}
+    skill_server.initial_hold = True
+    port = skill_server.start("hold", agent_mode="continuous", profile="wooden_jenga_sweep",
+                              launch_id=launch_id)
+    run = _skill_run(rollout, port, continuous=True)
+    replies = []
+    disconnected = threading.Event()
+
+    def decision(ws):
+        assert ws.request.headers["X-DFC-Launch-Id"] == launch_id
+        assert ws.request.headers["X-DFC-Agent-Model"] == "anthropic%3Aclaude-fable-5-2"
+        ws.send(json.dumps({"type": "decision", "run_id": launch_id, "id": "first",
+                            "question": "Choose", "choices": ["hold", "test"], "context": {},
+                            "images": {"left": "private-image"}, "timeout_s": 10}))
+        replies.append(json.loads(ws.recv(timeout=3)))
+        with pytest.raises(ConnectionClosed):
+            ws.recv(timeout=4)
+        disconnected.set()
+
+    with TemporaryDirectory() as root:
+        run.policy.session = replace(run.policy.session, runtime_dir=root)
+        directory = Path(root) / "agent"
+        directory.mkdir(mode=0o700)
+        (directory / "auto-attach.yaml").write_text("agent: fable\n")
+        script = directory / "fake-agent"
+        agent_src = str(Path(CLIENT_SRC).parents[1] / "dfc_agent" / "src")
+        script.write_text(f"""#!{sys.executable}
+import sys, os
+from unittest.mock import MagicMock
+from types import SimpleNamespace
+sys.path[:0] = [{CLIENT_SRC!r}, {agent_src!r}]
+assert 'PYTHONPATH' not in os.environ
+assert '--send-images' not in sys.argv
+sys.modules['anthropic'] = fake = MagicMock()
+fake.Anthropic.return_value.messages.create.return_value = SimpleNamespace(
+    stop_reason='end_turn', content=[SimpleNamespace(type='text', text='{{"choice":"hold"}}')])
+from dfc_agent.cli import main
+raise SystemExit(main())
+""")
+        script.chmod(0o700)
+        monkeypatch.setenv("DFC_AGENT_BIN", str(script))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-only")
+        with unix_serve(decision, str(directory / "agent.sock")) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                run.start()
+                assert _wait(lambda: replies, timeout_s=5), run.error
+                assert replies == [{"type": "choice", "id": "first", "choice": "hold",
+                                    "model": "anthropic:claude-fable-5-2"}]
+                assert run.thread.is_alive() and not run.brain.gripper_commands
+            finally:
+                run.stop.set()
+                run.join(timeout=2)
+                server.shutdown()
+            assert not run.thread.is_alive() and run.error is None
+            assert disconnected.wait(1)
+
+
+def _native_handover(rollout, skill_server, behaviour="hold"):
+    """A real gateway with synthetic native controllers, no hardware or arm threads."""
+    from dataclasses import replace
+
+    from dual_flexiv_control.interfaces.flexiv import joint_limits_stream_name
+    from dual_flexiv_control.interfaces.flexiv.source import _rdk_mode_code
+
+    port = skill_server.start(behaviour, agent_mode="continuous", profile="wooden_jenga_sweep")
+    run = _skill_run(rollout, port, continuous=True, num_timesteps=1, silence_timeout_s=0.2)
+    run.policy.session = replace(run.policy.session, simulated=False)
+    run.gate = SimpleNamespace(check=lambda *_: None, source_error=lambda: None, close=lambda: None)
+    run.policy._workspace_gate = lambda *_: run.gate
+    for arm in run.loop.control_arms.values():
+        arm.rt_streaming = True
+        arm.control = SimpleNamespace(**vars(_QPOS), mode="NRT_JOINT_IMPEDANCE")
+    run.phase = {"left": "idle", "right": "idle"}
+    modes = {"idle": _rdk_mode_code("IDLE"), "primitive": _rdk_mode_code("NRT_PRIMITIVE_EXECUTION"),
+             "ready": _rdk_mode_code("NRT_JOINT_IMPEDANCE")}
+    frozen = {}
+
+    def latest(name):
+        side, signal = name.split("/")
+        if name == joint_limits_stream_name(side):
+            return _samples([-3.] * 7 + [3.] * 7)
+        phase = run.phase[side]
+        if phase == "blackout":
+            return frozen[name]
+        if signal == "q":
+            samples = _samples(run.brain.q[side], age_s=0.3 if phase == "stale_q" else 0.0)
+        else:
+            assert signal == "status"
+            # Python advertises control_active before native control is ready.
+            mode = modes["ready"] if phase in ("stale_q", "estop") else modes[phase]
+            samples = _samples([1., float(phase == "estop"), 1., 1., mode])
+        frozen[name] = samples
+        return samples
+
+    run.brain.latest = latest
+    return run
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "partial", "stop"])
+def test_ordered_control_loop_checks_freshness_and_posts_before_ack(rollout, skill_server, fault):
+    run = _native_handover(rollout, skill_server, "ordered")
+    skill_server.accept["ordered_rate_hz"] = 100
+    run.gate.sides = run.gate.rig_sides = ["left", "right"]
+    run.gate.scene_sha256, run.gate.coverage = "synthetic", {}
+    run.phase.update(left="ready", right="ready")
+    run.policy.cfg.stream.max_age_ms = 200
+    paused, release = threading.Event(), threading.Event()
+
+    def check(_q, _previous=None):
+        if threading.current_thread().name == "dfc-collision":
+            paused.set()
+            assert release.wait(2)
+
+    run.gate.check = check
+    run.start()
+    try:
+        assert paused.wait(2)
+        count = len(run.brain.commands)
+        assert _wait(lambda: len(run.brain.commands) >= count + 4)
+        assert not run.brain.gripper_commands
+        if fault == "stale":
+            run.phase["right"] = "stale_q"
+        elif fault == "partial":
+            executor = run.loop.action_executor
+            step = executor.step
+
+            def incomplete(row, **kwargs):
+                action, commands = step(row, **kwargs)
+                commands.pop("left")
+                return action, commands
+
+            executor.step = incomplete
+        elif fault == "stop":
+            run.stop.set()
+        release.set()
+        if fault is None:
+            assert _wait(lambda: getattr(skill_server, "posted", None) == [0, 3])
+        elif fault != "stop":
+            assert _wait(lambda: run.policy.failure)
+    finally:
+        release.set()
+        run.stop.set()
+        run.join(timeout=3)
+    assert run.error is None and not run.thread.is_alive()
+    if fault is None:
+        assert run.policy.gateway.accepted == 3
+        right = [v[0] for side, v, _ in run.brain.commands if side == "right"]
+        np.testing.assert_allclose(np.unique(right), run.brain.q["right"][0] + np.arange(4) * 0.001)
+        assert run.policy.server_metadata["stream"]["lookahead"]["capacity"] == 3
+    else:
+        assert run.policy.gateway.accepted == 0 and not run.brain.gripper_commands
+        if fault == "stale":
+            assert "stale joint telemetry" in run.policy.failure
+        elif fault == "partial":
+            assert "pack a complete" in run.policy.failure
+
+
+def test_continuous_controller_ack_is_independent_of_order_credit(rollout, skill_server):
+    from dataclasses import replace
+
+    run = _native_handover(rollout, skill_server, "ordered")
+    run.policy.session = replace(run.policy.session, dynamic_control=True)
+    skill_server.accept["ordered_rate_hz"] = 100
+    skill_server.extra_target = {"controllers": {
+        "left": {"mode": "cartesian_force"}, "right": {"mode": "joint_impedance",
+                                                         "stiffness_scale": 0.6}}}
+    run.gate.sides = run.gate.rig_sides = ["left", "right"]
+    run.gate.scene_sha256, run.gate.coverage = "synthetic", {}
+    run.phase.update(left="ready", right="ready")
+    run.policy.cfg.stream.max_age_ms = 200
+    run.policy.cfg.stream.silence_timeout_s = 2
+    stopped = threading.Event()
+    released = threading.Event()
+    requests = {}
+    run.brain.stop_arms = stopped.set
+    run.brain.request_controller = lambda side, row: requests.update({side: row.copy()})
+
+    def feedback(side):
+        if side == "left" and not released.is_set():
+            return SimpleNamespace(n=0)
+        return _samples(np.r_[requests[side], np.zeros(7)])
+
+    run.brain.applied_controller = feedback
+    run.start()
+    try:
+        assert _wait(lambda: getattr(skill_server, "posted", None) == [0, 3])
+        assert skill_server.hello["dynamic_control"] == 1
+        assert set(skill_server.controllers) == {"right"}
+        np.testing.assert_array_equal(run.brain.last_q("left"), run.brain.q["left"])
+        np.testing.assert_allclose(run.brain.last_q("right"), run.brain.q["right"] + 0.003)
+        released.set()
+        assert _wait(lambda: "left" in skill_server.controllers)
+        assert skill_server.controllers["left"]["mode"] == "cartesian_force"
+        assert skill_server.controllers["right"]["stiffness_scale"] == [0.6] * 7
+    finally:
+        run.stop.set()
+        run.join(timeout=3)
+    assert stopped.is_set() and run.error is None
+
+
+def test_continuous_native_handover_holds_until_both_controllers_are_ready(rollout, skill_server):
+    run = _native_handover(rollout, skill_server)
+    run.start()
+
+    def still_waiting():
+        posted = len(run.brain.commands)
+        assert _wait(lambda: len(run.brain.commands) >= posted + 8)
+        assert skill_server.start_frame is None and not run.frames
+        assert not run.brain.gripper_commands
+
+    still_waiting()
+    run.phase.update(left="blackout", right="blackout")
+    time.sleep(0.27)  # Longer than the live sender's 0.2 s telemetry watchdog.
+    still_waiting()
+    run.phase.update(left="primitive", right="primitive")
+    still_waiting()  # MoveJ telemetry alone doesn't signal impedance control.
+    run.phase["left"] = "ready"
+    still_waiting()
+    run.phase.update(left="stale_q", right="ready")
+    still_waiting()  # The earlier-ready arm must still be reporting fresh q.
+    run.phase["left"] = "ready"
+    assert _wait(lambda: len(run.frames) >= 3)
+    run.stop.set()
+    run.join(timeout=2)
+    assert not run.thread.is_alive() and run.error is None and not run.policy.failure
+    assert skill_server.start_frame["type"] == "start"
+    for side, command, _ in run.brain.commands:
+        np.testing.assert_allclose(command[:7], run.brain.q[side])
+    for side, target in skill_server.start_frame["origin"].items():
+        np.testing.assert_allclose(target, run.brain.q[side])
+    assert not run.brain.gripper_commands
+
+
+@pytest.mark.parametrize("ending", ["stop", "timeout", "refuse", "estop", "workspace"])
+def test_continuous_native_handover_can_end_before_start(rollout, skill_server, monkeypatch, ending):
+    from dual_flexiv_control.policy import stream
+
+    if ending == "timeout":
+        monkeypatch.setattr(stream, "_ORIGIN_TIMEOUT_S", 0.15)
+    run = _native_handover(rollout, skill_server, "refuse" if ending == "refuse" else "hold")
+    run.start()
+    if ending in ("stop", "estop", "workspace"):
+        assert _wait(lambda: len(run.brain.commands) >= 8)
+        if ending == "stop":
+            run.stop.set()
+        elif ending == "estop":
+            run.phase["left"] = "estop"
+        else:
+            run.gate.source_error = lambda: "geometry changed"
+    run.join(timeout=2)
+    assert not run.thread.is_alive()
+    if ending == "stop":
+        assert run.error is None and run.policy.failure is None
+    else:
+        assert isinstance(run.error, PolicyUnavailable)
+        reason = {"timeout": "timed out", "refuse": "profile unavailable", "estop": "E-stop",
+                  "workspace": "geometry changed"}[ending]
+        assert reason in str(run.error)
+    if ending == "refuse":
+        assert not run.brain.commands
+    else:
+        assert run.brain.commands
+    assert skill_server.start_frame is None and not run.frames
+    assert not run.brain.gripper_commands
+
+
+def test_continuous_rollout_holds_measured_origin_past_horizon_until_stop(rollout, skill_server):
+    port = skill_server.start("hold", agent_mode="continuous", profile="wooden_jenga_sweep",
+                              launch_id="b" * 32, summary="x" * 70000)
+    run = _skill_run(rollout, port, continuous=True, num_timesteps=2,
+                     initial_q={"left": HOME + 0.3, "right": HOME + 0.4})
+    run.start()
+    assert _wait(lambda: len(run.frames) >= 8)
+    assert run.thread.is_alive()
+    run.stop.set()
+    run.join()
+    assert run.error is None and run.policy.failure is None
+    assert _wait(lambda: skill_server.end_frame is not None)
+    assert skill_server.end_frame["reason"] == stream_gateway.END_STOPPED
+    assert run.loop.timesteps_done == len(run.frames)
+    assert skill_server.hello["max_duration_s"] is None
+    assert skill_server.hello["agent_mode"] == "continuous"
+    assert skill_server.hello["profile"] == "wooden_jenga_sweep"
+    for side, target in skill_server.start_frame["origin"].items():
+        np.testing.assert_allclose(target, run.brain.q[side])
+    assert run.brain.commands and not run.brain.gripper_commands
+    for side, command, _ in run.brain.commands:
+        np.testing.assert_allclose(command[:7], run.brain.q[side])
+    recorded = run.policy.server_metadata["skill"]
+    assert recorded["profile"] == "wooden_jenga_sweep" and recorded["name"] is None
+    assert recorded["launch_id"] == "b" * 32 and recorded["commit"] == "c0ffee"
+    assert run.policy.server_metadata["stream"]["program_entry"]["skill"] is None
+
+
+@pytest.mark.parametrize(("continuous", "accept"), [
+    (True, {}),  # Legacy server.
+    (False, {"agent_mode": "continuous", "profile": "wooden_jenga_sweep"}),
+    (True, {"agent_mode": "continuous", "profile": "different"}),
+    (True, {"agent_mode": "continuous", "profile": "wooden_jenga_sweep", "commit": "other"}),
+])
+def test_skill_gateway_refuses_contract_change_before_start(rollout, skill_server, continuous, accept):
+    run = _skill_run(rollout, skill_server.start("hold", **accept),
+                     continuous=continuous, num_timesteps=1)
+    run.start()
+    run.join(timeout=2)
+    assert isinstance(run.error, PolicyUnavailable)
+    assert "changed" in str(run.error)
+    assert skill_server.start_frame is None
+    assert not run.brain.commands and not run.brain.gripper_commands
+
+
+@pytest.mark.parametrize(("behaviour", "reason"), [
+    ("vanish", "policy_disconnected:"), ("error", "policy_error:"), ("silent", "policy_silent:"),
+    ("done", "policy_error:"), ("exit", "policy_error:"), ("invalid_exit", "policy_error:"),
+    ("exit_fault", "policy_error:"),
+])
+def test_continuous_rollout_keeps_stream_watchdogs(rollout, skill_server, behaviour, reason):
+    port = skill_server.start(behaviour, agent_mode="continuous", profile="wooden_jenga_sweep")
+    run = _skill_run(rollout, port, continuous=True, num_timesteps=1, silence_timeout_s=0.2)
+    run.start()
+    run.join(timeout=2)
+    assert not run.thread.is_alive()
+    assert run.error is None and run.policy.failure
+    assert run.loop.stop_reason.startswith(reason)
+    assert "agent_exit" not in skill_server.hello
+    if behaviour != "vanish":
+        assert _wait(lambda: skill_server.end_frame is not None)
+        assert skill_server.end_frame["reason"] == stream_gateway.END_ERROR
+        assert skill_server.end_frame["detail"] == run.loop.stop_reason
+
+
+@pytest.mark.parametrize("fault", ["workspace_gate", "eef_out_of_bounds"])
+def test_continuous_safety_fault_reaches_server_as_error(rollout, skill_server, monkeypatch, fault):
+    port = skill_server.start("hold", agent_mode="continuous", profile="wooden_jenga_sweep")
+    run = _skill_run(rollout, port, continuous=True, num_timesteps=1)
+    if fault == "workspace_gate":
+        gate = SimpleNamespace(check=lambda *_: None, close=lambda: None,
+                               source_error=lambda: "geometry changed" if len(run.frames) >= 3 else None)
+        monkeypatch.setattr(run.policy, "_workspace_gate", lambda *_: gate)
+    else:
+        run.loop.eef_bounds = {"left": (np.zeros(3), np.ones(3))}
+        latest = run.brain.latest
+
+        def sample(name):
+            if name == "left/eef":
+                return _samples([2.0 if len(run.frames) >= 3 else 0.5, 0.5, 0.5])
+            return latest(name)
+
+        monkeypatch.setattr(run.brain, "latest", sample)
+    run.start()
+    run.join(timeout=2)
+    assert not run.thread.is_alive() and run.error is None
+    assert run.policy.failure.startswith(fault)
+    assert _wait(lambda: skill_server.end_frame is not None)
+    assert skill_server.end_frame["reason"] == stream_gateway.END_ERROR
+    assert skill_server.end_frame["detail"] == run.loop.stop_reason
+
+
+def test_continuous_stop_during_connection_posts_no_target(rollout, skill_server, monkeypatch):
+    port = skill_server.start("hold", agent_mode="continuous", profile="wooden_jenga_sweep")
+    run = _skill_run(rollout, port, continuous=True)
+    connect = run.policy.open
+
+    def stop_during_handshake(**kwargs):
+        gateway = connect(**kwargs)
+        run.stop.set()
+        return gateway
+
+    monkeypatch.setattr(run.policy, "open", stop_during_handshake)
+    run.start()
+    run.join(timeout=2)
+    assert not run.thread.is_alive() and run.error is None
+    assert not run.brain.commands and not run.brain.gripper_commands
 
 
 def test_a_skill_that_ends_with_an_error_fails_the_rollout(rollout, skill_server):
@@ -1221,3 +1762,80 @@ def test_the_operator_stopping_a_skill_is_not_a_failure(rollout, skill_server):
     run.join()
     assert run.error is None
     assert run.policy.failure is None
+
+
+def test_auto_agent_images_require_explicit_opt_in(tmp_path):
+    import socket
+
+    from dual_flexiv_control.policy.auto_agent import _command
+
+    tmp_path.chmod(0o700)
+    settings = tmp_path / "auto-attach.yaml"
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(tmp_path / "agent.sock"))
+        settings.write_text("agent: opus\n")
+        assert "--send-images" not in _command(tmp_path, "launch")[1]
+        settings.write_text("agent: opus\nsend_images: 'false'\n")
+        with pytest.raises(ValueError, match="send_images"):
+            _command(tmp_path, "launch")
+        settings.write_text("agent: opus\nsend_images: true\n")
+        assert "--send-images" in _command(tmp_path, "launch")[1]
+
+
+def test_auto_agent_stops_child_when_gateway_finishes(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from dual_flexiv_control.policy import auto_agent
+
+    gateway = SimpleNamespace(progress={"_rollout": {"state": "holding"}}, accepted=1,
+                              done=None, lost=None)
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.poll.return_value = None
+    def start(*args, **kwargs):
+        gateway.done = {"error": "controller stopped"}
+        return child
+    monkeypatch.setattr(auto_agent, "_command", lambda *a: ("opus", ["fake"]))
+    monkeypatch.setattr(auto_agent.subprocess, "Popen", start)
+    agent = auto_agent.AutoAgent(tmp_path, "a" * 32, gateway, threading.Event())
+    agent._thread.start()
+    agent._thread.join(timeout=2)
+    assert not agent._thread.is_alive()
+    child.wait.assert_called_once_with(timeout=0.5)
+    child.terminate.assert_called_once_with()
+    child.kill.assert_not_called()
+
+
+def test_ordered_gate_refusal_returns_credit_and_allows_a_checked_replacement(rollout, skill_server):
+    from dual_flexiv_control.policy.workspace_gate import TargetRefusal
+
+    run = _native_handover(rollout, skill_server, "ordered")
+    skill_server.accept["ordered_rate_hz"] = 100
+    run.gate.sides = run.gate.rig_sides = ["left", "right"]
+    run.gate.scene_sha256, run.gate.coverage = "synthetic", {}
+    run.phase.update(left="ready", right="ready")
+    run.policy.cfg.stream.max_age_ms = 200
+    origin = run.brain.q["right"].copy()
+    checked = []
+
+    def check(q, previous=None):
+        if threading.current_thread().name == "dfc-collision":
+            checked.append((previous["right"].copy(), q["right"].copy()))
+            if q["right"][0] > origin[0]:
+                return TargetRefusal("workspace gate: camera mount clearance")
+
+    run.gate.check = check
+    run.start()
+    try:
+        assert _wait(lambda: getattr(skill_server, "posted", None) == [1, 1])
+        assert skill_server.refusal["order"] == [1, 0]
+        assert "camera mount" in skill_server.refusal["last_reject"]
+        assert run.thread.is_alive() and not run.policy.failure
+    finally:
+        run.stop.set()
+        run.join(timeout=3)
+    assert run.error is None and not run.policy.failure
+    assert len(checked) == 2
+    np.testing.assert_allclose(checked[1], [origin, origin - .001])
+    assert not run.brain.gripper_commands
+    assert run.policy.gateway.rejected == 1 and run.policy.gateway.accepted == 1
+    assert all(v[0] <= origin[0] for side, v, _ in run.brain.commands if side == "right")

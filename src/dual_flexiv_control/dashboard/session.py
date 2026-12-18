@@ -70,7 +70,7 @@ class SessionView:
     — no fresh ``session.json`` yet).
     """
 
-    state: str                    # down | starting | viewing | collection | eval | skill | home_pose | saving
+    state: str                    # down | starting | viewing | zeroing_force | moving_home | a RUN_STATES entry
     rig: str | None = None
     sim: bool | None = None
     run_id: str | None = None
@@ -85,7 +85,7 @@ class SessionView:
     eval_next: bool = False
     message: str | None = None
     last_outcome: dict | None = None
-    #: Camera nodes the daemon reports down/booting (runs are gated on empty).
+    #: Camera nodes the daemon reports down/booting (omitted from new recordings).
     cameras_down: tuple = ()
     #: Arm nodes the daemon reports down (auto-respawned to IDLE telemetry;
     #: runs needing them are refused until they are back).
@@ -98,10 +98,17 @@ class SessionView:
     #: not manage them (factr.launch disabled, sim, or no daemon state yet).
     factr_servers: dict | None = None
     log_path: str | None = None
+    #: Progress or last result of the operator's two-arm force sensor zero.
+    force_zero: dict | None = None
 
     @property
     def run_active(self) -> bool:
         return self.state in RUN_STATES
+
+    @property
+    def busy(self) -> bool:
+        """Service changes must wait for runs, queued starts and manual arm operations."""
+        return self.run_active or self.pending is not None or self.state in ("zeroing_force", "moving_home")
 
 
 def _runtime_dir() -> str:
@@ -304,9 +311,8 @@ class SessionManager:
 
         Returns True when a (re)spawn happened — the caller then refreshes anything
         that caches rig-derived config (e.g. the metrics mirror's FACTR client).
-        A change is REFUSED (False, with a log) while a run is active: restarting
-        would kill an in-flight episode; the UI disables rig switching during runs,
-        so this is a backstop.
+        A change is refused while the session is busy so a restart cannot
+        interrupt a run or a manual arm operation.
 
         A daemon that died on its own is respawned with **backoff**, and after
         ``_MAX_EARLY_DEATHS`` consecutive boot crashes (e.g. a camera the rig
@@ -324,9 +330,9 @@ class SessionManager:
             if alive and (rig, sim) == (self._rig, self._sim):
                 return False
             if alive:
-                if self.view().run_active:
+                if self.view().busy:
                     log.warning(
-                        "refusing session restart to rig=%s sim=%s: a run is active", rig, sim
+                        "refusing session restart to rig=%s sim=%s: session busy", rig, sim
                     )
                     return False
                 self._shutdown_locked()
@@ -481,7 +487,7 @@ class SessionManager:
         """Gracefully stop an idle session and inhibit automatic respawning."""
         with self._lock:
             view = self.view()
-            if view.run_active or view.pending is not None:
+            if view.busy:
                 return False
             self._stopped_by_user = True
             self._shutdown_locked()
@@ -492,7 +498,7 @@ class SessionManager:
         """Explicitly reload an idle session, preserving the selected rig."""
         with self._lock:
             view = self.view()
-            if view.run_active or view.pending is not None:
+            if view.busy:
                 return False
             # Leave auto-start inhibited if shutdown or spawning fails.
             self._stopped_by_user = True
@@ -616,9 +622,11 @@ class SessionManager:
     ) -> bool:
         cmd = {"cmd": kind, "phase": phase, "task": task}
         if launch is not None and phase == "eval":
-            # A skill-server run: which skill, with which arguments.
+            # Preserve the profile requirement through both Run and Switch.
             cmd["launch"] = {"skill": str(launch["skill"]),
                              "arguments": dict(launch.get("arguments") or {})}
+            if launch.get("continuous"):
+                cmd["launch"]["continuous"] = True
         if ignore_policy_gripper and phase == "eval":
             cmd["ignore_policy_gripper"] = True
         if policy is not None:
@@ -656,6 +664,12 @@ class SessionManager:
         if not isinstance(action, str) or action not in {"close", "open", "home"}:
             raise ValueError(f"unknown gripper action {action!r}")
         return self.send({"cmd": "gripper", "side": side, "action": action})
+
+    def zero_ft_sensors(self, *, unloaded: bool) -> bool:
+        """Request zeroing only after the operator confirms both arms are unloaded."""
+        if unloaded is not True:
+            raise ValueError("Confirm both arms are unloaded before zeroing")
+        return self.send({"cmd": "zero_ft_sensors", "unloaded": unloaded})
 
     def move_home(self, side: str, task: str) -> bool:
         """Request one idle arm to move to ``task``'s home pose."""
@@ -729,6 +743,7 @@ class SessionManager:
                 eval_next=bool(raw.get("eval_next")),
                 message=raw.get("message"),
                 last_outcome=raw.get("last_outcome"),
+                force_zero=raw.get("force_zero"),
                 cameras_down=tuple(raw.get("cameras_down") or ()),
                 arms_down=tuple(raw.get("arms_down") or ()),
                 pending=raw.get("pending"),

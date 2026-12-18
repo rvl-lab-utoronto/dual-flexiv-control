@@ -219,7 +219,8 @@ def test_server_rejects_unoffered_choice_even_if_client_skips_validation():
 
 
 @contextmanager
-def continuous_offer(*, snapshot=None, tool=None, designs=False, **overrides):
+def continuous_offer(*, snapshot=None, tool=None, designs=False, source_enabled=False,
+                     simulate_enabled=False, simulation_library=False, simulation_coders=(), **overrides):
     cancel = threading.Event()
     request = {"question": "Pick the next skill", "choices": ["inspect", "retry"],
                "default": "retry", "timeout_s": 3, "context": {}, "images": {}, **overrides}
@@ -230,7 +231,9 @@ def continuous_offer(*, snapshot=None, tool=None, designs=False, **overrides):
             decisions = channel.begin("launch-1", cancel)
             offer = (lambda: {**request, **snapshot()}) if snapshot else request
             answer = pool.submit(decisions.wait_for_skill, offer, cancel.is_set,
-                                 tool=tool, designs=designs)
+                                 tool=tool, designs=designs, source_enabled=source_enabled,
+                                 simulate_enabled=simulate_enabled, simulation_library=simulation_library,
+                                 simulation_coders=simulation_coders)
             try:
                 yield decisions, answer
             finally:
@@ -239,6 +242,249 @@ def continuous_offer(*, snapshot=None, tool=None, designs=False, **overrides):
                 decisions.end("operator stop")
         finally:
             channel.close()
+
+
+@pytest.mark.parametrize("designs,enabled", [(True, False), (False, True)])
+def test_optional_tools_require_designs_and_worker_support(designs, enabled):
+    calls = []
+
+    def tool(name, **args):
+        calls.append(name)
+        return {"ok": True}
+
+    with (
+        continuous_offer(tool=tool, designs=designs, source_enabled=enabled, simulate_enabled=enabled,
+                         tools=["source", "simulate", "remember"],
+                         context={"memories": [{"text": "private"}]}) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2, memories=enabled) as client,
+    ):
+        event = next(client.events())
+        assert not {"source", "simulate", "remember"}.intersection(event.data["tools"])
+        assert "memories" not in event.data["context"]
+        # A custom peer cannot call a capability omitted from this offer.
+        for name, args in [("source", {"topic": "robot.hold"}), ("simulate", {}),
+                           ("remember", {"key": "sample", "text": "forged"})]:
+            client._ws.send(json.dumps({"type": "tool", "id": event.data["id"], "call_id": "x",
+                                        "name": name, "arguments": args}))
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+        assert not calls
+
+
+@pytest.mark.parametrize("opt_in,designs,metadata", [(False, True, True), (True, False, True), (True, True, False)])
+def test_replay_requires_opt_in_and_a_design_offer_with_video_context(opt_in, designs, metadata):
+    calls = []
+    context = {"replay": {"cameras": ["cam/static/left"]}} if metadata else {}
+    with (
+        continuous_offer(tool=calls.append, designs=designs, context=context, tools=["replay"]) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2, replay=opt_in) as client,
+    ):
+        event = next(client.events())
+        assert "replay" not in event.data["tools"]
+        client._ws.send(json.dumps({"type": "tool", "id": event.data["id"], "call_id": "forged",
+                                    "name": "replay", "arguments": {}}))
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+        assert not calls
+
+
+def test_replay_returns_frames_on_the_same_offer_without_logging_images():
+    calls = []
+    context = {"replay": {"cameras": ["cam/static/left"], "now_s": 50}}
+
+    def tool(name, **args):
+        calls.append((name, args))
+        return {"ok": True, "timestamps_s": [1.03], "image": "REPLAYJPEG"}
+
+    with (
+        continuous_offer(tool=tool, designs=True, context=context) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2, replay=True) as client,
+    ):
+        event = next(client.events())
+        assert "replay" in event.data["tools"] and event.data["context"] == context
+        client._ws.send(json.dumps({"type": "tool", "id": event.data["id"], "call_id": "bad",
+                                    "name": "replay", "arguments": {"path": "other.mp4"}}))
+        assert "error" in client._receive(call_id="bad")["result"]
+        args = {"attempt": 1, "camera": "cam/static/left", "timestamps_s": [1]}
+        assert event.tool("replay", **args)["image"] == "REPLAYJPEG"
+        assert calls == [("replay", args)] and not answer.done()
+        assert "REPLAYJPEG" not in json.dumps(session.log)
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+
+
+def test_source_requires_one_topic_and_keeps_the_decision_open():
+    calls = []
+
+    def tool(name, **args):
+        calls.append((name, args))
+        return {"ok": True, "source": "private implementation"}
+
+    with (
+        continuous_offer(tool=tool, designs=True, source_enabled=True) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2) as client,
+    ):
+        event = next(client.events())
+        assert {"docs", "source"} <= set(event.data["tools"])
+        invalid = [{}, {"topic": ""}, {"topic": "  "}, {"topic": 1}, {"topic": "robot", "path": "x"},
+                   {"topic": "/etc/passwd"}, {"topic": "../skills/old.py"}]
+        for i, args in enumerate(invalid):
+            client._ws.send(json.dumps({"type": "tool", "id": event.data["id"], "call_id": str(i),
+                                        "name": "source", "arguments": args}))
+            assert "error" in client._receive(call_id=str(i))["result"]
+        result = event.tool("source", topic="robot.hold")
+        assert result == {"ok": True, "source": "private implementation"}
+        assert calls == [("source", {"topic": "robot.hold"})]
+        assert "private implementation" not in json.dumps(session.inspection())
+        assert not answer.done()
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+
+
+def test_simulate_rejects_invalid_wire_arguments_and_never_changes_check_permission():
+    calls = []
+
+    def tool(name, **args):
+        calls.append((name, args))
+        return {"ok": True, "digest": hashlib.sha256(args.get("source", "").encode()).hexdigest()}
+
+    with (
+        continuous_offer(tool=tool, designs=True, simulate_enabled=True) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2) as client,
+    ):
+        event = next(client.events())
+        assert "simulate" in event.data["tools"] and "source" not in event.data["tools"]
+        invalid = [{"choice": "retry", "source": "both"}, {"choice": ["retry"]},
+                   {"choice": "absent"}, {"rows": True}, {"blocks": [[1, 2, 3, "four"]]}]
+        for i, args in enumerate(invalid):
+            client._ws.send(json.dumps({"type": "tool", "id": event.data["id"], "call_id": str(i),
+                                        "name": "simulate", "arguments": args}))
+            assert "error" in client._receive(call_id=str(i))["result"]
+        assert not calls
+        assert event.tool("simulate")["ok"]
+        preview = event.tool("simulate", source="private trial", blocks=[])
+        with pytest.raises(ValueError, match="successful check"):
+            event.run_program(preview["digest"])
+        client._ws.send(json.dumps({"type": "run", "id": event.data["id"], "digest": preview["digest"]}))
+        event.discard()
+        event = next(client.events())
+        assert session.log[0]["status"] == "invalid"
+        digest = event.tool("check", source="checked program")["digest"]
+        assert event.tool("simulate", choice="retry", rows=5)["ok"]
+        assert calls == [("simulate", {}), ("simulate", {"source": "private trial", "blocks": []}),
+                         ("check", {"source": "checked program"}), ("simulate", {"choice": "retry", "rows": 5})]
+        assert not answer.done() and "private trial" not in json.dumps(session.inspection())
+        event.run_program(digest)
+        assert answer.result(timeout=1) == {"digest": digest}
+
+
+def test_simulation_library_validates_both_peers_and_only_commits_in_active_offers():
+    calls = []
+
+    def tool(tool_name, **args):
+        if tool_name in ("save_simulation", "develop_simulation"):
+            with args.pop("commit_guard")():
+                calls.append((tool_name, args))
+        else:
+            calls.append((tool_name, args))
+        return {"ok": True, "digest": "simulator"}
+
+    with (
+        continuous_offer(tool=tool, designs=True, simulation_library=True,
+                         simulation_coders=("codex",)) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2) as client,
+    ):
+        event = next(client.events())
+        project = {"name": "Tilted", "summary": "sample", "files": {"simulator.py": "# private\n" * 12000}}
+        edit = {"name": "Tilted", "agent": "codex", "instruction": "Add roll", "revision": 1}
+        invalid = [
+            ("list_simulations", {"scope": "other"}),
+            ("inspect_simulation", {"name": "Tilted", "filename": "../private"}),
+            ("save_simulation", {**project, "commit_guard": "forged"}),
+            ("develop_simulation", {**edit, "agent": "fable"}),
+            ("develop_simulation", {**edit, "source": "x", "choice": "retry"}),
+            ("simulation_job", {"job_id": "a" * 32, "wait_s": 20}),
+            ("simulate", {}),  # No default on this profile
+            ("simulate", {"simulation": "Tilted", "revision": True}),
+        ]
+        for i, (name, args) in enumerate(invalid):
+            with pytest.raises(ValueError):
+                event.tool(name, **args)
+            client._ws.send(json.dumps({"type": "tool", "name": name, "call_id": str(i),
+                                        "id": event.data["id"], "arguments": args}))
+            assert "error" in client._receive(call_id=str(i))["result"]
+        assert not calls
+        expected = [
+            ("save_simulation", project),
+            ("list_simulations", {}),
+            ("inspect_simulation", {"name": "Tilted", "revision": 1, "filename": "simulator.py"}),
+            ("develop_simulation", edit),
+            ("simulation_job", {"job_id": "a" * 32, "wait_s": 15}),
+            ("simulate", {"simulation": "Tilted", "revision": 2, "choice": "retry",
+                          "blocks": [[0, 0, .02, .5, .5, .5, .5]]}),
+        ]
+        for name, args in expected:
+            assert event.tool(name, **args)["ok"]
+        assert calls == expected and not answer.done()
+        assert "private" not in json.dumps(session.inspection())
+        assert "Add roll" not in json.dumps(client.history())
+        assert event.data["choices"] == ["inspect", "retry"]
+        with pytest.raises(ValueError, match="successful check"):
+            event.run_program("simulator")
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+
+
+def test_simulation_coder_availability_is_refreshed_for_each_offer():
+    coders = []
+    with (
+        continuous_offer(tool=lambda *_: {}, designs=True, simulation_library=True,
+                         simulation_coders=("codex",),
+                         snapshot=lambda: {"context": {"simulation_coders": list(coders)}}) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2) as client,
+    ):
+        event = next(client.events())
+        assert "simulation_job" in event.data["tools"] and "develop_simulation" not in event.data["tools"]
+        coders.append("fable")
+        client._ws.send(json.dumps({"type": "choice", "id": event.data["id"], "choice": "invalid"}))
+        event.discard()
+        event = next(client.events())
+        assert "develop_simulation" in event.data["tools"]
+        assert event.data["context"]["simulation_coders"] == ["fable"]
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
+
+
+def test_remember_validates_both_peers_and_never_trusts_a_supplied_scope_or_guard():
+    calls = []
+
+    def tool(name, key, text, commit_guard):
+        with commit_guard():
+            calls.append((name, key, text))
+        return {"ok": True, "key": key}
+
+    with (
+        continuous_offer(tool=tool, designs=True) as (session, answer),
+        Session.attach(session.channel.path, timeout_s=2, memories=True) as client,
+    ):
+        event = next(client.events())
+        valid = {"key": "A" * 64, "text": "é" * 512}
+        invalid = [{}, {"text": "only"}, {"key": "only"}]
+        invalid += [{**valid, "key": k} for k in ("", "_a", "1", "a/b", "é", "a" * 65, 1)]
+        invalid += [{**valid, "text": t} for t in ("", "  ", False, "é" * 513)]
+        invalid += [{**valid, k: "forged"} for k in ("scope", "launch_id", "commit_guard", "source")]
+        for i, args in enumerate(invalid):
+            with pytest.raises(ValueError):
+                event.tool("remember", **args)
+            client._ws.send(json.dumps({"type": "tool", "name": "remember", "call_id": str(i),
+                                        "id": event.data["id"], "arguments": args}))
+            assert "error" in client._receive(call_id=str(i))["result"]
+        assert not calls
+        assert event.tool("remember", **valid) == {"ok": True, "key": valid["key"]}
+        assert calls == [("remember", valid["key"], valid["text"])]
+        assert not answer.done()
+        event.respond("retry")
+        assert answer.result(timeout=1) == "retry"
 
 
 def test_designs_and_compositions_are_available_without_a_new_offer():
@@ -481,20 +727,23 @@ def test_tool_finishing_after_deadline_cannot_authorize_the_next_decision():
 
 
 @pytest.mark.parametrize("invalidate", ["timeout", "disconnect", "stop"])
-def test_blocked_design_save_revalidates_the_offer_before_commit(tmp_path, invalidate):
+@pytest.mark.parametrize("operation", ["design", "remember"])
+def test_blocked_save_revalidates_the_offer_before_commit(tmp_path, invalidate, operation):
     store = DesignStore(tmp_path / "private", {"profile": "demo"}, set())
     entered, finished = threading.Event(), threading.Event()
 
     def tool(tool_name, **args):
-        assert tool_name == "design"
         try:
             entered.set()
+            if tool_name == "remember":
+                return {"ok": True, **store.remember(**args, launch_id="test")}
+            assert tool_name == "design"
             return {"ok": True, **store.save(**args)}
         finally:
             finished.set()
 
     with continuous_offer(tool=tool, designs=True, timeout_s=0.5) as (session, _):
-        with Session.attach(session.channel.path, timeout_s=2) as client:
+        with Session.attach(session.channel.path, timeout_s=2, memories=True) as client:
             event = next(client.events())
             assert event.tool("design", name="scan", source="original")["revision"] == 1
             entered.clear()
@@ -507,8 +756,9 @@ def test_blocked_design_save_revalidates_the_offer_before_commit(tmp_path, inval
                 else:
                     blocker.execute("BEGIN IMMEDIATE")
                 client._ws.send(json.dumps({
-                    "type": "tool", "id": event.data["id"], "call_id": "blocked", "name": "design",
-                    "arguments": {"name": "scan", "revision": 1, "source": "expired"},
+                    "type": "tool", "id": event.data["id"], "call_id": "blocked", "name": operation,
+                    "arguments": ({"name": "scan", "revision": 1, "source": "expired"} if operation == "design"
+                                  else {"key": "scan", "text": "expired"}),
                 }))
                 assert entered.wait(1)
                 if invalidate == "timeout":
@@ -520,6 +770,7 @@ def test_blocked_design_save_revalidates_the_offer_before_commit(tmp_path, inval
                     session.cancel.set()
                 assert not finished.is_set()
             assert finished.wait(1)
+            assert not store.memories()
             assert store.get("scan")["source"] == "original"
             assert store.save("scan", revision=1, source="later")["revision"] == 2
 

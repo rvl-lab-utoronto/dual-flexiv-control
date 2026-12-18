@@ -96,10 +96,12 @@ def test_controller_argv_contains_all_ipc_and_safety_inputs():
         factr_shm="factr_left",
         command_eef_shm="command_eef",
         command_q_shm="command_q",
+        control_report=Path("/reports/left controller.json"),
     )
     pairs = dict(zip(args[1::2], args[2::2], strict=True))
 
     assert pairs["--serial"] == "Rizon4s-test"
+    assert pairs["--control-report"] == "/reports/left controller.json"
     assert pairs["--tool-name"] == "Flexiv-GN01"
     assert pairs["--setpoint-shm"] == "setpoint"
     assert pairs["--q-shm"] == "q"

@@ -2,7 +2,7 @@
 
 Where the tower's slots are, how the tower is read back from what the cameras
 fit, how a block is fitted from depth, and when the gripper has room. The
-library comes from ``DFC_SKILLS_DIR`` (default: the cijntje-skills checkout).
+library comes from the archived revision in the skills checkout.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from dual_flexiv_control.policy.code import load_skill_library
+from legacy_jenga import load_skill_library, skill
 
 skills = load_skill_library()
 if "jenga_reset_tower" not in skills.names():
@@ -236,11 +236,10 @@ def test_a_grip_needs_room_for_the_fingers_beside_the_block():
 
 def _skill_namespace():
     """jenga_reset.py run as the skill server runs it, private helpers included."""
-    from dual_flexiv_control.policy.code import SKILLS_DIR, _namespace
+    from dual_flexiv_control.policy.code import _namespace
 
     namespace = _namespace("jenga_reset_test", skills)
-    path = SKILLS_DIR / "jenga_reset.py"
-    exec(compile(path.read_text(), str(path), "exec"), namespace)  # noqa: S102 - the skill's own source
+    exec(compile(skill("jenga_reset"), "jenga_reset.py", "exec"), namespace)  # noqa: S102
     return namespace
 
 

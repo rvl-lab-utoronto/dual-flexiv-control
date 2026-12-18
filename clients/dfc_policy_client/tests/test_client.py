@@ -238,6 +238,23 @@ def test_command_sends_a_timestamped_absolute_target(rig):
         assert "gripper" not in gw.targets()[1]  # omitted, so the gripper holds
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_controller_changes_require_matching_arm_and_capability(rig, enabled):
+    gw = rig.gateway(**({"dynamic_control": 1} if enabled else {}))
+    controls = {"right": {"mode": "cartesian_force"}}
+    with rig.client.wait_for_episode(2.0) as episode:
+        if enabled:
+            with pytest.raises(ValueError, match="matching arm"):
+                episode.command({"right": HOME}, controllers={"left": controls["right"]})
+            episode.command({"right": HOME}, controllers=controls)
+            assert _wait(lambda: len(gw.targets()) == 1)
+            assert gw.targets()[0]["controllers"] == controls
+        else:
+            with pytest.raises(ValueError, match="does not support"):
+                episode.command({"right": HOME}, controllers=controls)
+            assert not gw.targets()
+
+
 @pytest.mark.parametrize("q, gripper, match", [
     ({"right": [0.0] * 6}, None, "6 values, expected 7"),
     ({"right": [float("nan")] + [0.0] * 6}, None, "not finite"),
@@ -344,6 +361,19 @@ def test_done_reports_the_outcome_and_returns_the_end_reason(rig):
         assert episode.done(success=True, note="grasped") == "done"
         done = [m for m in gw.received if m["type"] == "done"][0]
         assert done["success"] is True and done["note"] == "grasped"
+
+
+def test_agent_exit_is_negotiated_and_ungraded(rig):
+    gw = rig.gateway(agent_exit=True)
+    with rig.client.wait_for_episode(2.0) as episode:
+        with pytest.raises(ValueError):
+            episode.done(success=True, agent_exit=True)
+        def service():
+            assert _wait(lambda: any(m["type"] == "done" for m in gw.received))
+            gw.end("agent_exit")
+        threading.Thread(target=service, daemon=True).start()
+        assert episode.done(agent_exit=True) == "agent_exit"
+        assert gw.received == [{"type": "done", "agent_exit": True, "success": None, "note": ""}]
 
 
 def test_status_tracks_rejected_targets(rig, caplog):

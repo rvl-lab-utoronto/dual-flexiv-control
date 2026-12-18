@@ -7,6 +7,7 @@ Uncommitted edits make the checkout ``dirty``: reported, never run.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +62,17 @@ def state(repo: str | Path) -> LibraryState:
     except LibraryError:
         branch = ""
     return LibraryState(str(Path(repo)), commit, dirty, branch)
+
+
+def profiles_at(repo: str | Path, commit: str) -> dict:
+    """Optional task profiles live alongside the Python files, outside the skill namespace."""
+    path = f"{SKILLS_SUBDIR}/profiles.json"
+    if not _git(repo, "ls-tree", "--name-only", commit, "--", path).strip():
+        return {}
+    specs = json.loads(_git(repo, "show", f"{commit}:{path}"))
+    if not isinstance(specs, dict):
+        raise LibraryError(f"{path} must map profile names to task declarations")
+    return specs
 
 
 def files_at(repo: str | Path, commit: str) -> dict[str, str]:

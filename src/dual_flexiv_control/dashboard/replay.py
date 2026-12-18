@@ -47,10 +47,10 @@ import rerun as rr
 import rerun.blueprint as rrb
 
 from ..datasets import EpisodeRef
+from ..lerobot_local import local_lerobot
 from ..visualization import schema as visualization_schema
 from . import robot_view
 from .robot_view import _POSE_TIMELINE  # shared timeline so arms + images + plots scrub together
-from .storage import _hub_offline
 
 log = logging.getLogger(__name__)
 
@@ -387,10 +387,8 @@ def read_episode(ds_info, episode_index: int | None = None):
     it reflects exactly what was recorded. Purely local (never contacts the Hub).
     """
     ref = _ref(ds_info, episode_index)
-    with _hub_offline():
-        from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-        ds = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+    with local_lerobot() as open_dataset:
+        ds = open_dataset(ref.repo_id, root=ref.dataset_path)
         row = ds.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
 

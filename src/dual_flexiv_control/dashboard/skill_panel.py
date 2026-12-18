@@ -1,4 +1,4 @@
-"""The skill server's own controls, under the Run row: which skill, its arguments.
+"""The skill server's rollout profile or single skill and arguments, under Run.
 
 Shown when the Run row is "code as policy" (``stream``), where the skill is
 optional (none chosen: the run waits for a program the operator starts), or
@@ -7,16 +7,21 @@ says it is one), where a skill is required. The dashboard reads the
 server over plain HTTP on the same port (``/status``, ``/catalog``). Nothing
 here starts, arms or loads anything on the server: the chosen skill and its
 arguments travel with ▶ Run, and the session daemon checks them with the server
-before any arm moves.
+before any arm moves. Continuous servers use the entry as a profile only. The
+agent selects the first skill after the rollout starts holding.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import secrets
 import urllib.error
 import urllib.request
+from http.client import HTTPException
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from nicegui import run
 from nicegui import ui
@@ -29,6 +34,34 @@ log = logging.getLogger(__name__)
 START_HINT = "clients/dfc_skill_server/serve.sh start"
 POLL_S = 1.0
 
+# Only allow inspection of endpoints selected by the dashboard. Never take a
+# host, port or arbitrary request URL from the browser on the inspector page.
+_servers: dict[str, str] = {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Stay on the server selected in the Run row."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = urllib.request.build_opener(_NoRedirect)
+
+
+def inspector_url(base: str, skill: str | None) -> str:
+    key = next((k for k, v in _servers.items() if v == base), None)
+    if key is None:
+        if len(_servers) >= 128:
+            _servers.pop(next(iter(_servers)))
+        key = secrets.token_urlsafe(16)
+        _servers[key] = base
+    return "/cap?" + urlencode({"server": key, "skill": skill or ""})
+
+
+def inspector_server(key: str) -> str | None:
+    return _servers.get(key)
+
 
 def _t(text: object) -> str:
     """Server-supplied text, safe inside a ``:color[...]`` caption."""
@@ -38,14 +71,14 @@ def _t(text: object) -> str:
 def get(base: str, path: str, *, timeout_s: float = 2.0) -> tuple[int, Any]:
     """``(status code, JSON)`` from the skill server; code 0 when unreachable."""
     try:
-        with urllib.request.urlopen(base + path, timeout=timeout_s) as response:
+        with _http.open(base + path, timeout=timeout_s) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as exc:
         try:
             return exc.code, json.loads(exc.read())
-        except ValueError:
+        except (OSError, HTTPException, ValueError):
             return exc.code, {"error": str(exc)}
-    except (OSError, ValueError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         return 0, {"error": str(exc)}
 
 
@@ -89,12 +122,77 @@ def typed_arguments(entry: dict, typed: dict) -> dict:
 
 def last_run_text(last: dict) -> str:
     """The Skill row's caption for the server's last run; red when it ended with an error."""
-    head = f"Last run · `{_t(last.get('skill'))}` at `{str(last.get('commit'))[:7]}`"
+    label = "Last rollout · profile" if last.get("agent_mode") == "continuous" else "Last run ·"
+    name = last.get("profile") or last.get("skill")
+    head = f"{label} `{_t(name)}` at `{str(last.get('commit'))[:7]}`"
     if last.get("error"):
         return f":red[{head} · failed with an error: {_t(last['error'])}]"
+    if last.get("agent_mode") == "continuous" and last.get("success") is None:
+        attempts = last.get("attempt_count", 0)
+        reason = ("Agent ended episode" if last.get("end_reason") == "agent_exit"
+                  else _t(last.get("end_reason") or "ended"))
+        return f":gray[{head} · {reason} · {_t(attempts)} {'attempt' if attempts == 1 else 'attempts'}]"
     outcome = ("success" if last.get("success") else "failed"
                if last.get("success") is False else "judge it yourself")
     return f":gray[{head} · {outcome}]"
+
+
+def continuous_text(status: dict, choice: str | None) -> str | None:
+    """Describe the selected launch when idle, or the actual attempt during a rollout."""
+    agent = status.get("agent") or {}
+    connection = "Agent attached" if agent.get("attached") else "No agent attached"
+    if agent.get("attached") and agent.get("model"):
+        connection += f" · `{_t(agent['model'])}`"
+    current = status.get("current")
+    if not current:
+        if not choice or agent.get("mode") != "continuous":
+            return None
+        selection = (
+            "The attached agent takes priority and can select the first skill without further input."
+            if agent.get("attached") else
+            "A configured local agent can attach automatically and select the first skill without "
+            "further input. An agent attached before **Run** takes priority."
+        )
+        if status.get("agent_image"):
+            return (f":orange[Continuous rollout] · {connection}. **Run** starts in hold. "
+                    "An attached or automatically connected agent can save skills and execute "
+                    "sequences without another click. **Agent Manager** shows the agent session. "
+                    "Use **Stop** to end the rollout.")
+        return (f":orange[Continuous rollout] · {connection}. **Run** starts in hold at "
+                f"the current position. {selection} After completion or a recoverable error, "
+                "the controller holds the last target until the next choice. **Stop** ends the rollout.")
+    if current.get("agent_mode") != "continuous":
+        return None
+    rollout = current.get("rollout") or {}
+    skill = _t(rollout["skill"]) if rollout.get("skill") else None
+    attempt = f" · attempt {_t(rollout['attempt'])}" if rollout.get("attempt") else ""
+    if rollout.get("state") == "exiting":
+        action = "Agent ending episode"
+    elif rollout.get("check_error"):
+        action = f":orange[Holding · Check failed] · {_t(str(rollout['check_error'])[:200])}"
+    elif not skill:
+        action = (":orange[Holding initial target] · Waiting for the agent's first skill"
+                  if rollout.get("state") == "holding" else "Starting rollout")
+    elif rollout.get("state") == "holding":
+        reason = " ".join(str(rollout.get("reason") or "").split())
+        if len(reason) > 200:
+            reason = reason[:199] + "…"
+        detail = f" · {_t(reason)}" if reason else ""
+        action = f":orange[Holding last target] · `{skill}`{attempt}{detail}"
+        if rollout.get("skills", True):
+            action += " · Waiting for a skill"
+    else:
+        action = f":green[●] Running `{skill}`{attempt}"
+    if rollout.get("remaining"):
+        action += " · Up next " + " → ".join(f"`{_t(name)}`" for name in rollout["remaining"])
+    if current.get("designs"):
+        action += f" · Saved skills {len(current['designs'])}"
+    skills = rollout.get("skills") or []
+    if skills and rollout.get("state") == "holding":
+        names = ", ".join(f"`{_t(name)}`" for name in skills[:4])
+        action += f" · Offered {names}" + (f" and {len(skills) - 4} more" if len(skills) > 4 else "")
+    return (f"{action} · {connection} · run `{_t(current.get('run_id'))}` "
+            "· **Stop** ends the rollout")
 
 
 class SkillPanel:
@@ -106,6 +204,7 @@ class SkillPanel:
         self.status: dict | None = None
         self.catalog: dict | None = None
         self.choice: str | None = None
+        self._external_task: str | None = None
         self.values: dict[str, dict[str, Any]] = {}   # skill -> argument -> typed value
         #: Code as policy: no skill is a valid choice (a program you start drives the run).
         self.optional = False
@@ -121,6 +220,7 @@ class SkillPanel:
         base = f"http://{host}:{int(port)}"
         if base != self.base:
             self.base, self.reachable, self.status, self.catalog = base, None, None, None
+            self._external_task = None
 
     async def _poll(self) -> None:
         if not self.visible or self.base is None:
@@ -129,17 +229,22 @@ class SkillPanel:
         code, status = await run.io_bound(get, base, "/status", timeout_s=0.8)
         if base != self.base:
             return
-        reachable = code == 200 and status.get("serving_backend") == "dfc-skill-server"
+        reachable = (code == 200 and isinstance(status, dict)
+                     and status.get("serving_backend") == "dfc-skill-server")
         changed = reachable != self.reachable or (reachable and status != self.status)
         self.reachable = reachable
         if reachable:
             self.status = status
             if self.catalog is None or self.catalog.get("digest") != status.get("catalog_digest") \
-                    or (self.catalog.get("library") or {}).get("dirty") != \
-                    (status.get("library") or {}).get("dirty"):
+                    or self.catalog.get("library") != status.get("library"):
                 code, catalog = await run.io_bound(get, base, "/catalog")
-                if code == 200 and base == self.base:
-                    self.catalog, changed = catalog, True
+                if base != self.base:
+                    return
+                if code != 200 or not isinstance(catalog, dict) or (
+                        "digest" in catalog and catalog["digest"] != status.get("catalog_digest")):
+                    catalog = None  # Don't offer a previous library while retrying.
+                changed = changed or self.catalog != catalog
+                self.catalog = catalog
         else:
             self.status = None
         if changed:
@@ -147,9 +252,31 @@ class SkillPanel:
 
     # -- what the Run row asks -------------------------------------------------
 
+    @property
+    def continuous(self) -> bool:
+        return ((self.status or {}).get("agent") or {}).get("mode") == "continuous"
+
+    def _entries(self) -> list[dict]:
+        catalog = self.catalog or {}
+        skills = catalog.get("skills", [])
+        return skills + catalog.get("profiles", []) if self.continuous else skills
+
+    def selection(self) -> str | None:
+        """Default to an unambiguous task profile, never auto-select an executable skill."""
+        task = self.page.task_name
+        entries = self._entries()
+        if not self.continuous or not task or (self.optional and self._external_task == task):
+            return self.choice if any(e["name"] == self.choice for e in entries) else None
+        if any(e["name"] == self.choice and e.get("task") in (task, None) for e in entries):
+            return self.choice
+        matches = [e["name"] for e in entries if e.get("task") == task]
+        if task in matches:
+            return task
+        return matches[0] if len(matches) == 1 else None
+
     def entry(self, name: str | None = None) -> dict | None:
-        name = self.choice if name is None else name
-        for entry in (self.catalog or {}).get("skills", []):
+        name = self.selection() if name is None else name
+        for entry in self._entries():
             if entry["name"] == name:
                 return entry
         return None
@@ -164,7 +291,7 @@ class SkillPanel:
         if not self.reachable:
             return "the skill server is not answering"
         if entry is None:
-            return "choose a skill"
+            return "choose a rollout profile" if self.continuous else "choose a skill"
         try:
             typed_arguments(entry, self.values.get(entry["name"], {}))
         except ValueError as exc:
@@ -175,12 +302,15 @@ class SkillPanel:
         return None
 
     def launch(self) -> dict | None:
-        """``{"skill", "arguments"}`` for the start command, or None."""
+        """Pin a continuous profile so a changed server cannot execute it as a skill."""
         entry = self.entry() if self.visible and self.reachable else None
         if entry is None:
             return None
-        return {"skill": entry["name"],
-                "arguments": typed_arguments(entry, self.values.get(entry["name"], {}))}
+        launch = {"skill": entry["name"],
+                  "arguments": typed_arguments(entry, self.values.get(entry["name"], {}))}
+        if self.continuous:
+            launch["continuous"] = True
+        return launch
 
     # -- view ------------------------------------------------------------------
 
@@ -196,6 +326,7 @@ class SkillPanel:
 
     def choose(self, name: str | None) -> None:
         self.choice = name
+        self._external_task = self.page.task_name if self.optional and name is None else None
         entry = self.entry(name)
         # The skill's task gives the run its home pose and dataset: follow it.
         if entry and entry.get("task") and entry["task"] != self.page.task_name \
@@ -212,36 +343,44 @@ class SkillPanel:
         status = self.status or {}
         library = (self.catalog or {}).get("library") or status.get("library") or {}
         current = status.get("current")
-        entries = (self.catalog or {}).get("skills", [])
+        entries = self._entries()
         names = [entry["name"] for entry in entries]
         if self.choice not in names:
             self.choice = None
-        summaries = {entry["name"]: entry.get("summary") or "" for entry in entries}
+        selected = self.selection()
+        if self.continuous:
+            label = "Profile"
+            placeholder = "Choose a rollout profile…"
+            help_text = ("The profile sets the task, arms, views and arguments. The agent "
+                         "chooses what to run after startup.")
+            summaries = {}
+        else:
+            label = "Skill"
+            placeholder = "Choose a skill…"
+            help_text = ("What the skill server runs when you press ▶ Run. Choosing a skill "
+                         "fills the Task row.")
+            summaries = {entry["name"]: entry.get("summary") or "" for entry in entries}
+        if self.optional:
+            placeholder = "External program"
+            help_text += " Clear this field to wait for a program you start yourself."
         with stx.container("server_control_row"):
             cols = stx.columns(logic.SERVER_ROW_COLUMNS, gap="small", valign="center")
         with cols[0]:
-            stx.markdown('<h4 class="dfc-inline-control-label">Skill</h4>')
+            stx.markdown(f'<h4 class="dfc-inline-control-label">{label}</h4>')
         with cols[1]:
             stx.selectbox(
-                names, self.choice, key="skill_choice", clearable=True,
-                placeholder=(("No skill: a program you start" if self.optional
-                              else "Choose a skill…") if self.reachable
-                             else "Skill server not answering"),
+                names, selected, key="skill_choice", clearable=self.optional or not self.continuous,
+                placeholder=placeholder if self.reachable else "Skill server not answering",
                 on_change=self.choose, disabled=not self.reachable,
                 format_func=lambda n: f"{n} — {summaries.get(n, '')}" if summaries.get(n) else n,
-                help="What the skill server runs when you press ▶ Run. Choosing one moves "
-                     "nothing; its task fills the Task row. With no skill chosen, the run "
-                     "waits for a program you start yourself (the agent, a script)."
-                     if self.optional else
-                     "What the skill server runs when you press ▶ Run. Choosing one moves "
-                     "nothing; its task fills the Task row.",
+                help=help_text,
             )
         with cols[2]:
-            if library.get("commit"):
-                dirty = " · :orange[uncommitted edits are not run]" if library.get("dirty") else ""
-                stx.caption(f":gray[cijntje-skills @ `{library.get('short') or library['commit'][:7]}`"
-                            f"{' (' + _t(library['branch']) + ')' if library.get('branch') else ''}]"
-                            f"{dirty}")
+            stx.link_button(
+                "Agent Manager", inspector_url(self.base, selected), key="cap_inspector",
+                icon="open_in_new", help="Open policy and skill source, agent memories and the live run "
+                "for this server in a new tab.",
+            )
         if self.reachable is None:
             stx.caption(":gray[Skill server · checking…]")
             return
@@ -255,13 +394,22 @@ class SkillPanel:
             return
         if library.get("error"):
             stx.caption(f":red[skill library: {_t(library['error'])}]")
+        if library.get("commit"):
+            dirty = " · :orange[uncommitted edits are not run]" if library.get("dirty") else ""
+            title = Path(library.get("repo") or "").name or "Skill library"
+            stx.caption(f":gray[{_t(title)} @ `{library.get('short') or library['commit'][:7]}`"
+                        f"{' (' + _t(library['branch']) + ')' if library.get('branch') else ''}]"
+                        f"{dirty}")
         for problem in (self.catalog or {}).get("problems") or []:
             stx.caption(f":red[catalog: {_t(problem)}]")
         entry = self.entry()
         if entry is None and self.optional and not current:
-            stx.caption(":gray[No skill chosen: ▶ Run waits for a program you start yourself "
-                        "(the agent, a script); it fails if none connects.]")
-        if current:
+            stx.caption(":gray[▶ Run waits for an external program you start yourself. "
+                        "The run fails if none connects.]")
+        continuous = continuous_text(status, selected)
+        if continuous:
+            stx.caption(continuous)
+        elif current:
             stx.caption(f":green[●] Running `{current.get('skill')}` · run `{current.get('run_id')}`"
                         + self._status_suffix(current.get("results") or {}))
         if entry is not None:
@@ -269,10 +417,14 @@ class SkillPanel:
             task = self.page.task_name
             where = f"task `{entry['task']}`" if entry.get("task") else "any task"
             views = ", ".join(f"`{v}`" for v in entry.get("cameras") or []) or "none"
-            stx.caption(f":gray[{_t(entry.get('summary'))} · {where} · arms "
-                        f"{', '.join(entry.get('sides') or []) or 'from parameters'} · views "
-                        f"{views} · {record_text(entry.get('record'))}]",
-                        help=_t(entry.get("doc") or ""), wide_help=True)
+            arms = ", ".join(entry.get("sides") or []) or "from parameters"
+            details = f"{where} · arms {arms} · views {views}"
+            if self.continuous:
+                stx.caption(f":gray[Rollout profile · {details}]")
+            else:
+                stx.caption(f":gray[{_t(entry.get('summary'))} · {details} · "
+                            f"{record_text(entry.get('record'))}]",
+                            help=_t(entry.get("doc") or ""), wide_help=True)
             if entry.get("task") and task and entry["task"] != task:
                 stx.caption(f":red[{entry['name']} is for task `{entry['task']}`; the Task row "
                             f"has `{task}`. Pick that task to run it.]")

@@ -1,0 +1,11 @@
+[Unit]
+Description=DFC read-only Flexiv Elements Studio dynamics
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+ExecStart=%h/dual-flexiv-control/scripts/studio_model.sh
+KillMode=mixed
+TimeoutStopSec=12
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+Nice=5

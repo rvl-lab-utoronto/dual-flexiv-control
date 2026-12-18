@@ -63,11 +63,16 @@ def test_other_policies_ask_for_no_streams():
 
 
 def test_requested_streams_run_only_in_eval():
-    names = lambda cfg: [node.name for node in build_nodes(cfg, "run")]  # noqa: E731
-    assert [n for n in names(_compose()) if n.startswith("stream:")] == [
-        "stream:static_depth", "stream:wrist_depth",
-    ]
-    assert not [n for n in names(_compose(phase="collection")) if n.startswith("stream:")]
+    # The calibrated rig can also publish cam/static/depth during collection.
+    # Identify the legacy requests by their output rings, not the process label
+    # shared by the rig and policy static-depth producers.
+    def requested(cfg):
+        streams = set(policy_stream_names(cfg.policy).values())
+        return [node.stream_name for node in build_nodes(cfg, "run")
+                if node.name.startswith("stream:") and node.stream_name in streams]
+
+    assert requested(_compose()) == ["cam/static/depth_fs", "cam/wrist_right/depth_fs"]
+    assert requested(_compose(phase="collection")) == []
 
 
 def test_wooden_jenga_is_a_streaming_policy_pointed_at_the_local_fast_stereo_server():

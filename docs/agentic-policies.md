@@ -1,0 +1,1032 @@
+# Agent-assisted policy development
+
+**Run** opens a continuous rollout with no active skill. The host streams the
+measured joint positions at 100 Hz by default and leaves both grippers alone.
+It skips the automatic home move. The operator selects the profile, task and
+recording. A [local agent](#attach-a-decision-agent) chooses each skill. With
+automatic attachment enabled, **Run can lead to motion without another click**.
+The rollout stays in hold until an agent selects a skill or the operator stops the run.
+
+On hardware, the first hold command transfers telemetry to the native
+controllers. DFC waits up to 10 seconds for every controlled arm to report
+the requested mode and fresh joint positions at the held pose before sending
+`START` to the skill server. The sender's 200 ms joint freshness limit still
+applies from its first tick.
+
+One controller connection and one recording span all attempts. A successful
+return advances to the next queued skill if there is one. At the end of a
+sequence, a failed preflight or a Python skill exception, the agent chooses
+again while the sender repeats the last command, including grip and force limits.
+There is no task timestep cutoff. Use **Stop** to end the recording. Stay at the
+controls throughout the rollout, including while holding.
+
+If a sandbox target is over 50 ms old, a continuous rollout discards it,
+stops the current skill and clears the queue. The sender holds the previous
+command, including grip and force limits. The agent receives the target age
+and a fresh observation before choosing again. The interrupted skill cannot
+resume. Controller faults, controller rejections, stale joint telemetry and
+watchdogs remain terminal.
+
+## Per-arm control
+
+**Run** keeps the same episode and recording open across mode changes. On
+seven-joint arms starting in joint impedance, skills can independently select
+`joint_impedance` or `cartesian_force` with `robot.switch_controller`, change
+stiffness and damping with `robot.set_control_coefficients`, and command
+WORLD-frame force with `robot.set_wrench`. See the
+[generator example and coefficient ranges](../clients/dfc_skill_server/README.md#controller-changes-during-a-skill).
+
+Changes apply on a yielded row. A hardware mode switch stops the switching
+arm before the new mode takes effect. A skill can request the switch during
+motion. The previous trajectory can end short of its target. Check measured
+state after the transition. Same-mode gain changes skip the stop.
+
+The skill sender clears both commanded arm
+wrenches while it waits for a mode or gain acknowledgment. Handoffs, skill
+errors and idle refreshes keep modes and gains with zero force. Joint motion
+resumes from the measured pose at a bounded rate. Only translation axes can
+regulate force. Other axes hold the entry pose. The controller limits the force
+target to 10 N total and checks displacement from entry against 3 cm and 0.15 rad.
+The simulation preview checks the requests but does not model the force or gain
+response. The [full-rate recording](../README.md) includes the requested and
+applied profiles, per-sample targets and entry pose.
+
+## Flexiv reference
+
+Call `docs(topic="robot.switch_controller")` to read the Python contract and
+the complete official RDK entries for both transitions. The `rdk.entries`
+mapping includes native signatures, the full documentation comments and
+source links pinned to the same revision as the native controller. DFC can
+restrict modes, gains and inputs further. Use the Python signature to call a
+tool. Native declarations grant no direct access to the robot.
+
+| Query | Contents |
+| --- | --- |
+| `docs(topic="rdk")` | SDK version, Git revision and index |
+| `docs(topic="rdk.Robot.SwitchMode")` | Single official entry, including automatic stopping |
+| `docs(topic="robot.model.studio.evaluate")` | Virtual model queries and the corresponding RDK methods |
+| `docs(topic="rdk.signals")` | Published hardware sensor names |
+| `docs(topic="rdk.signals.wrench_world")` | Official definition of the world-frame wrench at the TCP |
+
+The [generated reference](../src/dual_flexiv_control/policy/rdk_reference.json)
+ships in the worker alongside the [Flexiv license](../src/dual_flexiv_control/policy/LICENSE.flexiv-rdk).
+After changing the pinned RDK, run `.venv/bin/python scripts/build_rdk_docs.py`
+from the repository root with the native build's header checkout available.
+Use `--checkout PATH` to select another local clone or `--check` to verify the
+shipped reference without rewriting it. Rebuild the worker after regeneration.
+
+## Build and inspect
+
+From the DFC repository, use `./scripts/dfc` or the installed `dfc` entry point.
+The host CLI needs the platform dependencies and msgpack. Inspection uses PyArrow,
+and camera export uses PyAV and Pillow. Build the image again after changing worker code.
+
+```bash
+docker build -f deploy/sandbox/Dockerfile -t dfc-policy:local .
+export PATH="$PWD/scripts:$PATH"
+dfc sandbox catalog --skills "$HOME/cijntje-skills/skills"
+
+work="$(mktemp -d)"
+dfc episodes inspect 'dfc/wooden_jenga_handoff_eval_wooden_jenga_handoff#25' \
+  --frame 3056 --radius-s 5 --out "$work/evidence"
+```
+
+The window contains recorded signals, their ages when available, and representative
+frames per camera. Use `--no-images` to omit images and `--runtime-dir` to locate
+the matching launch report. Each new launch gets its own ID, stored in
+`policy.server.skill.launch_id` and `runtime/skill_runs/<launch_id>/report.json`.
+The inspector checks launch ID, session run ID, skill and commit before linking a report.
+Old runs with ambiguous IDs stay unlinked. New outcome labels record whether the operator
+or policy supplied them. A policy verdict alone cannot establish task success.
+
+## Test a candidate
+
+Keep the candidate separate from the served Git repository. The server tracks committed
+HEAD and follows new commits automatically. A coding agent can inspect the evidence,
+edit the candidate with ordinary file tools and repeat the comparison.
+
+```bash
+repo="$HOME/cijntje-skills"
+mkdir "$work/candidate"
+git -C "$repo" archive HEAD skills | tar -x -C "$work/candidate"
+dfc refine --baseline "$repo" --revision aae03f5 \
+  --candidate "$work/candidate" --suite examples/refinement/wood_reset \
+  --hypothesis 'A visible upper row cannot establish that all lower supports are present.' \
+  --falsifier 'A lower hole is accepted as a complete tower.' \
+  --out "$work/comparison"
+```
+
+This compares the current policy to the archived wooden reset. Omit `--revision` to run an unchanged control. After editing, use a fresh output directory.
+Each revision runs in its own container against the same frozen inputs and image digest.
+A suite contains `cases.json` and `probe.py` with `decide(skills, case) -> str`.
+The host keeps the expected and protected fields for scoring. The evidence manifest is
+provenance. The probe defines the actual inputs. See [the reset fixture](../examples/refinement/wood_reset/README.md).
+
+Review `report.json`, the replay command, snapshots, SHA-256 hashes, `skills.diff`,
+changed decisions, protected regressions and unknowns. A recommendation never changes
+the served checkout. Start a fresh case after the first changed action. Later recorded
+frames came from the original policy. The [Jenga physics replay](real2sim.md) covers
+probing and pushing. A comparison of complete handoffs needs separate matched,
+operator-started trials with independently verified outcomes.
+
+For a generator smoke test, pass an NPZ with `observation.state` (joints concatenated
+in layout order) and optional `observation.images.<view>`, `observation.wrench.<side>`,
+`observation.gripper.<side>`, `observation.gripper_force.<side>` or `stream.<alias>`
+with `stream_age_s.<alias>`. Use a recorded age. Absent ages make depth unavailable.
+
+```bash
+dfc sandbox check --skills "$work/candidate/skills" --program /path/to/run.py \
+  --observation /path/to/observation.npz --sides left right --rig bimanual \
+  --calibration runtime/calibrations/static_stereo.json \
+  --parameters runtime/calibrations/wooden_jenga_right.parameters.json --rows 1
+```
+
+The equivalent Python API runs only the candidate in Docker.
+
+```python
+from dual_flexiv_control import sandbox
+
+report = sandbox.execute(
+    "def run(robot):\n    yield from robot.hold(0.1)",
+    {"observation.state": [0., 0., 0., 1.57, 0., 0., 0.]},
+    skills="/path/to/candidate/skills",
+    rows=1,
+)
+```
+
+The preflight checks joint limits and speed. It assumes perfect tracking and frozen
+sensors, and has no connection to live perception. It cannot evaluate contact dynamics.
+The host bounds each offline job with `--timeout-s` and fails if Docker is unavailable.
+
+## Attach a decision agent
+
+Use a separate local agent environment. The SDK credentials stay there. The old
+`dfc-agent "<task>"` direct runner remains a separate legacy prototype and loads
+programs in its own Python environment. Use `dfc sandbox` for untrusted candidates.
+
+```bash
+agent="$HOME/dfc-agent/decision-venv"
+# On a fresh installation
+uv venv --python 3.12 "$agent"
+uv pip install --python "$agent/bin/python" -e ./clients/dfc_policy_client \
+  -e ./clients/dfc_program_server -e './clients/dfc_agent[claude,openai]'
+```
+
+The [agent registry](../clients/dfc_agent/src/dfc_agent/agents.yaml) maps each
+alias to a provider, model ID and environment variable name. Both `opus`
+(Claude Opus 5.5) and `fable` use
+`ANTHROPIC_API_KEY`. The `astra63` (GPT-6.3 Astra), `astra` (GPT-6.2 Astra)
+and `astra6` (GPT-6 Astra) aliases use `OPENAI_API_KEY`.
+If that variable is unset, the bundled Astra aliases can
+read a single API key from `~/.config/dfc/openai.key`. The directory and file
+must be private to the operator (modes 700 and 600). The client sends this
+file-based credential only to `https://api.openai.com/v1`. Keep keys out of
+YAML. A replacement registry supplied through `--registry /path/to/agents.yaml`
+always requires its configured environment variable.
+
+### Automatic attachment
+
+The local evaluation process reads `runtime/agent/auto-attach.yaml` once per
+continuous rollout. In the private directory containing `agent.sock`, configure
+the agent for future runs. This rig uses the following settings.
+
+```yaml
+agent: astra63
+login_shell: true
+send_images: true
+```
+
+`login_shell` starts only the agent child via a Bash login shell so it can
+inherit credentials from the operator's profile. Omit it when the agent already
+inherits its credentials. The default executable is
+`~/dfc-agent/decision-venv/bin/dfc-agent`. Set `DFC_AGENT_BIN` in the evaluation
+environment to override it. An optional `registry` path in the file is relative
+to its directory unless absolute.
+
+After the first hold target is accepted, the client connects for this launch
+only. Automatic attachment applies to local continuous runs with controlled
+arms, including simulation when configured in that runtime. A pre-attached
+client takes priority. Stop or a terminal fault ends the child. A failed
+attachment leaves the hold available for manual attachment. Check the session
+log for agent errors. There is no automatic fallback or restart. Rename or
+remove the settings file to disable automatic attachment for future runs.
+
+Use `agent: opus` to switch back to Claude for future runs. For a manual
+GPT-6.3 Astra attachment, use `dfc-agent attach --agent astra63`. Enable
+`send_images: true` or `--send-images` only when the provider may receive
+checkpoint images, tool previews and replay frames.
+
+<a id="persistent-opus-sessions"></a>
+
+### Persistent Opus and Astra sessions
+
+One local process keeps the conversation for each attachment. Opus and Astra
+share a decision loop, tool definitions, validators, scoped memories and
+operator steering. Both replay recent assistant turns and tool results.
+Opus uses the Messages API. Astra uses the Responses API with `store=False`
+and parallel calls disabled. It keeps encrypted reasoning in process memory
+for replay and omits it from the transcript. Each request includes a short
+[system prompt](../clients/dfc_agent/src/dfc_agent/persistent.py) describing
+the physical robot, available capabilities and safety expectations. When
+`design` is available, the shared prompt asks the agent to solve the task with one
+reusable top-level skill. The skill should use live observations to plan,
+verify progress and recover from failures. The agent should test the same revision
+across different starting states in simulation when possible. A single
+successful run provides evidence for that case alone.
+
+The task, choices, skill metadata, arguments and previous results stay in the user messages.
+Opus requests enable [automatic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+for the growing conversation. The default cache lifetime is five minutes.
+The client counts cached and uncached input plus output toward the context
+budget. At 800,000 tokens, or above 96 MiB of serialized history or 560 images,
+it drops the oldest half of the complete exchanges in one batch. It keeps
+the task and the last 16 earlier skill outcomes and reports how many exchanges
+were omitted. The local transcript is unchanged.
+
+Each model has 64,000 output tokens per reply. If the reply is truncated, the
+client retries the same prompt once with 128,000 tokens, within the same
+decision deadline. A second cutoff leaves the offer unanswered and the agent
+attached. The SDK can also retry transient API failures twice. These retries
+never replay an action or a tool call.
+
+When Astra returns an empty, malformed or ambiguous decision, the client
+rejects the entire reply before dispatch and records a fixed reason in
+**Agent**. It requests one correction within the existing deadline
+and retry budget. A second invalid reply, a refusal, an unsupported response
+item or an unfinished provider response leaves the agent waiting for operator
+steering or a fresh offer. Rejected calls never enter the replay history.
+
+The skill server allows 600 seconds for a continuous decision, including
+model and tool calls, and 120 seconds of computation between worker actions
+or host tool calls. Set `DFC_CAP_DECISION_TIMEOUT_S` or `DFC_CAP_STEP_TIMEOUT_S`
+on the skill service to change these defaults. The worker must still provide
+heartbeats within two seconds, and targets older than 50 ms are rejected.
+The server forwards up to 64 KiB of serialized skill results. If a report is
+too large or contains invalid measurements, the server prioritizes diagnostics
+and the latest attempt and includes `results_truncated` in the next prompt.
+
+Reconnecting starts a fresh conversation. The isolated Python workspace survives
+reconnection to the same rollout until Stop, a terminal fault or a workspace reset.
+Saved skills survive new runs and service restarts. The server stores revisions in
+`runtime/agent/designs/designs.sqlite3`, scoped to rig, profile, task, arms and
+cameras. The reviewed Git library stays read-only.
+
+Build with `docker build -f deploy/sandbox/Dockerfile -t dfc-policy:agent .`.
+Build the native joint controller with `native/flexiv_rt_controller/build.sh`
+on the machine that owns the arms. The arm processes and skill server must
+load the same revision. Restart the arm processes in viewing mode after
+updating so they can serve the local model queries.
+
+Set `DFC_AGENT_IMAGE=dfc-policy:agent` on the skill service or use
+`--agent-image dfc-policy:agent`. Restart the idle service after rebuilding.
+Check `agent_image` on `/status` for the pinned image ID. Omit the setting
+to limit attachments to choosing existing skills, holding and resuming.
+
+At the start of each continuous episode, Opus and Astra
+receive a planning instruction alongside the task. They can inspect the
+scene and saved code, look up earlier experiments, recall notes, check skills
+and simulate before planning.
+The agent must record a plan before saving changes, choosing a skill or
+resuming execution. An early attempt returns a tool error and leaves the
+decision open. The agent can always choose `hold`.
+
+The plan focuses on the first grade below 5 or unknown in the previous review,
+in order of Correctness, Generality, Efficiency and Smoothness. The client
+uses the score line of `system.last_review`. If no complete score line is
+available it starts with Correctness. Four 5s call for maintaining the result.
+The agent describes its strategy and how to verify it while preserving
+higher grades. Only Generality calls for a different starting configuration
+and an offline check of the same revision on both layouts. If grading finishes
+and the priority changes at a later decision, the agent must replace its plan.
+
+| Tool | Effect |
+| --- | --- |
+| `plan(priority, strategy, verification, variation=…)` | Record or replace this episode’s public plan locally. The client sets the allowed priority. Supply `variation` only for Generality. Each text field takes 1–600 characters. Reconnecting restores a plan from the same launch only if its priority still matches. |
+| `design(name, source=…)` or `design(name, steps=…)` | Save a complete `def run(robot)` generator or an ordered list of skills. Supply the current `revision` to edit. The saved name becomes available immediately. Saving neither checks nor executes it. |
+| `design(name, revision=…, edits=…)` | Update a saved Python skill with 1–32 exact text replacements. The client applies them locally and saves one complete revision. |
+| `remember(key, text)` | Save a short observation for future runs. Reuse the key to correct a note. This leaves the decision open. |
+| `recall(keys)` | Read one or more named notes from `memory_index` for the current scope. This is optional and leaves the decision open. |
+| `experiments(query=…, episode=…, axis=…, score=…, offset=…)` | Browse eight completed reviews at a time, newest episode first. All filters are optional. Search plans, executed skills and reviews by keyword. Supply axis and score together for an exact grade. Pass the returned `next_offset` to continue. |
+| `experiments(launch_id=…)` | Open one result by its unique ID to read the final accepted plan, skill revisions, scores and full assessment. |
+| `replay()` or `replay(attempt=…, timestamps_s=…)` | List recorded cameras, readable times and recent skill attempts, or inspect up to eight frames from the active recording. Requires image sharing. |
+| `inspect(skill=…)` or `inspect(code=…)` | Read a definition or run a Python cell with read-only sensor access. Try `robot.sensors.names()`, `robot.model.gravity("right")` or `skills.files()`. Each cell has 120 seconds and 65,536 output characters. Saved generators run separately and cannot use workspace variables. |
+| `docs(topic=…)` | Omit the topic for the index. Try `robot.model.evaluate`, `robot.sensors.last`, `robot.tools`, `robot.curve`, `robot.geometry`, `robot.planning` or `robot.kinematics.ik` for public members, signatures and documentation from the pinned worker. |
+| `source(topic=…)` | Read one API implementation from the pinned worker. Try `robot.kinematics.ik`, `robot.planning.joint_path` or `JointPlan.sample`. For a wrapper, `implementation` includes the underlying method. Use names from `related` to inspect helpers. |
+| `list_simulations()`, `inspect_simulation(name, revision=…, filename=…)` | Browse [saved simulation projects](simulation-projects.md) and recent coding jobs in this profile. |
+| `save_simulation(name, summary, files=…)` | Save a complete project. Use `template` instead of `files` to initialize a project. Supply the current revision for updates. |
+| `develop_simulation(name, agent, instruction, …)`, `simulation_job(job_id, wait_s=…)` | Ask an enabled local coding worker to edit or investigate a project. Read its reply during this or a later decision. |
+| `simulate(simulation=…, revision=…, choice=…, rows=…)` | Run a saved project on a fresh snapshot. Pass a draft via `source` instead of `choice` or omit both for a preview. |
+| `simulate(choice=…, blocks=…, rows=…)` | [Preview a Jenga scene or try one skill in MuJoCo](real2sim.md#agent-tool). Omit the skill for a numbered registration overlay. Supply `source` in place of `choice` to test a draft. Each call gets a new snapshot and leaves the decision open. |
+| `check(choice, rows=1)` | Test the first skill in a fresh container with frozen observations, the held command and launch calibration. Stop after 1–10,000 command rows, a return or a handoff, whichever comes first. The result lists later steps under `untested`. |
+| `choose(choice)` | Start a named skill or ordered list, or select `hold` or `resume` individually. |
+
+For small changes the agent can send just the differences. For example, it can
+change a handoff message with this `design` input.
+
+```json
+{
+  "name": "scan",
+  "revision": 2,
+  "edits": [{"old": "robot.handoff('inspect')", "new": "robot.handoff('verify image')"}]
+}
+```
+
+Each `old` string must match exactly once in the original source, including
+whitespace. Use an empty `new` string to delete text. The client verifies
+the revision and digest, rejects overlapping or missing matches, then submits
+the full result to the existing revision-checked save. The model sees the
+edit and save result. Agent Manager retains the full source for each revision.
+
+Omit `summary` to retain the current description. The client shortens
+oversized skill summaries to 512 UTF-8 bytes, including a trailing ellipsis,
+and reports `summary_truncated` on success. It never shortens program source.
+
+The worker build extracts snippets for approved API members and helpers before
+compiling the Python modules. The inspection container can use the compiled
+planning and perception clients. Its source index stays hidden. The host
+caches the index by worker image ID and sends
+only requested snippets. A source lookup accepts an exact topic name and
+never opens a caller-supplied path, imports a module or runs code. Older images
+without the index keep their existing tools. Use `inspect(skill=…)` for a
+saved skill. Source requests leave the current decision open.
+
+`check` sends no commands and grants no permission to run. It checks the
+transition from the held command, joint limits and speed with perfect tracking.
+The result reports the scope of the check. The default first command can be
+a stationary hold before any planning. A frozen check has no live perception
+services and cannot predict contact or later behavior. Within a rollout, a failed check
+on a saved generator requires a successful recheck covering the failed prefix
+or a new revision.
+
+Sequences can mix library and saved skills, up to eight steps after expansion.
+The server fixes the revisions at selection and runs one step at a time.
+A handoff pauses the queue. `resume` continues the suspended generator and
+then the remaining steps. Failure, replacement or disconnect drops queued work.
+
+During continuous execution, stereo views must have exactly the same capture
+timestamp. The reader matches timestamps in the camera rings before copying
+the images and verifies the slots again after copying. It tries up to three
+times if the two publications race. If the views still have no matching
+capture, the active skill ends, queued steps are cleared and the episode
+holds its confirmed command. A new decision requires synchronized views.
+The interrupted generator cannot be resumed. The 250 ms observation age limit
+still applies. Missing joint telemetry and stale matched frames remain errors.
+
+**Run can execute generated code on hardware without another click.** Before
+each saved generator starts, the server checks its first row on a fresh
+snapshot. The isolated worker inherits the held pose, grip and force limit.
+Only the host issues commands. The launch record saves each executed design's
+source as `<name>-r<revision>.source.py` beside `report.json`.
+
+The workspace reads the launched arms' sensors and static, wrist and named
+camera streams. The provider receives text returned by tools, which can
+include sensor values, calibration and source code. Checkpoint images,
+recording replay and `show(rgb)` images require `--send-images` or `send_images: true` in the
+automatic attachment file. This setting controls image attachments only.
+The other bundled clients retain the single-choice interface.
+
+### Inspect the active recording
+
+At a decision in a local continuous rollout, the agent can read the recorder's
+open MP4s. Call `replay()` for each camera's `available_s` and
+`encoding_lag_s`. The newest frames can still be encoding. Retry times
+listed in `pending_s` after another fragment reaches disk.
+
+* `replay(attempt=3)` shows six frames across the third skill attempt.
+* `replay(attempt=3, camera="cam/wrist_right/color", timestamps_s=[0.8, 1.1])`
+  shows the right wrist 0.8 and 1.1 seconds after that skill started.
+* `replay(camera="cam/static/left", start_s=40, end_s=42, count=8)`
+  uses seconds from episode start. A single timestamp returns a larger still.
+
+The recorder writes each camera once. A temporary index maps capture times
+to frames and accounts for encoder drops. The response includes actual
+capture times and episode rows. A gap over 150 ms from a requested time
+is reported in `unavailable_s`. The index expires when the episode ends.
+If the writer lacks hybrid MP4 support, recording continues without live replay.
+Use fresh observations to assess the current scene.
+
+### Shared robot readings and Flexiv models
+
+Use the same Python function in `inspect(code=…)` and in a skill's
+`run(robot)`. For example, this returns recent wrist samples and model
+predictions for the right arm.
+
+```python
+def read_arm(robot):
+    raw = robot.sensors.last("right/ft_sensor_raw", 50)
+    temperature = robot.sensors.value("right/temperature", max_age_s=0.25)
+    prediction = robot.model.evaluate("right", fields=("g", "c", "M", "J"))
+    return raw.t_ns, raw.data, temperature, prediction
+```
+
+Use `read_arm(robot)` in either context. The temperature stream measures
+the seven joints. The model's gravity and Coriolis torques are joint-space
+predictions, so they cannot be subtracted directly from a wrist force reading.
+
+- `robot.sensors.names()` lists the published signals for the launched arms
+  and their cameras. These include joint, torque, raw force, filtered and raw
+  wrench, gripper, status, limit and camera streams where available.
+  `value` and `image` read the latest sample on demand and accept
+  `max_age_s`. `last(name, k)` returns up to k samples in timestamp order.
+- The aliases `streams`, `tools` and `parameters` refer to `robot.sensors`,
+  `robot.tools` and `robot.parameters` in inspection and generated programs.
+  Existing `robot.stream(alias)` and `robot.streams` retain their declared
+  depth semantics. Observation helpers such as `robot.q(side)` and
+  `robot.camera(name)` refresh at each cell or skill step.
+- [`robot.tools`](gpu-tools.md) includes SAM3 point and box prompts, video
+  tracking, Molmo pointing and visual queries, and optional cuRobo and
+  cuTAMP planning services. Use `docs(topic="tools.sam3")` for tracking.
+- [`robot.curve`](geometry.md#tracking-a-cable) fits a 3D cable from a mask and
+  metric depth and tracks it across frames, including partial occlusions.
+- [`robot.geometry`](geometry.md) turns depth and masks into point clouds, fits
+  features and proposes grasp, insertion and placement poses locally.
+  Use `docs(topic="robot.geometry")` to list the available methods.
+- `robot.kinematics` and `robot.planning` use the local URDF and launch
+  calibration. Inspection has no action, grip command, handoff or target API.
+- With a workspace file, the planner keeps the calibrated table at least
+  5 mm away. The stream controller uses a separate 2 mm minimum only
+  between GN01 fingertips and the table. The planner retains 5 mm there.
+  A smaller `clearance_m` still applies to task boxes. If the stream uses
+  a larger minimum, pass that value explicitly. For low grasps, project `robot.planning.gripper_vertices`
+  onto the table normal to include the fingers below the TCP. Leaving
+  `width_m` unset covers the full gripper travel.
+- `robot.planning.pose_path(side, target, obstacles=..., tool=...)` searches
+  IK solutions and checks each proposed move with the rig planner. It defaults
+  to a 2° joint reserve, a 10° soft buffer and a minimum singular value of
+  0.02 for the unscaled flange Jacobian. A start inside the joint reserve
+  may retreat. The target must clear the reserve. Use `plan.sample(dt)` to
+  time the move and check the command rows before execution.
+- `robot.planning.path_cost(waypoints)` weights joint travel by proximity to
+  stops and singularities. Only use a complete, checked alternative to set
+  a cost bound. For a retreat along the same TCP line, pass
+  `prefix=descent.waypoints[::-1]` to `cartesian_path`. The planner checks
+  reused waypoints against the supplied scene and computes fresh timing.
+  Pass `joint_margin_rad` and `min_singular_value` explicitly to enable the
+  same checks on `joint_path` or `cartesian_path`.
+- `robot.model.link_names(side)` lists RDK model links. With no explicit inputs,
+  `evaluate` pairs positions and velocities from one capture no older than
+  250 ms and checks the robot clock when published. Supply `q` and `dq` for
+  a hypothetical state. Supplying only `q` assumes zero velocity. Use seven
+  joint values in radians and radians per second. The default link is `flange`.
+- `robot.model.studio` offers the same read-only methods on the
+  [Elements Studio virtual Rizon](real2sim.md#elements-studio). During inspection,
+  rollout checks and execution, the ordinary `robot.model` continues to use
+  the arm owner's model. For a comparison at the same pose, pass the same
+  `q` and `dq` to each. For example, `robot.model.studio.gravity("right", q=np.zeros(7))`
+  needs only the virtual model service. Explicit Studio calls fail if the
+  service is unavailable. They never select a different provider.
+- Request one or more fields in a single call. `g` and `c` are gravity and
+  Coriolis torques (7,), `M` and `C` the mass and Coriolis matrices (7×7),
+  `J` and `dJ` the world-frame Jacobian and derivative (6×7), and `T` the
+  homogeneous transform (4×4). Request `T` explicitly. Some Python RDK
+  bindings cannot return this transform. The native controller supports it.
+- Model calls are synchronous. For live predictions the existing arm owner computes the requested
+  fields on a separate thread with its active tool model. A missing connection,
+  unsupported binding or unavailable license raises an error. See the
+  [RDK 1.8 Model interface](https://github.com/flexivrobotics/flexiv_rdk/blob/v1.8/include/flexiv/rdk/model.hpp).
+  The API excludes blocking controller queries, model reload, file operations
+  and direct device access.
+- A rollout `check` freezes up to 256 samples per arm signal and one frame per
+  camera stream. Model calculations use frozen or explicit joint inputs. The
+  check receives no live descriptors. In standalone `sandbox.execute` checks
+  both model paths use Studio. Supply `q=robot.q(side)` or another explicit pose
+  because there are no live joint streams.
+- Jenga `simulate` publishes [simulated force and torque feedback](real2sim.md#force-and-torque-feedback)
+  through these same methods. Only camera frames are frozen in `robot.sensors`.
+  Model calls use simulated or explicit joint inputs. Each arm prefers
+  `flexiv_studio`, followed by the arm owner's `flexiv_rdk` and then the
+  local `rizon_urdf`. Check `simulation.dynamics` for the selected provider.
+  The simulator omits hardware bias and temperature.
+
+<a id="left-wrist-temperature-correction"></a>
+
+### Wrist temperature correction
+
+Inspection and execution can read each selected arm's experimental
+estimate in **local TCP axes**. Each call returns its own copy of
+`[Fx, Fy, Fz, Mx, My, Mz]` in N and Nm. For a two-arm launch with
+both references available, use the following calls.
+
+```python
+left = robot.wrench_tcp_j7("left")
+right = robot.wrench_tcp_j7("right")
+```
+
+Use the default above to measure contact. For **baseline checks** on hardware,
+`robot.wrench_tcp_j7(side, require_quiet=True)` raises unless that wrist has
+settled near zero. The check covers joint motion and local Z only. A quiet
+reading cannot establish that the gripper is empty or free of contact.
+
+The [publisher](../scripts/publish_wrist_drift.py) reads aligned telemetry
+between launches as well as during runs. It keeps a separate 600-second
+exponential average of joint 7 temperature for each wrist. After a successful
+force zero it subtracts the arm's slope times the change in that average from
+local Fz. Zeroing updates the reference and preserves temperature history.
+
+| Arm | GN01 robot | Tool mass (kg) | Local Z slope (N/°C) |
+| --- | --- | ---: | ---: |
+| Left | Rizon4s-062841 | 1.231185436 | −0.130532 |
+| Right | Rizon4s-062837 | 1.223860383 | −0.096161 |
+
+The right coefficient is provisional. Four comparisons of stationary
+readings at matching poses and gripper widths informed the fit, mostly at
+one pose. Temperature drift and changes in load can overlap. Both fits
+depend on a known unloaded reference and cannot detect contact at zeroing.
+
+The helper returns a copy and raises if the sample is missing, invalid or
+older than 250 ms. The original `<side>/wrench_tcp`, world-frame
+`robot.wrench(side)`, raw signals, recordings and control limits are
+unchanged. For history use `robot.sensors.last(f"{side}/wrench_tcp_j7", 50)`.
+The optional hardware stream `<side>/j7_drift` provides four numbers in order
+of reference validity (1 or 0), smoothed J7 °C, smoothed J7 °C at zero and
+estimated signed drift in N. Ignore the last two fields when invalid.
+Match samples by `t_ns` when comparing to original data. The helper checks
+the latest common timestamp and rejects a newer invalidation. History rings
+can retain old values after reference loss.
+
+On hardware, `robot.sensors.value(f"{side}/j7_load")` returns the load state,
+median corrected Z in N, change since the previous median in N and settled
+time in seconds. The publisher uses consecutive 40-sample windows (about
+200 ms), a joint speed threshold of 0.02 rad/s and a step threshold of
+0.25 N. Both arms use the same experimental thresholds, first checked
+against the December 16 left-arm recordings.
+
+| State | Interpretation |
+| --- | --- |
+| 0 | Missing reference or insufficient data. Ignore the other fields. |
+| 1 | Quiet for at least 2 seconds with medians within ±0.15 N. |
+| 2 | Moving, disturbed or still settling. |
+| 3 | At least 10 seconds of same-sign residual of 0.25 N or more with low joint speed. |
+
+State 3 triggers a warning. Check for contact, a held object or changes
+around the wrist. If a new zero is needed, use the normal force-zero
+procedure with the arms unloaded. The publisher never tares the robot
+or subtracts a measured load. A controller clock discontinuity, a live
+data gap over five seconds or a confirmed offset change invalidates the
+affected wrist's reference. Corrected samples for that arm then wait for a
+successful force zero. An existing "done" message alone cannot supply a
+missing reference. The other arm can keep reporting independently.
+
+On the standard checkout, the independent user service can be installed with
+`systemctl --user enable --now "$PWD/deploy/dfc-j7-drift.service"`.
+It watches the physical bimanual session and stores thermal history separately
+from the last verified reference in `runtime/j7-history-left.json` and
+`runtime/j7-history-right.json`. A service or
+session restart can resume a checkpoint less than 25 seconds old on the
+same host boot and rig. Both clocks must agree. A restored reference requires
+20 matching controller offsets within 0.001 N. A near-zero offset cannot
+identify another session. The service logs filter state once a minute
+between launches as well as during runs. Start it before opening workers.
+They receive read-only stream descriptors at launch. Jenga simulation
+supplies the bias-free synthetic local wrench without physical temperature
+or load state and rejects `require_quiet=True`.
+
+### Manual attachment
+
+Attach before or after **Run**. Each connection serves one rollout. Disconnect
+to change agents. If a skill is already executing, it runs to the next
+cooperative checkpoint or return. No reply, an expired offer or a disconnect at
+a decision leaves the command unchanged. The next connection gets a fresh offer.
+
+```bash
+agent="$HOME/dfc-agent/decision-venv"
+"$agent/bin/dfc-agent" attach --agent fable
+# The socket defaults to agent/agent.sock under DFC_RUNTIME_DIR or ./runtime.
+# To answer at the terminal, replace --agent fable with --model human.
+# --model also accepts anthropic:<model-id> and openai:<model-id>.
+```
+
+Open **Agent Manager → Skill library** and choose a saved skill to read its
+Python source or ordered steps. **Latest** follows edits. Choose a specific
+revision to keep it on screen. Under **Policies**, a profile such as
+`jenga_reset` shows its committed definition, including fixed arguments.
+When the server is local, the task YAML, prompt source, decision loop and skill runner
+are also available from the dashboard's checkout. Those files can differ
+from the code loaded by an already running process.
+
+For the local runtime, choose **Agent Manager → Agent → System prompt**
+to edit the shared skill design instructions, including operator steering.
+**Save prompt** stores the full replacement in `runtime/agent/system_prompt.txt`.
+Local Opus and Astra sessions read it once when attaching. Existing conversations keep
+their instructions. **Restore default** loads the checkout's default into the
+draft. Save that draft to remove the override and follow future code updates.
+Task prompts, memories and conversation history stay separate.
+
+For a local policy on the dashboard's runtime, choose **Edit task prompt**.
+**Save prompt** updates only `language_instruction` in the task YAML. The local
+profile summary and library search read that same field. Profiles that share a
+task follow the same prompt. Future runs and recordings use the new text. An
+active run keeps its original instruction. The shared system prompt stays unchanged.
+
+**Agent Manager → Memories** lists the saved notes, with
+the originating run and last update time. Search by key, text or run ID.
+Earlier conversations are never imported. Notes use the same rig, profile,
+task, arm and camera scope as saved skills. Each scope holds up to 16 agent keys
+with up to 1,024 UTF-8 bytes of text per key.
+
+For continuous skills using ordered targets on the full rig, a predicted
+clearance or joint-limit violation interrupts the current skill and cancels
+pending steps. The agent receives the refusal and the last posted command
+in the same episode. It can inspect the scene and choose a new plan. Each
+replacement is checked from the held pose. A gate malfunction, unsafe measured
+pose or stale telemetry still stops the rollout.
+
+The launcher closes the decision client as the run ends. After
+control has ended, the skill server saves one read-only `system.last_failure`
+note for the latest failed real run with an attempted skill and a memory-enabled
+decision. It records the last skill, revision and command count when available,
+plus the gate prediction or a short failure category. A rejected target alone
+does not establish physical contact. Dry runs, operator stops and successful
+runs leave the previous note intact. The run ID links it to the original report.
+
+On the next launch the agent sees the key in its memory index. It can call
+`recall(keys=["system.last_failure"])` for the details and save a verified lesson
+under a separate key with `remember`. The stop path never waits for a model response.
+
+### Post-episode review
+
+Choose **Agent Manager → Reviewer → System prompt** to edit the shared
+[reviewer instructions](../clients/dfc_agent/src/dfc_agent/reflection.py).
+**Save prompt** stores them in `runtime/agent/reviewer_prompt.txt`. The worker
+reads this file once for each new Codex or API review. Edits apply without a
+restart and leave ongoing reviews and the acting agent's prompt unchanged.
+**Restore default** loads the default into the draft. Save to remove the override.
+The worker adds provider tool instructions and the applicable
+[Jenga rubric](../clients/dfc_agent/src/dfc_agent/layer_review.py) separately.
+
+During a local continuous evaluation, **Cancel** appears beside **Stop** once
+the dashboard identifies the active launch. Cancel saves the partial recording
+and skips review for that launch. The previous review stays available to the
+agent. **Stop**, Space and the pedal keep the usual review behavior.
+
+**Agent Manager → Reviewer** shows the latest review and up to 100 recent jobs.
+A local summary contains recorded facts only. Each new rollout grade
+shows a short observation. Only the current priority gets a recommendation. **Review details** contains
+the original task and the review timeline. For older grades that lack advice,
+**Recommendation (follow-up)** identifies a separate annotation added after grading.
+When an annotation summarizes the observation, **Review details** also preserves
+the original evidence. Historical reviews can also
+show previously saved lessons and published revisions. **Memories** shows the current notes for each profile.
+
+**Task at launch** uses the instruction recorded in the episode's decision
+context. Editing the task prompt leaves past reviews, saved skills and memories unchanged.
+The offline reviewer requests detailed public summaries. Its live timeline
+shows public Codex updates, available summaries and expandable tool calls.
+**View full summary** also shows the next recorded reviewer update when one
+exists. Providers may return only a short heading or omit the summary.
+Older reviews retain their original text. Private reasoning is unavailable.
+
+The [worker](../scripts/dfc-reflect) watches the ledger after the skill server
+closes a rollout. It matches the report, decision transcript and dataset by
+launch ID. It waits up to ten minutes for a recording and identifies missing
+evidence. It skips dry runs and sessions without continuous Opus or Astra
+decisions and memory opt-in. It needs the repository environment with PyArrow,
+a final report and a transcript. It has no decision or robot control socket.
+
+| Command | Result |
+| --- | --- |
+| `scripts/dfc-reflect --launch <launch_id>` | Prepare private evidence without calling a provider or writing memories. |
+| `scripts/dfc-reflect --watch --local` | Publish factual summaries only. |
+| `scripts/dfc-reflect --watch --codex` | Run a local Codex session for each eligible episode started after first activation. |
+| `scripts/dfc-reflect --watch --live` | Use the rollout model's paid API for a read-only review. |
+
+For a single launch replace `--watch` with `--launch <launch_id>`.
+The [service template](../deploy/dfc-reflection.service) defaults to `--local`.
+This rig uses a user service drop-in at
+`~/.config/systemd/user/dfc-reflection.service.d/codex.conf`.
+
+```ini
+[Service]
+Environment=DFC_REVIEW_MODE=--codex
+```
+
+After changing the mode, run `systemctl --user daemon-reload` and
+`systemctl --user restart dfc-reflection.service`. Each mode has a separate
+start marker and catches up after restarts. Use
+`systemctl --user disable --now dfc-reflection.service` to stop the watcher.
+
+#### Bimanual Jenga layer
+
+Select `jenga_layer_bimanual` on the bimanual rig. Start with three loose wooden
+blocks. The closed left fingertips push, align or brace blocks while the right
+hand places them. Leave a single tight row of three flat, parallel blocks,
+short ends toward the static camera. The target is the existing Jenga site
+at (−11, 529) mm in the tabletop frame defined by the projected mount origin
+and x axis.
+
+The [task prompt](../src/dual_flexiv_control/conf/task/jenga_layer_bimanual.yaml)
+describes the goal for the acting agent. The offline worker selects a separate
+[grading rubric](../clients/dfc_agent/src/dfc_agent/layer_review.py) by recorded
+task ID. Both review modes require evidence for all four grades in `finish_review`.
+The worker verifies that `recommendation_axis` is the first grade below 5 or
+unknown in the order Correctness, Generality, Efficiency, Smoothness.
+An unknown grade calls for clarity about what remains unconfirmed. If every
+score is 5, the reviewer submits `none` and an empty recommendation.
+The recommendation identifies the limiting behavior, gives a concrete example
+and sets a goal for the next experiment while preserving higher scores. The
+acting agent chooses the strategy. The other grades and summary stay factual.
+Each evidence or recommendation field accepts up to 600 UTF-8 bytes. The
+overall recap accepts up to 6,000 UTF-8 bytes. Codex can correct a rejected
+submission. Its timeline shows validation errors without the rejected text.
+**Agent Manager → Reviewer** shows four grades in the order below. Each uses a
+0–5 scale with supporting evidence. **Unknown** means the recording or executed
+source provides insufficient evidence. The operator's success label remains
+independent. Reviews completed under the earlier rubric retain their original
+Precision score. Local summaries contain recorded facts only.
+
+| Criterion | What the reviewer checks |
+| --- | --- |
+| Correctness | Was the task completed precisely as stated, including both hands’ roles, geometry, target and verification after release? |
+| Generality | How robust is the executed strategy to different starting positions, orientations, spacing and block order? |
+| Efficiency | How long did both hands take to reach verified completion? |
+| Smoothness | How well did the hands coordinate, and where did they hesitate or stop unnecessarily? |
+
+**Correctness** earns 5 when every requirement is verified and the group center
+is within 5 mm of the target. A verified bimanual layer with only minor placement
+errors and at most 10 mm center error earns 4. A clear missed requirement earns
+at most 3, partial assembly 2, little progress 1 and no progress 0. Center error
+is the planar distance from the mean of the three final block centers to the
+target. When calibration matches, the worker supplies static left image
+coordinates at block-top height for the target and two 50 mm reference offsets.
+
+**Generality** explains a decision in the executed skill, the assumption it
+makes, and a concrete layout where that assumption could fail. The review
+distinguishes a potential failure from one that actually occurred. When the
+evidence supports no such limitation, it describes the range of layouts the
+skill handled and what remains uncertain. Demonstrated robustness
+across materially different configurations earns 5, observed adaptation with
+limits 4 and a plausible state-dependent strategy with limited testing 3.
+Substantial layout assumptions earn 2, a scene-specific script 1 and demonstrated
+failure under small changes 0. Replaying identical inputs cannot establish
+transfer. Grade the strategy that ran during the episode.
+
+**Efficiency** includes planning and retries from episode start to the first
+verified, stable, unsupported layer that persists to the end. Both hands must
+physically help and Correctness must be 4 or 5. Subsequent idle time is excluded.
+The inclusive limits for 5, 4, 3 and 2 points are 60, 120, 240 and 360 seconds.
+Slower verified completion earns 1 and observed noncompletion earns 0.
+
+**Smoothness** ranges from 5 for fluid coordination through 4 for an isolated
+hesitation, 3 for several corrections, 2 for frequent stops and 1 for mostly
+abrupt motion. No meaningful motion earns 0.
+The reviewer checks the recorded motion against the actions. Per-hand velocity
+summaries use 100 ms windows and flag internal pauses of at least 0.5 s below
+5 mm/s and 0.05 rad/s. Deliberate bracing, grasping, releases and safety holds
+can explain a pause. Missing windows and initial or terminal rests are excluded.
+
+#### What Codex reviews
+
+A fresh local Codex CLI process uses the real2sim MCP transport and the
+signed-in Codex account. The model receives the episode timeline, attempts,
+available outcome and telemetry summary. The outcome comes from the matched episode's `metrics.success` and label
+source at review time. An unlabeled stop remains unscored. A later change to
+the dashboard label does not rerun a review.
+
+The reviewer can page through visible exchanges and executed skill source,
+inspect images, list and sample every recorded full-rate sensor channel and
+aligned frame column, and retrieve individual video frames. It can correlate
+attempt timestamps with recorded samples. The CLI sends selected evidence to the model provider.
+HTTP headers and private reasoning blocks are excluded. Treat recordings,
+transcripts, code and notes as sensitive.
+
+Evaluations record each depth stream requested by the policy in
+`live_visualization/episode-NNNNNN/`. Each camera has a lossless FFV1 Matroska
+file with unsigned 16-bit millimetres. Zero marks missing or out-of-range
+pixels. The largest stored distance is 65,535 mm. The manifest pairs each
+recording tick with the latest sample's original monotonic timestamp. A
+slower or stalled camera repeats that timestamp. Check sample ages in
+`read_stream` before using a depth image. The `frame` tool shows relative
+brightness and `depth_patch` returns exact millimetres. Frozen trials expose
+depth in metres at the selected attempt's starting frame. Images stay fixed
+during simulation. Earlier episodes without depth files remain RGB-only.
+
+The reviewer provides advice only. It cannot change a saved policy, simulation
+or lesson. The acting agent decides which recommendations to pursue.
+The worker replaces the preliminary recap in the read-only `system.last_review`
+entry with the scores, evidence, recommendations and a brief recap. This entry
+has a separate 24 KiB limit. The worker leaves out tool logs, source files and
+saved lesson bodies. A late review cannot replace a newer episode’s recap.
+
+The opening request includes up to three assessments for this scope, newest
+first. The latest slot is `system.last_review`, which can be a preliminary
+recap while grading is pending. Only this slot sets planning priority. The
+other two are the preceding completed reviews in episode end-time order.
+If grading finishes during a rollout, the next decision can pick up the full
+review. Each version appears once per retained conversation window.
+
+The worker indexes completed reviews with their scores, final public plans
+and executed skill revisions. Run `scripts/dfc-reflect --index-history` once
+after upgrading to import earlier reviews with matching publication receipts.
+This runs offline and leaves grades, memories and transcripts unchanged.
+Use `experiments(axis="correctness", score=5)` to compare high-scoring runs,
+then pass a returned launch ID to read the full review. Older runs may lack
+a recorded plan or use the earlier Precision rubric. Episode numbers can
+repeat across recordings. The launch ID identifies an individual run.
+
+Codex can inspect saved skills and simulator projects. It has 20 minutes and
+up to 12 read-only replays. A trial reconstructs an attempt's initial state
+from the recording, calibrated inputs and pinned library and worker image.
+The selected saved skill can differ from the revision used in the episode.
+Only the isolated worker loads the saved sources. Replay cannot establish
+real-world performance or safety.
+
+The private directory `runtime/agent/reflections/<launch_id>/` stores
+`status.json`, `evidence.json`, `summary.json` and, after a model responds,
+`review.json` with feedback, tools and available usage.
+During a Codex review, `trace.jsonl` stores public text and selected tool
+references so partial progress remains visible after an interruption.
+The worker saves the completed review and a receipt together. On restart,
+it can finish saving a validated answer. It rejects requests to write lessons
+or publish revisions, including in recovered answers. It never automatically
+retries interrupted requests.
+
+The separate `--live` API mode uses the decision environment and bundled agent
+registry. It allows at most six requests for archived exchanges, images and
+attempts, with charges based on token usage. It cannot change code.
+
+On design-enabled connections, Opus and Astra use `Session.attach(path, memories="indexed")`.
+The model receives the other saved keys in `memory_index`. Only requested note
+bodies enter the conversation via `recall`. The Memories tab displays all saved notes.
+The SDK retains `memories=True` for clients that need a full snapshot. With older
+servers the decision client indexes that private snapshot locally before contacting
+the model. Recalled notes can appear in the local transcript. Verify observations
+against current readings. Never store credentials or commands.
+
+Open **Agent Manager → Active run** in the dashboard to follow the session,
+tool calls, check results and queued steps. When idle, Agent Manager lists
+saved skills by profile. The controller context includes fields that the agent
+can query but does not automatically receive.
+
+**Active run** and **Agent** show the estimated USD cost of decision
+requests across all attachments to the rollout. **Agent** also shows the
+selected request's cost. Estimates use standard [Astra rates](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+[cache pricing](https://developers.openai.com/api/docs/guides/prompt-caching)
+and [Opus rates](https://platform.claude.com/docs/en/about-claude/pricing).
+Missing usage, unknown pricing or older recordings without cache counts produce
+a partial estimate or an unavailable amount. Unclassified input uses the
+ordinary rate. These estimates exclude Codex account usage, other agents and
+account-specific adjustments.
+
+**Agent Manager → Agent** shows the current or last local rollout.
+Choose **View plan** to jump to the latest accepted episode plan. Earlier
+versions remain in the timeline. Choose **Follow latest** to resume live updates.
+Open **Episode context** here or in **Reviewer** for a past rollout. The viewer
+loads the first recorded request for that launch, including the system prompt,
+task, memory index and review as delivered, camera inputs, tool definitions and
+recorded settings. Later steering, prompt edits and reconnects leave that snapshot
+unchanged. Expand **Original input text** to inspect the exact task envelope.
+The timeline displays the replies, any available reasoning summaries
+and the tools the model called. Expand an action to inspect its arguments and result.
+For recorded tool calls other than the plan itself, the client requests a public **Decision note** explaining
+what prompted the action and its intended outcome. The note appears above the
+action and stays in the transcript. The client strips it before dispatch and
+allows an otherwise valid tool call to proceed if the note is missing.
+When available, **Reasoning tokens** counts the portion of the output token
+total used for reasoning. A count can be present even when there is no summary.
+For Astra, the decision client requests detailed summaries. Only public
+summary text appears under **Reasoning summary**. Encrypted replay data stays
+in the agent process. A tool call can arrive without a summary.
+**View full summary** shows the complete recorded summary, nearby public
+updates and related tool activity when available. The provider can still
+return a short summary even when detailed summaries are requested.
+Calls recorded without summaries still show the original actions and replies.
+Follow the latest API request or select an earlier one by session and decision.
+The selected response shows total input and output tokens, including counts
+for cache reads and writes when the provider reports them. Incomplete tool
+requests are marked separately.
+Expand **Earlier messages** to see exactly which turns were replayed, including
+tool calls and results. Expand **Tool definitions and request settings** for the
+schemas. **JSON** shows Messages API bodies for Opus and the equivalent visible
+conversation blocks and usage counts for Astra.
+A local result is shown separately until it appears in a subsequent request.
+Reconnecting starts another session in the same rollout. Earlier requests
+remain available even when the agent drops them from its context window.
+
+To steer a live, local continuous run, select **Follow latest** and type in
+**Message agent** at the bottom. Press **Enter** or the arrow to send.
+**Shift+Enter** inserts a line break. You can queue up to eight messages of
+2,000 characters each. Anyone with access to this dashboard can steer the
+attached agent. Messages are stored in the local transcript and sent
+to the model as operator input. Sending a message does not create a memory.
+
+**Queued** means the message is waiting locally. The agent gets the messages in order
+on its next request, including between tool calls. After a text-only reply,
+the client checks the inbox every 250 ms while the decision is open. It waits
+locally without requesting another model response until a message arrives or
+the host sends the next decision. Each decision keeps its original deadline.
+If the client sees a new message just before submitting a choice or program,
+it asks the model to reconsider first. **Received** means the model returned a response to the indicated request.
+Check the reply and tool calls to see what it did. Steering cannot interrupt an
+action already submitted. Use **Stop** to interrupt motion. Unsent messages
+never carry over to a new attachment or episode. Pinned and archived requests
+are read-only.
+
+The client writes one SQLite file per launch under
+`runtime/agent/transcripts/` next to the local socket. These files persist
+on disk and can include source code, sensor readings and any images actually
+sent. Anyone with dashboard access can view the current or last transcript.
+HTTP headers and provider error bodies are excluded. Old runs without a
+recording cannot be reconstructed from the controller log.
+
+`dfc-agent attach` reports its model when connecting.
+Custom clients can pass
+`Session.attach(path, model="my-agent")` to identify themselves before the first
+reply. Otherwise Agent Manager uses the model reported with a decision.
+
+For individual skill checkpoints, remote models receive the question, choices
+and checkpoint context. Add `--send-images` only
+when the checkpoint images can be shared. Context can contain task data. Review it
+before using a remote provider. Each call uses the supplied context, without automatic
+provider fallback. A custom Python agent can manage its own history.
+
+### Choose the next skill
+
+```python
+from dfc_policy_client import Session
+
+with Session.attach("runtime/agent/agent.sock", model="my-agent") as session:
+    for offer in session.events():
+        # Use a reviewed decision function. Only the offered names are accepted.
+        choice = decide(offer.data["context"], offer.data["images"], offer.data["choices"])
+        offer.respond(choice, model="my-agent")
+```
+
+A skill name starts a fresh attempt. `resume` continues a suspended generator.
+`hold` keeps the current target and asks again after ten seconds. The agent can
+also leave an offer unanswered. Expiry keeps the last command held.
+`session.cancel()` detaches the peer and leaves the rollout active.
+The operator controls **Run** and **Stop**. The agent cannot end the rollout.
+
+Custom clients can use the tools advertised in `offer.data.get("tools", [])`.
+Before responding to a design-capable offer, this example saves and checks
+a new generator supplied in `source`.
+
+```python
+saved = offer.tool("design", name="scan", source=source)
+if saved.get("ok"):
+    definition = offer.tool("inspect", skill="scan")
+    report = offer.tool("check", choice="scan", rows=20)
+```
+
+To revise it, pass `revision=definition["revision"]` with the new source.
+When `compose` is available and both names are offered, a client can save
+`offer.tool("design", name="routine", steps=["scan", "place"])` for later.
+To select that order directly, use `offer.respond(["scan", "place"])`.
+The older `python`, source-based `check` and `run_program` interface remains
+available to compatible clients. Opus and Astra see the tools advertised for this worker.
+
+## Add a checkpoint to a reviewed skill
+
+```python
+yield from robot.handoff("Release verified")
+# Recheck the scene and feedback here before issuing another target.
+```
+
+Use a checkpoint only where the current pose, grip and force cap can be held.
+A fresh attempt inherits the command in `robot.target(side)` while
+`robot.q(side)` reads new telemetry. Start from the inherited command. Use
+`robot.action(..., gripper=...)` for explicit grip changes. A replacement
+whose first row jumps, changes an inherited grip or changes its force cap is
+refused before that row reaches the sender. On a motion abort, record the
+phase and reason in `robot.results` and raise an exception. The host ends
+the failed skill, clears the queue and holds the last command. The agent
+receives the error and a fresh observation before choosing again. A skill
+cannot suppress the next decision through a result field.
+
+The profile fixes the arms, cameras, depth rates, parameter file and library
+revision. Cross-task swaps require an explicitly shared `rollout_group` in
+the catalogue. A profile's arguments apply to its namesake skill. Other skills
+use their checked defaults and are omitted if required arguments are absent.
+The [wooden policies](wooden-jenga.md) share a group. Each selection creates
+a new attempt in the rollout report. A later Git commit applies on the next Run.
+
+## Isolation and validation
+
+The worker runs as UID 65534 with a read-only filesystem, private IPC, no network,
+dropped capabilities, bounded memory, CPU, processes and temporary storage.
+Use a rootless Docker context where available. The launcher uses the configured
+local engine and does not change daemon settings. Only a disposable snapshot and a
+private Unix socket are mounted. Offline jobs get no live descriptors. The live
+backend passes only selected read-only ring descriptors. The host brokers
+SAM3 and stereo calls and routes validated model requests to the arm owner.
+The native controller receives a private model socket alongside its existing
+telemetry handles. A model query never enters the command queue.
+If a producer replaces a ring, the mapping stops updating and ages out.
+Restart the episode after restoring the producer.
+
+The controller and sender stay on the host. With `--worker-image dfc-policy:local`,
+each attempt has a fresh worker. A suspended attempt keeps its worker until
+resume, replacement or Stop. A Unix socket carries one requested row at a time.
+Omit the worker flag for native execution. Both backends use the same rollout
+and local decision socket.
+
+```bash
+DFC_TEST_WORKER_IMAGE=dfc-policy:local .venv/bin/python -m pytest -q -s \
+  clients/dfc_skill_server/tests/test_isolated.py
+```
+
+The timing test measures host sender intervals and the delay from a completed worker
+row to receipt. It uses synthetic rings. Before deploying, compare native and Docker
+under full camera, perception and recording load, including controller tick gaps,
+sensor age, late targets and rejected commands. Keep the hardware baseline until
+those checks pass.

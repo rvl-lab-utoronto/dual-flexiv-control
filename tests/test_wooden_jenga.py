@@ -10,13 +10,12 @@ import numpy as np
 import pytest
 
 import test_jenga_round as jr
-from dual_flexiv_control.policy.code import PROGRAMS_DIR
-from dual_flexiv_control.policy.code import load_skill_library
+from legacy_jenga import compile_program, load_skill_library, program
 from dual_flexiv_control.policy_streams import PolicyStreamError
 from test_jenga_round import FIRST, SECOND, HOME_Q, Tower, layout, no_mount  # noqa: F401
 from test_jenga_stack_policy import CALIBRATION
 
-SOURCE = (PROGRAMS_DIR / "wooden_jenga.py").read_text()
+SOURCE = program("wooden_jenga")
 REACHABLE = (FIRST, SECOND)
 
 
@@ -336,12 +335,11 @@ def test_right_arm_view_selects_nearest_lateral_face_and_alternate_layers(sign):
 
 
 def test_right_variant_config_and_forced_poke_mode():
-    from dual_flexiv_control.policy.code import compile_program
     from dual_flexiv_control.session import compose_config
     cfg = compose_config(["rig=right_wrist", "task=wooden_jenga_right", "policy=wooden_jenga_right"])
     assert cfg.policy.name == "wooden_jenga_right"
     assert set(cfg.policy.streams) == {"static_depth", "wrist_depth"}
-    run = compile_program((PROGRAMS_DIR / "wooden_jenga_right.py").read_text())
+    run = compile_program(program("wooden_jenga_right"))
     from types import SimpleNamespace
     calls = []
     skills = run.__globals__["skills"]

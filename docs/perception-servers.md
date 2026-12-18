@@ -22,7 +22,7 @@ decides a grasp.
 In `inspect(code=...)`, use `tools.sam3`, `tools.foundationstereo`, and
 `tools.foundationstereo_fast` with the same arguments and result fields as
 the skill calls above. Use `docs(topic="tools")` to list them. The host
-forwards only these three calls to its configured services. The workspace
+forwards calls to its configured services. The workspace
 has no direct network access or motion commands.
 
 ```python
@@ -35,36 +35,26 @@ if rgb is not None:
 Use uint8 RGB images up to 1280 × 720. For stereo, use a pair from the same
 capture. Pass both `focal_length_px` and `baseline_m` for metric depth.
 For existing depth without new inference use `streams.image("cam/static/depth")`.
-The 10-second cell deadline includes model latency.
+The 120-second cell deadline includes model latency.
 
 ## Running them
 
-Everything lives in `~/dfc-perception`, outside this repository:
+The [host tool manager](gpu-tools.md#how-the-host-loads-tools) owns the SAM3
+and full FoundationStereo ports. They share GPU capacity with the planners
+and load on demand. The timings above measure warm models. Fast stereo runs
+independently for the camera depth streams. The skill service starts both
+user services. Use these read-only checks to inspect the live installation.
 
 ```bash
-~/dfc-perception/serve.sh start
+systemctl --user is-active dfc-tool-manager.service dfc-tool-foundationstereo-fast.service
+curl -fsS http://127.0.0.1:28091/health
+curl -fsS http://127.0.0.1:28092/health
+curl -fsS http://127.0.0.1:28093/health
 ```
 
-```bash
-~/dfc-perception/serve.sh status
-```
-
-```bash
-~/dfc-perception/serve.sh stop
-```
-
-`start` and `stop` take tool names to act on some of them. The servers are user
-units (`dfc-tool-sam3`, `dfc-tool-foundationstereo`,
-`dfc-tool-foundationstereo-fast`) with logs in `~/dfc-perception/logs`. They
-keep running after the shell closes and do not come back after a reboot. They
-read the server code from this worktree's `src` (`DFC_SRC` overrides it), so
-restart them after changing `tools/server.py` or `tools/backends.py`.
-
-Together they hold about 14 GB of GPU memory: FoundationStereo 8, SAM3 4,
-the fast model 2. Stop the ones a session does not need if the GPU is short.
-
-An open port is not a running model: check `status`, which asks each server's
-`/health`.
+A cold managed worker loads on its next call. The older
+`~/dfc-perception/serve.sh start` tries to launch standalone services on
+the same ports and conflicts with the managed installation.
 
 ## What is in `~/dfc-perception`
 
@@ -79,7 +69,7 @@ An open port is not a running model: check `status`, which asks each server's
 
 ## The fast model's settings
 
-`serve.sh` starts it with `--scale 0.5 --max-disp 256 --iters 8 --warmup 720x1280`.
+The fast depth service starts it with `--scale 0.5 --max-disp 256 --iters 8 --warmup 720x1280`.
 
 - `--scale 0.5` matches at half size and returns disparity at full size, in
   full-size pixels. At full size a call takes about 140 ms.

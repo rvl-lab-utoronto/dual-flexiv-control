@@ -238,6 +238,8 @@ class ArmKinematics:
         return {link: self._in_base(data.oMf[frame].homogeneous) for link, frame in self._frames.items()}
 
     def fk(self, q, *, tool=None):
+        """Base-frame pose of the flange by default. Pass the flange-to-TCP
+        transform as ``tool`` for the tool center point pose."""
         q = self.validate_q(q)
         data = self._data()
         pinocchio.forwardKinematics(self.pin_model, data, q)
@@ -271,8 +273,11 @@ class ArmKinematics:
 
     def ik(self, target, seed, *, tool=None, max_joint_delta=0.75,
            position_tolerance_m=1e-4, orientation_tolerance_rad=1e-3, max_evaluations=300,
-           posture_cost=0.0):
-        """Joint angles reaching TCP ``target`` from ``seed``, inside the joint bounds.
+           posture_cost=0.0, limit_buffer_rad=0.0):
+        """Solve for a base-frame pose from ``seed`` and return an IKResult with joints in ``.q``.
+
+        With ``tool=None``, ``target`` is the flange pose. For a TCP target pass
+        ``tool=robot.parameters["T_flange_tcp"]``. Use the same tool with FK.
 
         pink's differential IK (a small QP per step, joint bounds as hard
         constraints) from the seed, one step per evaluation, until the TCP is
@@ -287,6 +292,10 @@ class ArmKinematics:
         back to the seed instead of drifting. Near the target (or when the two
         tasks stall each other) the posture task is dropped and the TCP task
         alone finishes, so it never holds the TCP off the target.
+
+        ``limit_buffer_rad`` adds a soft preference for staying this far from
+        either joint limit (zero disables it). The seed distance bound does
+        not define a joint limit. Both secondary tasks yield to pose accuracy.
         """
         target = transform(target, "IK target")
         seed = self.validate_q(seed, bounded=True)
@@ -301,6 +310,9 @@ class ArmKinematics:
         posture_cost = float(posture_cost or 0.0)
         if not np.isfinite(posture_cost) or posture_cost < 0:
             raise KinematicsError("posture_cost must be finite and not negative")
+        if not isinstance(limit_buffer_rad, (float, int, np.floating, np.integer)) or \
+                not math.isfinite(limit_buffer_rad) or limit_buffer_rad < 0:
+            raise KinematicsError("limit_buffer_rad must be finite and nonnegative")
         model, data, limit, task = self._ik_state()
         model.lowerPositionLimit = self.lower if max_joint_delta is None else np.maximum(self.lower, seed - max_joint_delta)
         model.upperPositionLimit = self.upper if max_joint_delta is None else np.minimum(self.upper, seed + max_joint_delta)
@@ -313,6 +325,12 @@ class ArmKinematics:
         if posture_cost > 0:
             posture = PostureTask(cost=posture_cost)
             posture.set_target(seed.copy())
+        margin = None
+        if limit_buffer_rad > 0:
+            buffer = np.minimum(limit_buffer_rad, (self.upper - self.lower) / 2)
+            inner_lower, inner_upper = self.lower + buffer, self.upper - buffer
+            # Stronger than the default seed pull, weak relative to the frame task.
+            margin = PostureTask(cost=1e-2)
 
         def errors():
             pose = self._in_base(data.oMf[self._tip].homogeneous) @ tool
@@ -326,6 +344,17 @@ class ArmKinematics:
         while (position > 0.1 * position_tolerance_m or orientation > 0.1 * orientation_tolerance_rad) \
                 and evaluations < max_evaluations:
             tasks = [task] if posture is None else [task, posture]
+            if margin is not None:
+                # The inward displacement is the negative gradient of half
+                # the squared distance to the buffered joint box. Limit its
+                # size for short Cartesian steps (one radian per metre of
+                # initial weighted pose error), preserving the gradient direction.
+                q = configuration.q
+                inward = np.clip(q, inner_lower, inner_upper) - q
+                largest = np.abs(inward).max()
+                if largest > 0:
+                    margin.set_target(q + inward * min(1.0, history[0] / largest))
+                    tasks.append(margin)
             try:
                 velocity = solve_ik(configuration, tasks, 1.0, solver="daqp", limits=[limit])
             except PinkError:
@@ -338,9 +367,9 @@ class ArmKinematics:
             history.append(position + 0.25 * orientation)
             # The error fell less than 1 % over the last 10 steps: a bound or the reach is in the way.
             stalled = len(history) > 10 and history[-1] > 0.99 * history[-11]
-            if posture is not None and (stalled or (position < 10 * position_tolerance_m
-                                                    and orientation < 10 * orientation_tolerance_rad)):
-                posture, history = None, [history[-1]]       # the TCP task alone finishes
+            if len(tasks) > 1 and (stalled or (position < 10 * position_tolerance_m
+                                              and orientation < 10 * orientation_tolerance_rad)):
+                posture, margin, history = None, None, [history[-1]]  # the TCP task alone finishes
                 continue
             if stalled:
                 break

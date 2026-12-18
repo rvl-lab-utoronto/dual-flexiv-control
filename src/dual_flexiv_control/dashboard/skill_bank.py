@@ -1,4 +1,4 @@
-"""The Skills view: what the skill library offers to ``run(robot)`` programs.
+"""Local checkout inventory for ``run(robot)`` programs.
 
 A read-only list of the functions programs call as ``skills.<name>``, taken from
 the skill library's own repository (``policy.code.SKILLS_DIR``). The files are
@@ -116,42 +116,3 @@ def render(bank: SkillBank) -> str:
             )
             parts.append(f'<ul style="margin:0 0 0.75rem 1.25rem;padding:0">{rows}</ul>')
     return "".join(parts)
-
-
-class SkillBankPanel:
-    def __init__(self) -> None:
-        self.holder = None
-
-    def build(self) -> None:
-        from . import stx  # NiceGUI: only the panel needs it, not scan()
-
-        self.holder = stx.el("div", "stx-slot").style("display:contents")
-        self.refresh()
-
-    def refresh(self) -> None:
-        if self.holder is None:
-            return
-        from . import stx
-
-        bank = scan()
-        self.holder.clear()
-        with self.holder:
-            top = stx.columns([3, 1])
-            with top[0]:
-                stx.caption(
-                    f"{bank.count} skills in {len(bank.files)} files · `{bank.directory}`"
-                    + (f" · commit `{bank.revision}`" if bank.revision else " · not a git checkout")
-                    + "  \nFunctions a program calls as `skills.<name>`. "
-                    "Not the taught (teach-and-repeat) skills."
-                )
-            with top[1]:
-                stx.button(
-                    "🔄 Refresh", key="skill_bank_refresh", on_click=lambda _e: self.refresh(),
-                    help="Re-read the skill library from disk.",
-                )
-            if bank.error:
-                stx.alert("error", bank.error, "🛑")
-            elif not bank.files:
-                stx.alert("info", "The skill library has no skill files.")
-            else:
-                stx.markdown(render(bank), is_html=True)

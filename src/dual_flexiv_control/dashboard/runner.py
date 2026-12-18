@@ -46,7 +46,7 @@ def _pedal_eval_context(view: SessionView) -> bool:
     """Whether a pedal press is about an eval: one running, or one just finished."""
     if view.state == "eval":
         return True
-    return not view.run_active and bool(getattr(view, "eval_next", False))
+    return view.state == "viewing" and bool(getattr(view, "eval_next", False))
 
 
 #: Outcomes that read as success (toast) vs failure (modal popup with a log tail).
@@ -61,10 +61,10 @@ def failed_run_text(outcome: dict | None, run_active: bool) -> str | None:
     The alert dialog is shown once; this keeps a failed run (e.g. a skill that
     ended with an error) visible in the Run area until the next run starts.
     """
-    if run_active or not outcome or outcome.get("outcome") != "failed":
+    if run_active or not outcome or outcome.get("outcome") not in ("failed", "unsuccessful"):
         return None
     detail = str(outcome.get("detail") or outcome.get("error") or "the run failed")
-    return f"Last run (#{outcome.get('run_seq') or '?'}) failed · {detail}"
+    return f"Last run (#{outcome.get('run_seq') or '?'}) {outcome['outcome']} · {detail}"
 
 
 @dataclass
@@ -206,7 +206,9 @@ class RunRegistry:
             _log_event(f"run ended: {outcome.get('outcome')} · {detail}")
             fault = outcome.get("arm_fault")
             kind = (
-                "warning" if isinstance(fault, dict) and fault.get("reason")
+                "warning" if outcome.get("outcome") == "unsuccessful" or (
+                    isinstance(fault, dict) and fault.get("reason")
+                )
                 else "info" if ok
                 else "error"
             )
@@ -237,6 +239,10 @@ class RunRegistry:
                 "a run is still active (recording or saving its episode) — stop it "
                 "and wait for it to finish first (or switch, which does both)"
             )
+        if view.state == "zeroing_force":
+            raise RuntimeError("Wait for force sensor zeroing to finish before starting a run")
+        if view.state == "moving_home":
+            raise RuntimeError("Wait for Go home to finish or stop it before starting a run")
         if view.state == "down":
             raise RuntimeError(
                 "the session daemon is not running — check the Logs tab (or Reset "
@@ -291,7 +297,8 @@ class RunRegistry:
                 f" @ {host or 'config-host'}:{port or 'config-port'}"
             )
         if launch is not None and phase == "eval":
-            detail += f" · skill {launch['skill']}"
+            label = "rollout profile" if launch.get("continuous") else "skill"
+            detail += f" · {label} {launch['skill']}"
         if control_enabled is not None:
             controlled = [side for side, enabled in control_enabled.items() if enabled]
             detail += f" · control {', '.join(controlled) if controlled else 'none'}"
@@ -360,11 +367,16 @@ class RunRegistry:
         )
 
     def stop_active(self) -> bool:
-        """Ask the daemon to stop the active run (non-blocking; episode saves)."""
+        """Ask the daemon to stop the active run or home move."""
         ok = self.manager.stop_run()
         if ok:
-            _log_event("stop requested — run winding down…")
+            _log_event("stop requested")
         return ok
+
+    def cancel_eval(self, run_id: str, run_seq: int, launch_id: str) -> bool:
+        """Stop only the displayed episode and exclude its launch from review."""
+        return self.manager.send({"cmd": "cancel_eval", "run_id": run_id,
+                                  "run_seq": run_seq, "launch_id": launch_id})
 
     def set_eval_success(self, success: bool) -> bool:
         """Label the active eval without stopping it."""
@@ -404,7 +416,7 @@ class RunRegistry:
         in-progress recorded episode through the ordinary shutdown path.
         """
         view = self.manager.view()
-        if view.run_active or view.pending is not None:
+        if view.run_active or view.pending is not None or view.state == "moving_home":
             self.stop_active()
             return "stop"
 
@@ -500,6 +512,13 @@ class RunRegistry:
         ok = self.manager.command_gripper(side, action)
         if ok:
             _log_event(f"gripper {action} requested for arm {side}")
+        return ok
+
+    def zero_ft_sensors(self, *, unloaded: bool) -> bool:
+        """Request a two-arm tare. The daemon publishes the outcome separately."""
+        ok = self.manager.zero_ft_sensors(unloaded=unloaded)
+        if ok:
+            _log_event("force sensor zero requested for both arms")
         return ok
 
     def move_home(self, side: str, task: str) -> bool:

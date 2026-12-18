@@ -11,7 +11,7 @@ from pathlib import Path
 from ..collection.dataset_metadata import read_dataset_metadata
 from ..collection.dataset_metadata import remap_episode_metadata
 from ..collection.dataset_metadata import write_dataset_metadata
-from .lerobot import _hub_offline
+from ..lerobot_local import local_dataset_tools
 from .model import EpisodeRef
 
 
@@ -56,11 +56,8 @@ def export_lerobot_subset(
         f".{destination.name}.building-{uuid.uuid4().hex}"
     )
     try:
-        with _hub_offline():
-            from lerobot.datasets import dataset_tools
-            from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-            source = LeRobotDataset(first.repo_id, root=first.dataset_path)
+        with local_dataset_tools() as (open_dataset, dataset_tools):
+            source = open_dataset(first.repo_id, root=first.dataset_path)
             total = int(source.meta.total_episodes)
             invalid = [index for index in selected if index < 0 or index >= total]
             if invalid:

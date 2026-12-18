@@ -53,6 +53,17 @@ control service fills `policy.depth` from that list.
 
 `session.json` lists the depth being made now as `depth_streams`.
 
+## Table clearance
+
+The host checks streamed joint targets and the motion between them.
+`policy.stream.workspace_clearance_m` sets the base clearance (5 mm).
+`policy.stream.workspace_fingertip_table_clearance_m` sets a separate
+minimum (2 mm) for the two GN01 fingertips on each arm against the
+calibrated table. Finger mounts, the rest of the gripper and all other
+body pairs retain their usual margins. The episode's `workspace_coverage`
+records both settings. The calibrated skill planner keeps its own 5 mm
+minimum for the table.
+
 ## Asking for a policy stream
 
 A policy can also start its own producers, under `streams` in its config

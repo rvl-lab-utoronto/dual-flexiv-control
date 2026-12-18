@@ -13,15 +13,17 @@ import numpy as np
 
 from dual_flexiv_control.policy.code import SkillError, SkillLibrary
 from dual_flexiv_control.sandbox import Worker, offline, send
-from dual_flexiv_control.tools import transport
+from dual_flexiv_control.tools import GPU_CLIENTS, transport
 
+from . import model_rpc
 from .catalog import Argument, Catalog, Entry
 from .execute import jsonable
 from .library import files_at
 from .shared import send_streams
+from .timeouts import timeout_setting
 
-_STEP_TIMEOUT_S = 30.0
 _HEARTBEAT_TIMEOUT_S = 2.0
+_MAX_TARGET_AGE_MS = 50
 
 
 class ProgramInputs(SkillLibrary):
@@ -85,12 +87,15 @@ class RemotePolicy:
     def __init__(self, rig, robot, episode, source, filename, home, rig_name, entry,
                  decisions, stopped, *, continuous=False, seed=None):
         self.rig, self.robot, self.decisions = rig, robot, decisions
+        self._model_query = model_rpc.host_query(episode.streams, rig.sides)
         if seed is not None and not continuous:
             raise ValueError("a seed requires a continuous rollout")
         if seed is not None:
             # Validate the very first worker mask against the inherited grip.
             self.robot.seed_target(**seed)
         self.continuous = continuous
+        self.step_timeout_s = (timeout_setting("DFC_CAP_STEP_TIMEOUT_S", 120.0)
+                               if continuous else 30.0)
         self.handoff = None
         self.finished = False
         self.latencies = []
@@ -120,7 +125,7 @@ class RemotePolicy:
 
     def _tool(self, message):
         name = message["name"]
-        if name not in ("sam3", "foundationstereo", "foundationstereo_fast"):
+        if name not in ("sam3", "foundationstereo", "foundationstereo_fast", *GPU_CLIENTS):
             raise ValueError("unknown perception tool")
         arrays, kw = transport.decode(message["data"])
         kw.pop("version")
@@ -162,7 +167,7 @@ class RemotePolicy:
                     or worker.stopped() or worker.process.poll() is not None):
                 raise
             raise SkillError(
-                f"Skill timed out after {_STEP_TIMEOUT_S:g} seconds without a new action. "
+                f"Skill timed out after {self.step_timeout_s:g} seconds without a new action. "
                 "The skill was stopped and its queued steps cleared. The last command is held. "
                 "Inspect the current state and split long computations into smaller attempts."
             ) from None
@@ -171,7 +176,7 @@ class RemotePolicy:
         self.handoff = None
         worker = self.worker
         send(worker.sock, {"type": "step"})
-        deadline = time.monotonic() + _STEP_TIMEOUT_S
+        deadline = time.monotonic() + self.step_timeout_s
         last_heartbeat = None
         while True:
             msg = self._step_message(deadline, last_heartbeat)
@@ -186,6 +191,11 @@ class RemotePolicy:
                     raise ValueError("invalid worker skill error")
                 self.robot.results = msg["results"]
                 raise SkillError(msg["error"][:4000])
+            if kind == "model":
+                # Numerical queries are part of this step. They don't extend
+                # the step deadline or count as heartbeats.
+                model_rpc.respond(worker, self._model_query, msg)
+                continue
             if kind == "tool":
                 self._tool(msg)
             elif kind == "decision" and self.decisions:
@@ -194,12 +204,14 @@ class RemotePolicy:
                 send(worker.sock, {"choice": choice})
             else:
                 raise RuntimeError("invalid worker request")
-            deadline = time.monotonic() + _STEP_TIMEOUT_S
+            deadline = time.monotonic() + self.step_timeout_s
             last_heartbeat = None
-        age = (time.monotonic_ns() - msg["t_ns"]) / 1e6
-        if not 0 <= age <= 50:
+        stamp = msg["t_ns"]
+        if type(stamp) is not int or stamp <= 0:
+            raise ValueError("invalid worker target timestamp")
+        age = (time.monotonic_ns() - stamp) / 1e6
+        if age < 0 or (not self.continuous and age > _MAX_TARGET_AGE_MS):
             raise RuntimeError(f"stale worker target ({age:.2f} ms)")
-        self.latencies.append(age)
         row = np.asarray(msg["row"], dtype=np.float64)
         if row.shape != (self.rig.layout.dim,) or not np.isfinite(row).all():
             raise ValueError("invalid sandbox action row")
@@ -212,17 +224,37 @@ class RemotePolicy:
             if (not isinstance(grippers, list) or any(side not in self.rig.sides for side in grippers)
                     or not self.robot.commanded_grippers.issubset(grippers)):
                 raise ValueError("invalid worker gripper mask")
+        handoff = msg.get("handoff")
+        if handoff is not None:
+            if (not self.continuous or msg["finished"] or not isinstance(handoff, str)
+                    or not handoff.strip() or len(handoff) > 1000):
+                raise ValueError("invalid worker handoff")
+        if age > _MAX_TARGET_AGE_MS:
+            # The generator already advanced past this command. Discard the
+            # entire step and let Rollout close it, never skip to the next row.
+            raise SkillError(
+                f"Discarded stale worker target ({age:.2f} ms, limit {_MAX_TARGET_AGE_MS} ms). "
+                "Skill stopped and queued steps cleared. Holding the previous command, "
+                "including grip and grip force. Arm wrenches are cleared. Inspect the current state before choosing another skill."
+            )
+        profiles = msg.get("controllers", {})
+        if (not isinstance(profiles, dict) or set(profiles) - set(self.rig.sides)
+                or set(getattr(self.robot, "controllers", {})) - set(profiles)):
+            raise ValueError("invalid worker controller sides")
+        if profiles:
+            # The isolated program is not trusted to use the public Robot API.
+            from dual_flexiv_control.control.dynamic import validate_profile
+
+            profiles = {side: validate_profile(profile) for side, profile in profiles.items()}
+            self.robot._controllers = profiles
+        self.latencies.append(age)
+        if self.continuous:
             self.robot.commanded_grippers = frozenset(grippers)
         self.robot.grip_force_limits = force
         if "results" in msg:
             self.robot.results = msg["results"]
         self.finished = msg["finished"]
-        handoff = msg.get("handoff")
-        if handoff is not None:
-            if (not self.continuous or self.finished or not isinstance(handoff, str)
-                    or not handoff.strip() or len(handoff) > 1000):
-                raise ValueError("invalid worker handoff")
-            self.handoff = handoff
+        self.handoff = handoff
         return row[None]
 
     def close(self):

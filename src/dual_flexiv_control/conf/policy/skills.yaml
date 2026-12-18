@@ -8,11 +8,12 @@ defaults:
 #
 # Like any policy server, the control service dials it at host:port and reads
 # its metadata frame first; `auto` picks this profile from that frame. The run
-# hello names the skill and its arguments (policy.skill, set per run from the
-# dashboard's Run row); the server accepts or refuses. Then the server pushes
-# absolute joint targets and every one passes the stream gates (policy.stream:
-# freshness, jump guard, workspace gate). The perception streams a run starts
-# are the ones the chosen skill declares, so this file lists none.
+# hello names the profile and its arguments (policy.skill). Run starts holding
+# the measured joint positions. The agent can then select compatible skills
+# under one recording. Freshness, jump and workspace gates remain active.
+# The profile defines the streams for the entire rollout.
+# Continuous full-rig skills use policy.stream.collision_lookahead_steps
+# (default 3, including the next command). Set to 1 for per-row feedback.
 #
 #   dual-flexiv-control runtime.phase=eval policy=skills task=<the skill's task>
 name: skills

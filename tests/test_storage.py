@@ -528,12 +528,14 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
     from dual_flexiv_control.collection import FrameBuilder, LeRobotRecorder
     from dual_flexiv_control.configs import register_configs
     from dual_flexiv_control.streams.ring import Samples
+    from dual_flexiv_control.system import build_hardware_nodes
 
     register_configs()
     GlobalHydra.instance().clear()
     with initialize_config_module(config_module="dual_flexiv_control.conf", version_base=None):
         cfg = compose(config_name="config", overrides=[
             "rig=bimanual",  # wrist_left exists only on the full rig
+            "runtime.sim=true",
             "cameras.wrist_left.width=32", "cameras.wrist_left.height=24",
             f"recording.root={root}", f"task.collection.repo_id={repo_id}",
             "task.collection.frequency_hz=15",
@@ -542,17 +544,22 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
     c.cameras = {"wrist_left": c.cameras["wrist_left"]}  # single tiny cam
     b = FrameBuilder(c.arms, ["left"], c.cameras, c.task.language_instruction,
                      c.task.state_signals, video=True)
+    specs = {
+        spec.name: spec
+        for node in build_hardware_nodes(c, "storage-test")
+        for spec in node.declare_streams()
+    }
+    b.bind_stream_metadata(specs)
 
     def smp(v, dt=np.float64):
         return Samples(data=np.asarray(v, dt).reshape(1, -1),
                        t_ns=np.array([1], np.int64), seq=np.array([0], np.int64))
 
     def obs():
-        o = {"left/q": smp(np.zeros(7)), "right/q": smp(np.ones(7))}
-        cam = c.cameras["wrist_left"]
-        dim = cam.height * cam.width * 3
-        o["cam/wrist_left/left"] = smp((np.arange(dim) % 256).astype(np.uint8), np.uint8)
-        return o
+        return {
+            name: smp(np.arange(specs[name].dim) % 256, specs[name].dtype)
+            for name in b.stream_names
+        }
 
     rec = LeRobotRecorder(c.task.collection, c.recording, b.features())
     for ep in range(n_episodes):
@@ -565,6 +572,16 @@ def _build_dataset(root, repo_id, n_episodes, frames_per_ep):
 def test_list_and_partial_delete_reindexes(tmp_path):
     root = str(tmp_path)
     _build_dataset(root, "dfc/pick", n_episodes=3, frames_per_ep=6)
+    # Only the most recent episode has source-rate data in a resumed dataset.
+    dataset_path = tmp_path / "dfc/pick"
+    sidecar = "full_rate_proprio/episode_000002"
+    (dataset_path / sidecar).mkdir(parents=True)
+    (dataset_path / sidecar / "samples.txt").write_text("episode 2")
+    write_dataset_metadata(dataset_path, {
+        "kind": "eval", "dataset": {}, "episodes": {
+            "0": {}, "1": {}, "2": {"full_rate_proprio": {"path": sidecar}},
+        },
+    })
 
     ds = storage.discover_datasets(root)[0]
     eps = storage.list_episodes(ds)
@@ -580,6 +597,10 @@ def test_list_and_partial_delete_reindexes(tmp_path):
     eps2 = storage.list_episodes(ds2)
     assert ds2.num_episodes == 2
     assert [e.index for e in eps2] == [0, 1]  # contiguous re-index
+    assert "full_rate_proprio" not in eps2[0].metadata
+    new_path = eps2[1].metadata["full_rate_proprio"]["path"]
+    assert new_path == "full_rate_proprio/episode_000001"
+    assert (dataset_path / new_path / "samples.txt").read_text() == "episode 2"
 
     # the rebuilt dataset must still load cleanly
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -587,7 +608,78 @@ def test_list_and_partial_delete_reindexes(tmp_path):
     assert reloaded.num_episodes == 2 and reloaded.num_frames == 12
 
 
-def test_move_selected_episodes_creates_named_task_and_reindexes_source(tmp_path):
+def test_move_whole_dataset_preserves_shards_and_sidecars(tmp_path, monkeypatch):
+    from lerobot.datasets import dataset_tools
+
+    _build_dataset(str(tmp_path), "dfc/source", n_episodes=2, frames_per_ep=6)
+    source_path = tmp_path / "dfc/source"
+    destination = tmp_path / "dfc/archive_eval"
+    sidecar = "full_rate_proprio/episode_000001"
+    (source_path / sidecar).mkdir(parents=True)
+    (source_path / sidecar / "samples.txt").write_text("episode 1")
+    annotations = {"operator": {"outcome": "success"}}
+    original = {
+        "kind": "eval",
+        "dataset": {"task": {"name": "source"}},
+        "episodes": {
+            "0": {"live_visualization": {"path": "missing"}},
+            "1": {
+                "full_rate_proprio": {"path": sidecar},
+                "episode_annotations": annotations,
+            },
+        },
+    }
+    write_dataset_metadata(source_path, original)
+    (source,) = storage.discover_datasets(str(tmp_path))
+    files = {
+        path.relative_to(source_path): path.stat().st_ino
+        for path in source_path.rglob("*") if path.is_file() and path.name != "dfc.json"
+    }
+    assert any(path.suffix == ".mp4" for path in files)
+
+    def no_rebuild(*args, **kwargs):
+        pytest.fail("a complete dataset needs no rebuild")
+
+    monkeypatch.setattr(dataset_tools, "merge_datasets", no_rebuild)
+    monkeypatch.setattr(dataset_tools, "delete_episodes", no_rebuild)
+    replace = os.replace
+
+    def fail_promotion(src, dst):
+        if dst == destination:
+            raise OSError("promotion failed")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.os, "replace", fail_promotion)
+        with pytest.raises(OSError, match="promotion failed"):
+            storage.move_episodes_to_task(tmp_path, [(source, [0, 1])], "archive")
+    assert read_dataset_metadata(source_path) == original
+    assert not destination.exists()
+
+    result = storage.move_episodes_to_task(tmp_path, [(source, [1, 0])], "archive")
+    assert result.removed_sources == ("dfc/source",)
+    assert result.destinations == ("dfc/archive_eval",)
+    assert not source_path.exists()
+    assert not (destination / "DFC_EXPORT_MANIFEST.json").exists()
+    for path, inode in files.items():
+        assert (destination / path).stat().st_ino == inode
+    moved = read_dataset_metadata(destination)
+    assert moved["dataset"]["task"]["collection_repo_id"] == "dfc/archive"
+    assert moved["episodes"]["1"]["task"]["name"] == "archive"
+    assert moved["episodes"]["1"]["episode_annotations"] == annotations
+    assert moved["episodes"]["1"]["full_rate_proprio"]["path"] == sidecar
+    assert "live_visualization" not in moved["episodes"]["0"]
+
+    # A queued request with the old DatasetInfo must not create an empty
+    # recording directory that would block recording to this task again.
+    with pytest.raises(FileNotFoundError, match="dfc/source"):
+        storage.move_episodes_to_task(tmp_path, [(source, [0])], "other")
+    assert not source_path.exists()
+    assert not list(tmp_path.glob(".dfc-move-*"))
+
+
+def test_move_selected_episodes_creates_named_task_and_reindexes_source(tmp_path, monkeypatch):
+    from lerobot.datasets import dataset_tools
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     root = str(tmp_path)
@@ -660,6 +752,10 @@ def test_move_selected_episodes_creates_named_task_and_reindexes_source(tmp_path
         if dataset.repo_id == "dfc/source_task"
     )
 
+    def no_merge(*args, **kwargs):
+        pytest.fail("a single subset is already a complete dataset")
+
+    monkeypatch.setattr(dataset_tools, "merge_datasets", no_merge)
     result = storage.move_episodes_to_task(
         root,
         [(source, [2, 0])],
@@ -734,6 +830,24 @@ def test_move_refuses_existing_task_without_touching_source(tmp_path):
     assert (target_path / "sentinel").read_text() == "target"
 
 
+def test_move_merges_a_complete_source_and_a_subset_in_repo_order(tmp_path):
+    for repo in ("a", "b"):
+        _build_dataset(str(tmp_path), f"dfc/{repo}", n_episodes=2, frames_per_ep=6)
+        write_dataset_metadata(tmp_path / "dfc" / repo, {
+            "kind": "collection",
+            "episodes": {str(i): {"marker": f"{repo}-{i}"} for i in range(2)},
+        })
+    a, b = storage.discover_datasets(str(tmp_path))
+    result = storage.move_episodes_to_task(tmp_path, [(b, [1]), (a, [1, 0])], "combined")
+    assert result.removed_sources == ("dfc/a",)
+    remainder, combined = storage.discover_datasets(str(tmp_path))
+    assert remainder.metadata["episodes"]["0"]["marker"] == "b-0"
+    assert combined.num_frames == 18
+    assert [ep.metadata["marker"] for ep in storage.list_episodes(combined)] == [
+        "a-0", "a-1", "b-1",
+    ]
+
+
 def test_move_appends_to_existing_storage_path_and_preserves_sidecars(tmp_path):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -806,6 +920,10 @@ def test_move_appends_to_existing_storage_path_and_preserves_sidecars(tmp_path):
         dataset.repo_id: dataset
         for dataset in storage.discover_datasets(str(tmp_path))
     }
+    # A label was saved after the Storage tab populated its destination menu.
+    latest = read_dataset_metadata(destination_path)
+    latest["episodes"]["0"]["metrics"] = {"success": True}
+    write_dataset_metadata(destination_path, latest)
     result = storage.move_episodes_to_task(
         tmp_path,
         [(by_repo["dfc/source"], [1])],
@@ -821,6 +939,7 @@ def test_move_appends_to_existing_storage_path_and_preserves_sidecars(tmp_path):
     assert refreshed["dfc/source"].num_episodes == 1
     assert refreshed["dfc/target"].num_episodes == 2
     target_metadata = read_dataset_metadata(destination_path)
+    assert target_metadata["episodes"]["0"]["metrics"] == {"success": True}
     assert [target_metadata["episodes"][str(i)]["marker"] for i in range(2)] == [
         "target-0",
         "source-1",

@@ -21,9 +21,25 @@ from urllib.parse import unquote
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import unix_serve
 
-from dfc_policy_client.session import CONTROL_CHOICES, update_design_offer, valid_steps
+from dfc_policy_client.session import (
+    CONTROL_CHOICES,
+    DECISION_TOOLS,
+    MAX_SIMULATION_REPLY_BYTES,
+    SIMULATION_LIBRARY_TOOLS,
+    SIMULATION_TOOLS,
+    reply_limit,
+    update_design_offer,
+    valid_steps,
+    validate_experiments,
+    validate_memory,
+    validate_recall,
+    validate_replay,
+    validate_simulation_call,
+    validate_source_request,
+)
 
 from .execute import jsonable
+from .timeouts import timeout_setting
 
 log = logging.getLogger(__name__)
 _MAX_EVENT_BYTES = 8 << 20
@@ -57,6 +73,25 @@ def _invoke(tool, call, offer, commit_guard):
         if name == "docs":
             if args.keys() - {"topic"} or not isinstance(args.get("topic", ""), str):
                 return {"error": "docs accepts only an optional topic name"}
+        elif name == "replay":
+            try:
+                validate_replay(args)
+            except ValueError as exc:
+                return {"error": str(exc)}
+        elif name in ("source", "remember", "recall", "experiments") or name in SIMULATION_TOOLS:
+            try:
+                if name == "source":
+                    validate_source_request(args)
+                elif name == "remember":
+                    validate_memory(args)
+                elif name == "recall":
+                    validate_recall(args)
+                elif name == "experiments":
+                    validate_experiments(args)
+                else:
+                    validate_simulation_call(name, args, offer)
+            except ValueError as exc:
+                return {"error": str(exc)}
         elif name == "inspect":
             if (set(args) not in ({"skill"}, {"code"})
                     or not isinstance(next(iter(args.values())), str)):
@@ -85,11 +120,11 @@ def _invoke(tool, call, offer, commit_guard):
                     return {"error": "check requires 1 to 8 offered skill names"}
         else:
             return {"error": "unknown tool"}
-        if "source" in args:
+        if name in ("design", "check") and "source" in args:
             source = args["source"]
             if not isinstance(source, str) or not source.strip() or len(source.encode()) > 48 << 10:
                 return {"error": "source must be a nonempty program up to 48 KiB"}
-        if name == "design":
+        if name in ("design", "remember", "save_simulation", "develop_simulation"):
             # Only the host supplies this callback. Never put it in the wire request or log.
             result = tool(name, **args, commit_guard=commit_guard)
         else:
@@ -132,6 +167,8 @@ class AgentChannel:
     def __init__(self, path, mode, skill):
         self.path = Path(path).expanduser()
         self.mode, self.skill = mode, skill
+        self.decision_timeout_s = (timeout_setting("DFC_CAP_DECISION_TIMEOUT_S", 600.0)
+                                   if mode == "continuous" else 120.0)
         self.lock = threading.RLock()
         self.peer = self.active = self.server = None
         self.model = None
@@ -142,7 +179,7 @@ class AgentChannel:
         if st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise ValueError("the agent socket needs a private directory owned by this user (0700)")
         self.server = unix_serve(self.handle, str(self.path), compression=None,
-                                 max_size=64 << 10, close_timeout=1)
+                                 max_size=MAX_SIMULATION_REPLY_BYTES, close_timeout=1)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
@@ -178,10 +215,11 @@ class AgentChannel:
         try:
             for raw in ws:
                 reply = json.loads(raw)
-                if not isinstance(reply, dict):
+                size = len(raw.encode() if isinstance(raw, str) else raw)
+                if not isinstance(reply, dict) or size > reply_limit(reply):
                     break
                 if self.mode == "continuous" and reply.get("type") == "cancel":
-                    break  # Detach only. Exiting requires an explicit accepted choice.
+                    break  # Detaching leaves the continuous rollout active.
                 with self.lock:
                     if self.active is not None and self.peer is ws:
                         self.active.receive(reply)
@@ -216,6 +254,9 @@ class Decisions:
         self.logged_bytes = 0
         self._sizes = deque()
         self.ws = self.out = None
+        self.memories_enabled = False
+        self.indexed_memories = False
+        self.replay_enabled = False
         self.selected_peer = None
         if channel.peer is not None:
             self.attach(channel.peer)
@@ -224,6 +265,9 @@ class Decisions:
         """Called under the channel lock. Each connection has its own sender and queue."""
         self.ws = ws
         self.model = self.channel.model
+        self.memories_enabled = ws.request.headers.get_all("X-DFC-Agent-Memories") == ["1"]
+        self.indexed_memories = self.memories_enabled and ws.request.headers.get_all("X-DFC-Memory-Index") == ["1"]
+        self.replay_enabled = ws.request.headers.get_all("X-DFC-Agent-Replay") == ["1"]
         self.out = queue.Queue(maxsize=8)
         threading.Thread(target=self._send, args=(ws, self.out), daemon=True).start()
 
@@ -236,6 +280,9 @@ class Decisions:
         if not self.out.full():
             self.out.put_nowait(None)
         self.ws = self.out = None
+        self.memories_enabled = False
+        self.indexed_memories = False
+        self.replay_enabled = False
 
     def inspection(self):
         """Snapshot mutable replies under the channel lock. Never publish camera payloads."""
@@ -301,7 +348,7 @@ class Decisions:
                     item.checked = None
                 call_id = reply.get("call_id")
                 if (not isinstance(call_id, str) or not 0 < len(call_id) <= 64
-                        or reply.get("name") not in ("python", "check", "design", "inspect", "docs")
+                        or reply.get("name") not in DECISION_TOOLS
                         or reply.get("name") not in record["tools"]):
                     return
                 item.call = reply
@@ -329,7 +376,9 @@ class Decisions:
             record["reply"] = choice
         item.ready.set()
 
-    def wait_for_skill(self, request, stopped, *, tool=None, designs=False) -> str | list[str] | dict | None:
+    def wait_for_skill(self, request, stopped, *, tool=None, designs=False,
+                       source_enabled=False, simulate_enabled=False,
+                       simulation_library=False, simulation_coders=()) -> str | list[str] | dict | None:
         """Hold until a peer explicitly selects an offered skill, or the host stops.
 
         A callable request builds a fresh snapshot for each connected peer and
@@ -345,7 +394,9 @@ class Decisions:
                 try:
                     snapshot = request() if callable(request) else request
                     offer = {**snapshot, "mode": "continuous", "notify": False, "default": None}
-                    choice = self.ask(offer, stopped, peer=peer, tool=tool, designs=designs)
+                    choice = self.ask(offer, stopped, peer=peer, tool=tool, designs=designs,
+                                      source_enabled=source_enabled, simulate_enabled=simulate_enabled,
+                                      simulation_library=simulation_library, simulation_coders=simulation_coders)
                 except Exception:
                     # A perception or serialization failure cannot authorize motion.
                     log.exception("Could not prepare skill offer. Continuing to hold")
@@ -359,7 +410,8 @@ class Decisions:
             self.cancel.wait(0.05)  # Pace re-offers and remain interruptible without a peer.
         return None
 
-    def ask(self, request, stopped, *, peer=None, tool=None, designs=False):
+    def ask(self, request, stopped, *, peer=None, tool=None, designs=False, source_enabled=False,
+            simulate_enabled=False, simulation_library=False, simulation_coders=()):
         """Only the policy generator waits. The independent host sender keeps running."""
         now = time.monotonic_ns()
         key = uuid.uuid4().hex
@@ -371,7 +423,7 @@ class Decisions:
                 or not all(isinstance(c, str) and c for c in choices) or len(set(choices)) != len(choices)
                 or not isinstance(request["context"], dict) or not isinstance(request["images"], dict)
                 or not isinstance(request["question"], str) or not request["question"]
-                or not 0 < timeout <= 120
+                or not 0 < timeout <= self.channel.decision_timeout_s
                 or (continuous and (shadow or request["default"] is not None))
                 or (not continuous and request["default"] not in choices)):
             raise ValueError("invalid decision bounds")
@@ -383,6 +435,25 @@ class Decisions:
             frame["tools"] = ["python", "check", "run"]
             if designs:
                 frame["tools"].extend(["design", "inspect", "docs", "compose"])
+                if self.replay_enabled and frame["context"].get("replay"):
+                    frame["tools"].append("replay")
+                if self.memories_enabled:
+                    frame["tools"].append("remember")
+                    if self.indexed_memories:
+                        frame["tools"].extend(["recall", "experiments"])
+                if source_enabled:
+                    frame["tools"].append("source")
+                if simulate_enabled or simulation_library:
+                    frame["tools"].append("simulate")
+                if simulation_library:
+                    frame["tools"].extend(SIMULATION_LIBRARY_TOOLS)
+                    # The listener can start or expire between offers on one rollout.
+                    enabled = frame["context"].get("simulation_coders", simulation_coders)
+                    coders = [name for name in ("codex", "fable") if name in enabled]
+                    frame["context"] = {**frame["context"], "simulation_coders": coders}
+                    frame["context"].setdefault("simulation_default", "jenga" if simulate_enabled else None)
+                    if coders:
+                        frame["tools"].append("develop_simulation")
         if continuous:
             frame["mode"] = "continuous"
             if peer is None:
@@ -394,6 +465,13 @@ class Decisions:
                 return frame["default"]
             raise ValueError("decision exceeds the per-event or per-episode budget")
         record = {**frame, "status": "pending", "selected": frame["default"]}
+        if continuous and "memories" in frame["context"]:
+            # Keep the notes on the opted-in peer's wire only. The report and
+            # public inspection history both use this redacted record.
+            record["context"] = {k: v for k, v in frame["context"].items() if k != "memories"}
+            size -= len(json.dumps(frame["context"]["memories"]))
+            if "remember" not in frame.get("tools", ()):
+                frame["context"] = record["context"]
         text_size = size - sum(len(image) for image in request["images"].values()
                                if isinstance(image, str))
         pending = _Pending(record)
@@ -429,11 +507,11 @@ class Decisions:
                     and time.monotonic_ns() < frame["deadline_ns"])
 
         @contextmanager
-        def guard_design_commit():
+        def guard_commit():
             # SQLite has already acquired its locks. Serialize the final commit with detach/end.
             with self.channel.lock:
                 if not current():
-                    raise ValueError("design offer is no longer active")
+                    raise ValueError("decision offer is no longer active")
                 yield
 
         while not stopped() and not self.cancel.is_set() and time.monotonic_ns() < frame["deadline_ns"]:
@@ -445,7 +523,7 @@ class Decisions:
                     break
             # Tool computation and waits for SQLite must leave the receiver free to detach.
             started = time.monotonic_ns()
-            result = _invoke(tool, call, record, guard_design_commit)
+            result = _invoke(tool, call, record, guard_commit)
             with self.channel.lock:
                 finished = time.monotonic_ns()
                 if not current():

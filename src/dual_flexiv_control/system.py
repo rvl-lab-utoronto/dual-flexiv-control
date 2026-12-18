@@ -33,6 +33,7 @@ import signal
 import threading
 import time
 import uuid
+from dataclasses import replace
 
 import hydra
 from omegaconf import DictConfig
@@ -48,12 +49,14 @@ from .interfaces.flexiv import FlexivInterface
 from .interfaces.realsense import RealSenseInterface
 from .interfaces.zed import ZedInterface
 from .policy import EvalNode
+from .policy.recording import eval_repo_id
 from .policy_streams import build_policy_stream_nodes
 from .policy_streams import build_run_depth_nodes
 from .process import ProcessNode
 from .process import run_node
 from .skills import SkillNode
 from .skills import load_skill
+from .skills import skill_replay_repo_id
 from .streams.registry import cleanup_run
 
 log = logging.getLogger(__name__)
@@ -129,15 +132,24 @@ def build_hardware_nodes(
 
 
 def build_consumer(
-    config: Config, run_id: str, *, task_name: str | None = None
+    config: Config, run_id: str, *, task_name: str | None = None,
+    unavailable_cameras: set[str] | frozenset[str] = frozenset(),
 ) -> ProcessNode:
     """The phase-selected consumer node: collection runs the recording teleop loop
     (reads FACTR + proprio, commands the arms at the collection frequency, samples
-    all cameras software-synchronised, and exports LeRobot demos); eval runs the
+    available cameras software-synchronised, and exports LeRobot demos); eval runs the
     policy rollout (same observation schema, actions from the policy server);
     skill replays a taught joint trajectory; home_pose runs leader control without
     cameras or recording so the dashboard can capture measured follower qpos."""
     active_coeffs(config)  # validate the phase before constructing anything
+    missing = unavailable_cameras.intersection(config.cameras)
+    cameras = config.cameras
+    # LeRobot requires a fixed image schema across all episodes in a dataset.
+    # Keep the normal destination unchanged when every camera is available.
+    suffix = "__without_" + "__".join(sorted(missing)) if missing else ""
+    if missing and config.runtime.phase != "home_pose":
+        cameras = {name: cam for name, cam in cameras.items() if name not in missing}
+        log.warning("Recording without %s (dataset suffix %s)", sorted(missing), suffix)
     if config.runtime.phase == "skill":
         skill = load_skill(config.skill.root, config.skill.name)
         source_task = str(skill.source.get("task_name") or "")
@@ -154,13 +166,17 @@ def build_consumer(
                 f"skill {skill.name!r} belongs to task {source_task!r}, not "
                 f"the requested task {task_name!r}"
             )
+        skill_cfg = config.skill
+        if missing:
+            repo_id = skill_cfg.recording_repo_id or skill_replay_repo_id(config.task, skill)
+            skill_cfg = replace(skill_cfg, recording_repo_id=repo_id + suffix)
         return SkillNode(
-            config.skill,
+            skill_cfg,
             config.runtime,
             config.brain,
             run_id,
             config.arms,
-            config.cameras,
+            cameras,
             config.task,
             config.recording,
             task_name or source_task or None,
@@ -186,19 +202,25 @@ def build_consumer(
             default_stream_names(config.arms),
             config.arms,
         )
+    task = config.task
     if config.runtime.phase == "collection":
+        if missing:
+            collection = replace(task.collection, repo_id=task.collection.repo_id + suffix)
+            task = replace(task, collection=collection)
         return CollectionNode(
-            config.task,
+            task,
             config.runtime,
             config.factr,
             config.brain,
             config.recording,
             run_id,
             config.arms,
-            config.cameras,
+            cameras,
         )
+    if missing:
+        task = replace(task, eval=replace(task.eval, repo_id=eval_repo_id(task) + suffix))
     return EvalNode(
-        config.task,
+        task,
         config.runtime,
         config.policy,
         config.brain,
@@ -207,6 +229,7 @@ def build_consumer(
         config.arms,
         config.cameras,
         factr=config.factr,
+        unavailable_cameras=missing,
         workspace_file=workspace_file(config),
         task_name=task_name,
     )

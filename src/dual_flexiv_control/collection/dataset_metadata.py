@@ -104,6 +104,22 @@ def initialize_dataset_metadata(
                 raise ValueError(
                     f"dataset metadata identifies {existing_kind!r}, not {kind!r}"
                 )
+            # Resumed datasets can gain auxiliary streams partway through.
+            # Only episodes with their own sidecar entry have samples.
+            if dataset:
+                stored = current.setdefault("dataset", {})
+                if not isinstance(stored, dict):
+                    raise ValueError(f"invalid DFC dataset metadata in {dataset_dir}")
+                changed = False
+                if "full_rate_proprio" in dataset and "full_rate_proprio" not in stored:
+                    stored["full_rate_proprio"] = dataset["full_rate_proprio"]
+                    changed = True
+                live = dataset.get("live_visualization") or {}
+                if "sidecar" in live and "sidecar" not in stored.get("live_visualization", {}):
+                    stored.setdefault("live_visualization", dict(live))["sidecar"] = live["sidecar"]
+                    changed = True
+                if changed:
+                    write_dataset_metadata(dataset_dir, current)
             return current
         current = {
             "schema_version": DFC_METADATA_VERSION,
@@ -135,12 +151,14 @@ def set_episode_metric(
     value,
     *,
     expected_recorded_at: str | None = None,
+    source: str | None = None,
 ) -> dict:
     """Set one quick metric on a committed episode and return its metadata.
 
     The rollout writes ``metrics`` once, when it saves. This is the only later
     writer, used when the operator picks or changes the outcome afterwards.
-    Annotations and every other part of the episode entry are retained.
+    The source changes atomically with the value, including when an operator
+    confirms the same verdict a policy already reported.
 
     Deleting an episode re-indexes the ones after it. A caller acting on an
     episode it saw earlier passes that episode's ``recorded_at`` so a different
@@ -164,8 +182,13 @@ def set_episode_metric(
                 "that was saved; reload and try again"
             )
         metrics = dict(episode.get("metrics") or {})
-        if name not in metrics or metrics[name] is not value:
+        origin = f"{name}_source"
+        if name not in metrics or metrics[name] is not value or metrics.get(origin) != source:
             metrics[name] = value
+            if value is not None and source is not None:
+                metrics[origin] = source
+            else:
+                metrics.pop(origin, None)
             episode = {**episode, "metrics": metrics}
             episodes[episode_key] = episode
             write_dataset_metadata(dataset_dir, current)

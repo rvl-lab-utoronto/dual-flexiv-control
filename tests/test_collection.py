@@ -573,6 +573,7 @@ def test_episode_start_qpos_moves_follower_before_leader_control():
         commanded_eef=commanded_eef,
         frequency_hz=1000.0, command_frequency_hz=1000.0,
         start_qpos={"left": target}, start_eef_pose={"left": target_eef},
+        start_position_tolerance_m=0.05,  # The first two poses miss by 0.4 m.
         start_settle_s=0.0,
         start_control_ramp_s=0.0,
     )

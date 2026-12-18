@@ -1,0 +1,63 @@
+[
+  {
+    "id": "handoff-25-attempt-3",
+    "source": "reconstructed, 8f831fd4, reported post-lift width only",
+    "protected": false, "expected": "continue",
+    "grip_mm": 50, "width_mm": 44.9, "force_n": null
+  },
+  {
+    "id": "retained",
+    "source": "synthetic", "protected": true, "expected": "continue",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 45, "force_n": 10
+  },
+  {
+    "id": "lost",
+    "source": "synthetic", "protected": true, "expected": "dropped",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 30, "force_n": 0
+  },
+  {
+    "id": "force-lost-width-held",
+    "source": "synthetic", "protected": true, "expected": "dropped",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 46, "force_n": 1
+  },
+  {
+    "id": "force-held-width-narrow",
+    "source": "synthetic", "protected": true, "expected": "continue",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 32, "force_n": 10
+  },
+  {
+    "id": "force-missing-width-held",
+    "source": "synthetic", "protected": true, "expected": "continue",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 44.5, "force_n": null
+  },
+  {
+    "id": "force-missing-width-lost",
+    "source": "synthetic", "protected": true, "expected": "dropped",
+    "grip_mm": 50, "held_mm": 46, "width_mm": 31, "force_n": null
+  },
+  {
+    "id": "stale-force-width-lost",
+    "source": "synthetic", "protected": true, "expected": "dropped",
+    "grip_mm": 50, "width_mm": 32, "force_n": 10, "force_stale": true
+  },
+  {
+    "id": "held-width-adjustment",
+    "source": "synthetic", "protected": true, "expected": "continue",
+    "grip_mm": 50, "held_mm": 41, "width_mm": 38, "force_n": null
+  },
+  {
+    "id": "force-only-at-configured-threshold",
+    "source": "synthetic", "protected": true, "expected": "continue",
+    "grip_mm": 50, "width_mm": null, "force_n": 4, "options": {"squeeze_n": 8}
+  },
+  {
+    "id": "both-stale",
+    "source": "synthetic", "protected": false, "expected": "unknown",
+    "grip_mm": 50, "width_mm": 45, "force_n": 0, "width_stale": true, "force_stale": true
+  },
+  {
+    "id": "both-missing",
+    "source": "synthetic", "protected": false, "expected": "unknown",
+    "grip_mm": 50, "width_mm": null, "force_n": null
+  }
+]

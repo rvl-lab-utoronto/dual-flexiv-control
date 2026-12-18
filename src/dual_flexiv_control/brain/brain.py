@@ -27,6 +27,7 @@ from ..control import GRIPPER
 from ..control import control_specs
 from ..control import gripper_spec
 from ..control import pack_streamed
+from ..control.dynamic import APPLIED, REQUEST
 from ..interfaces.factr import fresh_leader_positions
 from ..interfaces.factr import leader_stream_names
 from ..process import ProcessNode
@@ -72,6 +73,9 @@ class Brain:
         #: brain OWNS these segments (inverse of telemetry) and unlinks them on close.
         self._setpoint_writers: dict[str, StreamWriter] = {}
         self._command_writers: dict[str, StreamWriter] = {}
+        self._controller_writers: dict[str, StreamWriter] = {}
+        self._controller_outputs: dict[str, StreamWriter] = {}
+        self._controller_readers: dict[str, StreamReader] = {}
         #: optional per-side gripper mailbox writers (only for arms with a gripper).
         self._gripper_writers: dict[str, StreamWriter] = {}
 
@@ -165,6 +169,18 @@ class Brain:
         the gripper channel it optionally discovers is already registered — no race.
         """
         for side, specs in specs_by_side.items():
+            if REQUEST in specs:
+                # Publish both rings before setpoint discovery. The brain owns
+                # their lifetime, but only the arm writes the applied ring.
+                self._controller_writers[side] = StreamWriter.create(
+                    specs[REQUEST], control_registry.run_id, control_registry
+                )
+                self._controller_outputs[side] = StreamWriter.create(
+                    specs[APPLIED], control_registry.run_id, control_registry
+                )
+                self._controller_readers[side] = StreamReader.attach(
+                    control_registry.get(specs[APPLIED].name)
+                )
             if GRIPPER in specs:
                 self._gripper_writers[side] = StreamWriter.create(
                     specs[GRIPPER], control_registry.run_id, control_registry
@@ -184,6 +200,12 @@ class Brain:
     def command(self, side: str, setpoint: np.ndarray) -> None:
         """Post a high-rate follower setpoint (latest-wins). No flexivrdk involved."""
         self._setpoint_writers[side].write(np.ascontiguousarray(setpoint, dtype=np.float64))
+
+    def request_controller(self, side: str, row: np.ndarray) -> None:
+        self._controller_writers[side].write(row)
+
+    def applied_controller(self, side: str) -> Samples:
+        return self._controller_readers[side].latest()
 
     def send_command(self, side: str, command: ControlCommand) -> None:
         """Post a discrete, reliable control event (home/stop/switch-mode)."""
@@ -232,7 +254,11 @@ class Brain:
         for reader in self._readers.values():
             reader.close()
         self._readers.clear()
-        for writers in (self._setpoint_writers, self._command_writers, self._gripper_writers):
+        for reader in self._controller_readers.values():
+            reader.close()
+        self._controller_readers.clear()
+        for writers in (self._setpoint_writers, self._command_writers, self._gripper_writers,
+                        self._controller_writers, self._controller_outputs):
             for writer in writers.values():
                 try:
                     writer.close()

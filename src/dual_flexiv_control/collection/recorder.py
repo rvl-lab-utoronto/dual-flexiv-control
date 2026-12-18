@@ -14,7 +14,6 @@ installed it raises an actionable :class:`RecorderUnavailable` at construction.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime
 from datetime import timezone
@@ -24,10 +23,11 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import threading
 import time
+from types import FunctionType
 from typing import Protocol
 
+from ..lerobot_local import local_lerobot
 from .dataset_lock import DatasetLock
 from .dataset_metadata import add_episode_metadata
 from .dataset_metadata import initialize_dataset_metadata
@@ -36,35 +36,10 @@ from .dataset_metadata import read_dataset_metadata
 log = logging.getLogger(__name__)
 
 
-_LEROBOT_METADATA_LOAD_LOCK = threading.Lock()
-
-
 class RecorderUnavailable(RuntimeError):
     """Raised when a real LeRobot recorder cannot be constructed — the ``lerobot``
     dependency is missing, or an existing dataset at the destination cannot
     safely be appended to (schema mismatch / resume disabled)."""
-
-
-@contextlib.contextmanager
-def _hub_offline():
-    """Force LeRobot/HF fully local while loading a local dataset.
-
-    Datasets recorded here are local-only (``repo_id`` is not a real Hub repo). Without
-    this, a failed *local* load (e.g. an incomplete dataset from a crashed run) makes
-    LeRobot fall back to downloading from the Hub — which 401s on the bogus repo id and
-    crashes collection. Offline turns that into a clean local error we can act on.
-    """
-    saved = {k: os.environ.get(k) for k in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE")}
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["HF_DATASETS_OFFLINE"] = "1"
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def _disk_features(dataset_dir: str) -> dict:
@@ -77,80 +52,50 @@ def _disk_features(dataset_dir: str) -> dict:
     return feats if isinstance(feats, dict) else {}
 
 
-def _load_projected_episodes(local_dir):
-    """Load only append-routing columns from LeRobot episode metadata.
-
-    LeRobot 0.6.1's ``load_episodes`` loads every parquet column through
-    ``datasets.Dataset.from_parquet`` and calls ``select_columns`` afterwards.
-    DFC recordings have ten statistics columns for every feature, so a rich
-    visualization schema turns that into thousands of columns and makes resume
-    take many seconds.  The writer only needs the non-``stats/`` columns to
-    choose the next data/video/metadata files.  Projecting at the parquet scan
-    preserves the same ``datasets.Dataset`` return type without materializing
-    the statistics schema.
-    """
-    import pyarrow as pa  # noqa: PLC0415 - optional collection dependency
-    import pyarrow.parquet as pq  # noqa: PLC0415
-    from datasets import Dataset  # noqa: PLC0415
-
-    episode_dir = Path(local_dir) / "meta" / "episodes"
-    paths = sorted(episode_dir.glob("*/*.parquet"))
-    if not paths:
-        raise FileNotFoundError(
-            f"Provided directory does not contain any parquet file: {episode_dir}"
-        )
-
-    started = time.perf_counter()
-    columns = [
-        name
-        for name in pq.ParquetFile(paths[0]).schema_arrow.names
-        if not name.startswith("stats/")
-    ]
-    # pyarrow releases the GIL, so read the per-episode files in parallel: same
-    # tables, same order. Sequential reads of ~170 files took 4-5 s and
-    # dominated recording start-up; 16 threads take ~0.3 s.
-    with ThreadPoolExecutor(max_workers=max(1, min(16, len(paths)))) as pool:
-        tables = list(pool.map(lambda path: pq.read_table(path, columns=columns), paths))
-    table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
-    episodes = Dataset(table)
-    log.info(
-        "loaded %d LeRobot episode route(s), %d/%d metadata columns in %.3fs",
-        len(episodes),
-        len(columns),
-        pq.ParquetFile(paths[0]).metadata.num_columns,
-        time.perf_counter() - started,
-    )
-    return episodes
-
-
 @contextlib.contextmanager
-def _project_lerobot_episode_metadata(lerobot_dataset):
-    """Use DFC's projected loader while an official local resume is built.
+def _skip_lerobot_image_embedding(dataset):
+    """Bypass LeRobot's row-wise image map only for image-free frame tables.
 
-    This is deliberately scoped to the synchronous ``resume`` call.  It keeps
-    all writer/video construction in LeRobot while fixing the order of its
-    episode-column projection.  The lock prevents another in-process metadata
-    construction from observing the temporary loader replacement.
+    Video frames live in separate files. Mapping embed_images over the remaining
+    numeric columns can take minutes on a long rollout. LeRobot may do this in
+    DatasetWriter or directly on the dataset. Give just this writer a private
+    copy of the method's globals so concurrent image recordings are unaffected.
     """
-    resume = getattr(lerobot_dataset, "resume", None)
-    resume_fn = getattr(resume, "__func__", resume)
-    metadata_cls = getattr(resume_fn, "__globals__", {}).get(
-        "LeRobotDatasetMetadata"
-    )
-    metadata_module = inspect.getmodule(metadata_cls)
-    if metadata_module is None or not hasattr(metadata_module, "load_episodes"):
-        # Older/fake LeRobot implementations do not expose the v3 metadata
-        # loader. Preserve their normal resume behavior.
-        yield
+    image_keys = getattr(getattr(dataset, "meta", None), "image_keys", None)
+    if image_keys is None or image_keys:
+        yield False
         return
 
-    with _LEROBOT_METADATA_LOAD_LOCK:
-        original = metadata_module.load_episodes
-        metadata_module.load_episodes = _load_projected_episodes
+    writer = getattr(dataset, "writer", None)
+    if writer is None:
+        writer = dataset
+    for name in ("_save_episode_data", "_save_episode_table", "save_episode"):
+        method = getattr(writer, name, None)
+        if not inspect.ismethod(method) or not hasattr(writer, "__dict__"):
+            continue
+        fn = method.__func__
+        if (not inspect.isfunction(fn) or "embed_images" not in fn.__code__.co_names
+                or not callable(fn.__globals__.get("embed_images"))):
+            continue
+
+        fast = FunctionType(
+            fn.__code__, {**fn.__globals__, "embed_images": lambda table: table},
+            fn.__name__, fn.__defaults__, fn.__closure__,
+        )
+        fast.__kwdefaults__ = fn.__kwdefaults__
+        previous = vars(writer).get(name)
+        setattr(writer, name, fast.__get__(writer))
         try:
-            yield
+            yield True
         finally:
-            metadata_module.load_episodes = original
+            if previous is None:
+                delattr(writer, name)
+            else:
+                setattr(writer, name, previous)
+        return
+
+    # Unknown LeRobot implementation, or one that already skips the map.
+    yield False
 
 
 def _schema_mismatches(existing: dict, expected: dict) -> list[str]:
@@ -339,7 +284,7 @@ class LeRobotRecorder:
             # LeRobot otherwise constructs a 2,000+ column HF episode dataset
             # before dropping its stats columns. Project those columns at the
             # parquet scan so this synchronous pre-control step stays subsecond.
-            with _hub_offline(), _project_lerobot_episode_metadata(LeRobotDataset):
+            with local_lerobot(LeRobotDataset):
                 self._ds = LeRobotDataset.resume(cfg.repo_id, root=dataset_dir, **create_kwargs)
         else:
             # A COMPLETE dataset only lands here when resume is disabled; recorded
@@ -361,8 +306,21 @@ class LeRobotRecorder:
                     dataset_dir,
                 )
                 shutil.rmtree(dataset_dir, ignore_errors=True)
+            elif os.path.lexists(dataset_dir):
+                # A stale LeRobot reader can recreate the old root after a
+                # Storage move. create() needs an absent root. Under DatasetLock,
+                # rmdir atomically refuses any contents (including hidden files).
+                try:
+                    os.rmdir(dataset_dir)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise RecorderUnavailable(
+                        f"cannot create dataset at {dataset_dir}: expected an "
+                        "empty directory or an unused path, leaving it untouched"
+                    ) from exc
             log.info("creating LeRobot dataset at %s (fps=%d)", dataset_dir, fps)
-            with _hub_offline():   # create is local; keep HF off the path entirely
+            with local_lerobot(LeRobotDataset):
                 self._ds = LeRobotDataset.create(
                     repo_id=cfg.repo_id,
                     fps=fps,
@@ -421,7 +379,13 @@ class LeRobotRecorder:
                 "recorded_at", datetime.now(timezone.utc).isoformat()
             )
         episode_index = int(getattr(self._ds.meta, "total_episodes", 0))
-        self._ds.save_episode()
+        started = time.perf_counter()
+        with (
+            local_lerobot(type(self._ds)),
+            _skip_lerobot_image_embedding(self._ds) as skipped_image_pass,
+        ):
+            self._ds.save_episode()
+        dataset_saved = time.perf_counter()
         if episode_metadata is not None:
             add_episode_metadata(self._dataset_dir, episode_index, episode_metadata)
         self._episodes += 1
@@ -430,6 +394,11 @@ class LeRobotRecorder:
             "episode_index": episode_index,
             "recorded_at": (episode_metadata or {}).get("recorded_at"),
         }
+        log.info(
+            "episode %d saved: lerobot=%.3fs metadata=%.3fs%s",
+            episode_index, dataset_saved - started, time.perf_counter() - dataset_saved,
+            " (skipped no-op image map)" if skipped_image_pass else "",
+        )
         if getattr(self._recording, "push_to_hub", False):
             try:
                 self._ds.push_to_hub()
@@ -454,7 +423,9 @@ class LeRobotRecorder:
             fn = getattr(self._ds, method, None)
             if fn is not None:
                 try:
-                    fn()
+                    # Flushing a pending video batch may reload episode routes.
+                    with local_lerobot(type(self._ds)):
+                        fn()
                 except Exception:  # noqa: BLE001 - teardown must not raise
                     log.exception("LeRobot %s failed", method)
         self._dataset_lock.close()

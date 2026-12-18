@@ -18,10 +18,11 @@ from dual_flexiv_control.policy.code import CodePolicy, SkillError, compile_prog
 from dual_flexiv_control.sandbox import receive, send
 from dual_flexiv_control.tools import transport
 
+from . import model_rpc
 from .catalog import Catalog
 from .decisions import request_for
 from .execute import jsonable, preflight
-from .rig import Rig
+from .rig import CameraPairUnavailable, Rig
 
 ROOT = Path("/inputs")
 
@@ -62,8 +63,8 @@ class FrozenStreams:
         pass
 
 
-def check(skills):
-    """Offline generator check against frozen observations, without tool endpoints."""
+def check(skills, sock=None):
+    """Check frozen observations with only the numerical model RPC."""
     from dual_flexiv_control import rig_calibration
 
     job = json.loads((ROOT / "check.json").read_text())
@@ -95,12 +96,69 @@ def check(skills):
                                              int(obs["scene.t_ns"]))
     streams = FrozenStreams(obs, job.get("depth"))
     home = {side: np.asarray(q, dtype=float) for side, q in job.get("home", {}).items()}
-    report = preflight(rig, (ROOT / "program.py").read_text(), "program.py", obs,
-                       stop_after_rows=job.get("rows"), policy_streams=streams if streams.keys else None,
-                       held=held, home=home,
-                       max_seconds=job["rows"] / rig.rate_hz if held is not None else 120.0)
+    options = {"stop_after_rows": job.get("rows"), "policy_streams": streams if streams.keys else None,
+               "held": held, "home": home, "max_seconds": job["rows"] / rig.rate_hz if held is not None else 120.0}
+    program = ROOT / "program.py"
+    project = "files" in job.get("simulation", {})
+    if sock is not None and not project:
+        options["model_query"] = model_rpc.worker_query(sock, threading.Lock())
+    if project:
+        from .simulation_project import run
+
+        report = run(rig, obs, job["simulation"], program, options)
+    elif "simulation" in job:
+        report = simulate(rig, obs, job["simulation"]["blocks"], program, options)
+    else:
+        if held is not None:
+            from .frozen_sensors import load_sensors
+
+            options["sensors"] = load_sensors(obs)
+        report = preflight(rig, program.read_text(), "program.py", obs, **options)
     if held is not None:
         report["continuous_version"] = 2
+    return report
+
+
+def simulate(rig, obs, blocks, program, options):
+    """Disposable simulation. No sensor descriptors, perception RPC or live Step channel."""
+    from dual_flexiv_control.real2sim.manipulation import Simulation
+    from dual_flexiv_control.real2sim.preview import preview
+    from dual_flexiv_control.real2sim.registration import detect_blocks
+
+    from .frozen_sensors import load_sensors
+    from .sim_sensors import SimSensors
+    from .workspace import _jpeg
+
+    rgb = obs.get("scene.left", obs.get("observation.images.static_left"))
+    origin = "provided"
+    if blocks is None:
+        depth = obs.get("scene.depth_m")
+        origin = "static_rgb" if depth is None else "static_rgb_depth"
+        blocks = detect_blocks(rig.parameters, rgb, depth)
+    # A recorded contact force cannot stand in for future contact with a virtual block.
+    obs = {k: v for k, v in obs.items() if not k.startswith(("observation.wrench.", "observation.gripper_force."))}
+    if "left" in rig.sides:
+        obs["observation.gripper.left"] = 0.
+    sensors = SimSensors(rig.rate_hz, load_sensors(obs))
+    query = options.get("model_query")
+
+    def studio(side, request):
+        return query(side, dict(request, source="studio"))
+
+    sim = Simulation(rig, obs, options["held"], blocks, sensors=sensors, model_query=query,
+                     studio_query=studio if query is not None else None)
+    options = dict(options, sensors=sensors.streams, model_query=sim.query)
+    if not program.exists():
+        report = {"ok": True, "rows": 0}
+    elif not len(blocks) and origin != "provided":
+        report = {"ok": False, "rows": 0, "stage": "registration",
+                  "error": "No flat blocks detected. Supply blocks explicitly or [] for an empty table."}
+    else:
+        report = preflight(rig, program.read_text(), "program.py", obs, simulation=sim, **options)
+    world = sim.world
+    report["simulation"] = {"registration": origin, **world.metrics(),
+                            "dynamics": {s: arm.report for s, arm in sim.arms.items()}}
+    report["image"] = _jpeg(preview(rig.parameters, rgb, world.initial, world.blocks, world.paths))
     return report
 
 
@@ -148,7 +206,9 @@ def live(sock, skills):
         for name in rig.tools.names:
             getattr(rig.tools, name)._endpoint.infer = partial(infer, name)
 
-        robot = rig.robot({s: np.asarray(q) for s, q in job["home"].items()}, policy_streams=depth)
+        robot = rig.robot({s: np.asarray(q) for s, q in job["home"].items()},
+                          policy_streams=depth, sensors=streams,
+                          model_query=model_rpc.worker_query(sock, lock))
         robot.agent.mode = job["mode"]
         if job.get("seed") is not None:
             robot.seed_target(**job["seed"])
@@ -164,7 +224,7 @@ def live(sock, skills):
                 robot._observe(observe())
             return reply["choice"]
 
-        run = compile_program(job["source"], job["filename"], skills=skills)
+        run = compile_program(job["source"], job["filename"], skills=skills, robot=robot)
         policy = CodePolicy(run, robot, chunk_steps=1, decide=decide,
                             continuous=job.get("continuous", False))
         send(sock, {"type": "ready", "continuous_version": 2})
@@ -177,7 +237,11 @@ def live(sock, skills):
                 computing.set()
                 try:
                     row = policy.infer(observe())[0]
-                except SkillError as exc:
+                except (SkillError, CameraPairUnavailable) as exc:
+                    # Only a continuous rollout can discard this generator and
+                    # request a fresh decision. Never step it on unpaired views.
+                    if isinstance(exc, CameraPairUnavailable) and not policy.continuous:
+                        raise
                     with lock:
                         send(sock, {"type": "skill_error", "error": str(exc)[:4000],
                                     "results": jsonable(robot.results)})
@@ -187,6 +251,9 @@ def live(sock, skills):
                 message = {"type": "target", "t_ns": time.monotonic_ns(), "row": row.tolist(),
                            "force": robot.grip_force_limits, "finished": policy.finished,
                            "handoff": policy.handoff}
+                profiles = robot.controllers
+                if profiles:
+                    message["controllers"] = profiles
                 if policy.continuous:
                     message["commanded_grippers"] = sorted(robot.commanded_grippers)
                 results = jsonable(robot.results)
@@ -209,15 +276,17 @@ def main():
         try:
             job = sys.argv[1]
             if job == "docs":
-                from .tool_docs import reference
+                from .tool_docs import worker_reference
 
-                send(sock, {"topics": reference()})
+                send(sock, worker_reference())
                 return
             skills = load_skill_library(ROOT / "skills")
             if job == "live":
                 live(sock, skills)
+            elif job == "check":
+                send(sock, check(skills, sock))
             else:
-                send(sock, {"catalog": describe, "probe": probe, "check": check}[job](skills))
+                send(sock, {"catalog": describe, "probe": probe}[job](skills))
         except Exception as exc:
             send(sock, {"worker_error": f"{type(exc).__name__}: {exc}"[:4000]})
 

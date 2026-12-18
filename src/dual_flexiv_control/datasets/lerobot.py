@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import copy
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -12,25 +10,10 @@ from typing import Any
 import numpy as np
 
 from ..collection.dataset_metadata import read_dataset_metadata
+from ..lerobot_local import local_lerobot
 from .model import EpisodeAsset
 from .model import EpisodeData
 from .model import EpisodeRef
-
-
-@contextlib.contextmanager
-def _hub_offline():
-    """Prevent a malformed local reference from falling back to the Hub."""
-    names = ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE")
-    saved = {name: os.environ.get(name) for name in names}
-    os.environ.update({name: "1" for name in names})
-    try:
-        yield
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def _memory_value(value: Any) -> Any:
@@ -69,16 +52,8 @@ class LeRobotEpisodeReader:
     def read_episode(self, ref: EpisodeRef) -> EpisodeData:
         if not isinstance(ref, EpisodeRef):
             raise TypeError("ref must be an EpisodeRef")
-        info_path = ref.dataset_path / "meta" / "info.json"
-        if not info_path.is_file():
-            raise FileNotFoundError(
-                f"LeRobot dataset {ref.repo_id!r} has no metadata at {info_path}"
-            )
-
-        with _hub_offline():
-            from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-            dataset = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+        with local_lerobot() as open_dataset:
+            dataset = open_dataset(ref.repo_id, root=ref.dataset_path)
             try:
                 native_episode = dataset.meta.episodes[ref.episode_index]
             except (IndexError, KeyError) as exc:

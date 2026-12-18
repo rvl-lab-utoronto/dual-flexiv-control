@@ -28,7 +28,6 @@ and safer than a parallel RDK-side implementation.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
@@ -48,6 +47,7 @@ import numpy as np
 from .action_execution import ActionExecutor
 from .action_execution import interpolate_qpos_action
 from .brain import Brain
+from .collection.provenance import RecordingProvenance
 from .configs import ArmCfg
 from .configs import BrainCfg
 from .configs import FactrCfg
@@ -61,6 +61,7 @@ from .control import control_specs
 from .control import gripper_spec
 from .datasets import EpisodeRef
 from .layout import DFCStateActionLayout
+from .lerobot_local import local_lerobot
 from .policy.observation import ObservationBuilder
 from .process import ProcessNode
 from .process import RateLimiter
@@ -96,24 +97,6 @@ _MAX_FRAME_LATENESS_S = 0.020
 #: ``policy.loop.horizon_stream_name`` (not imported: the spawned skill process
 #: should not drag the policy client stack in).
 _HORIZON_STREAM = "eval/{side}/q_horizon"
-
-
-@contextlib.contextmanager
-def _hub_offline():
-    """Force lerobot/HF fully local for the block (same rationale as
-    :func:`dashboard.storage._hub_offline`: local repo_ids must never fall back
-    to a Hub download that 401s and hides the real, local error)."""
-    saved = {k: os.environ.get(k) for k in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE")}
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["HF_DATASETS_OFFLINE"] = "1"
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 # --------------------------------------------------------------------------- #
@@ -372,10 +355,8 @@ def _read_episode_ref_arrays(ref: EpisodeRef):
     """One episode's non-video columns: ``(state_names, action_names, states,
     actions, fps, tasks)``. Reads the underlying parquet directly (never decodes
     video — teaching needs only the proprio columns). Purely local."""
-    with _hub_offline():
-        from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-        ds = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+    with local_lerobot() as open_dataset:
+        ds = open_dataset(ref.repo_id, root=ref.dataset_path)
         row = ds.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
         feats = ds.meta.features
@@ -1017,6 +998,11 @@ class SkillNode(ProcessNode):
                 f"skill {self.skill.name!r} has no driveable side on this rig"
             )
 
+        provenance = RecordingProvenance(
+            self.runtime, self.run_id, self.recording,
+            {side: self.arms[side] for side in self.drive_sides}, self.skill_cfg.coeffs,
+            self.factr,
+        )
         observer = ObservationBuilder(
             self.arms,
             self.cameras,
@@ -1127,6 +1113,7 @@ class SkillNode(ProcessNode):
                     },
                 },
                 run_id=self.run_id,
+                provenance=provenance,
                 live_stream_metadata=live_stream_metadata,
                 live_stream_aliases=live_aliases,
                 derived_stream_shapes={

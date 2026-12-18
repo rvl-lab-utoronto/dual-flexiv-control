@@ -8,6 +8,7 @@ from datetime import timezone
 
 import numpy as np
 
+from ..configs import is_continuous_skill
 from ..control import setpoint_dim
 from ..recording import LiveVisualizationSchema
 from ..recording import LiveVisualizationSidecar as LiveVisualizationSidecar
@@ -147,6 +148,7 @@ def evaluation_metadata(
     completed: bool,
     error: BaseException | None,
     success: bool | None = None,
+    success_source: str | None = None,
     moved_to_home: bool = False,
     command_frequency_hz: float = 100.0,
     stop_reason: str | None = None,
@@ -160,7 +162,13 @@ def evaluation_metadata(
     nothing labels its outcome unless a person does (``success`` stays None).
     """
     server_metadata = getattr(policy, "server_metadata", {}) if policy is not None else {}
+    continuous = is_continuous_skill(policy_cfg)
     rtc_cfg = getattr(policy_cfg, "rtc", None)
+    metrics = {}
+    if success is not None:
+        metrics["success"] = bool(success)
+        if success_source is not None:
+            metrics["success_source"] = success_source
     return {
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "run_id": run_id,
@@ -206,7 +214,7 @@ def evaluation_metadata(
         },
         "rollout": {
             "frequency_hz": float(task.eval.frequency_hz),
-            "target_timesteps": int(task.eval.num_timesteps),
+            "target_timesteps": None if continuous else int(task.eval.num_timesteps),
             "recorded_timesteps": int(timesteps),
             "inferences": int(inferences),
             "control_sides": list(control_sides),
@@ -218,7 +226,7 @@ def evaluation_metadata(
                 "timeout_s": float(task.eval.home_timeout_s),
                 "settle_s": float(task.eval.home_settle_s),
             },
-            "completed": bool(completed),
+            "completed": not continuous and bool(completed),
             "stop_reason": stop_reason,
             "failed": bool(failure),
             "failure": failure or None,
@@ -227,9 +235,7 @@ def evaluation_metadata(
             ),
             "error": None if error is None else f"{type(error).__name__}: {error}",
         },
-        # Operator-labelled rollout results are DFC metrics, deliberately
-        # separate from OopsieData's per-human annotation namespace.
-        "metrics": {} if success is None else {"success": bool(success)},
+        "metrics": metrics,
     }
 
 

@@ -91,9 +91,22 @@ def test_eval_success_between_episodes_relabels_the_saved_episode(tmp_path):
     daemon._handle_eval_success({"cmd": "set_eval_success", "success": True, "run_seq": 3})
     episode = read_dataset_metadata(ds)["episodes"]["0"]
     assert episode["metrics"]["success"] is True
+    assert episode["metrics"]["success_source"] == "operator"
     assert episode["recorded_at"] == "t0"
     assert daemon.state.eval_success is True
     assert "episode 0 marked success" in daemon.state.message
+
+
+def test_operator_confirmation_replaces_policy_origin_even_for_same_value(tmp_path):
+    ds = _dataset(tmp_path)
+    set_episode_metric(ds, 0, "success", False, source="policy")
+    saved = {"dataset_dir": str(ds), "episode_index": 0, "recorded_at": "t0", "run_seq": 3}
+    daemon = _daemon(saved=saved)
+    daemon._handle_eval_success({"cmd": "set_eval_success", "success": False, "run_seq": 3})
+    episode = read_dataset_metadata(ds)["episodes"]["0"]
+    assert episode["metrics"] == {"success": False, "success_source": "operator"}
+    # A subsequent write with no known source must not keep the previous origin.
+    assert set_episode_metric(ds, 0, "success", True)["metrics"] == {"success": True}
 
 
 def test_relabel_refuses_an_episode_that_was_replaced(tmp_path):

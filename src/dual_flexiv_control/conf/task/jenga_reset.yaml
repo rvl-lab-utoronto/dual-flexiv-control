@@ -2,7 +2,7 @@ defaults:
   - wooden_jenga_handoff
   - _self_
 
-language_instruction: "Restore a wooden tower from visible loose blocks or a partial tower."
+language_instruction: "Restore the jenga tower from the blocks scattered around the scene. Blocks should be tightly packed, and the bottom row should have the short ends of the blocks facing the static camera.\n\nThe tower should be in the middle of the table."
 collection:
   repo_id: dfc/jenga_reset
   # The hand-off round's starting poses, so a round can start where the reset ends.
@@ -11,5 +11,5 @@ collection:
     left: [0.0, 0.0, 0.0, 1.57079632679, 0.0, 0.0, 0.0]
     right: [0.6747961, -0.34336057, -0.33904409, 1.92398345, 0.09854607, 0.63566744, -1.07569933]
 eval:
-  # 30 min at 15 Hz: about 20 blocks, each a look, a pick and a place (60 to 80 s).
+  # Thirty minutes at the 15 Hz recording rate for a bounded reset.
   num_timesteps: 27000

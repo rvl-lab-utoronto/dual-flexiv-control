@@ -14,13 +14,15 @@ import os
 import re
 import socket
 import time
+from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from dfc_policy_client import RingFormatError, RingReader, StreamInfo, StreamNotFound, Streams
 from dual_flexiv_control.policy_streams import PolicyStreamError
 
-_MAX_RINGS = 64
+# Two arms with J7 estimates and three devices with every camera view need 73.
+_MAX_RINGS = 96
 _MAX_METADATA = 64 * 1024
 
 
@@ -36,21 +38,13 @@ def _map(fd: int, info: StreamInfo) -> RingReader:
     return reader
 
 
-def send_streams(sock: socket.socket, streams: Streams, sides, cameras, depth: dict) -> None:
-    """Host only. Resolve trusted launch requirements before sending any descriptors."""
-    sides = set(sides)
-    required = {f"{side}/q" for side in sides}
-    views = set(cameras) | set(depth.values())
-    if (not required or not sides <= {"left", "right"}
-            or any(not re.fullmatch(r"cam/\w+/\w+", name) for name in views)):
-        raise ValueError("invalid arm or camera selection")
-    required.update(views)
-    optional = {f"{side}/{signal}" for side in sides for signal in ("gripper", "wrench_world")}
-    _send_selected(sock, streams, required, optional)
+def _views(cameras, depth):
+    return {name for group in (cameras, depth) if group
+            for name in (group.values() if isinstance(group, Mapping) else group)}
 
 
-def send_workspace_streams(sock: socket.socket, streams: Streams, sides, cameras) -> None:
-    """Expose sensor history for inspection, independently of the live policy's inputs."""
+def sensor_names(sides, cameras=(), depth=None) -> set[str]:
+    """Allowed sensor rings for this launch, whether or not currently published."""
     from dual_flexiv_control.cameras import CAMERA_VIEWS, STEREO_CALIBRATION
     from dual_flexiv_control.proprio import FULL_RATE_PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL
 
@@ -58,16 +52,68 @@ def send_workspace_streams(sock: socket.socket, streams: Streams, sides, cameras
     if not sides or not sides <= {"left", "right"}:
         raise ValueError("invalid arm selection")
     devices = {"static", *(f"wrist_{side}" for side in sides)}
-    for name in cameras:
-        if not re.fullmatch(r"cam/\w+/\w+", name):
+    views = (*CAMERA_VIEWS, STEREO_CALIBRATION)
+    for name in _views(cameras, depth):
+        if (not isinstance(name, str) or not re.fullmatch(r"cam/\w+/\w+", name)
+                or name.rsplit("/", 1)[1] not in views):
             raise ValueError("invalid camera selection")
         devices.add(name.split("/")[1])
-    signals = (*FULL_RATE_PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL, "joint_limits", "status")
+    # J7 estimates are optional host signals, separate from the recorded RDK fields.
+    signals = (*FULL_RATE_PROPRIO_SIGNALS, GRIPPER_STATE_SIGNAL, "joint_limits", "status",
+               "wrench_tcp_j7", "j7_drift", "j7_load")
     sensors = {f"{side}/{signal}" for side in sides for signal in signals}
-    sensors.update(f"cam/{device}/{view}" for device in devices
-                   for view in (*CAMERA_VIEWS, STEREO_CALIBRATION))
+    sensors.update(f"cam/{device}/{view}" for device in devices for view in views)
+    return sensors
+
+
+class _SensorStreams(Streams):
+    """Borrow a native episode's readers without exposing unrelated streams."""
+
+    def __init__(self, streams, allowed):
+        self._source = streams
+        self._allowed = allowed
+
+    def names(self):
+        names = self._source.names
+        return sorted(self._allowed.intersection(names() if callable(names) else names))
+
+    def _check(self, name):
+        if name not in self._allowed:
+            raise StreamNotFound(f"stream {name!r} is unavailable")
+
+    def _entry(self, name):
+        self._check(name)
+        return self._source._entry(name)
+
+    def info(self, name):
+        self._check(name)
+        return replace(self._source.info(name), shm_name="", pid=0)
+
+    def close(self):
+        # The episode owns the underlying mappings, including across skill swaps.
+        pass
+
+
+def sensor_streams(streams: Streams, sides, cameras=(), depth=None) -> Streams:
+    """Non-owning, filtered stream view for native code or frozen snapshot selection."""
+    return _SensorStreams(streams, sensor_names(sides, cameras, depth))
+
+
+def send_streams(sock: socket.socket, streams: Streams, sides, cameras, depth,
+                 *, require_views: bool = True) -> None:
+    """Pass the shared sensor set. Only live execution requires every declared view."""
+    sides = set(sides)
+    views = _views(cameras, depth)
+    sensors = sensor_streams(streams, sides, views)
     required = {f"{side}/q" for side in sides}
-    _send_selected(sock, streams, required, sensors.intersection(streams.names()) - required)
+    if require_views:
+        required.update(views)
+    _send_selected(sock, streams, required, set(sensors.names()) - required)
+
+
+def send_workspace_streams(sock: socket.socket, streams: Streams, sides, cameras, depth=None) -> None:
+    """Allow inspection to diagnose a missing camera even if execution cannot start."""
+    send_streams(sock, streams, sides, cameras, depth, require_views=False)
 
 
 def _send_selected(sock, streams, required, optional):

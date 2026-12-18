@@ -98,9 +98,7 @@ argument it requires must be declared.
 A declaration with a mistake does not stop the server. It is listed under
 "catalog" problems in the panel and in `/status`.
 
-`skills.jenga_best_round` takes callables (`look`, `observe`) that no declaration
-can supply, so Jenga is offered through its programs. `jenga_take_block` declares
-its `jenga.*` options as arguments.
+The [wooden tower policies](../../docs/wooden-jenga.md) now use the skill server.
 
 ## A run
 

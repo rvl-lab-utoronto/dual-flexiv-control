@@ -18,6 +18,49 @@ from dfc_policy_client.session import CONTROL_CHOICES
 
 from .catalog import Entry, EntryError, status_of
 from .execute import describe_error, first_target_error, jsonable
+from .rig import CameraPairUnavailable
+
+_MAX_RESULTS_BYTES = 64 << 10
+
+
+def _result_context(results):
+    """Keep the full report on the server and send the most useful diagnostics that fit."""
+    def size(value):
+        try:
+            return len(json.dumps(value, allow_nan=False))
+        except (TypeError, ValueError):
+            return _MAX_RESULTS_BYTES + 1  # Recover other fields if a measurement is non-finite.
+
+    if size(results) <= _MAX_RESULTS_BYTES:
+        return {"results": results}
+
+    # A skill may have logged an entire point cloud or a long history. Prefer
+    # the planner failure, the skill's outcome and its most recent attempt.
+    priority = ("planning_failure", "status", "error", "why", "reason", "attempts", "actions", "details")
+
+    def compact(section, remaining):
+        kept = {}
+        for key in dict.fromkeys((*priority, *section)):
+            if key not in section:
+                continue
+            value = section[key]
+            budget = remaining - size({key: {}})
+            if budget <= 0:
+                continue
+            if isinstance(value, dict):
+                value = compact(value, budget)
+            elif key in ("attempts", "actions") and isinstance(value, list) and value:
+                last = value[-1]
+                value = [compact(last, budget - 2) if isinstance(last, dict) else last]
+            elif isinstance(value, str) and len(value) > 2048:
+                value = value[:2048] + "…"
+            cost = size({key: value})
+            if cost <= remaining:
+                remaining -= cost
+                kept[key] = value
+        return kept
+
+    return {"results": compact(results, _MAX_RESULTS_BYTES), "results_truncated": True}
 
 
 @dataclass(frozen=True)
@@ -35,7 +78,7 @@ def _failed_section(results, entry):
     for section in (results, *results.values()):
         if isinstance(section, dict) and (
                 section.get("status") not in allowed or section.get("error")
-                or section.get("success") is False or section.get("requires_operator") is True):
+                or section.get("success") is False):
             return section
     return None
 
@@ -71,24 +114,40 @@ class Rollout:
     """Replaceable skills under a single sender, recording and operator stop."""
 
     def __init__(self, skills, decisions, rig, episode, home, streams, isolated,
-                 held, stopped, report, progress, *, programs=None, designs=None):
+                 held, stopped, report, progress, *, programs=None, designs=None, task_arguments=None):
         self.skills, self.decisions = skills, decisions
+        self.task_arguments = task_arguments
         self.rig, self.episode, self.home = rig, episode, home
         self.streams, self.isolated = streams, isolated
         self.programs = programs
         if designs is not None and not programs:
             raise ValueError("skill design requires the isolated program worker")
         self.designs = designs
+        self.source_enabled = False
+        self.simulate_enabled = False
+        self.simulations = None
+        if designs is not None and (image := getattr(programs[0].skills, "image", None)):
+            from .tool_docs import project_available, project_image, simulation_available, source_available
+
+            self.source_enabled = source_available(image)
+            self.simulate_enabled = (
+                programs[2].task in ("jenga_reset", "wooden_jenga_handoff", "jenga_layer_bimanual")
+                and programs[0].workspace_file is not None
+                and simulation_available(image)
+            )
+            if project_available(image):
+                from .simulation_service import SimulationService
+
+                self.simulations = SimulationService(designs, project_image(image))
         self.saved = designs.list() if designs is not None else {}
         self.remaining: list[Skill] = []
-        self.exit_requested = False
-        self.can_exit = getattr(episode, "info", {}).get("agent_exit") is True
         self.sequence_peer = self.check_error = None
         self.failed_checks: dict[tuple[str, int], int] = {}
         self.workspace = self.checked = self.remote = None
         self.held, self.stopped = held, stopped
         self.report, self.progress = report, progress
         self.report["attempts"] = []
+        self.replay = None
         self.policy = self.robot = self.skill = None
         self.first = False
         self._state("holding", "Waiting for the first skill")
@@ -100,12 +159,22 @@ class Rollout:
             "attempt": len(self.report["attempts"]),
             "remaining": [s.entry.name for s in self.remaining],
         }
+        if self.skill and self.skill.revision is not None:
+            # The agent can edit a saved skill while the original revision is paused.
+            self.report["rollout"]["design_revision"] = self.skill.revision
         if self.check_error:
             self.report["rollout"]["check_error"] = self.check_error
         if self.designs is not None:
             self.report["designs"] = self.saved.copy()
         if self.progress:
             self.progress(self.report)
+
+    def _video(self):
+        if self.replay is None:
+            from .replay import Replay
+
+            self.replay = Replay.open(self.designs.path.parent.parent, self.decisions.launch_id, self.rig)
+        return self.replay
 
     def _offer(self):
         from dual_flexiv_control.policy.decisions import Decision
@@ -117,8 +186,6 @@ class Rollout:
         choices = ["hold", *self.skills, *self.saved]
         if self.policy is not None:
             choices.append("resume")
-        if self.can_exit:
-            choices.append("exit")
         context = {
             **self.report["rollout"], "task": self.episode.instruction,
             "options": {name: {"summary": option.entry.summary, "arguments": option.arguments}
@@ -127,20 +194,26 @@ class Rollout:
             "q": {s: self.episode.q(s, max_age_s=0.2).tolist() for s in self.rig.sides},
         }
         context["skills"] = [*self.skills, *self.saved]
+        if self.designs is not None and self.decisions.replay_enabled:
+            # The first offer can arrive just before the first recorded row.
+            video = self._video()
+            context["replay"] = (video.context(self.report["attempts"]) if video is not None
+                                 else {"status": "No live recording index yet"})
+        if self.simulations:
+            context.update(self.simulations.offer(self.simulate_enabled))
+        if self.designs is not None and self.decisions.memories_enabled:
+            notes = self.designs.memory_index() if self.decisions.indexed_memories else self.designs.memories()
+            if notes:
+                context["memories"] = notes
+        if self.task_arguments:
+            context["task_arguments"] = self.task_arguments
         for name, info in self.saved.items():
             context["options"][name] = {**info, "designed": True, "arguments": {}}
-        try:
-            # Include diagnostic detail for failed checks without making a
-            # very long (or non-finite) log prevent the next decision.
-            if len(json.dumps(self.report["results"], allow_nan=False)) <= 8192:
-                context["results"] = self.report["results"]
-            else:
-                context["results_truncated"] = True
-        except (TypeError, ValueError):
-            context["results_truncated"] = True
+        context.update(_result_context(self.report["results"]))
         # Don't fill the agent socket or report with a high-rate sensor history.
         images = self.rig.frames(self.episode.streams)
-        return request_for(Decision("What next?", choices, context, images, 60, "hold"))
+        timeout = self.decisions.channel.decision_timeout_s
+        return request_for(Decision("What next?", choices, context, images, timeout, "hold"))
 
     def _definition(self, name):
         """Read the exact revision advertised to this peer."""
@@ -168,8 +241,6 @@ class Rollout:
                     expand(child, depth + 1)
                 return
             source = definition["source"]
-            if hashlib.sha256(source.encode()).hexdigest() != definition["digest"]:
-                raise ValueError(f"source mismatch for {name!r}")
             entry = Entry(name, f"{name}.py", source, summary=definition["summary"])
             queue.append(Skill(entry, {}, {}, definition["digest"], definition["revision"]))
 
@@ -179,10 +250,8 @@ class Rollout:
             raise ValueError("empty sequence")
         return queue
 
-    def _check(self, skill, rows):
-        from .preflight import check_program
-
-        rig, rig_name, entry = self.programs
+    def _candidate(self, skill):
+        rig = self.programs[0]
         if skill.program_sha256:
             source = skill.entry.source
         else:
@@ -191,8 +260,52 @@ class Rollout:
             rig = copy.copy(rig)
             rig.parameters = {**rig.parameters, "_launch_arguments": copy.deepcopy(skill.call)}
             source, _ = skill.entry.program()
+        return rig, source
+
+    def _check(self, skill, rows):
+        from .preflight import check_program
+
+        _, rig_name, entry = self.programs
+        rig, source = self._candidate(skill)
         return check_program(rig, self.episode, self.home, self.streams, (rig_name, entry),
                              self.held, self.stopped, source, rows)
+
+    def simulation_inputs(self, args):
+        rig = self.programs[0]
+        source = args.get("source")
+        identity = {}
+        if choice := args.get("choice"):
+            if "steps" in self.saved.get(choice, {}):
+                raise ValueError("simulate one skill at a time, not a sequence")
+            skill, = self._plan(choice)
+            rig, source = self._candidate(skill)
+            identity = {"skill": choice, "revision": skill.revision}
+        return rig, source, identity
+
+    def _simulate(self, **args):
+        from dfc_policy_client.session import validate_simulation
+
+        from .preflight import MAX_ROWS, check_program
+
+        validate_simulation(args, [*self.skills, *self.saved])
+        _, rig_name, entry = self.programs
+        rig, source, identity = self.simulation_inputs(args)
+        simulation = {"blocks": args.get("blocks")}
+        if "simulation" in args:
+            if self.simulations is None:
+                raise ValueError("worker image does not support saved simulation projects")
+            simulation["files"], identity["project"] = self.simulations.select(
+                args["simulation"], args.get("revision"))
+            identity["project"]["image"] = self.simulations.image
+            rig = copy.copy(rig)
+            rig.skills = copy.copy(rig.skills)
+            rig.skills.image = self.simulations.image
+        elif not self.simulate_enabled:
+            raise ValueError("this task needs a named simulation project")
+        result = check_program(rig, self.episode, self.home, self.streams, (rig_name, entry),
+                               self.held, self.stopped, source, args.get("rows", MAX_ROWS),
+                               simulation=simulation)
+        return {**result, **identity}
 
     def _inspect(self, name):
         if name in self.saved:
@@ -208,10 +321,34 @@ class Rollout:
     def _tool(self, tool_name, **args):
         try:
             if self.designs is not None:
-                if tool_name == "docs":
-                    from .tool_docs import lookup
+                if tool_name == "replay":
+                    if not self.decisions.replay_enabled or self.stopped():
+                        raise ValueError("Replay is unavailable for this offer.")
+                    video = self._video()
+                    if video is None:
+                        raise ValueError("No active video index. Replay requires a local live MP4 recording.")
+                    return video.read(self.report["attempts"], **args)
+                if self.simulations and tool_name in ("list_simulations", "inspect_simulation",
+                                                      "save_simulation", "develop_simulation", "simulation_job"):
+                    return self.simulations.call(tool_name, self, **args)
+                if tool_name == "simulate" and (self.simulate_enabled or self.simulations):
+                    return self._simulate(**args)
+                if tool_name == "docs" or (tool_name == "source" and self.source_enabled):
+                    from .tool_docs import lookup, lookup_source
 
-                    return lookup(self.programs[0].skills.image, **args)
+                    read = lookup_source if tool_name == "source" else lookup
+                    return read(self.programs[0].skills.image, **args)
+                if tool_name in ("recall", "experiments"):
+                    if self.stopped() or not self.decisions.indexed_memories:
+                        raise ValueError("memory offer is no longer active")
+                    if tool_name == "experiments":
+                        return {"ok": True, **self.designs.experiments(**args)}
+                    return {"ok": True, "memories": self.designs.recall(**args)}
+                if tool_name == "remember":
+                    if self.stopped() or not self.decisions.memories_enabled:
+                        raise ValueError("memory offer is no longer active")
+                    note = self.designs.remember(**args, launch_id=self.decisions.launch_id)
+                    return {"ok": True, **note}
                 if tool_name == "design":
                     self.checked = None
                     if self.stopped():
@@ -253,7 +390,8 @@ class Rollout:
         rig, rig_name, entry = self.programs
         if name in ("python", "inspect"):
             if self.workspace is None:
-                self.workspace = Workspace(rig, self.episode, self.stopped)
+                self.workspace = Workspace(rig, self.episode, self.stopped,
+                                           depth=entry.stream_names, home=self.home)
             return self.workspace.python(**args)
         if name != "check":
             raise ValueError("unknown rollout tool")
@@ -278,9 +416,6 @@ class Rollout:
 
     def _select(self):
         while not self.stopped():
-            if self.report["results"].get("requires_operator") is True:
-                time.sleep(0.02)
-                continue
             self._drop_disconnected_steps()
             queued = self.policy is None and bool(self.remaining)
             if queued:
@@ -289,19 +424,16 @@ class Rollout:
             else:
                 choice = self.decisions.wait_for_skill(
                     self._offer, self.stopped, tool=self._tool if self.programs else None,
-                    designs=self.designs is not None)
+                    designs=self.designs is not None, source_enabled=self.source_enabled,
+                    simulate_enabled=self.simulate_enabled,
+                    simulation_library=self.simulations is not None)
                 if self.stopped() or choice is None:
                     return
                 peer = self.decisions.selected_peer
                 if peer is None or self.decisions.ws is not peer:
                     continue
-                if choice == "exit" and self.can_exit:
-                    self.remaining.clear()
-                    self.check_error = None
-                    self.exit_requested = True
-                    self._state("exiting", "Agent requested exit")
-                    return
                 if choice == "resume" and self.policy is not None:
+                    self.report["attempts"][-1].pop("handoff_ns", None)
                     self.first = True
                     self.check_error = None
                     self._state("running", "Resumed at handoff")
@@ -369,6 +501,7 @@ class Rollout:
         self.report["attempts"].append({
             "skill": skill.entry.name, "arguments": skill.arguments,
             "source_sha": skill.entry.source_sha, "started": time.time(),
+            "started_ns": time.monotonic_ns(),
             "start_row": self.report["rows"],
         })
         digest = skill.program_sha256
@@ -389,7 +522,8 @@ class Rollout:
             rig = copy.copy(self.rig)
             rig.parameters = {**rig.parameters, "_launch_arguments": copy.deepcopy(skill.call)}
         self._state("running", "")
-        self.robot = rig.robot(self.home, policy_streams=self.streams)
+        self.robot = rig.robot(self.home, policy_streams=self.streams,
+                               native_streams=None if self.remote else self.episode.streams)
         if self.remote:
             from .isolated import RemotePolicy
 
@@ -398,13 +532,14 @@ class Rollout:
                                        seed=self.held, continuous=True)
         else:
             self.robot.seed_target(**self.held)
-            self.policy = CodePolicy(compile_program(self.source, self.filename, skills=rig.skills),
-                                     self.robot, chunk_steps=1, name=skill.entry.name, continuous=True)
+            run = compile_program(self.source, self.filename, skills=rig.skills, robot=self.robot)
+            self.policy = CodePolicy(run, self.robot, chunk_steps=1, name=skill.entry.name, continuous=True)
         self.first = True
 
     def _finish(self, outcome, error=None):
         record = self.report["attempts"][-1]
-        record.update(outcome=outcome, ended=time.time(), end_row=self.report["rows"],
+        record.update(outcome=outcome, ended=time.time(), ended_ns=time.monotonic_ns(),
+                      end_row=self.report["rows"],
                       results=self.report["results"], error=error, success=None,
                       status=status_of(self.report["results"]) or outcome)
         if outcome == "returned":
@@ -430,19 +565,33 @@ class Rollout:
         # restarting a pickup while holding a block must not open the fingers.
         return first_target_error(self.rig, self.held, self.robot, row)
 
-    def step(self, observe):
+    def interrupt_skill(self, detail):
+        """An expired or refused command invalidates the remaining generator and sequence."""
+        self.remaining.clear()
+        self._finish("error", detail)
+        self._state("holding", detail)
+
+    def step(self, observe, *, window=None):
         """Return a row for the host, or keep its complete command unchanged."""
         from dual_flexiv_control.policy.code import SkillError
 
         if self.policy is None or self.policy.handoff:
             self._select()
-        if self.exit_requested or self.stopped() or self.policy is None:
+        if self.stopped() or self.policy is None:
             return None
-        observation = {} if self.remote else observe()
+        if window is not None:
+            try:
+                window.wait_for_room()
+            except SkillError as exc:
+                self.interrupt_skill(str(exc))
+                return None
+            if self.stopped():
+                return None
         error = None
         try:
+            observation = {} if self.remote else observe()
             row = self.policy.infer(observation)[0]
-        except SkillError as exc:
+        except (SkillError, CameraPairUnavailable) as exc:
             error = describe_error(exc, self.filename, self.source)[:2000]
         results = jsonable(self.robot.results)
         changed = self.report["results"] != results
@@ -454,7 +603,18 @@ class Rollout:
                 if changed and self.progress:
                     self.progress(self.report)
                 return row
+        # Handoff, success and recoverable exceptions must all see the
+        # confirmed command, never a future row in the validation window.
+        if window is not None:
+            try:
+                window.drain()
+            except SkillError as exc:
+                self.interrupt_skill(str(exc))
+                return None
+            if self.stopped():
+                return None
         if not error and self.policy.handoff:
+            self.report["attempts"][-1]["handoff_ns"] = time.monotonic_ns()
             self._state("holding", self.policy.handoff)
             return None
         failed = _failed_section(results, self.skill.entry)
@@ -480,18 +640,13 @@ class Rollout:
         if (error or success is False
                 or (success is None and reported not in (None, "ok", "success"))):
             self.remaining.clear()
-        if results.get("requires_operator") is True:
-            self.skills = {}
-            self.saved = {}
-            detail = f"Operator Stop required — {detail}"
         self._state("holding", detail)
         return None
 
     def close(self):
         try:
             if self.report["attempts"] and "outcome" not in self.report["attempts"][-1]:
-                outcome = "agent_exit" if self.exit_requested and not self.report.get("error") else "interrupted"
-                self._finish(outcome, self.report.get("error"))
+                self._finish("interrupted", self.report.get("error"))
         finally:
             if self.workspace is not None:
                 self.workspace.close()

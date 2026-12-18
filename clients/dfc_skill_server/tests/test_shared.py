@@ -11,7 +11,13 @@ import pytest
 from dfc_policy_client import RingFormatError, StreamNotFound, Streams
 from dfc_policy_client.ring import RING_MAGIC, RING_VERSION
 from dfc_skill_server.rig import Rig, StaleObservation
-from dfc_skill_server.shared import receive_streams, send_streams
+from dfc_skill_server.shared import (
+    receive_streams,
+    send_streams,
+    send_workspace_streams,
+    sensor_names,
+    sensor_streams,
+)
 from dual_flexiv_control.policy.code import CodePolicyError, SkillLibrary
 
 CAMERA = "cam/static/left"
@@ -60,7 +66,7 @@ def test_descriptor_handoff_live_updates_and_robot_inputs(tmp_path):
         assert worker.recv(3) == b"rpc"
     with streams:
         assert set(streams.names()) == {"right/q", "right/gripper", "right/wrench_world",
-                                        CAMERA, "cam/wrist_right/depth"}
+                                        CAMERA, "cam/static/right", "cam/wrist_right/depth"}
         with pytest.raises(StreamNotFound):
             streams.value("left/q")
         assert streams.info(CAMERA).sample_shape == (3, 4, 3)
@@ -92,6 +98,76 @@ def test_descriptor_handoff_live_updates_and_robot_inputs(tmp_path):
         assert streams.timestamps("right/q", 2).tolist() == [stamp, stamp + 1]
         depth.close()
     assert not streams.names()
+
+
+def test_same_sensor_history_for_inspection_live_and_native(tmp_path):
+    selected = {"right/q", "right/temperature", "right/dq", "right/ft_sensor_raw",
+                "right/wrench_tcp_raw", "right/tau_ext", "right/joint_limits", "right/status",
+                CAMERA, "cam/static/right", "cam/wrist_right/color", "cam/wrist_right/stereo",
+                "cam/overhead/depth", "cam/overhead/left"}
+    excluded = {"left/q", "left/temperature", "cam/wrist_left/color", "cam/other/left",
+                "right/command", "cam/static/command", "policy/actions"}
+    depth = {"overhead": "cam/overhead/depth"}
+    stamp = time.monotonic_ns()
+    for name in selected | excluded:
+        publish(tmp_path, name, np.arange(7.0), stamp)
+    with Streams(tmp_path, shm_dir=tmp_path) as source:
+        launch = (source, ["right"], [CAMERA], depth)
+        native = sensor_streams(*launch)
+        for send in (send_workspace_streams, send_streams):
+            host, worker = socket.socketpair()
+            with host, worker:
+                send(host, *launch)
+                mapped, _ = receive_streams(worker, depth)
+            with mapped:
+                assert mapped.names() == native.names() == sorted(selected)
+                for streams in (native, mapped):
+                    assert streams.info("right/temperature").shm_name == ""
+                    assert streams.latest("right/temperature").newest_t_ns == stamp
+                    np.testing.assert_array_equal(streams.last("right/tau_ext", 10).data,
+                                                  np.arange(7.0)[None])
+                    for name in excluded:
+                        assert not streams.has(name)
+                        with pytest.raises(StreamNotFound):
+                            streams.value(name)
+        native.close()
+        assert source.latest("left/q").newest_t_ns == stamp
+
+
+def test_full_bimanual_sensor_set_and_descriptor_budget(tmp_path, monkeypatch):
+    sides = ["left", "right"]
+    names = sensor_names(sides)
+    assert {"left/temperature", "right/temperature", "cam/wrist_left/ir_right",
+            "cam/wrist_right/stereo"} <= names
+    for name in names:
+        publish(tmp_path, name, np.zeros(1), time.monotonic_ns())
+    host, worker = socket.socketpair()
+    with host, worker, Streams(tmp_path, shm_dir=tmp_path) as source:
+        send_streams(host, source, sides, [], {})
+        mapped, _ = receive_streams(worker, {})
+        with mapped:
+            assert set(mapped.names()) == names
+        monkeypatch.setattr("dfc_skill_server.shared._MAX_RINGS", len(names) - 1)
+        with pytest.raises(ValueError, match="too many streams"):
+            send_streams(host, source, sides, [], {})
+
+
+def test_inspection_can_diagnose_missing_launch_views(tmp_path):
+    publish(tmp_path, "right/q", np.zeros(7), time.monotonic_ns())
+    host, worker = socket.socketpair()
+    with host, worker, Streams(tmp_path, shm_dir=tmp_path) as source:
+        send_workspace_streams(host, source, ["right"], [CAMERA], DEPTH)
+        mapped, _ = receive_streams(worker, {})
+        with mapped:
+            assert mapped.names() == ["right/q"]
+
+
+@pytest.mark.parametrize("view", ["right/q", "cam/static/command", "cam/../left"])
+def test_reject_non_sensor_views_even_if_requested(view):
+    with pytest.raises(ValueError, match="camera selection"):
+        sensor_names(["right"], [view])
+    with pytest.raises(ValueError, match="camera selection"):
+        sensor_names(["right"], depth={"alias": view})
 
 
 def test_absent_optional_streams_and_stale_required_telemetry(tmp_path):

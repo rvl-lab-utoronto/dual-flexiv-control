@@ -12,15 +12,12 @@ from __future__ import annotations
 
 import copy
 import inspect
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
-
-class StaleObservation(RuntimeError):
-    """Joint or camera data is missing or too old to act on."""
+from dfc_policy_client.camera import StaleObservation, camera_frames
 
 
 def camera_key(stream: str) -> str:
@@ -68,6 +65,7 @@ class Rig:
     @classmethod
     def from_config(cls, rig: str, sides, *, task: str | None = None, sam3_url: str = "",
                     stereo_url: str = "", stereo_fast_url: str = "",
+                    molmo_url: str = "", curobo_url: str = "", cutamp_url: str = "",
                     tool_timeout_s: float = 120.0, **kwargs) -> "Rig":
         """Build from a ``conf/rig/<rig>.yaml`` name and the arms the program drives.
 
@@ -85,6 +83,7 @@ class Rig:
         layout = DFCStateActionLayout.from_arms(cfg.arms, ["q"], list(sides))
         tools = build_tools(SimpleNamespace(
             sam3_url=sam3_url, foundationstereo_url=stereo_url,
+            molmo_url=molmo_url, curobo_url=curobo_url, cutamp_url=cutamp_url,
             foundationstereo_fast_url=stereo_fast_url, timeout_s=tool_timeout_s))
         if task and cfg.task.eval.move_to_home:
             configured = cfg.task.collection.start_qpos or {}
@@ -129,6 +128,7 @@ class Rig:
         from ``streams``, handed over only when its frame shows the arms where
         they stand now.
         """
+        frames = self.frames(streams, max_age_s=max_age_s)
         q = {}
         for side in self.sides:
             value = streams.value(f"{side}/q", max_age_s=max_age_s)
@@ -145,7 +145,7 @@ class Rig:
                 wrench = None
             if wrench is not None:
                 observation[f"observation.wrench.{side}"] = np.asarray(wrench, dtype=np.float64)
-        for stream, frame in self.frames(streams, max_age_s=max_age_s).items():
+        for stream, frame in frames.items():
             observation[f"observation.images.{camera_key(stream)}"] = frame
         if depth:
             from dual_flexiv_control.scene_depth import resting_depth_shot
@@ -161,30 +161,7 @@ class Rig:
         captured together but published one after the other, so a read can land
         between the two. Those are returned from the newest capture both have.
         """
-        groups: dict[str, list[str]] = {}
-        for stream in self.cameras:
-            groups.setdefault(stream.rpartition("/")[0], []).append(stream)
-        now_ns = time.monotonic_ns()
-        out: dict[str, np.ndarray] = {}
-        for names in groups.values():
-            samples = [streams.latest(name) for name in names]
-            if any(sample.n == 0 for sample in samples):
-                raise StaleObservation(f"no frame yet from {names}")
-            stamps = [int(sample.t_ns[-1]) for sample in samples]
-            indices = [-1] * len(names)
-            if len(set(stamps)) > 1:
-                samples = [streams.last(name, 4) for name in names]
-                common = samples[0].t_ns
-                for sample in samples[1:]:
-                    common = np.intersect1d(common, sample.t_ns)
-                if not common.size:
-                    raise StaleObservation(f"no capture shared by {names} in recent frames")
-                indices = [int(np.nonzero(sample.t_ns == common[-1])[0][-1]) for sample in samples]
-            for name, sample, index in zip(names, samples, indices):
-                if now_ns - int(sample.t_ns[index]) > max_age_s * 1e9:
-                    raise StaleObservation(f"camera {name} is stale")
-                out[name] = sample.data[index].reshape(streams.info(name).sample_shape).copy()
-        return {name: out[name] for name in self.cameras}
+        return camera_frames(streams, self.cameras, max_age_s)
 
 
 def api_reference(skills=None) -> str:
@@ -192,11 +169,16 @@ def api_reference(skills=None) -> str:
 
     Source rather than a summary: it cannot drift from what actually runs.
     """
-    from dual_flexiv_control.policy import code
-    from dual_flexiv_control.tools import kinematics, perception, planning
+    from dual_flexiv_control.policy import code, rdk_docs
+    from dual_flexiv_control.tools import curve, geometry, gpu_planning, kinematics, molmo, perception, planning
 
     sections = [
-        ("robot — the object passed to run(robot)", inspect.getsource(code.Robot)),
+        ("robot — the object passed to run(robot)",
+         inspect.getsource(code.ReadOnlyRobot) + "\n" + inspect.getsource(code.Robot)),
+        ("robot.curve", inspect.getsource(curve)),
+        ("robot.geometry", inspect.getsource(geometry)),
+        ("robot.tools.curobo and robot.tools.cutamp", inspect.getsource(gpu_planning)),
+        ("robot.tools.molmo", inspect.getsource(molmo.Molmo)),
         ("robot.kinematics", inspect.getsource(kinematics)),
         ("robot.planning", inspect.getsource(planning)),
         ("robot.tools.sam3, robot.tools.foundationstereo and robot.tools.foundationstereo_fast",
@@ -208,4 +190,5 @@ def api_reference(skills=None) -> str:
         skills = load_skill_library()
     for path, source in sorted(skills.files().items()):
         sections.append((f"skills — skill library file {Path(path).name}", source))
-    return "\n\n".join(f"### {title}\n```python\n{source.rstrip()}\n```" for title, source in sections)
+    api = "\n\n".join(f"### {title}\n```python\n{source.rstrip()}\n```" for title, source in sections)
+    return api + "\n\n" + rdk_docs.appendix(joint_only=True)

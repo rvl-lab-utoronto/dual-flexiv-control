@@ -46,7 +46,7 @@ class StereoResult:
 
 
 class SAM3:
-    """Text-prompted image segmentation via a DFC SAM3 service."""
+    """Call with an RGB image and text, or use segment_point, segment_box or track."""
 
     def __init__(self, url: str = "", *, timeout_s: float = 60.0):
         self._endpoint = Endpoint(url, "sam3", timeout_s)
@@ -54,6 +54,54 @@ class SAM3:
     def __call__(self, image, prompt: str, *, threshold: float = 0.5) -> SegmentationResult:
         image, prompt, threshold = segmentation_inputs(image, prompt, threshold)
         result = self._endpoint.infer({"image": image}, prompt=prompt, threshold=threshold)
+        return self._result(image, result)
+
+    def segment_point(self, image, pixel_x, pixel_y):
+        """Return SegmentationResult candidates best first for a foreground pixel (column, row)."""
+        image = rgb_image(image)
+        return self._result(image, self._endpoint.infer(
+            {"image": image}, op="point", point=[float(pixel_x), float(pixel_y)]))
+
+    def segment_box(self, image, box, *, point=None):
+        """Segment an xyxy pixel box with an optional foreground (x,y). Returns SegmentationResult."""
+        image = rgb_image(image)
+        return self._result(image, self._endpoint.infer(
+            {"image": image}, op="box", box=list(map(float, box)),
+            point=None if point is None else list(map(float, point))))
+
+    def tracker_init(self, image, prompt=None, *, box=None, point=None, threshold=0.5):
+        """Seed one object by text, xyxy box or pixel pair. Returns (tracker_id, SegmentationResult)."""
+        image = rgb_image(image)
+        result = self._endpoint.infer({"image": image}, op="init", prompt=prompt,
+                                      box=None if box is None else list(map(float, box)),
+                                      point=None if point is None else list(map(float, point)),
+                                      threshold=float(threshold))
+        return str(result["tracker_id"].item()), self._result(image, result)
+
+    def tracker_update(self, tracker_id, image):
+        """Advance a session with the next RGB frame. Empty masks indicate a lost object."""
+        image = rgb_image(image)
+        return self._result(image, self._endpoint.infer({"image": image}, op="update", tracker_id=tracker_id))
+
+    def tracker_close(self, tracker_id):
+        """Free a tracker. Safe to repeat."""
+        self._endpoint.infer({}, op="close", tracker_id=tracker_id)
+
+    def track(self, frames, prompt=None, *, box=None, point=None, threshold=0.5):
+        """Track one object over a finite RGB iterable. Return the last SegmentationResult and close."""
+        frames = iter(frames)
+        first = next(frames, None)
+        if first is None:
+            raise ValueError("tracking needs at least one RGB frame")
+        token, result = self.tracker_init(first, prompt, box=box, point=point, threshold=threshold)
+        try:
+            for frame in frames:
+                result = self.tracker_update(token, frame)
+            return result
+        finally:
+            self.tracker_close(token)
+
+    def _result(self, image, result):
         try:
             masks = result["masks"]
             boxes = np.asarray(result["boxes"], dtype=np.float32)

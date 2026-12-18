@@ -12,6 +12,15 @@ import yaml
 from .model import ModelError
 
 
+# Only these model IDs opt in to continuous tools and scoped memories.
+PERSISTENT_MODELS = (
+    "anthropic:claude-opus-5-5",
+    "openai:gpt-6-astra",
+    "openai:gpt-6.2-astra",
+    "openai:gpt-6.3-astra",
+)
+
+
 @dataclass(frozen=True)
 class Agent:
     provider: str

@@ -20,6 +20,7 @@ from typing import Any
 from nicegui import run
 from nicegui import ui
 
+from ..review_status import LAUNCH_ID
 from ..visualization.theme import MODE_BACKGROUNDS
 from . import arms as _arms
 from . import calibration as _calibration
@@ -47,6 +48,7 @@ from .tasks import discover_tasks
 from .bus import SessionBus
 from .bus import Snapshot
 from .bus import view_from_state
+from .cap_library import local_runtime
 from .calibrate import CalibratePanel
 from .calibrate import clear_targets
 from .content import ContentPane
@@ -76,7 +78,7 @@ KEYBIND_JS = """
     const stopSelector = '.st-key-collection_stop button, .st-key-run_stop button';
     let button = null;
     if (key === 'c') {
-      if (document.querySelector(stopSelector)) return;
+      if (document.querySelector(stopSelector) || document.querySelector('.q-dialog')) return;
       button = document.querySelector('.st-key-collection_launch button');
     } else if (event.code === 'Space' || key === ' ') {
       button = document.querySelector(stopSelector);
@@ -329,6 +331,8 @@ class DashboardPage:
 
     def _build_left(self) -> None:
         stx.segmented(logic.CONTROL_MODES, self.mode, key="control_workspace", on_change=self._set_mode)
+        # Keep Stop accessible even if the operator switches to Calibrate.
+        self.slots.append(Slot(lambda: (self.view.state, self.view.message), self._build_home_status))
         self.slots.append(
             Slot(
                 lambda: (self.mode, self.calibrate.rev if self.mode == "Calibrate" else 0),
@@ -373,14 +377,39 @@ class DashboardPage:
 
     # -- next-run arm controls -----------------------------------------------------
 
+    def _home_status(self) -> str | None:
+        """Keep home results together even when a refusal names a camera or an arm."""
+        if self.view.state == "moving_home":
+            return "info"
+        side, _, result = (self.view.message or "").partition(" home ")
+        if self.view.state == "viewing" and side in ("left", "right"):
+            return {"reached": "success", "stopped": "info", "refused": "warning",
+                    "failed": "error"}.get(result.partition(" ")[0])
+        return None
+
+    def _build_home_status(self) -> None:
+        if kind := self._home_status():
+            stx.alert(kind, stx.safe(self.view.message or "Planning the move home…"), "🏠")
+        if self.view.state == "moving_home":
+            stx.button(
+                "■ Stop home move [Space]", key="run_stop",
+                on_click=lambda _e: self.command(self.registry.stop_active),
+                help="Cancel planning or stop the arm on its way home.",
+            )
+
     def _gripper_disabled(self) -> bool:
         return self.view.state != "viewing" or self.view.pending is not None
+
+    def _zero_force_disabled(self) -> bool:
+        return self._gripper_disabled() or self.view.sim is not False or bool(self.view.arms_down)
 
     def _sig_arm_controls(self) -> tuple:
         return (
             tuple(self._arms()),
             tuple(sorted(self.control_enabled().items())),
             self._gripper_disabled(),
+            self._zero_force_disabled(),
+            self.view.force_zero,
             self.task_name,
         )
 
@@ -434,15 +463,59 @@ class DashboardPage:
                             disabled=disabled or not self.task_name or not enabled,
                             on_click=lambda _e, a=arm: self.command(
                                 self.registry.move_home, a.side, self.task_name,
-                                done=f"Moving {a.name} to the {self.task_name} home", icon="🏠",
+                                done=f"Go home requested for {a.name} · {self.task_name}", icon="🏠",
                             ),
                             help=(
-                                f"Move {arm.name} ({arm.side}) to the selected task's home pose "
-                                "(collection.start_qpos) with Flexiv's MoveJ, then release it. "
-                                "Needs a selected task and this arm's control enabled; only while "
-                                "no episode is running."
+                                f"Move {arm.name} ({arm.side}) to the selected task’s home pose "
+                                "(collection.start_qpos). The planner uses the rig calibration "
+                                "to check the whole route for collisions, singularities and joint "
+                                "limits. Requires an idle session and control enabled for this arm."
                             ),
                         )
+            if {arm.side for arm in arms} == {"left", "right"}:
+                stx.button(
+                    "Zero both force sensors", key="zero_ft_sensors",
+                    disabled=self._zero_force_disabled(),
+                    on_click=self._confirm_zero_force,
+                    help="Zero both wrist force and torque readings while the real arms are idle.",
+                )
+                result = self.view.force_zero
+                if result:
+                    kind = {"done": "success", "failed": "error"}.get(result["status"], "info")
+                    stx.alert(kind, stx.safe(result["message"]))
+
+    async def _confirm_zero_force(self) -> None:
+        if self._zero_force_disabled():
+            return
+        before = self.view
+        with ui.dialog() as dialog, stx.dialog("Zero both force sensors?", "⚖️", dialog.close):
+            stx.markdown(
+                "Confirm **both arms are stationary**, both grippers are empty and neither "
+                "tool is touching anything. Keep clear until zeroing finishes."
+            )
+            stx.caption(
+                "The servos may enable. Zeroing sends no arm or gripper motion commands "
+                "and leaves the tool profiles unchanged."
+            )
+            cancel, confirm = stx.columns(2)
+            with cancel:
+                stx.button("Cancel", key="zero_ft_cancel", on_click=dialog.close)
+            with confirm:
+                stx.button(
+                    "Confirm and zero", key="zero_ft_confirm", kind="primary",
+                    on_click=lambda: dialog.submit(True),
+                )
+        confirmed = await dialog
+        if not dialog.is_deleted:
+            dialog.delete()
+        if confirmed is not True:
+            return
+        if self._zero_force_disabled() or (before.run_id, before.run_seq) != (
+            self.view.run_id, self.view.run_seq
+        ):
+            self.fail("Session changed. Check both arms again before zeroing.")
+            return
+        await self.command(self.registry.zero_ft_sensors, unloaded=True)
 
     def _toggle_arm(self, side: str) -> None:
         self.arm_selected[side] = not self.arm_selected.get(side, False)
@@ -588,6 +661,7 @@ class DashboardPage:
             self.skill_rename, self.skill_delete, self.feedback,
             None if active is None else (active.run_id, active.status, active.phase),
             self.policy_info_key, self.policy_info is not None,
+            self.skill_panel.problem(), self._review_launch(),
         )
 
     def _build_run_rows(self) -> None:
@@ -595,9 +669,7 @@ class DashboardPage:
         task = self.task
         rig = self.rig
         control_enabled = self.control_enabled()
-        collection_launchable = (
-            view.state == "viewing" and not view.cameras_down and not view.arms_down
-        )
+        collection_launchable = view.state == "viewing" and not view.arms_down
         switching = view.run_active
         reset_info = logic.reset_skill_for_task(task, self._skills_cache)
         reset_skill_name = None if task is None else getattr(task, "reset_skill", None)
@@ -733,8 +805,7 @@ class DashboardPage:
         _required_cameras, camera_error = camera_requirement(
             self.policy_info if server_key is not None else None, _cameras.rig_camera_ids(),
         )
-        # Controls that belong to the selected server, when it has any. So far
-        # only the skill server does: which skill it runs, with which arguments.
+        # The skill server accepts a rollout profile or a one-shot skill.
         if policy is None and configured is None and port_error is None:
             try:  # "default": the task's own policy config names the server
                 configured = eval_policy_endpoint(
@@ -784,7 +855,7 @@ class DashboardPage:
                 disabled=(
                     task is None or not (logic.eval_launchable(view) or switching)
                     or port_error is not None or auto_error is not None or auto_pending
-                    or camera_error is not None or skill_problem is not None
+                    or skill_problem is not None
                 ),
                 on_click=lambda _e: self._launch_eval(
                     switching, policy, host, port, auto_key,
@@ -957,7 +1028,7 @@ class DashboardPage:
     ) -> None:
         """Start an eval. ``auto`` goes to the session as-is: the daemon asks the
         server and picks the profile; what this page shows is only a preview.
-        ``launch`` (a skill server run) names the skill and its arguments."""
+        ``launch`` names the rollout profile or one-shot skill and its arguments."""
         if auto_key is not None:
             policy = logic.AUTO_POLICY
         extra = {"launch": launch} if launch is not None else {}
@@ -1195,6 +1266,22 @@ class DashboardPage:
             ),
         )
 
+    def _review_launch(self) -> str | None:
+        """Match the local skill server's launch to this eval, even across quick restarts."""
+        view, panel = self.view, self.skill_panel
+        if view.state != "eval" or not view.run_id or not panel.base or not panel.status:
+            return None
+        current = panel.status.get("current")
+        if not isinstance(current, dict) or not local_runtime(panel.base, panel.status):
+            return None
+        if (current.get("run_id") != view.run_id
+                or current.get("agent_mode") != "continuous" or current.get("task") != view.task
+                or not isinstance(current.get("started"), (float, int)) or view.run_started_ts is None
+                or current["started"] < view.run_started_ts):
+            return None
+        launch = current.get("launch_id")
+        return launch if isinstance(launch, str) and LAUNCH_ID.fullmatch(launch) else None
+
     def _build_run_stop(self) -> None:
         active = self.snap.active
         if active is None:
@@ -1206,8 +1293,9 @@ class DashboardPage:
             )
         else:
             label = "■ Stop [Space / Pedal]"
-        # Streamlit renders this from a fragment, which owns a container of its own.
-        with stx.container():
+        launch = self._review_launch() if active.phase == "eval" and not stopping else None
+        view = self.view
+        with stx.container(key="run_stop_actions" if launch else None, horizontal=bool(launch), align="center"):
             stx.button(
                 label, key="collection_stop" if active.phase == "collection" else "run_stop",
                 disabled=stopping,
@@ -1217,6 +1305,14 @@ class DashboardPage:
                     "video finalization can take a while."
                 ),
             )
+            if launch:
+                stx.button(
+                    "Cancel", key="run_cancel", width="content", flex0=True,
+                    on_click=lambda _e: self.command(
+                        self.registry.cancel_eval, view.run_id, view.run_seq, launch,
+                    ),
+                    help="Stop and save this episode without sending it to the reviewer.",
+                )
 
     # -- platform controls -----------------------------------------------------------
 
@@ -1343,11 +1439,11 @@ class DashboardPage:
 
     def _sig_services(self) -> tuple:
         view = self.view
-        return (view.run_active or view.pending is not None, view.state == "down", view.message)
+        return (view.busy, view.state, view.message)
 
     def _build_session_services(self) -> None:
         view = self.view
-        busy = view.run_active or view.pending is not None
+        busy = view.busy
         with stx.container("session_service_controls", border=True):
             stx.markdown("**Session services**")
             stx.caption(
@@ -1368,7 +1464,11 @@ class DashboardPage:
                     on_click=lambda _e: self._session_service(restart=True),
                     help="Reload all configuration and reconnect the current rig in viewing mode.",
                 )
-            if busy:
+            if view.state == "zeroing_force":
+                stx.caption("Wait for force sensor zeroing to finish before changing services.")
+            elif view.state == "moving_home":
+                stx.caption("Wait for Go home to finish or stop it before changing services.")
+            elif busy:
                 stx.caption("Stop the run and wait for saving to finish before changing services.")
             elif view.state == "down":
                 stx.caption(stx.safe(view.message or "Session services are stopped."))
@@ -1378,7 +1478,7 @@ class DashboardPage:
             if not restart:
                 return self.registry.stop_session()
             view = self.registry.session_view()
-            if view.run_active or view.pending is not None:
+            if view.busy:
                 return False
             _arms.reset()
             _cameras.reset()
@@ -1418,7 +1518,7 @@ class DashboardPage:
                 with stx.container(horizontal=True, justify="left", align="center"):
                     stx.markdown(f"#### {title}", width="content", flex0=True)
                     self.slots.append(Slot(
-                        lambda: self.view.run_active,
+                        lambda: self.view.busy,
                         lambda service=service, key=key: self._build_restart_button(service, key),
                     ))
                 self.slots.append(Slot(
@@ -1430,7 +1530,7 @@ class DashboardPage:
 
     def _section_message(self, section: str) -> str | None:
         message = self.view.message
-        if message and logic.service_message_section(message) == section:
+        if message and not self._home_status() and logic.service_message_section(message) == section:
             return message
         return None
 
@@ -1446,7 +1546,7 @@ class DashboardPage:
             "cameras": "Kill and respawn only the configured camera nodes.",
         }
         stx.button(
-            "↻", key=key, width="content", flex0=True, disabled=self.view.run_active,
+            "↻", key=key, width="content", flex0=True, disabled=self.view.busy,
             on_click=lambda _e: self._restart_service(service),
             help=descriptions[service] + " Disabled while a run is active.",
         )
@@ -1465,14 +1565,14 @@ class DashboardPage:
 
     def _sig_arm_rows(self) -> tuple:
         health = self.snap.health
-        return (health.arm_error, health.arms, self.view.run_active)
+        return (health.arm_error, health.arms, self.view.busy)
 
     def _build_arm_rows(self) -> None:
         health = self.snap.health
         if health.arm_error:
             stx.alert("warning", stx.safe(health.arm_error), "🛠️")
             return
-        run_active = self.view.run_active
+        busy = self.view.busy
         for status in health.arms:
             side = status.info.side
             cells = stx.columns([5, 1], valign="center")
@@ -1480,7 +1580,7 @@ class DashboardPage:
                 stx.markdown(logic.arm_row_markdown(status))
             with cells[1]:
                 stx.button(
-                    "↻", key=f"arm_reconnect::{side}", width="content", disabled=run_active,
+                    "↻", key=f"arm_reconnect::{side}", width="content", disabled=busy,
                     on_click=lambda _e, side=side: self.command(
                         self.registry.reconnect_arm, side,
                         done=f"Reconnecting arm {side}…", icon="🔁",
@@ -1580,7 +1680,10 @@ class DashboardPage:
 
     def _build_run_status(self) -> None:
         view = self.view
-        if view.message and logic.service_message_section(view.message) is None:
+        if view.state == "moving_home":
+            return
+        if (view.message and not self._home_status() and view.message != (view.force_zero or {}).get("message")
+                and logic.service_message_section(view.message) is None):
             stx.alert("warning", stx.safe(view.message), "⚠️")
         if view.pending:
             pending_phase = view.pending.get("phase") or "?"
@@ -1605,9 +1708,9 @@ class DashboardPage:
                 if view.cameras_down:
                     stx.alert(
                         "warning",
-                        "Waiting on camera(s): **" + ", ".join(view.cameras_down) + "** — "
-                        "retried automatically; launches are disabled until every rig "
-                        "camera streams (replug/fix, or pick a rig without it).",
+                        "Unavailable cameras **" + ", ".join(view.cameras_down) + "**. "
+                        "Retrying automatically. New runs record available views separately. "
+                        "Policies that need a missing view may fail.",
                         "📷",
                     )
                     for name in view.cameras_down:
@@ -1630,6 +1733,8 @@ class DashboardPage:
                         "arm publishes again." + _last_seen_note(view.arms_down),
                         "🦾",
                     )
+            elif view.state == "zeroing_force":
+                stx.alert("info", "Zeroing both force sensors. Keep both arms free of contact.")
             elif view.state == "starting":
                 stx.alert("info", "⏳ Session starting — arms and cameras coming up…")
             else:

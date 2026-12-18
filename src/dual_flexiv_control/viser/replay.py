@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..datasets import EpisodeRef
+from ..lerobot_local import local_lerobot
 from .scene import RobotScene
 
 log = logging.getLogger(__name__)
@@ -70,13 +71,9 @@ def _ref(ds_info_or_ref, episode_index: int | None = None) -> EpisodeRef:
 
 def read_episode(ds_info, episode_index: int | None = None):
     """Read one local LeRobot episode using its stored column-name layout."""
-    from ..dashboard.storage import _hub_offline
-
     ref = _ref(ds_info, episode_index)
-    with _hub_offline():
-        from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-        dataset = LeRobotDataset(ref.repo_id, root=ref.dataset_path)
+    with local_lerobot() as open_dataset:
+        dataset = open_dataset(ref.repo_id, root=ref.dataset_path)
         row = dataset.meta.episodes[ref.episode_index]
         lo, hi = int(row["dataset_from_index"]), int(row["dataset_to_index"])
         features = dataset.meta.features

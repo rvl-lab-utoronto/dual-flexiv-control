@@ -129,7 +129,7 @@ def test_projected_episode_loader_skips_feature_statistics(tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from dual_flexiv_control.collection.recorder import _load_projected_episodes
+    from dual_flexiv_control.lerobot_local import load_projected_episodes
 
     path = tmp_path / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
     path.parent.mkdir(parents=True)
@@ -150,12 +150,40 @@ def test_projected_episode_loader_skips_feature_statistics(tmp_path):
         path,
     )
 
-    episodes = _load_projected_episodes(tmp_path)
+    episodes = load_projected_episodes(tmp_path)
 
     assert len(episodes) == 1
     assert episodes[0]["dataset_to_index"] == 12
     assert episodes[0]["meta/episodes/file_index"] == 0
     assert all(not name.startswith("stats/") for name in episodes.column_names)
+
+
+def embed_images(rows):
+    """Stand in for the module-level helper used by older LeRobot writers."""
+    return f"embedded {rows}"
+
+
+def test_image_map_bypass_is_local_and_restored_on_failure():
+    from dual_flexiv_control.collection.recorder import _skip_lerobot_image_embedding
+
+    class Dataset:
+        def __init__(self, **meta):
+            self.meta = SimpleNamespace(**meta)
+
+        def save_episode(self, *, rows="frames"):
+            return embed_images(rows)
+
+    video = Dataset(image_keys=[])
+    image = Dataset(image_keys=["camera"])
+    with pytest.raises(OSError, match="save failed"), _skip_lerobot_image_embedding(video):
+        assert video.save_episode() == "frames"
+        assert image.save_episode() == "embedded frames"
+        raise OSError("save failed")
+    assert video.save_episode() == "embedded frames"
+    for dataset in (image, Dataset()):
+        with _skip_lerobot_image_embedding(dataset) as skipped:
+            assert not skipped
+            assert dataset.save_episode() == "embedded frames"
 
 
 def test_shared_episode_recorder_enriches_and_commits_depth(tmp_path):
@@ -296,6 +324,9 @@ def test_evaluation_metadata_keeps_operator_result_in_dfc_metrics():
     assert evaluation_metadata(**common, success=False)["metrics"] == {
         "success": False
     }
+    assert evaluation_metadata(**common, success=False, success_source="policy")["metrics"] == {
+        "success": False, "success_source": "policy"
+    }
     assert evaluation_metadata(**common)["metrics"] == {}
 
 
@@ -324,11 +355,18 @@ def test_a_failed_rollouts_episode_is_marked_with_the_reason():
     assert marked["metrics"] == {}  # not a trial: nobody but a person labels it
     plain = evaluation_metadata(**common)
     assert plain["rollout"]["failed"] is False and plain["rollout"]["failure"] is None
+    assert plain["rollout"]["target_timesteps"] == 100
+    policy_cfg.skill = SimpleNamespace(continuous=True)
+    continuous = evaluation_metadata(**{**common, "timesteps": 200, "completed": True})
+    assert continuous["rollout"]["target_timesteps"] is None
+    assert continuous["rollout"]["recorded_timesteps"] == 200
+    assert continuous["rollout"]["completed"] is False
 
 pytest.importorskip("lerobot")
 
 
-def test_eval_episode_metadata_roundtrip(tmp_path):
+@pytest.mark.parametrize("empty_root", [False, True])
+def test_eval_episode_metadata_roundtrip(tmp_path, empty_root):
     from types import SimpleNamespace
 
     from dual_flexiv_control.collection import LeRobotRecorder
@@ -336,6 +374,9 @@ def test_eval_episode_metadata_roundtrip(tmp_path):
     from dual_flexiv_control.dashboard import storage
 
     cfg = SimpleNamespace(repo_id="dfc/eval", frequency_hz=15)
+    if empty_root:
+        # A stale reader recreated the source directory after Storage moved it.
+        (tmp_path / cfg.repo_id).mkdir(parents=True)
     recording = SimpleNamespace(
         root=str(tmp_path),
         image_writer_processes=0,
@@ -380,6 +421,20 @@ def test_eval_episode_metadata_roundtrip(tmp_path):
     assert stored_episode.metadata["policy"]["name"] == "openpi"
     assert stored_episode.metadata["metrics"]["success"] is False
     assert stored_episode.recorded_at
+
+
+def test_recorder_refuses_nonempty_root_without_meta(tmp_path):
+    from dual_flexiv_control.collection import LeRobotRecorder, RecorderUnavailable
+    from dual_flexiv_control.configs import RecordingCfg
+
+    cfg = SimpleNamespace(repo_id="dfc/eval", frequency_hz=15)
+    root = tmp_path / cfg.repo_id
+    root.mkdir(parents=True)
+    marker = root / ".keep"
+    marker.write_text("preserve me")
+    with pytest.raises(RecorderUnavailable, match="leaving it untouched"):
+        LeRobotRecorder(cfg, RecordingCfg(root=str(tmp_path)), {}, dataset_kind="eval")
+    assert marker.read_text() == "preserve me"
 
 
 def _cfg_and_features(root, repo_id):
@@ -496,8 +551,37 @@ def test_recorder_never_deletes_complete_dataset_when_resume_off(tmp_path):
     assert os.path.isfile(os.path.join(dataset_dir, "meta", "info.json"))
 
 
-def test_recorder_recreates_corrupt_leftover_then_resumes(tmp_path):
+def test_image_recording_embeds_png_bytes_in_parquet(tmp_path):
+    import pyarrow.parquet as pq
+
     from dual_flexiv_control.collection import LeRobotRecorder
+
+    cfg, builder = _cfg_and_features(str(tmp_path), "dual_flexiv/stills")
+    cfg.recording.video = builder.video = False
+    rec = LeRobotRecorder(cfg.task.collection, cfg.recording, builder.features())
+    try:
+        _record_episode(rec, builder, cfg, ep=0)
+    finally:
+        rec.finalize()
+
+    table = pq.read_table(tmp_path / "dual_flexiv/stills/data")
+    images = table[builder.image_keys[0]].to_pylist()
+    assert len(images) == 5
+    assert all(image["bytes"].startswith(b"\x89PNG") for image in images)
+
+
+def test_recorder_recreates_corrupt_leftover_then_resumes(tmp_path, monkeypatch):
+    from dual_flexiv_control.collection import LeRobotRecorder
+
+    def unexpected_image_map(*args, **kwargs):
+        pytest.fail("video-only saves should never map image embedding over frame rows")
+
+    def unexpected_full_load(root):
+        pytest.fail(f"recorder loaded all episode statistics at {root}")
+
+    monkeypatch.setattr("lerobot.datasets.io_utils.embed_table_storage", unexpected_image_map)
+    monkeypatch.setattr("lerobot.datasets.dataset_metadata.load_episodes", unexpected_full_load)
+    monkeypatch.setattr("lerobot.datasets.dataset_writer.load_episodes", unexpected_full_load)
 
     root = str(tmp_path)
     cfg, builder = _cfg_and_features(root, "dual_flexiv/collected")

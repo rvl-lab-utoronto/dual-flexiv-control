@@ -2,20 +2,8 @@ defaults:
   - stream
   - _self_
 
-# Wooden Jenga: feel every reachable block, then take the loosest one out.
-#
-# A streaming policy: the program (policy/programs/wooden_jenga.py) runs outside
-# the control service, sends joint targets at 100 Hz and reads the arm's force
-# on every one. Start it first, then this eval (docs/wooden-jenga.md):
-#
-#   python examples/run_code_policy_stream.py <runtime_dir> <parameters.json> \
-#       --program wooden_jenga --policy wooden_jenga
-#   dual-flexiv-control rig=right_wrist runtime.phase=eval policy=wooden_jenga task=wooden_jenga
-#
-# This policy asks for two extra streams, produced only while a run of it is
-# active (docs/policy-streams.md): Fast-FoundationStereo depth for the static
-# camera and for the wrist camera. They need the fast stereo server
-# (docs/perception-servers.md); `url` below is where serve.sh puts it.
+# Historical stream preset for archived single-arm recordings.
+# Use the two bimanual skill launches documented in docs/wooden-jenga.md.
 name: wooden_jenga
 kind: stream
 

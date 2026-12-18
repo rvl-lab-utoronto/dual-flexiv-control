@@ -14,8 +14,10 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -27,6 +29,21 @@ from .interfaces.factr.interface import factr_telemetry_stream_name
 from .interfaces.factr.interface import raw_factr_stream_name
 from .proprio import GRIPPER_STATE_SIGNAL
 from .visualization import default_stream_names as visualization_stream_names
+
+if TYPE_CHECKING:
+    from .collection.provenance import RecordingProvenance
+
+
+def configured_full_rate_stream_names(arms, factr) -> list[str]:
+    """Numeric producer streams shared by demonstrations and evaluations."""
+    names = []
+    for side, arm in arms.items():
+        names.extend(f"{side}/{signal}" for signal in arm.streams)
+        if arm.gripper.enabled:
+            names.append(f"{side}/{GRIPPER_STATE_SIGNAL}")
+        if factr is not None and side in factr.servers:
+            names.extend((factr_stream_name(side), raw_factr_stream_name(side)))
+    return list(dict.fromkeys(names))
 
 
 def configured_visualization_stream_names(arms, cameras, factr) -> list[str]:
@@ -334,6 +351,7 @@ class LiveVisualizationSidecar:
                         "-i", "pipe:0",
                         "-an",
                         "-c:v", "ffv1",
+                        "-threads", "1",
                         "-pix_fmt", "gray16le",
                         "-f", "matroska",
                         str(self.temp_dir / filename),
@@ -368,9 +386,11 @@ class LiveVisualizationSidecar:
             for name, (filename, source_dtype, shape) in stream_specs.items()
         }
         self._tick_timestamps: list[int] = []
-        self._pending: tuple[
-            dict[str, bytes], dict[str, tuple[int, bool]], int
-        ] | None = None
+        # At most one frame in flight and one staged for rollback. Never let
+        # slow disk I/O grow an unbounded backlog or silently skip frames.
+        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="depth")
+        self._writing = None
+        self._pending = None
         self._closed = False
         self._committed = False
 
@@ -411,7 +431,7 @@ class LiveVisualizationSidecar:
         # now enter the stateful encoder. Keep this frame staged until its own row
         # succeeds (or rollback_last_frame drops it).
         self._commit_pending_frame()
-        encoded: dict[str, bytes] = {}
+        frames = {}
         frame_records: dict[str, tuple[int, bool]] = {}
         for name, entry in self.stream_metadata.items():
             samples = snapshot.get(name)
@@ -432,18 +452,9 @@ class LiveVisualizationSidecar:
                         f"expected {expected} for shape {shape}"
                     )
                 depth = depth.reshape(shape)
-            millimetres = np.zeros(shape, dtype=self.STORAGE_DTYPE)
-            convertible = (
-                np.isfinite(depth)
-                & (depth > 0.0)
-                & (depth <= np.iinfo(np.uint16).max * self.SCALE_TO_METRES)
-            )
-            millimetres[convertible] = np.rint(
-                depth[convertible] / self.SCALE_TO_METRES
-            ).astype(self.STORAGE_DTYPE)
-            encoded[name] = millimetres.tobytes(order="C")
+            frames[name] = depth.copy()
             frame_records[name] = (timestamp_ns, value is not None)
-        self._pending = (encoded, frame_records, int(tick_timestamp_ns))
+        self._pending = (frames, frame_records, int(tick_timestamp_ns))
 
     def rollback_last_frame(self) -> None:
         if self._closed:
@@ -470,13 +481,21 @@ class LiveVisualizationSidecar:
     def _commit_pending_frame(self) -> None:
         if self._pending is None:
             return
-        encoded, frame_records, tick_timestamp_ns = self._pending
-        for name, payload in encoded.items():
+        if self._writing is not None:
+            self._writing.result()
+        self._writing = self._writer.submit(self._encode, *self._pending)
+        self._pending = None
+
+    def _encode(self, frames, frame_records, tick_timestamp_ns):
+        for name, depth in frames.items():
+            valid = (depth > 0) & (depth <= np.float32(65.535))
+            depth[~valid] = 0
+            millimetres = np.rint(depth * 1000).astype(self.STORAGE_DTYPE)
             process = self._encoders[name]
             if process.poll() is not None or process.stdin is None:
                 raise self._encoder_error(name, process)
             try:
-                self._write_all(process.stdin, payload)
+                self._write_all(process.stdin, millimetres.tobytes())
             except (BrokenPipeError, OSError) as exc:
                 raise self._encoder_error(name, process) from exc
         self._tick_timestamps.append(tick_timestamp_ns)
@@ -484,7 +503,6 @@ class LiveVisualizationSidecar:
             record = self._stream_records[name]
             record["timestamps_ns"].append(timestamp_ns)
             record["valid"].append(valid)
-        self._pending = None
 
     def _finish_encoders(self) -> None:
         for process in self._encoders.values():
@@ -524,6 +542,9 @@ class LiveVisualizationSidecar:
         if self._closed:
             return
         self._commit_pending_frame()
+        self._writer.shutdown(wait=True)
+        if self._writing is not None:
+            self._writing.result()
         self._finish_encoders()
         manifest = {
             "format": self.FORMAT,
@@ -552,6 +573,7 @@ class LiveVisualizationSidecar:
         try:
             if not self._closed:
                 self._pending = None
+                self._writer.shutdown(wait=True)
                 self._abort_encoders()
                 self._closed = True
         finally:
@@ -569,6 +591,7 @@ class EpisodeRecorder:
         *,
         depth_stream_metadata: dict | None = None,
         full_rate_sources=None,
+        provenance: RecordingProvenance | None = None,
         run_id: str = "",
         fps: float = 15.0,
     ) -> None:
@@ -576,6 +599,7 @@ class EpisodeRecorder:
         self.live_schema = live_schema
         self.depth_stream_metadata = dict(depth_stream_metadata or {})
         self.full_rate_sources = full_rate_sources
+        self.provenance = provenance
         self.run_id = str(run_id)
         self.fps = float(fps)
         self._sidecar: LiveVisualizationSidecar | None = None
@@ -597,6 +621,7 @@ class EpisodeRecorder:
         live_stream_aliases: dict[str, str] | None = None,
         derived_stream_shapes: dict[str, tuple[int, ...]] | None = None,
         full_rate_sources=None,
+        provenance: RecordingProvenance | None = None,
     ) -> "EpisodeRecorder":
         # Local import keeps the shared top-level module independently importable:
         # ``collection.__init__`` re-exports its loop, and that loop consumes this
@@ -645,6 +670,7 @@ class EpisodeRecorder:
             schema,
             depth_stream_metadata=depth_metadata,
             full_rate_sources=full_rate_sources,
+            provenance=provenance,
             run_id=run_id,
             fps=float(cfg.frequency_hz),
         )
@@ -717,32 +743,29 @@ class EpisodeRecorder:
             live_values=live_values,
             tick_timestamp_ns=tick_ns,
         )
-        sidecar = self._ensure_sidecar()
-        if sidecar is not None:
-            try:
+        try:
+            # Establish the first sensor cursors before video encoders start.
+            # The next drain will include samples published during startup.
+            full_rate_sidecar = self._ensure_full_rate_sidecar(tick_ns)
+            if full_rate_sidecar is not None:
+                full_rate_sidecar.capture()
+            sidecar = self._ensure_sidecar()
+            if sidecar is not None:
                 sidecar.add_frame(live_snapshot or {}, tick_ns)
-            except Exception as exc:
-                # A stateful encoder cannot be repaired after a pipe/codec
-                # failure. Poison the episode so finalization discards the
-                # corresponding LeRobot buffer instead of saving misaligned data.
-                self._failed = exc
-                raise
+        except Exception as exc:
+            # A failed sidecar would leave the episode incomplete. Discard
+            # the paired LeRobot buffer on save.
+            self._failed = exc
+            raise
         try:
             self.sink.add_frame(enriched)
         except Exception:
             if sidecar is not None:
                 sidecar.rollback_last_frame()
+            if not self._frames_in_episode and full_rate_sidecar is not None:
+                full_rate_sidecar.discard()
+                self._full_rate_sidecar = None
             raise
-        full_rate_sidecar = self._ensure_full_rate_sidecar(tick_ns)
-        if full_rate_sidecar is not None:
-            try:
-                full_rate_sidecar.capture()
-            except Exception as exc:
-                # Missing high-rate telemetry must not silently produce a partial
-                # sidecar advertised as complete. Poison this episode just like a
-                # failed depth encoder and discard it transactionally on save.
-                self._failed = exc
-                raise
         self._frames_in_episode += 1
 
     def add_synchronized_frame(self, frame: dict, **kwargs) -> None:
@@ -757,6 +780,8 @@ class EpisodeRecorder:
                 "recording episode discarded after an auxiliary sidecar failed"
             ) from failure
         episode_metadata = dict(metadata or {})
+        if self.provenance is not None:
+            self.provenance.annotate(episode_metadata)
         sidecar = self._sidecar
         full_rate_sidecar = self._full_rate_sidecar
         if sidecar is not None:
@@ -790,6 +815,26 @@ class EpisodeRecorder:
                 "streams": full_rate_sidecar.stream_counts,
                 "lerobot_fps": self.fps,
             }
+            if full_rate_sidecar.controller_events:
+                from .control.dynamic import MAX_FORCE_N, MAX_ROTATION_RAD, MAX_TRAVEL_M, force_limits
+
+                control = episode_metadata.setdefault("control", {})
+                control["events"] = full_rate_sidecar.controller_events
+                control["force_frame"] = "WORLD"
+                control["controller_protocol"] = 1
+                if "coeffs" in control:
+                    control["force_limits"] = {
+                        **force_limits(control["coeffs"]),
+                        "max_command_norm_N": MAX_FORCE_N,
+                        "max_travel_m": MAX_TRAVEL_M,
+                        "max_rotation_rad": MAX_ROTATION_RAD,
+                    }
+                for event in control["events"]:
+                    if event["mode"] == "joint_impedance":
+                        relative = event["event"] == "requested" or control.get("sim")
+                        event["stiffness_unit"] = "startup_scale" if relative else "Nm/rad"
+                    else:
+                        event["stiffness_unit"] = ["N/m"] * 3 + ["Nm/rad"] * 3
         self.sink.save_episode(episode_metadata)
         if sidecar is not None:
             sidecar.commit()

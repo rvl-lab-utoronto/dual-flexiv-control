@@ -53,6 +53,8 @@ CERTIFY_TOLERANCE_M = 1e-4
 FLAT_THICKNESS_M = 0.002
 #: Gripper widths sampled for the finger envelope when the width is unknown [m].
 _ENVELOPE_WIDTHS = np.linspace(0.0, geometry.GRIPPER_OPEN_M, 11)
+#: Exact GN01 tool parts eligible for the controller's table clearance.
+_FINGERTIPS = frozenset(("gripper left finger tip", "gripper right finger tip"))
 
 
 class MeshCollisionError(RuntimeError):
@@ -271,6 +273,8 @@ class RigCollision:
     ``floor_m``: the least clearance kept by every pair except those with a
     ``floor_exempt`` static object (default: the table) and the task boxes,
     whatever ``clearance_m`` is; the static margins still go on top.
+    ``fingertip_table_clearance_m`` overrides the base clearance only for
+    GN01 fingertip hulls paired with the fixed table. By default it is unset.
 
     Task objects a program names per call (a tower, a box to place into) go in
     with :meth:`set_boxes`: up to ``task_box_slots`` boxes per arm, held in a
@@ -281,7 +285,7 @@ class RigCollision:
     def __init__(self, arm, *, tools: dict, static_camera=None, boxes=(), clearance_m=0.005,
                  static_margins=None, hulls_path: str | Path = HULLS, sides=("left", "right"),
                  task_box_slots: int = 16, pedestal: bool = True, floor_m: float = 0.0,
-                 floor_exempt=("table",)):
+                 floor_exempt=("table",), fingertip_table_clearance_m: float | None = None):
         import pinocchio as pin
 
         from . import rig_model
@@ -290,6 +294,11 @@ class RigCollision:
         self.clearance = float(clearance_m)
         if not math.isfinite(self.clearance) or self.clearance <= 0:
             raise MeshCollisionError("clearance_m must be finite and positive")
+        if fingertip_table_clearance_m is not None:
+            fingertip_table_clearance_m = float(fingertip_table_clearance_m)
+            if not math.isfinite(fingertip_table_clearance_m) or fingertip_table_clearance_m <= 0:
+                raise MeshCollisionError("fingertip_table_clearance_m must be finite and positive")
+        self.fingertip_table_clearance_m = fingertip_table_clearance_m
         self.hulls_path = Path(hulls_path)
         library = load_library(self.hulls_path)
         static_margins = dict(static_margins or {})
@@ -324,6 +333,7 @@ class RigCollision:
 
         # ---- geometry
         gm = pin.GeometryModel()
+        fingertips = set()
         self._owner, self._link, self._static_name, self._reach_vec = [], [], [], []
         links = [arm.base_link, *(j.child for j in arm.joints)]
 
@@ -352,7 +362,9 @@ class RigCollision:
                 raise MeshCollisionError(f"no collision hulls for {sorted(missing)}")
             for name, verts in tool_parts(library, tools.get(side, Tool(gripper=False)), side):
                 for k, v in enumerate(verts):
-                    add(f"{side}.{name}#{k}", side, arm.tip_link, np.eye(4), v)
+                    index = add(f"{side}.{name}#{k}", side, arm.tip_link, np.eye(4), v)
+                    if name in _FINGERTIPS:
+                        fingertips.add(index)
         for k, v in enumerate(_vertices(library["pedestal"]) if pedestal else ()):
             add(f"pedestal#{k}", None, None, np.eye(4), v, "pedestal")
         if static_camera is not None:
@@ -423,9 +435,15 @@ class RigCollision:
         self._pairs = np.array([(p.first, p.second) for p in gm.collisionPairs], dtype=int)
         self._margin = np.full(len(self._pairs), self.clearance)
         for k, (a, b) in enumerate(self._pairs):
+            # Task boxes have no static name, even if a caller labels one "table".
+            if fingertip_table_clearance_m is not None and (
+                (a in fingertips and self._static_name[b] == "table")
+                or (b in fingertips and self._static_name[a] == "table")
+            ):
+                self._margin[k] = fingertip_table_clearance_m
             exempt = any(g in self._slot_side or self._static_name[g] in floor_exempt for g in (a, b))
             if not exempt:
-                self._margin[k] = max(self.clearance, floor)
+                self._margin[k] = max(self._margin[k], floor)
             for g in (a, b):
                 if self._static_name[g] is not None:
                     self._margin[k] += static_margins.get(self._static_name[g], 0.0)
@@ -633,13 +651,16 @@ class RigCollision:
     def coverage(self) -> dict:
         names = {n for n in self._static_name if n}
         names |= {spec[0] for spec in self._slot_spec.values()}
-        return {
+        result = {
             "geometry": "convex hulls of the meshes (Pinocchio + coal)", "hull_file": str(self.hulls_path),
             "hulls": len(self._owner) - len(self._slot_side), "pairs": int(self._active.sum()),
             "static": sorted(names), "task_boxes": len(self._slot_spec),
             "arms": list(self.sides), "clearance_m": self.clearance,
             "motions": "certified (conservative advancement)", "keep_out_volumes": 0,
         }
+        if self.fingertip_table_clearance_m is not None:
+            result["fingertip_table_clearance_m"] = self.fingertip_table_clearance_m
+        return result
 
 
 class ArmCollisionWorld:
@@ -697,7 +718,8 @@ class ArmCollisionWorld:
 # --------------------------------------------------------------------------- the rig from its calibration
 
 def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=None,
-                  mount: bool = True, task_box_slots: int = 16, floor_m: float = 0.0) -> RigCollision:
+                  mount: bool = True, task_box_slots: int = 16, floor_m: float = 0.0,
+                  fingertip_table_clearance_m: float | None = None) -> RigCollision:
     """The rig's collision scene from its calibration: the one builder for every user
     (the control service's workspace gate, and programs' planning).
 
@@ -728,5 +750,6 @@ def rig_for_scene(arm, scene: dict, *, sides, clearance_m: float, gripper_sides=
     return RigCollision(
         arm, tools=tools, static_camera=static_camera, boxes=boxes, clearance_m=clearance_m,
         sides=tuple(sides), task_box_slots=task_box_slots, pedestal=mount, floor_m=floor_m,
+        fingertip_table_clearance_m=fingertip_table_clearance_m,
         # The static camera's calibrated pose is known to a few centimetres.
         static_margins={"static camera": rig_model.CAMERA_PAD_M})

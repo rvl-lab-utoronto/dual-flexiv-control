@@ -12,9 +12,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from dual_flexiv_control.configs import StreamPolicyCfg
 from dual_flexiv_control.policy import PolicyUnavailable
 from dual_flexiv_control.policy.stream_gateway import StreamGateway
-from dual_flexiv_control.policy.workspace_gate import WorkspaceGate
+from dual_flexiv_control.policy.workspace_gate import TargetRefusal, WorkspaceGate
 from dual_flexiv_control.policy.workspace_gate import WorkspaceGateError
 from dual_flexiv_control.policy.workspace_gate import load_scene
 from dual_flexiv_control.streams.ring import Samples
@@ -53,6 +54,7 @@ def gate(tmp_path):
 def test_a_clear_target_passes_and_the_table_blocks_with_a_plain_reason(gate):
     assert gate.check({"right": HOME}) is None
     reason = gate.check({"right": SWUNG})
+    assert isinstance(reason, TargetRefusal)
     assert reason.startswith("right: workspace gate:") and "the table" in reason
     assert "at the target" in reason
     assert gate.coverage["right"]["self_collision"]
@@ -62,6 +64,7 @@ def test_the_motion_to_a_sparse_target_is_checked_too(gate):
     """A target on the far side of the table is clear itself; the way there is not."""
     assert gate.check({"right": PAST}) is None
     reason = gate.check({"right": PAST}, {"right": HOME})
+    assert isinstance(reason, TargetRefusal)
     assert "the table" in reason and "on the way to the target" in reason
 
 
@@ -86,17 +89,93 @@ def _tool_reach():
     return max(float(v[:, 2].max()) for _, hulls in parts for v in hulls)
 
 
-@pytest.mark.parametrize("gap, refused", [(-0.010, True), (0.004, True), (0.006, False)])
-def test_the_gripper_meshes_keep_the_clearance_to_the_table(tmp_path, gap, refused):
+def _table_at_fingertips(tmp_path, gap):
     flange = ArmKinematics().link_poses(HOME)["flange"]
     reach = _tool_reach()
     table = flange.copy()
     table[:3, 3] = (flange @ np.array([0, 0, reach + gap + 0.05, 1.0]))[:3]
-    scene = load_scene(_scene_file(tmp_path, table={"pose": table.tolist(), "size": [0.3, 0.3, 0.1]}))
-    gate = WorkspaceGate(["right"], scene)
+    return _scene_file(tmp_path, table={"pose": table.tolist(), "size": [0.3, 0.3, 0.1]})
+
+
+@pytest.mark.parametrize("gap, refused", [(-.010, True), (.0019, True), (.0021, False), (.004, False), (.006, False)])
+def test_the_gripper_meshes_keep_the_clearance_to_the_table(tmp_path, gap, refused):
+    gate = WorkspaceGate(["right"], load_scene(_table_at_fingertips(tmp_path, gap)))
     reason = gate.check({"right": HOME})
     assert (reason is not None) == refused
     assert reason is None or ("gripper" in reason and "the table" in reason)
+    if refused:
+        assert gate.rig.last_collision_details["clearance_m"] == .002
+        if gap > 0:
+            assert "at least 2 mm" in reason
+
+
+def test_fingertip_clearance_for_motion_between_two_clear_endpoints(tmp_path):
+    gate = WorkspaceGate(["right"], load_scene(_table_at_fingertips(tmp_path, .0019)))
+    swing = np.array([.3, 0, 0, 0, 0, 0, 0])
+    start, goal = {"right": HOME - swing}, {"right": HOME + swing}
+    assert gate.check(start) is None and gate.check(goal) is None
+    reason = gate.check(goal, start)
+    assert "finger tip" in reason and "table" in reason and "on the way" in reason
+    assert gate.rig.last_collision_details["clearance_m"] == .002
+    # A wrist roll holds the tips 2.1 mm from the table throughout.
+    gate = WorkspaceGate(["right"], load_scene(_table_at_fingertips(tmp_path, .0021)))
+    roll = np.array([0, 0, 0, 0, 0, 0, .06])
+    assert gate.check({"right": HOME + roll}, {"right": HOME - roll}) is None
+
+
+@pytest.mark.parametrize("bad", [0., -.002, np.nan, np.inf, .11])
+def test_invalid_fingertip_clearance(bad):
+    with pytest.raises(ValueError, match="workspace_fingertip_table_clearance_m"):
+        StreamPolicyCfg(workspace_fingertip_table_clearance_m=bad)
+
+
+@pytest.mark.parametrize("tip_clearance, refused", [(.002, False), (.005, True)])
+def test_stream_gate_uses_and_records_both_host_clearances(
+        rollout, tmp_path, tip_clearance, refused):  # noqa: F811
+    run = rollout.make(control=("right",), workspace_fingertip_table_clearance_m=tip_clearance)
+    rollout.threads.clear()  # This check only builds a gate, without starting the eval loop.
+    run.policy.session = replace(run.policy.session, workspace_file=str(_table_at_fingertips(tmp_path, .004)))
+    gate = run.policy._workspace_gate(["right"])
+    gate.observe = lambda side: HOME
+    assert (gate.check({"right": HOME}) is not None) == refused
+    assert gate.coverage["right"]["clearance_m"] == .005
+    assert gate.coverage["right"]["fingertip_table_clearance_m"] == tip_clearance
+
+
+def test_calibrated_planner_keeps_five_mm_even_when_the_gate_accepts_four(tmp_path):
+    """The planner keeps its own table floor and separate task-box tolerance."""
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.tools.kinematics import RobotKinematics
+    from dual_flexiv_control.tools.planning import PlanningError, RobotPlanning
+
+    model = ArmKinematics()
+    flange = model.fk(HOME)
+    table = flange.copy()
+    table[:3, 3] += flange[:3, 2] * (_tool_reach() + .004 + .05)
+    path = _scene_file(tmp_path, table={"pose": table.tolist(), "size": [.3, .3, .1]})
+    robot = SimpleNamespace(sides=("right",), results={}, workspace_file=str(path))
+    planner = RobotPlanning(RobotKinematics(robot, model))
+    gate = WorkspaceGate(["right"], load_scene(path))
+    above = flange.copy()
+    above[:3, 3] -= .003 * flange[:3, 2]
+    start = model.ik(above, HOME).q
+    assert gate.check({"right": start}) is None
+    assert gate.check({"right": HOME}) is None
+    assert planner.clear("right", start, clearance_m=.002)[0]
+    assert not planner.clear("right", start, clearance_m=.009)[0]
+    with pytest.raises(PlanningError, match="table") as failure:
+        planner.cartesian_path("right", flange, start=start, obstacles=[], clearance_m=.002)
+    assert failure.value.details["clearance_m"] == gate.clearance_m
+    with pytest.raises(PlanningError, match="table"):
+        planner.joint_path("right", HOME, start=start, obstacles=[], clearance_m=.002)
+    # The same geometry as an explicit task obstacle keeps the caller's tolerance.
+    box = table.copy()
+    box[:3, 3] -= .003 * flange[:3, 2]
+    boxes = [{"pose": box, "size": [.3, .3, .1]}]
+    assert planner.clear("right", start, obstacles=boxes, clearance_m=.002)[0]
+    assert not planner.clear("right", start, obstacles=boxes, clearance_m=.005)[0]
+    gate.close()
 
 
 def test_the_gripper_comes_from_its_meshes_not_calibration_boxes(tmp_path):
@@ -144,6 +223,14 @@ def test_live_controller_limits_are_enforced_before_clipping(tmp_path):
     try:
         assert gate.check({"right": HOME}) is None
         assert "controller and URDF soft bounds" in gate.check({"right": HOME + 0.08})
+        target = HOME.copy()
+        target[[0, 6]] = [-0.05, 0.05]
+        assert gate.check({"right": target}) is None
+        target[[0, 6]] = [-0.050005, 0.050005]
+        reason = gate.check({"right": target})
+        assert reason.startswith("right: outside the joint limits")
+        assert "joint 1 = -0.050005000 rad < lower -0.050000000 rad" in reason
+        assert "joint 7 = 0.050005000 rad > upper 0.050000000 rad" in reason
     finally:
         gate.close()
 
@@ -289,3 +376,37 @@ def test_hardware_requires_a_configured_gate_but_simulation_can_run_without(
 def test_gateway_without_a_gate_is_unchanged():
     gateway = StreamGateway("/unused", sides=["right"], dof={"right": 7})
     assert gateway.workspace_gate is None and gateway.blocked is None
+
+
+def test_ordered_recovery_rechecks_the_full_segment_from_the_last_hold(gate):
+    """Reject a blocked endpoint, then a clear endpoint across the same obstacle."""
+    import time
+    from dual_flexiv_control.policy.lookahead import TargetWindow
+    from dual_flexiv_control.policy.stream_gateway import SkillGateway
+
+    gateway = SkillGateway("unused", skill="test", continuous=True, sides=["right"],
+                           dof={"right": 7}, workspace_gate=gate, max_joint_vel=None,
+                           clock=lambda: 1_000_000_000)
+    gateway.lookahead = window = TargetWindow(gateway, {"right": HOME}, 100, 3)
+    window.start()
+    try:
+        for epoch, target in enumerate([SWUNG, PAST, HOME]):
+            gateway._on_target({"q": {"right": target.tolist()}, "t_ns": gateway._clock(),
+                                "order": [epoch, 1]})
+            deadline = time.monotonic() + 2
+            while True:
+                row = gateway.for_dispatch(-1, {"right": HOME})
+                if row is not None or window.order[0] > epoch:
+                    break
+                assert not gateway.blocked and time.monotonic() < deadline
+                time.sleep(.001)
+            if epoch < 2:
+                assert row is None and gateway.accepted == 0
+                assert gateway.rejected == epoch + 1 and "table" in gateway.last_reject
+                assert ("on the way" if epoch else "at the target") in gateway.last_reject
+            else:
+                np.testing.assert_array_equal(row.q["right"], HOME)
+                window.posted(row)
+        assert window.order == (2, 1) and gateway.blocked is None
+    finally:
+        gateway.close()

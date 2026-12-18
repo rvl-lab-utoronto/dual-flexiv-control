@@ -90,6 +90,9 @@ def episode(tmp_path):
     ep = Episode()
     ep.sides = ["right"]
     sensors = {
+        "left/q": np.zeros(7),
+        "left/gripper": [0.044, 1.5, 0.0],
+        "left/wrench_world": np.full(6, 0.25),
         "right/q": np.zeros(7),
         "right/gripper": [0.044, 1.5, 0.0],
         "right/wrench_world": np.full(6, 0.25),
@@ -145,6 +148,39 @@ def test_docker_skill_error_propagates(snapshot, episode):
     assert "test failure from worker" in str(report["error"])
     assert not report["finished"] and report["rows"] == 0
     assert all(grip is None and force is None for _, grip, force in episode.commands)
+
+
+def test_docker_skill_swaps_both_controllers_independently(snapshot, episode):
+    from test_dynamic_control import PROGRAM, ControlEpisode
+
+    ep = ControlEpisode()
+    ep.streams = episode.streams
+    entry = snapshot.catalog.get("inspect_block")
+    rig = Rig.from_config("bimanual", ep.sides, cameras=entry.images,
+                          depth=list(entry.stream_names.values()), skills=snapshot, workspace_file=None)
+    source = PROGRAM + """
+    robot.set_control_coefficients("left", stiffness_scale=0.6)
+    robot.switch_controller("right", "cartesian_force",
+                            axes=[True, False, False, False, False, False])
+    robot.set_wrench("right", [1, 0, 0, 0, 0, 0])
+    yield from robot.hold(robot.dt)
+    robot.set_wrench("right", [0] * 6)
+    yield from robot.hold(robot.dt)
+    robot.switch_controller("right", "joint_impedance")
+    yield from robot.hold(robot.dt)
+"""
+    report = run_episode(ep, rig, source, "controllers.py", settle_s=0, isolated=("bimanual", entry))
+    assert report["finished"] and report["error"] is None, report["error"]
+    assert report["rows"] == 8  # six program rows, plus two zero-wrench setup rows
+    profiles = [p for _, p in ep.commands if p]
+    active = [p for p in profiles if any(any(v.get("wrench", [])) for v in p.values())]
+    left, right = active
+    assert left["left"]["wrench"] == [0, 0, 2, 0, 0, 0]
+    assert left["right"]["stiffness_scale"] == [0.4] * 7
+    assert any(p["left"]["damping_ratio"] == [0.5] * 6 for p in profiles)
+    assert right["right"]["wrench"] == [1, 0, 0, 0, 0, 0]
+    assert right["left"]["stiffness_scale"] == [0.6] * 7
+    assert all(p["mode"] == "joint_impedance" for p in profiles[-1].values())
 
 
 def test_continuous_docker_replacement_and_resume(snapshot, episode, tmp_path):
@@ -292,7 +328,7 @@ def decide(skills, case):
         offline(IMAGE, inputs, "probe", 2)
 
 
-def test_offline_robot_program_check():
+def test_offline_robot_program_check(monkeypatch):
     import io
     from dual_flexiv_control.sandbox import offline
 
@@ -306,6 +342,17 @@ def test_offline_robot_program_check():
     inputs["program.py"] = b"def run(robot):\n    yield robot.action({'right': np.ones(7)})\n"
     report = offline(IMAGE, inputs, "check", 20)
     assert not report["ok"] and report["stage"] == "speed", report
+    monkeypatch.setattr("dual_flexiv_control.interfaces.flexiv.studio_service.query_studio",
+                        lambda side, request: {"g": request["q"]})
+    inputs["program.py"] = b"""
+def run(robot):
+    q = robot.q("right")
+    assert np.array_equal(robot.model.studio.gravity("right", q), q)
+    assert np.array_equal(robot.model.gravity("right", q), q)
+    yield from robot.hold(.1)
+"""
+    report = offline(IMAGE, inputs, "check", 20)
+    assert report["ok"] and report["rows"] == 2, report
 
 
 def test_unmodified_program_timing_and_output_parity(snapshot, episode):
@@ -370,10 +417,17 @@ def test_perception_is_served_by_host_only(snapshot, episode):
                 "scores": np.array([0.8])}
 
     rig.tools.sam3._endpoint.infer = infer
+    rig.tools.molmo._endpoint.infer = lambda arrays, prompt: {"text": "Yes."}
+    rig.tools.curobo._endpoint.infer = lambda arrays, **kw: {"valid": np.ones(len(arrays["q"]), bool)}
+    rig.tools.cutamp._endpoint.infer = lambda arrays, **kw: {"satisfying": 0}
     program = """
 def run(robot):
     result = robot.tools.sam3(robot.camera("static_left"), prompt="block")
     robot.results["count"] = len(result.scores)
+    assert robot.tools.molmo.query_yes_no("Visible?", robot.camera("static_left"))
+    assert robot.tools.curobo.validate_joint_trajectory_robot("right", np.zeros((3, 7)), obstacles=[]).all()
+    box = dict(pose=np.eye(4), size=[.1]*3)
+    assert not robot.tools.cutamp.plan("right", np.zeros(7), [box], [box], {0:0})["satisfying"]
     yield from robot.hold(0.02)
 """
     report = run_episode(episode, rig, program, "perception.py", settle_s=0,

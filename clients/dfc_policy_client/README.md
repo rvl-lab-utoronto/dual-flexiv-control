@@ -129,3 +129,7 @@ cd clients/dfc_policy_client && python -m pytest
 These run without the control service. The control service's own suite
 (`tests/test_policy_client.py`) checks this package against the real producer
 code and a live simulated session.
+
+## Agent sessions
+
+Use [Session.attach](../../docs/agentic-policies.md#attach-a-decision-agent) to choose the first skill, replace it or resume at a checkpoint. The operator controls Run and Stop. Disconnecting from a continuous rollout leaves the host sender active.

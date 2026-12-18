@@ -130,6 +130,14 @@ def test_no_checked_skill_is_refused():
         _apply_skill(cfg, SimpleNamespace(skill=None), "default")
 
 
+def test_continuous_requires_the_checked_profile_to_match_the_requested_one():
+    cfg = compose_config(["policy=skills", "runtime.sim=true"])
+    resolved = {**RESOLVED, "agent_mode": "continuous", "profile": RESOLVED["skill"]}
+    with pytest.raises(ValueError, match="different continuous profile"):
+        _apply_skill(cfg, SimpleNamespace(skill=resolved, launch={"skill": "other"}),
+                     "wooden_jenga_sweep")
+
+
 def test_code_as_policy_is_listed_and_the_skills_profile_is_not():
     policies = discover_policies()
     assert "stream" in policies and "skills" not in policies

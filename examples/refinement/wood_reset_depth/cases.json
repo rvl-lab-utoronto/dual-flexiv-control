@@ -1,0 +1,6 @@
+[
+  {"id": "nominal", "offset_mm": 0, "expected": "place", "protected": true},
+  {"id": "observed-table-low", "offset_mm": -19, "expected": "misaligned", "protected": true},
+  {"id": "observed-table-high", "offset_mm": 15, "expected": "misaligned", "protected": true},
+  {"id": "empty-table", "offset_mm": 0, "empty": true, "expected": "short_of_blocks", "protected": true}
+]

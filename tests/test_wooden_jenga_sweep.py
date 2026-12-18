@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import test_jenga_round as jr
-from dual_flexiv_control.policy.code import PROGRAMS_DIR, compile_program, load_skill_library
+from legacy_jenga import compile_program, load_skill_library, program
 from dual_flexiv_control.session import compose_config
 from test_jenga_round import HOME_Q, RATE_HZ, THICK, WIDTH, Tower, layout, no_mount  # noqa: F401
 from test_jenga_stack_policy import CALIBRATION
@@ -669,7 +669,7 @@ def test_the_program_and_its_configs_load():
     assert set(cfg.policy.streams) == {"static_depth", "wrist_depth"}
     right = compose_config(["rig=right_wrist", "task=wooden_jenga_right", "policy=wooden_jenga_right"])
     assert cfg.task.collection.start_qpos == right.task.collection.start_qpos
-    run = compile_program((PROGRAMS_DIR / "wooden_jenga_sweep.py").read_text())
+    run = compile_program(program("wooden_jenga_sweep"))
     from types import SimpleNamespace
     calls = []
     library = run.__globals__["skills"]

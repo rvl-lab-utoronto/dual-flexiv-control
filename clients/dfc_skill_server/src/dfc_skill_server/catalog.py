@@ -200,7 +200,8 @@ class Entry:
     rollout_group: str | None = None
 
     @classmethod
-    def declare(cls, name: str, filename: str, source: str, spec: dict, function) -> "Entry":
+    def profile(cls, name: str, filename: str, spec: dict) -> "Entry":
+        """Describe the task and its resources without requiring executable code."""
         if not isinstance(spec, dict):
             raise EntryError(f"{filename}: LAUNCH[{name!r}] must be a dict")
         if "streams" in spec:
@@ -212,14 +213,6 @@ class Entry:
             raise EntryError(f"{filename}: {name}: unknown keys {unknown}")
         if not _NAME.match(name):
             raise EntryError(f"{filename}: {name!r} must be letters, digits and _")
-        if function is None:
-            raise EntryError(f"{filename}: LAUNCH names {name!r}, not a public function of the library")
-        if not inspect.isgeneratorfunction(function):
-            raise EntryError(f"{filename}: {name} does not yield joint targets; only "
-                             "behaviours (generators taking robot first) can be launched")
-        parameters = inspect.signature(function).parameters
-        if next(iter(parameters), None) != "robot":
-            raise EntryError(f"{filename}: {name} must take robot as its first argument")
         arguments = spec.get("arguments") or {}
         if not isinstance(arguments, dict):
             raise EntryError(f"{filename}: {name}: arguments must be a dict")
@@ -230,18 +223,32 @@ class Entry:
         group = spec.get("rollout_group")
         if group is not None and (not isinstance(group, str) or not _NAME.fullmatch(group)):
             raise EntryError(f"{filename}: {name}: invalid rollout_group")
-        doc = inspect.getdoc(function) or ""
-        entry = cls(
-            name=name, filename=filename, source=source,
-            summary=str(spec.get("summary") or (doc.strip().splitlines() or [""])[0]),
-            doc=doc, task=spec.get("task"), sides=list(spec.get("sides") or []),
+        return cls(
+            name=name, filename=filename, source="",
+            summary=str(spec.get("summary") or ""),
+            task=spec.get("task"), sides=list(spec.get("sides") or []),
             cameras=cameras, rate_hz=rate_hz,
             parameters_file=spec.get("parameters_file"),
             rollout_group=group,
             success_status=status,
             arguments={key: Argument(key, value) for key, value in arguments.items()},
-            signature=f"{name}{inspect.signature(function)}",
         )
+
+    @classmethod
+    def declare(cls, name: str, filename: str, source: str, spec: dict, function) -> "Entry":
+        entry = cls.profile(name, filename, spec)
+        if function is None:
+            raise EntryError(f"{filename}: LAUNCH names {name!r}, not a public function of the library")
+        if not inspect.isgeneratorfunction(function):
+            raise EntryError(f"{filename}: {name} does not yield joint targets; only "
+                             "behaviours (generators taking robot first) can be launched")
+        parameters = inspect.signature(function).parameters
+        if next(iter(parameters), None) != "robot":
+            raise EntryError(f"{filename}: {name} must take robot as its first argument")
+        entry.source = source
+        entry.doc = inspect.getdoc(function) or ""
+        entry.summary = entry.summary or _first_line(entry.doc)
+        entry.signature = f"{name}{inspect.signature(function)}"
         missing = [p for p, info in parameters.items()
                    if p != "robot" and p not in entry.arguments
                    and info.default is inspect.Parameter.empty]
@@ -495,8 +502,26 @@ class Catalog:
 
     def __init__(self, entries: dict[str, Entry], skills, problems: list[str]):
         self.entries = entries
+        self.profiles: dict[str, Entry] = {}
+        self.profile_sources: dict[str, str] = {}
         self.skills = skills
         self.problems = problems
+
+    @property
+    def launches(self) -> dict[str, Entry]:
+        """Both kinds can configure a run. Only entries can execute as skills."""
+        return self.entries | self.profiles
+
+    def add_profiles(self, specs: dict) -> None:
+        for name, spec in specs.items():
+            if name in self.entries:
+                raise EntryError(f"profiles.json: {name} already names a launchable skill")
+            profile = Entry.profile(name, "profiles.json", spec)
+            if any(arg.spec.get("from") == "parameters" for arg in profile.arguments.values()):
+                raise EntryError(f"profiles.json: {name}: use operator or literal task arguments")
+            self.profiles[name] = profile
+            # Keep the committed declaration, including literals omitted from the operator form.
+            self.profile_sources[name] = json.dumps({name: spec}, indent=2, ensure_ascii=False)
 
     @classmethod
     def build(cls, skills) -> "Catalog":
@@ -546,7 +571,7 @@ class Catalog:
         return out
 
     def digest(self) -> str:
-        return sha(json.dumps([entry.to_json() for entry in self.entries.values()], sort_keys=True,
+        return sha(json.dumps([entry.to_json() for entry in self.launches.values()], sort_keys=True,
                               default=str))
 
 

@@ -36,6 +36,7 @@ def socket(monkeypatch):
     ("opus", "anthropic:claude-opus-5-5"),
     (None, "anthropic:claude-fable-5-2"), ("fable", "anthropic:claude-fable-5-2"),
     (None, "openai:gpt-6.2-astra"), ("astra", "openai:gpt-6.2-astra"),
+    ("astra6", "openai:gpt-6-astra"), ("astra63", "openai:gpt-6.3-astra"),
 ])
 def test_decision_adapters(monkeypatch, socket, alias, spec, send_images):
     provider, model = spec.split(":")
@@ -63,6 +64,9 @@ def test_decision_adapters(monkeypatch, socket, alias, spec, send_images):
     assert cli.main(argv) == 0
     headers = session.unix_connect.call_args.kwargs["additional_headers"]
     assert unquote(headers["X-DFC-Agent-Model"]) == spec
+    persistent = spec in attach.PERSISTENT_MODELS
+    assert headers.get("X-DFC-Agent-Memories") == ("1" if persistent else None)
+    assert headers.get("X-DFC-Agent-Replay") == ("1" if persistent and send_images else None)
     klass.assert_called_once_with(max_retries=0, **({"api_key": "fake-key"} if alias else {}))
     create.assert_called_once()
     args = create.call_args.kwargs
@@ -205,6 +209,31 @@ def test_custom_agent_attaches_to_one_launch(tmp_path, monkeypatch, capsys):
     klass.assert_called_once_with(max_retries=0, api_key="lab-secret")
     connect.assert_called_once_with(Path("/session.sock"), model="openai:lab-v1", launch_id="launch-123")
     assert "lab-secret" not in str(capsys.readouterr())
+
+
+def test_packaged_astra_private_key_is_scoped_and_never_redirected(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unrelated.invalid")
+    sdk = MagicMock()
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=sdk))
+    monkeypatch.setattr(session.Session, "attach", MagicMock())
+    key = tmp_path / ".config/dfc/openai.key"
+    key.parent.mkdir(parents=True, mode=0o700)
+    key.write_text("test-secret\n")
+    key.chmod(0o600)
+    assert cli.main(["attach", "--agent", "astra63"]) == 0
+    sdk.assert_called_once_with(api_key="test-secret", base_url="https://api.openai.com/v1", max_retries=0)
+    sdk.reset_mock()
+    registry = tmp_path / "custom.yaml"
+    registry.write_text("agents:\n  astra63: {provider: openai, model: gpt-6.3-astra, api_key_env: OPENAI_API_KEY}")
+    assert cli.main(["attach", "--agent", "astra63", "--registry", str(registry)]) == 2
+    key.chmod(0o644)
+    assert cli.main(["attach", "--agent", "astra63"]) == 2
+    sdk.assert_not_called()
+    monkeypatch.setenv("OPENAI_API_KEY", "explicit")
+    assert cli.main(["attach", "--agent", "astra63"]) == 0
+    sdk.assert_called_once_with(api_key="explicit", max_retries=0)
 
 
 @pytest.mark.parametrize("value", [None, "  "])
