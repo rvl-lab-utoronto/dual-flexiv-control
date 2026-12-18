@@ -1,7 +1,7 @@
 # dual-flexiv-control
 
 See [Agent-assisted policy development](docs/agentic-policies.md) for the isolated Docker worker, episode inspection, offline comparisons and optional agent sessions.
-See [Harbor exports](docs/harbor.md) for the portable Jenga decision task, launch scores and ATIF traces.
+See [Harbor exports and the Stirrup baseline](docs/harbor.md) for the portable Jenga decision task, launch scores and ATIF traces.
 
 Control, visualization, data collection, and online policy evaluation for the RVL **bimanual Flexiv**. Four
 kinds of component, decoupled by zero-copy shared-memory data streams so each runs in its

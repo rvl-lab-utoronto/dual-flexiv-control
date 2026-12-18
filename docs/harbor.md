@@ -1,4 +1,4 @@
-# Harbor exports
+# Harbor exports and the Stirrup baseline
 
 Run `scripts/dfc harbor` from the DFC checkout. The exporters read local files.
 They never attach to a robot, call a model, publish a task or start Harbor.
@@ -11,6 +11,7 @@ stay in place. Every output path must be new.
 | Compare recorded decisions | `dfc harbor trajectory` | ATIF v2 JSONL or ATIF v1.8 JSON |
 | Read a published score | `dfc harbor reward` | Harbor reward JSON |
 | Inspect one launch | `dfc harbor export` | Local archive with instruction, trajectory, grades and hashes |
+| Run an independent agent | [dfc-stirrup](../clients/dfc_stirrup/README.md) | Separate client on the existing DFC decision socket |
 
 ## Share the first task
 
@@ -49,6 +50,49 @@ HARBOR_TELEMETRY=0 harbor run --path outputs/aa/jenga-reset-decision --agent nop
 ```
 
 The oracle should earn 1 and the no-op agent 0. This checks the task and scoring. Model performance requires separate trials.
+
+## Test both agents in simulation
+
+The [opt-in test](../tests/test_agent_sim_loop.py) starts a fresh simulated
+bimanual DFC session, skill repository, skill server, Docker worker and recorder
+for each client. It uses the installed agent CLIs and a loopback Responses
+endpoint with a dummy key. The endpoint scripts the tool calls and checks
+feedback. No model service or robot is needed.
+
+Use the DFC development environment with recording dependencies, a local
+Docker worker image, the [Stirrup installation](../clients/dfc_stirrup/README.md)
+and a DFC decision client with the OpenAI SDK. Adjust the executable and image
+names for your installation. Run from the checkout.
+
+```bash
+export DFC_TEST_AGENT="$HOME/dfc-agent/decision-venv/bin/dfc-agent"
+export DFC_TEST_WORKER_IMAGE=dfc-policy:agent
+mkdir -p outputs
+results=$(mktemp -d outputs/agent-loop-XXXXXX)
+.venv/bin/python -m pytest -qs tests/test_agent_sim_loop.py --basetemp="$results/trial"
+```
+
+Expect two passes. A missing client or worker setting can skip a case. Use a
+new directory for each run because pytest clears its base directory.
+
+1. Each client receives simulated camera images and inspects the right arm.
+2. It selects a discontinuous design. The next checkpoint must report a
+   preflight rejection, with no corresponding attempt or measured excursion.
+3. The client revises and checks a 0.06 radian move of joint 6. A fresh
+   inspection must confirm the move before the endpoint requests a return
+   to the measured start. The client chooses hold and the test stops the run.
+4. The test compares the 200 Hz joint samples during control against the
+   start, excursion and return, checks the recorded target and observation
+   channels, and matches checkpoint IDs, tool calls and choices to ATIF.
+   The native case also exports its SQLite transcript, verifies archive
+   hashes and checks the two executed revisions. No review means no reward.
+
+The trial directory retains logs, `measurements.json`, the launch report,
+LeRobot recording and traces for each client. Agent model identifiers in these
+test files describe the client configuration. All replies are scripted.
+The simulator follows targets with synthetic sensor noise. This exercise
+cannot measure model capability, real robot tracking, contact dynamics or
+Jenga performance. The portable Harbor decision task above is a separate test.
 
 ## Export a recorded DFC launch
 

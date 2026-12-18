@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dfc-stirrup"
+version = "0.1.0"
+description = "Stock Stirrup baseline for the DFC decision socket"
+requires-python = ">=3.12"
+dependencies = ["dfc-policy-client", "stirrup==0.2.2", "pydantic>=2"]
+
+[project.optional-dependencies]
+anthropic = ["stirrup[litellm]==0.2.2"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+dfc-stirrup = "dfc_stirrup.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
