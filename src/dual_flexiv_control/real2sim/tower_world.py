@@ -34,6 +34,7 @@ HAND_INERTIA = .01
 SERVO_HZ = 20.
 PUSH_LIMIT_N = 50.
 TWIST_LIMIT_NM = 5.
+BLOCK_SPEED_LIMIT = 1.
 
 
 def spec_path():
@@ -161,6 +162,11 @@ def _scene_class():
                     drive = .12 * (delta / self.dt - slide.qvel[0]) / self.dt + 35 * delta / self.dt
                     slide.qfrc_applied[0] = np.clip(drive, -limit, limit)
                 mujoco.mj_step(self.model, self.data)
+                # A block pinched between a 50 N hand and the stack shoots out like a
+                # seed and leaves the table; a real one skids a few centimetres.
+                speed = self.data.qvel[:self.n * 6].reshape(-1, 6)[:, :3]
+                fast = np.linalg.norm(speed, axis=1)
+                speed[fast > BLOCK_SPEED_LIMIT] *= (BLOCK_SPEED_LIMIT / fast[fast > BLOCK_SPEED_LIMIT])[:, None]
                 self._contacts(step)
             if np.any(self.data.warning.number) or not np.isfinite(self.data.qpos).all():
                 raise RuntimeError("unstable simulation")
@@ -281,6 +287,7 @@ def score(parameters, blocks, center=None):
     w, i, j, k = blocks[:, 3:].T
     yaw = np.arctan2(2 * (w * k + i * j), 1 - 2 * (j * j + k * k))
     tilt = np.degrees(np.arccos(np.clip(1 - 2 * (i * i + j * j), -1, 1)))
+    tilt = np.minimum(tilt, 180 - tilt)  # a block lying on its other broad face is just as flat
     layer = np.rint(blocks[:, 2] / height - .5).astype(int)
     flat = (tilt < 5) & (np.abs(blocks[:, 2] - height * (layer + .5)) < .006)
     report = {"blocks": len(blocks), "flat": int(flat.sum()),
