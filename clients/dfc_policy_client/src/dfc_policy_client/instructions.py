@@ -5,10 +5,10 @@ import stat
 from pathlib import Path
 
 
-def read_prompt(directory: Path, *, reviewer: bool = False) -> str:
-    """Take one snapshot per attachment or review. Never substitute instructions."""
-    role = "Reviewer" if reviewer else "Agent"
-    path = directory / ("reviewer_prompt.txt" if reviewer else "system_prompt.txt")
+def read_prompt(directory: Path, *, reviewer: bool = False, sim: bool = False) -> str:
+    """Take one snapshot per attachment, review or sim analysis. Never substitute instructions."""
+    role = "Sim" if sim else "Reviewer" if reviewer else "Agent"
+    path = directory / ("sim_prompt.txt" if sim else "reviewer_prompt.txt" if reviewer else "system_prompt.txt")
     try:
         for entry, check in ((directory, stat.S_ISDIR), (path, stat.S_ISREG)):
             info = entry.lstat()

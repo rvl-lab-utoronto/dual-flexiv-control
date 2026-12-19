@@ -62,7 +62,22 @@ def prepare(root, live):
     return runtime
 
 
-def write_world(folder, runtime, seed):
+def generated_pile(live, task, parameters, seed):
+    """A starting scene from the sim agent's generator for this task, read from the live runtime."""
+    from dual_flexiv_control.real2sim import layouts
+    from dual_flexiv_control.real2sim.sysid import codebox
+
+    path = live / "agent/sim/generators" / task / "current.json"
+    if not path.is_file():
+        raise SystemExit(f"the sim agent has saved no generator for {task} under {live}")
+    saved = json.loads(path.read_text())
+    enabled = [axis["name"] for axis in saved["axes"] if axis.get("enabled", True)]
+    image = codebox.resolve_image(os.environ.get("DFC_AGENT_IMAGE", "dfc-policy:agent"))
+    scene = layouts.sample(image, saved["source"], parameters, seed, enabled, picture=False)
+    return scene["blocks"], {"revision": saved["revision"], "enabled": enabled, "settling": scene["report"]}
+
+
+def write_world(folder, runtime, seed, generated=None):
     from omegaconf import OmegaConf
 
     from dual_flexiv_control.real2sim import tower_world
@@ -73,8 +88,11 @@ def write_world(folder, runtime, seed):
     rig = OmegaConf.load(REPO / "src/dual_flexiv_control/conf/rig/bimanual.yaml")
     arms = {str(rig.arms[side].serial): {"side": side, "q": START_Q[side], "jaw": side == "right"}
             for side in ("left", "right")}
-    spec = {"camera": "static", "seed": seed, "parameters": parameters, "width": 0.,
-            "blocks": tower_world.pile(parameters, seed), "arms": arms}
+    spec = {"camera": "static", "seed": seed, "parameters": parameters, "width": 0., "arms": arms}
+    if generated:
+        spec["blocks"], spec["generator"] = generated_pile(*generated, parameters, seed)
+    else:
+        spec["blocks"] = tower_world.pile(parameters, seed)
     path = folder / "world.json"
     path.write_text(json.dumps(spec))
     for stale in ("state.f64", "depth.f32", "blocks.jsonl"):
@@ -107,6 +125,9 @@ def main():
     parser.add_argument("--task", default="jenga_tower_bimanual")
     parser.add_argument("--no-run", action="store_true", help="bring the session up, save one frame and exit")
     parser.add_argument("--no-agent", action="store_true", help="do not attach the configured agent to this run")
+    parser.add_argument("--generated", action="store_true",
+                        help="start from the sim agent's environment generator for --task (read from --live) "
+                             "instead of the built-in knocked-over tower")
     args = parser.parse_args()
 
     from dual_flexiv_control.real2sim import tower_world
@@ -115,7 +136,8 @@ def main():
     root = args.root.resolve()
     runtime = prepare(root, args.live.resolve())
     folder = root / f"ep{args.episode:02d}"
-    world, spec = write_world(folder, runtime, args.seed)
+    world, spec = write_world(folder, runtime, args.seed,
+                              (args.live.resolve(), args.task) if args.generated else None)
     parameters = spec["parameters"]
     env = dict(
         os.environ,

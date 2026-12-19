@@ -494,3 +494,17 @@
 .cap-review-timeline ol { margin: 0.6rem 0; padding-left: 2.4rem; color: var(--muted); }
 .cap-review-timeline li { padding: 0.3rem 0; font-size: 0.9rem; }
 .cap-review-timeline code { color: #c5d9f1; margin-right: 0.5rem; }
+
+/* Sim agent tab: the environment generator's axes with their evidence. */
+.cap-sim-body { max-width: 70rem; }
+.cap-sim-note { color: var(--muted); }
+.cap-sim-samples { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: 0.6rem; margin: 0.6rem 0 1.4rem; }
+.cap-sim-samples img, .cap-sim-axis img { display: block; width: 100%; border: 1px solid var(--line); border-radius: 0.4rem; }
+.cap-sim-axis { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 1.2rem; padding: 0.9rem 0; border-top: 1px solid var(--line); }
+.cap-sim-axis.is-off dl, .cap-sim-axis.is-off img { opacity: 0.5; }
+.cap-sim-axis header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.cap-sim-axis h4 { margin: 0; font-family: var(--mono); font-size: 1rem; color: #a9d7ff; }
+.cap-sim-axis dl { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: 0.35rem 0.8rem; margin: 0.6rem 0 0; line-height: 1.5; }
+.cap-sim-axis dt { color: var(--muted); }
+.cap-sim-axis dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .cap-sim-axis { grid-template-columns: minmax(0, 1fr); } }

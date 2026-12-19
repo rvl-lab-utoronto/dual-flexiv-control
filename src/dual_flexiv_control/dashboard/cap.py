@@ -15,15 +15,17 @@ from .cap_conversation import ConversationView, _last_transcript, decision_cost,
 from .cap_library import LibraryView, Selection, local_runtime, read_system_prompt, save_system_prompt
 from .cap_memories import MemoriesView
 from .cap_reviews import ReviewsView
+from .cap_sim import SimView
 from .cap_steering import conversation_model
 from .stx import esc
 
 
 class SystemPromptView:
-    def __init__(self, base: str, *, reviewer: bool = False) -> None:
+    def __init__(self, base: str, *, reviewer: bool = False, sim: bool = False) -> None:
         self.base = base
         self.reviewer = reviewer
-        self.role = "Reviewer" if reviewer else "Agent"
+        self.sim = sim
+        self.role = "Sim agent" if sim else "Reviewer" if reviewer else "Agent"
         self.original = ""
         self.button = ui.button("System prompt", icon="article", on_click=self.show).props(
             f'outline dense no-caps title="Edit {self.role.lower()} system prompt"').classes("cap-role-prompt")
@@ -31,7 +33,9 @@ class SystemPromptView:
         self.dialog = ui.dialog().props("persistent")
         with self.dialog, ui.card().classes("cap-prompt cap-system-prompt"):
             ui.label(f"{self.role} system prompt").classes("cap-prompt-title")
-            ui.label("This prompt defines the grading criteria, scales and recommendations for new Codex and API reviews."
+            ui.label("The sim agent uses this prompt each time it looks at the first frame of a real rollout. "
+                     "It does not run until a prompt is saved." if sim else
+                     "This prompt defines the grading criteria, scales and recommendations for new Codex and API reviews."
                      if reviewer else "All decision agents use this prompt when they attach to this runtime.")
             self.field = ui.textarea(on_change=self.changed).props(
                 f"outlined aria-label='{self.role} system prompt text' rows=18")
@@ -64,13 +68,15 @@ class SystemPromptView:
         for control in (self.field, self.save, self.cancel):
             control.disable()
         try:
-            await run.io_bound(save_system_prompt, self.base, self.original, self.field.value, self.reviewer)
+            await run.io_bound(save_system_prompt, self.base, self.original, self.field.value, self.reviewer,
+                               self.sim)
         except (OSError, ValueError) as exc:
             self.error.set_text(str(exc) if isinstance(exc, ValueError) else "Could not save the system prompt.")
             self.error.set_visibility(True)
         else:
             self.dialog.close()
-            ui.notify("System prompt saved for new reviews." if self.reviewer else
+            ui.notify("System prompt saved for new rollouts." if self.sim else
+                      "System prompt saved for new reviews." if self.reviewer else
                       "System prompt saved for new agent sessions.", type="positive")
         finally:
             self.field.enable()
@@ -81,7 +87,7 @@ class SystemPromptView:
         if not self.button.visible:
             return
         try:
-            prompt = await run.io_bound(read_system_prompt, self.reviewer)
+            prompt = await run.io_bound(read_system_prompt, self.reviewer, self.sim)
         except (OSError, ValueError):
             ui.notify(f"Cannot read the local {self.role.lower()} system prompt.", type="negative")
             return
@@ -121,6 +127,7 @@ def build(server: str, skill: str) -> None:
                 ui.tab("run", "Active run", icon="timeline")
                 ui.tab("agent", "Agent", icon="forum")
                 ui.tab("reviewer", "Reviewer", icon="fact_check")
+                ui.tab("sim", "Sim", icon="view_in_ar")
             revision = ui.label().classes("cap-revision")
             source = ui.button("View source", icon="code").props("flat dense no-caps")
             source.set_visibility(False)
@@ -147,6 +154,11 @@ def build(server: str, skill: str) -> None:
                 reviews = ReviewsView(base)
                 with reviews.actions:
                     reviewer_prompt = SystemPromptView(base, reviewer=True)
+            with stx.el("section", "cap-card cap-reviews cap-sim") as sim_panel:
+                sim = SimView(base)
+                with sim.actions:
+                    sim_prompt = SystemPromptView(base, sim=True)
+            sim_panel.bind_visibility_from(tabs, "value", value="sim")
             reviews_panel.bind_visibility_from(tabs, "value", value="reviewer")
             library_panel.bind_visibility_from(tabs, "value", value="library")
             memories_panel.bind_visibility_from(tabs, "value", value="memories")
@@ -178,6 +190,7 @@ def build(server: str, skill: str) -> None:
                 state.set_text("Offline")
                 agent_prompt.button.set_visibility(False)
                 reviewer_prompt.button.set_visibility(False)
+                sim_prompt.button.set_visibility(False)
                 state.classes(replace="cap-state")
                 revision.set_text("")
                 source.set_visibility(False)
@@ -189,6 +202,7 @@ def build(server: str, skill: str) -> None:
             local = local_runtime(base, status)
             agent_prompt.button.set_visibility(local)
             reviewer_prompt.button.set_visibility(local)
+            sim_prompt.button.set_visibility(local)
             state.set_text(_active_label(current) if current else "Idle")
             holding = ((current or {}).get("rollout") or {}).get("state") == "holding"
             state.classes(replace="cap-state is-holding" if holding else
@@ -209,6 +223,9 @@ def build(server: str, skill: str) -> None:
             elif tab == "reviewer":
                 source.set_visibility(False)
                 await reviews.update(status)
+            elif tab == "sim":
+                source.set_visibility(False)
+                await sim.update(status)
             elif tab == "memories":
                 source.set_visibility(False)
                 await memories.update(status)

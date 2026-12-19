@@ -50,9 +50,9 @@ def _verify_runtime(base: str) -> None:
         raise ValueError("Cannot verify the local skill server. Try again when it reconnects.")
 
 
-def _system_path(reviewer: bool = False) -> Path:
+def _system_path(reviewer: bool = False, sim: bool = False) -> Path:
     directory = private_directory(Path(_runtime_dir()) / "agent")
-    path = directory / ("reviewer_prompt.txt" if reviewer else "system_prompt.txt")
+    path = directory / ("sim_prompt.txt" if sim else "reviewer_prompt.txt" if reviewer else "system_prompt.txt")
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -62,24 +62,24 @@ def _system_path(reviewer: bool = False) -> Path:
     return path
 
 
-def read_system_prompt(reviewer: bool = False) -> str:
+def read_system_prompt(reviewer: bool = False, sim: bool = False) -> str:
     """A new runtime starts with an empty editor until the operator saves a prompt."""
-    path = _system_path(reviewer)
+    path = _system_path(reviewer, sim)
     try:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
 
 
-def save_system_prompt(base: str, expected: str, prompt: str, reviewer: bool = False) -> None:
+def save_system_prompt(base: str, expected: str, prompt: str, reviewer: bool = False, sim: bool = False) -> None:
     if not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
         raise ValueError("Enter a non-empty text prompt.")
     _verify_runtime(base)
-    path = _system_path(reviewer)
+    path = _system_path(reviewer, sim)
     # Serialize compares and publish a complete file to concurrent attachments.
     with (path.parent / ".system_prompt.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if read_system_prompt(reviewer) != expected:
+        if read_system_prompt(reviewer, sim) != expected:
             raise ValueError("The prompt changed elsewhere. Copy your draft and reopen the editor.")
         with tempfile.TemporaryDirectory(dir=path.parent) as temp:
             draft = Path(temp) / path.name

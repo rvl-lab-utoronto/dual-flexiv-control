@@ -219,7 +219,8 @@ def _await_control(episode, settings, stopped, deadline):
 def run_episode(episode, rig: Rig, source: str = "", filename: str = "<rollout>", *, settle_s: float = 0.5,
                 policy_streams=None, depth: bool = False, stop: threading.Event | None = None,
                 on_progress=None, success=None, decisions=None, isolated=None, launch=None,
-                skills=None, origin=None, programs=None, designs=None, task_arguments=None, skill_bank=None) -> dict:
+                skills=None, origin=None, programs=None, designs=None, task_arguments=None, skill_bank=None,
+                on_first=None) -> dict:
     """Drive one live eval run with the program and report what happened.
 
     Rows are dispatched at ``rig.rate_hz``. With ordered lookahead the generator
@@ -380,6 +381,11 @@ def run_episode(episode, rig: Rig, source: str = "", filename: str = "<rollout>"
 
         observation = observe()
         report["before"] = _images(observation)
+        if on_first is not None:
+            try:
+                on_first(observation)  # the sim agent's copy of the starting scene
+            except Exception:  # noqa: BLE001 - never a reason to stop a run
+                pass
 
         def decide(decision):
             from .decisions import request_for

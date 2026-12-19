@@ -803,6 +803,41 @@ After changing the mode, run `systemctl --user daemon-reload` and
 start marker and catches up after restarts. Use
 `systemctl --user disable --now dfc-reflection.service` to stop the watcher.
 
+#### Sim agent
+
+A third agent keeps one environment generator per task for the simulated table.
+At the start of every real rollout (not dry runs, not simulated sessions) the
+skill server saves the first frame of each camera, the rig's depth of the
+resting scene when it has one, the task description and the launch's parameters
+under `runtime/agent/sim/rollouts/<launch_id>/`. The sim agent then reads them
+in one local Codex conversation and either leaves the generator alone or saves
+a new revision with the axes it varies. It never touches the rig and it does
+not run until a prompt is saved in Agent Manager → Sim → System prompt
+(`runtime/agent/sim_prompt.txt`). That prompt is its only policy.
+
+The generator is one Python file defining `generate(rng, scene, enabled)`. It
+returns one pose per object in the tabletop frame. It only ever runs in the
+offline code sandbox. The host drops the result under gravity and uses the
+resting poses, and refuses objects that overlap at the start. Before a revision
+is saved it must produce a scene for four seeds with every axis on, and once
+with each single axis off.
+
+The Sim tab lists each axis with what varies, the range the agent chose, its
+reasoning and the real frame that led to it, next to four sampled scenes. The
+switch on an axis turns it off for new simulated scenes without changing the
+source. An axis the operator switched off stays off in later revisions.
+
+| Command | Effect |
+| --- | --- |
+| `scripts/dfc-sim-agent --watch` | Analyze real rollouts that start from now on. |
+| `scripts/dfc-sim-agent --launch <launch_id>` | Analyze one recorded rollout. |
+| `scripts/sim_tower.py ... --generated` | Start a simulated episode from the task's generator instead of the built-in knocked-over tower. |
+
+The [service template](../deploy/dfc-sim-agent.service) runs the watcher. The
+simulated world exists only for tasks whose parameters describe the Jenga table
+and block. For other tasks the agent can still write a generator, but it cannot
+sample or see it.
+
 #### Bimanual Jenga assembly
 
 Select `jenga_layer_bimanual` on the bimanual rig. Start with three loose wooden

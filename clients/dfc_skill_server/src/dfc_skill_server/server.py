@@ -712,6 +712,8 @@ class SkillServer:
                 programs = (program_rig(rig, self.agent_image, resolution.calibration), rig_name, entry)
                 designs = self._design_store(rig_name, resolution)
             report = run_episode(episode, rig, policy_streams=policy_streams,
+                                 on_first=lambda observation: self._first_frames(
+                                     launch_id, hello, entry, resolution, episode, observation, started),
                                  programs=programs, designs=designs,
                                  skill_bank=resolution.skill_bank,
                                  depth=True, stop=self._cancel, on_progress=progress,
@@ -746,6 +748,36 @@ class SkillServer:
             except Exception:  # noqa: BLE001 - the original run report must survive a failed memory write
                 log.exception("Could not save the failure memory for launch %s", launch_id)
         self._record(run_id, hello, resolution, report, started, jsonable)
+
+    def _first_frames(self, launch_id, hello, entry, resolution: Resolution, episode, observation,
+                      started: float) -> None:
+        """Give the sim agent the scene a real rollout starts from. Files are written off this thread."""
+        if hello.get("dry_run") or os.environ.get("DFC_SIM_WORLD"):
+            return  # nothing real to look at
+        prefix = "observation.images."
+        images = {key[len(prefix):]: value for key, value in observation.items() if key.startswith(prefix)}
+        depth = None
+        try:  # the rig's own depth of the resting scene, when it has one right now
+            shot = observation["scene_depth"]() if callable(observation.get("scene_depth")) else None
+            if shot is not None:
+                import numpy as np
+
+                depth = np.where(shot.valid, shot.depth_m, 0.).astype(np.float32)
+        except Exception:  # noqa: BLE001 - the colour frames are enough
+            depth = None
+        meta = {"task": entry.task, "profile": entry.name, "started": started,
+                "instruction": str(getattr(episode, "instruction", "") or ""),
+                "parameters": copy.deepcopy(resolution.parameters)}
+
+        def write():
+            try:
+                from dual_flexiv_control.real2sim.layouts import Store
+
+                Store(self.runtime_dir).write_rollout(launch_id, meta, images, depth)
+            except Exception as exc:  # noqa: BLE001 - the rollout does not depend on it
+                log.warning("could not save the first frames of launch %s: %s", launch_id, exc)
+
+        threading.Thread(target=write, name="sim-first-frames", daemon=True).start()
 
     def _record(self, run_id, hello, resolution: Resolution, report: dict, started: float,
                 jsonable) -> None:
