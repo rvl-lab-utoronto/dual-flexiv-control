@@ -309,6 +309,19 @@ class Store:
                 rows.append((meta["started"], launch))
         return [launch for _, launch in sorted(rows)]
 
+    def earlier(self, launch: str) -> list[str]:
+        """Rollouts of the same task that started before this one, oldest first."""
+        meta = self.launch(launch)
+        rows = []
+        for path in self.rollouts.glob("*/launch.json"):
+            try:
+                other = self.launch(path.parent.name)
+            except (OSError, ValueError):
+                continue
+            if other["task"] == meta["task"] and other.get("started", 0) < meta.get("started", 0):
+                rows.append((other["started"], other["launch_id"]))
+        return [name for _, name in sorted(rows)]
+
     def recent(self, limit: int = 30) -> list[dict]:
         rows = []
         for path in self.rollouts.glob("*/launch.json"):

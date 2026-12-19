@@ -27,9 +27,10 @@ RUNS = 30
 
 TOOLS = [
     _tool("rollout", "The task description, the cameras of this rollout, what the rig knows about the "
-          "table, and the saved generator's revision and axes."),
-    _tool("frame", "The first frame of this real rollout from one camera. Use camera 'depth' for the "
-          "static camera's depth when recorded: nearer is brighter, black is invalid.", ("camera",)),
+          "table, the saved generator's revision and axes, and the earlier real rollouts of this task."),
+    _tool("frame", "The first frame of this real rollout from one camera, or of an earlier rollout of "
+          "this task given as launch. Use camera 'depth' for the static camera's depth when recorded: "
+          "nearer is brighter, black is invalid.", ("camera",), ("launch",)),
     _tool("read_generator", "The saved generator source."),
     _tool("sample", "Run generate with an integer seed, drop the result under gravity and report the "
           "resting poses. Runs the saved generator, or a draft given as source. enabled is a JSON list "
@@ -97,7 +98,7 @@ class SimWorkspace:
             return value
         finally:
             if self.on_tool:
-                note = {k: args[k][:160] for k in ("camera", "seed", "enabled", "covered") if k in args}
+                note = {k: args[k][:160] for k in ("camera", "launch", "seed", "enabled", "covered") if k in args}
                 self.on_tool({"tools": [name], **note, "ok": ok})
 
     def _saved(self):
@@ -114,10 +115,14 @@ class SimWorkspace:
                                    "sample and view_sample cannot run",
                 "generator": saved and {"revision": saved["revision"], "axes": [
                     {k: axis[k] for k in (*layouts.AXIS_FIELDS, "enabled")} for axis in saved["axes"]]},
+                "earlier_rollouts": self.store.earlier(self.launch),
                 "samples_left": self.remaining,
             }
         if name == "frame":
-            return self.store.frame(self.launch, args["camera"])
+            launch = args.get("launch") or self.launch
+            if launch != self.launch and launch not in self.store.earlier(self.launch):
+                raise ValueError("not this rollout or an earlier rollout of this task")
+            return self.store.frame(launch, args["camera"])
         if name == "read_generator":
             saved = self._saved()
             if saved is None:

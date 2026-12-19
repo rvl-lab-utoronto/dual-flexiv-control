@@ -251,3 +251,17 @@ def test_sim_tab_shows_axes_with_evidence_and_switches_one_off(store, monkeypatc
             assert cap_library.read_system_prompt() == "" and cap_library.read_system_prompt(reviewer=True) == ""
     finally:
         client.delete()
+
+
+def test_the_agent_can_look_at_earlier_rollouts_of_the_same_task_only(store):
+    earlier, later, other = "a" * 32, "b" * 32, "c" * 32
+    for launch, task, started in ((earlier, TASK, 50.), (later, TASK, 150.), (other, "jenga_reset", 40.)):
+        store.write_rollout(launch, {"task": task, "profile": task, "started": started, "instruction": "",
+                                     "parameters": PARAMETERS}, {"static_left": frame(200)})
+    workspace = sim_agent.SimWorkspace(store, store.launch(LAUNCH), "image")
+    assert workspace.call("rollout")["earlier_rollouts"] == [earlier]
+    assert workspace.call("frame", camera="static_left", launch=earlier) == store.frame(earlier, "static_left")
+    assert workspace.call("frame", camera="static_left") == store.frame(LAUNCH, "static_left")
+    for launch in (later, other, "../x"):
+        with pytest.raises(ValueError):
+            workspace.call("frame", camera="static_left", launch=launch)
