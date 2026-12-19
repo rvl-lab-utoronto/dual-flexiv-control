@@ -16,7 +16,7 @@ GRIP_SPEED = .20  # full gap, m/s
 GRIP_FORCE = 25.  # N
 
 
-def _model(parameters, sides, blocks, dt):
+def _xml(parameters, sides, blocks, dt):
     root, world = scene.block_world(WOOD_FRICTION)
     # Keep the fitted tower's friction impedance. Raising it for all contacts
     # to reduce slip at the pads also makes stacked wood drift at rest.
@@ -59,7 +59,11 @@ def _model(parameters, sides, blocks, dt):
         if side == "right":
             ET.SubElement(ET.SubElement(root, "equality"), "joint", joint1="slide1", joint2="slide-1",
                           solref=".005 1")
-    return mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+    return root
+
+
+def _model(parameters, sides, blocks, dt):
+    return mujoco.MjModel.from_xml_string(ET.tostring(_xml(parameters, sides, blocks, dt), encoding="unicode"))
 
 
 def _pad_pose(tcp, gap):
@@ -94,11 +98,13 @@ def _pad_wrench(contact, finger, tcp, local):
 class Manipulation:
     """One evolving scene in the tabletop frame. Blocks are always independent free bodies."""
 
+    _build = staticmethod(_model)  # a subclass may add cameras or visuals to the same scene
+
     def __init__(self, parameters, blocks, poses, width, dt):
         self.n = len(blocks)
         self.substeps = int(np.ceil(dt / .0025))
         self.dt = dt / self.substeps
-        self.model = _model(parameters, poses, blocks, self.dt)
+        self.model = self._build(parameters, poses, blocks, self.dt)
         self.data = mujoco.MjData(self.model)
         self.opening = float(parameters["gripper_max_open_m"])
         self.hands = {s: self.data.joint(s) for s in poses}

@@ -942,6 +942,19 @@ class FakeFlexivSource:
         self._gripper_open_w = 0.1
         self._gripper_closed_w = 0.0
         self._gripper_width = self._gripper_open_w
+        # A simulated table (real2sim.tower_world) gives this arm its start pose
+        # and, for the arm whose jaw it models, the measured jaw state.
+        self._world_q = None
+        self._world_state = None
+        from ...real2sim import tower_world
+
+        if tower_world.spec_path() is not None:
+            spec = tower_world.load_spec()
+            arm = spec.get("arms", {}).get(serial)
+            if arm is not None:
+                self._world_q = np.asarray(arm["q"], dtype=np.float64)
+                if arm.get("jaw"):
+                    self._world_state = tower_world.open_state(spec)
 
     def open(self) -> None:
         self._t0 = time.monotonic()
@@ -949,9 +962,11 @@ class FakeFlexivSource:
     def read(self):
         t = time.monotonic() - self._t0
         dof = self.dof
-        hold = self._idle_hold is not None and self._idle_hold.is_set()
+        # With a simulated table the idle arm rests at its start pose instead of
+        # playing the sine wave, which would sweep the fingertips through the blocks.
+        hold = self._world_q is not None or (self._idle_hold is not None and self._idle_hold.is_set())
         if hold and not self._holding:
-            self._tracked_q = 0.5 * np.sin(t + self._phase)
+            self._tracked_q = 0.5 * np.sin(t + self._phase) if self._world_q is None else self._world_q.copy()
         self._holding = hold
         if (self._ctrl or hold) and self._tracked_q is not None:
             # Track the last commanded joint target (+ tiny noise) and pose.
@@ -1168,11 +1183,15 @@ class FakeFlexivSource:
             self._gripper_width = self._gripper_open_w + self.last_gripper * (
                 self._gripper_closed_w - self._gripper_open_w
             )
+            if self._world_state is not None:
+                self._world_state[0:2] = [self.last_gripper, self.last_gripper_force]
 
     def read_gripper_state(self) -> np.ndarray | None:
         """Synthetic measured state with the same units as the hardware source."""
         if not self._gripper_ready:
             return None
+        if self._world_state is not None:
+            return np.array(self._world_state[2:5], dtype=np.float64)
         return np.asarray([self._gripper_width, 0.0, 0.0], dtype=np.float64)
 
     def stop_gripper(self) -> None:

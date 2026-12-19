@@ -161,9 +161,29 @@ class StereoDepthInterface(StreamProducerNode):
             raise ValueError(f"[{self.name}] {left.name} and {right.name} differ in shape")
         self._stereo = self._make_stereo()
 
+    def _world_depth(self):
+        """Depth rendered by the simulated table, when it owns this camera."""
+        from pathlib import Path
+
+        from ..real2sim import tower_world
+
+        if tower_world.spec_path() is None:
+            return None
+        spec = tower_world.load_spec()
+        if spec.get("camera") != self.request.camera:
+            return None
+        path = Path(spec["dir"]) / "depth.f32"
+
+        def depth(left, right, *, focal_length_px, baseline_m):
+            if not path.exists():
+                return _sim_stereo(left, right, focal_length_px=focal_length_px, baseline_m=baseline_m)
+            return SimpleNamespace(depth_m=np.array(np.load(path, mmap_mode="r"), dtype=np.float32))
+
+        return depth
+
     def _make_stereo(self):
         if self.sim:
-            return _sim_stereo
+            return self._world_depth() or _sim_stereo
         from ..tools.perception import FastFoundationStereo
         from ..tools.perception import FoundationStereo
 

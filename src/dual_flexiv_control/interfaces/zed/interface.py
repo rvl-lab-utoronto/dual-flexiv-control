@@ -39,8 +39,21 @@ class ZedInterface(StreamProducerNode):
         return camera_streams_to_specs(self.cam_name, self.cam)
 
     def open_source(self) -> None:
-        self._source = FakeZedSource(self.cam) if self.sim else ZedSource(self.cam)
+        self._source = self._sim_world() or (FakeZedSource(self.cam) if self.sim else ZedSource(self.cam))
         self._source.open()
+
+    def _sim_world(self):
+        """The simulated table's camera, when this session has one and it is this camera."""
+        if not self.sim:
+            return None
+        from ...real2sim import tower_world
+
+        if tower_world.spec_path() is None:
+            return None
+        spec = tower_world.load_spec()
+        if spec.get("camera") != self.cam_name:
+            return None
+        return tower_world.WorldCamera(self.cam, spec, self.runtime_dir, self.run_id)
 
     def poll(self) -> dict[str, np.ndarray] | None:
         frames = self._source.read()
