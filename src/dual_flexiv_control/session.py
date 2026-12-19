@@ -184,6 +184,27 @@ _ARM_BOOT_GRACE_S = 45.0
 #: telemetry for several seconds.
 _ARM_FRESH_S = 20.0
 _LAST_SEEN_PERIOD_S = 2.0  # how often a live arm's joint positions are saved for the dashboards
+#: numpy and scipy each load an OpenBLAS that starts one busy thread per core
+#: at import: on the 48-core rig machine about 6 CPU-seconds within 0.3 s, for
+#: every spawned process. An arm or camera node does no large linear algebra,
+#: and a dead one is respawned for as long as it stays dead, so each respawn
+#: took every core and made a running control loop miss its deadline. A value
+#: the operator set in the daemon's environment wins.
+_NODE_SPAWN_ENV = {"OPENBLAS_NUM_THREADS": "1"}
+#: A spawned child inherits ``os.environ`` as it is during ``start()``.
+_SPAWN_LOCK = threading.Lock()
+
+
+def _start(proc, env: Mapping[str, str] | None = None) -> None:
+    """Start a spawned process, with ``env`` added to what it inherits."""
+    added = {key: value for key, value in (env or {}).items() if key not in os.environ}
+    with _SPAWN_LOCK:
+        os.environ.update(added)
+        try:
+            proc.start()
+        finally:
+            for key in added:
+                del os.environ[key]
 #: Cooperative grace when replacing a live arm node on ``reconnect_arm``.
 _ARM_KILL_GRACE_S = 2.0
 #: How long a queued (pending) start waits for the arms to finish winding down
@@ -1030,7 +1051,7 @@ class SessionDaemon:
     def _make_arm_unit(self, node) -> _ArmUnit:
         stop_event = self.ctx.Event()  # per-arm: its crash must not stop the rest
         proc = self.ctx.Process(target=run_node, args=(node, stop_event), name=node.name)
-        proc.start()
+        _start(proc, _NODE_SPAWN_ENV)
         return _ArmUnit(
             node=node, side=node.side, proc=proc, stop_event=stop_event,
             spawned_at=time.monotonic(),
@@ -1039,7 +1060,7 @@ class SessionDaemon:
     def _make_camera_unit(self, node) -> _CameraUnit:
         stop_event = self.ctx.Event()  # per-camera: its crash must not stop the rest
         proc = self.ctx.Process(target=run_node, args=(node, stop_event), name=node.name)
-        proc.start()
+        _start(proc, _NODE_SPAWN_ENV)
         return _CameraUnit(
             node=node, proc=proc, stop_event=stop_event, spawned_at=time.monotonic()
         )
@@ -1047,7 +1068,7 @@ class SessionDaemon:
     def _make_factr_unit(self, node) -> _FactrUnit:
         stop_event = self.ctx.Event()  # its own: a factr crash must not stop the rest
         proc = self.ctx.Process(target=run_node, args=(node, stop_event), name=node.name)
-        proc.start()
+        _start(proc)
         return _FactrUnit(
             node=node, proc=proc, stop_event=stop_event, spawned_at=time.monotonic()
         )
@@ -1734,7 +1755,7 @@ class SessionDaemon:
             consumer.bind_eval_result(eval_result)
         stream_units = [self._make_policy_stream_unit(node) for node in stream_nodes]
         proc = self.ctx.Process(target=run_node, args=(consumer, stop_event), name=consumer.name)
-        proc.start()
+        _start(proc)
         self.run = _ActiveRun(
             phase=phase, task=task, proc=proc,
             stop_event=stop_event, command_sides=command_sides,
@@ -1781,7 +1802,7 @@ class SessionDaemon:
         self._sweep_node_streams(node)
         stop_event = self.ctx.Event()
         proc = self.ctx.Process(target=run_node, args=(node, stop_event), name=node.name)
-        proc.start()
+        _start(proc)
         return _PolicyStreamUnit(node=node, proc=proc, stop_event=stop_event)
 
     def _stop_policy_streams(self, run: _ActiveRun) -> None:
