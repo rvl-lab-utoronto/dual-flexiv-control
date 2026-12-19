@@ -66,7 +66,7 @@ LEGACY_STREAMS = {"wrist_depth": "wrist_right/depth"}
 _NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _VIEW = re.compile(r"^[a-z][a-z0-9_]*/[a-z][a-z0-9_]*$")
 _KNOWN = {"summary", "task", "sides", "cameras", "rate_hz", "parameters_file",
-          "success_status", "arguments", "rollout_group"}
+          "success_status", "arguments", "rollout_group", "declaration"}
 
 
 class EntryError(ValueError):
@@ -198,6 +198,7 @@ class Entry:
     arguments: dict = field(default_factory=dict)
     signature: str = ""
     rollout_group: str | None = None
+    declaration: dict | None = None
 
     @classmethod
     def profile(cls, name: str, filename: str, spec: dict) -> "Entry":
@@ -223,8 +224,17 @@ class Entry:
         group = spec.get("rollout_group")
         if group is not None and (not isinstance(group, str) or not _NAME.fullmatch(group)):
             raise EntryError(f"{filename}: {name}: invalid rollout_group")
+        declaration = None
+        if "declaration" in spec:
+            from dfc_policy_client.declarations import normalize
+
+            try:
+                declaration = normalize(spec["declaration"])
+            except ValueError as exc:
+                raise EntryError(f"{filename}: {name}: {exc}") from exc
         return cls(
             name=name, filename=filename, source="",
+            declaration=declaration,
             summary=str(spec.get("summary") or ""),
             task=spec.get("task"), sides=list(spec.get("sides") or []),
             cameras=cameras, rate_hz=rate_hz,
@@ -311,6 +321,7 @@ class Entry:
     def to_json(self) -> dict:
         return {
             "name": self.name, "summary": self.summary, "doc": self.doc,
+            **({"declaration": self.declaration} if self.declaration else {}),
             "rollout_group": self.rollout_group,
             "signature": self.signature, "file": Path(self.filename).name, **self.needs,
             "success_status": list(self.success_status),

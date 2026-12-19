@@ -162,16 +162,16 @@ def test_the_left_wrist_mount_is_the_right_one_turned_half_a_turn():
 
 def test_the_gripper_is_turned_half_a_turn_with_its_cable_stubs_on_the_port_side():
     """The GN01 is mounted turned 180 degrees (2026-12-10): its cable port, and the rigid cable
-    stubs in it and in the flange, are on the flange's -y side, reaching ~60 mm out."""
+    stubs in it and in the flange, are on the flange's -y side with 75 mm of collision reach."""
     library = mc.load_library()
     parts = dict(mc.tool_parts(library, mc.Tool(gripper_width_m=0.05)))
     base = np.concatenate(mc._vertices(library["gn01/grav_base_link"]))
     np.testing.assert_allclose(np.concatenate(parts["gripper"]), base @ np.diag([-1.0, -1.0, 1.0]), atol=1e-12)
-    for name in ("gripper cable stub", "flange cable stub"):
+    for name, port_y in (("gripper cable stub", -0.042), ("flange cable stub", -0.049)):
         stub = np.concatenate(parts[name])
         assert stub[:, 1].max() < -0.025, name              # wholly on the -y side
-        assert stub[:, 1].min() < -0.10, name               # out past the gripper/link 7 surface
-        assert np.abs(stub[:, 0]).max() <= 0.0125, name
+        np.testing.assert_allclose(port_y - stub[:, 1].min(), 0.075, atol=1e-6, err_msg=name)
+        np.testing.assert_allclose(np.ptp(stub[:, 0]), 0.024, atol=1e-6, err_msg=name)
     assert np.concatenate(parts["gripper cable stub"])[:, 2].min() > 0.0      # below the flange face
     assert np.concatenate(parts["flange cable stub"])[:, 2].max() < 0.0       # on link 7
 

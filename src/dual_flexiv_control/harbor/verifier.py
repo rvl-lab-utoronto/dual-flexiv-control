@@ -5,7 +5,6 @@ from pathlib import Path
 
 from ..review_status import LAUNCH_ID
 
-AXES = ("correctness", "generality", "efficiency", "smoothness")
 
 
 def read(path):
@@ -27,8 +26,8 @@ def launch_report(runtime: Path, launch: str):
     return report
 
 
-def scores(runtime: Path, launch: str):
-    """Only the published four-axis rubric has a defined primary reward."""
+def scores(runtime: Path, launch: str, *, unscored=None):
+    """Normalize published scores for export. Historical reviews used a five-point scale."""
     job = runtime / "agent/reflections" / launch
     if not (job / "status.json").is_file():
         return {}, "no review"
@@ -43,19 +42,22 @@ def scores(runtime: Path, launch: str):
     if "correctness" not in grades:
         return {}, "review has no correctness rubric"
     reward = {}
-    for axis in AXES:
-        row = grades.get(axis, {})
+    for axis, row in grades.items():
         if not isinstance(row, dict):
             raise TypeError(f"invalid {axis} grade")
         score = row.get("score")
         if score in (None, "unknown"):
+            if unscored is not None:
+                unscored.append(axis)
             continue
-        if type(score) is not int or not 0 <= score <= 5:
+        scale = row.get("out_of", 5)
+        if (type(score) not in (int, float) or type(scale) not in (int, float)
+                or not 0 < scale < float("inf") or not 0 <= score <= scale):
             raise ValueError(f"invalid {axis} grade")
-        reward[axis] = score / 5
+        reward[axis] = score / scale
     if "correctness" not in reward:
         return reward, "correctness unknown"
-    return {"reward": reward["correctness"], **reward}, "completed review"
+    return {**reward, "reward": reward["correctness"]}, "completed review"
 
 
 def recording(datasets: Path, report: dict):

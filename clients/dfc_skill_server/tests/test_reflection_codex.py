@@ -11,6 +11,7 @@ from dfc_skill_server import (
     reflection_streams,
     reflection_worker,
     simulation_coder,
+    tool_docs,
 )
 from dfc_skill_server.simulation_project import template_files
 from dfc_skill_server.simulation_store import SimulationStore
@@ -18,8 +19,7 @@ from test_reflection_worker import LAUNCH, recorded_run, write  # noqa: F401
 
 
 def _model(command, prompt, timeout_s, *, on_event):
-    assert prompt.startswith("Assess the outcome in plain language.")
-    assert coder.REVIEWER_PROMPT not in prompt
+    assert prompt.startswith("Assess the outcome in plain language.\n\n" + coder._PROMPT)
     assert "--json" in command and 'model_reasoning_summary="detailed"' in command
     assert 'show_raw_agent_reasoning=false' in command and "Synthetic recorded task" in prompt
     on_event({"type": "reasoning", "text": "Check the recorded outcome.", "encrypted_content": "private-state"})
@@ -28,6 +28,8 @@ def _model(command, prompt, timeout_s, *, on_event):
     on_event({"type": "agent_message", "text": "Checking the frame. api_key=private-state"})
     assert command[:2] == ["codex", "exec"]
     assert '"task_outcome": "failure"' in prompt and "prior note" not in prompt
+    assert "Use robot.planning.bimanual_path" in prompt and "hidden schema" not in prompt
+    assert "indexed implementation" not in prompt
     spec = tomllib.loads(next(x for x in command if x.startswith("mcp_servers=")))["mcp_servers"]["sysid"]
     with subprocess.Popen([spec["command"], *spec["args"]], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as proc:
@@ -47,6 +49,14 @@ def _model(command, prompt, timeout_s, *, on_event):
                                        "delete_file", "run_experiment"})
         assert "transfer" in call("status")["text"]
         call("finish_review", summary="Too early", fail=True)
+        assert {"docs", "source"} <= names
+        assert "robot.planning" in call("docs")["text"]
+        assert "bimanual_path" in call("docs", topic="robot.planning")["text"]
+        assert "indexed implementation" in call("source", topic="robot.planning.bimanual_path")["text"]
+        call("source", topic="/etc/passwd", fail=True)
+        call("source", topic="robot.unlisted", fail=True)
+        call("docs", filename="other", fail=True)
+        call("finish_review", summary="Only read the reference", fail=True)
         call("read_exchange", call_id="1")
         assert "def run" in call("read_attempt", attempt="1")["text"]
         call("finish_review", summary="Still too early", fail=True)
@@ -76,6 +86,15 @@ def test_codex_reviews_read_only_and_records_once(run, monkeypatch):
     path.write_text("Assess the outcome in plain language.")
     path.chmod(0o600)
     run.report["decisions"][0]["context"] = {"task": "Synthetic recorded task"}
+    image = run.report["agent_image"] = "sha256:" + "b" * 64
+    topic = "robot.planning.bimanual_path"
+
+    def reference(pinned):
+        assert pinned == image
+        return {"image_id": pinned, "topics": {"robot.planning": {"members": [topic]}},
+                "sources": {topic: {"source": "indexed implementation", "related": []}}}
+
+    monkeypatch.setattr(tool_docs, "_reference", reference)
     write(run.folder / "report.json", run.report)
     run.store.save("transfer", source="def run(robot): pass")
     run.store.remember("slip", "prior note", launch_id=LAUNCH)
@@ -102,6 +121,8 @@ def test_codex_reviews_read_only_and_records_once(run, monkeypatch):
     assert not provider.called and replay.call_count == 1
     log = (run.job / "trace.jsonl").read_text()
     assert "private-state" not in log and "def run(" not in log and "result = {}" not in log
+    assert "indexed implementation" not in log
+    assert "indexed implementation" not in (run.job / "evidence.json").read_text()
     events = list(map(json.loads, log.splitlines()))
     assert [row["kind"] for row in events[:3]] == ["summary", "message", "tool"]
     assert all(row["launch_id"] == LAUNCH for row in events)

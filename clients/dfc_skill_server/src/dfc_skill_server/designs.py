@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import time
 
+from dfc_policy_client.declarations import normalize
 from dfc_policy_client.session import CONTROL_CHOICES, validate_experiments, validate_memory, validate_recall
 
 _MAX_SOURCE = 48 << 10
@@ -26,8 +27,7 @@ _MAX_MEMORIES = 16
 # Dots cannot occur in user-supplied keys. Keep automatic summaries out of the quota.
 _FAILURE_KEY = "system.last_failure"
 _REVIEW_KEY = "system.last_review"
-# Final reviews include a 6 KB assessment, four grades, four cited lessons
-# and up to two published revision descriptions. Writable notes stay at 1 KB.
+# Bound the rendered review separately from 1 KiB writable notes.
 _MAX_REVIEW_BYTES = 24 << 10
 
 
@@ -155,6 +155,14 @@ class DesignStore:
                 )
             """)
             db.execute("""
+                CREATE TABLE IF NOT EXISTS design_declarations (
+                    scope BLOB NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL,
+                    authored_revision INTEGER NOT NULL, declaration TEXT NOT NULL,
+                    PRIMARY KEY (scope, name, revision),
+                    FOREIGN KEY (scope, name, revision) REFERENCES designs (scope, name, revision)
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS memories (
                     scope BLOB NOT NULL,
                     key TEXT NOT NULL,
@@ -176,7 +184,7 @@ class DesignStore:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS experiments (
                     scope BLOB NOT NULL, launch_id TEXT NOT NULL, ended REAL NOT NULL,
-                    episode INTEGER, plan TEXT, skills TEXT NOT NULL, scores TEXT NOT NULL,
+                    episode INTEGER, skills TEXT NOT NULL, scores TEXT NOT NULL,
                     review TEXT NOT NULL, PRIMARY KEY (scope, launch_id)
                 )
             """)
@@ -244,8 +252,8 @@ class DesignStore:
                 where.append(f"{key}=?")
                 params.append(filters[key])
         if "query" in filters:
-            where.append("(instr(lower(plan), ?) OR instr(lower(skills), ?) OR instr(lower(review), ?))")
-            params.extend([filters["query"].strip().lower()] * 3)
+            where.append("(instr(lower(skills), ?) OR instr(lower(review), ?))")
+            params.extend([filters["query"].strip().lower()] * 2)
         if "axis" in filters:
             where.append("json_extract(scores, ?) = ?")
             params.extend(["$." + filters["axis"], filters["score"]])
@@ -253,17 +261,16 @@ class DesignStore:
         page = 8
         with self._read_table("experiments") as db:
             rows = [] if db is None else db.execute(f"""
-                SELECT launch_id, episode, scores, plan, skills {', review' if detail else ''}
+                SELECT launch_id, episode, scores, skills {', review' if detail else ''}
                 FROM experiments WHERE {' AND '.join(where)}
                 ORDER BY ended DESC, launch_id LIMIT ? OFFSET ?
             """, [*params, page + 1, offset]).fetchall()
         items = []
         for row in rows[:page]:
             item = dict(row)
-            for key in ("plan", "scores", "skills"):
+            for key in ("scores", "skills"):
                 item[key] = json.loads(item[key]) if item[key] else None
             if not detail:
-                item["strategy"] = (item.pop("plan") or {}).get("strategy")
                 item["skills"] = item["skills"][:8]
             items.append(item)
         if detail:
@@ -272,14 +279,13 @@ class DesignStore:
             return {"experiment": items[0]}
         return {"experiments": items, "next_offset": offset + page if len(rows) > page else None}
 
-    def _insert_experiment(self, db, launch_id, review, *, ended, episode, plan, skills, scores):
+    def _insert_experiment(self, db, launch_id, review, *, ended, episode, skills, scores):
         if not review or len(review.encode()) > _MAX_REVIEW_BYTES or not math.isfinite(ended):
             raise ValueError("invalid experiment")
         db.execute("""
-            INSERT INTO experiments (scope, launch_id, ended, episode, plan, skills, scores, review)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope, launch_id) DO NOTHING
-        """, (self.scope, launch_id, ended, episode, json.dumps(plan, ensure_ascii=False) if plan else None,
-              json.dumps(skills), json.dumps(scores), review))
+            INSERT INTO experiments (scope, launch_id, ended, episode, skills, scores, review)
+            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope, launch_id) DO NOTHING
+        """, (self.scope, launch_id, ended, episode, json.dumps(skills), json.dumps(scores), review))
 
     def index_archived_review(self, launch_id, review, experiment):
         """Import a previously published review only with its original scoped receipt."""
@@ -471,6 +477,46 @@ class DesignStore:
         with self._read_table("designs") as db:
             return _available(self._list(db), self.reserved) if db is not None else {}
 
+    def last_reviewed_runs(self) -> dict:
+        """Latest episode per saved skill, keeping the executed revision with its episode grades."""
+        runs = {}
+        with self._read_table("experiments") as db:
+            if db is None:
+                return runs
+            rows = db.execute("""
+                SELECT ended, episode, scores, skills FROM experiments
+                WHERE scope=? ORDER BY ended DESC, launch_id DESC
+            """, (self.scope,))
+            for row in rows:
+                for skill in reversed(json.loads(row["skills"])):
+                    if "revision" in skill and skill["name"] not in runs:
+                        runs[skill["name"]] = {"revision": skill["revision"], "episode": row["episode"],
+                                               "scores": json.loads(row["scores"]), "ended": row["ended"]}
+        return runs
+
+    def available_definition(self, name, revision=None):
+        """Read a revision only if its dependencies are still in this profile."""
+        available = self.list()
+        if name not in available:
+            raise ValueError("Saved skill unavailable")
+        record = self.get(name, revision=revision)
+        if any(step not in available and step not in self.reserved for step in record.get("steps", ())):
+            raise ValueError("Saved sequence unavailable")
+        return record
+
+    def _declaration(self, db, name, revision):
+        if self.read_only and not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='design_declarations'").fetchone():
+            return {}
+        row = db.execute("""
+            SELECT authored_revision, declaration FROM design_declarations
+            WHERE scope = ? AND name = ? AND revision = ?
+        """, (self.scope, name, revision)).fetchone()
+        if row is None:
+            return {}
+        return {"declaration": normalize(json.loads(row["declaration"])),
+                "declaration_revision": row["authored_revision"]}
+
     def get(self, name, *, revision=None) -> dict:
         """Read the latest definition, or a specific immutable revision."""
         name = self._design_name(name)
@@ -481,15 +527,17 @@ class DesignStore:
                 WHERE scope = ? AND name = ? AND (? IS NULL OR revision = ?)
                 ORDER BY revision DESC LIMIT 1
             """, (self.scope, name, revision, revision)).fetchone()
+            if row is not None:
+                metadata = self._declaration(db, name, row["revision"])
         if row is None:
             raise ValueError(f"unknown skill or revision for {name!r}")
         payload = row["source"] if row["source"] is not None else row["steps"]
         if hashlib.sha256(payload.encode()).hexdigest() != row["digest"]:
             raise ValueError(f"design digest mismatch for {name!r}")
-        return _read(row)
+        return {**_read(row), **metadata}
 
     def save(self, name, *, source=None, steps=None, summary=None, revision=None,
-             commit_guard=nullcontext) -> dict:
+             declaration=None, commit_guard=nullcontext) -> dict:
         """Create with no revision or zero. Edits require the exact current revision."""
         if self.read_only:
             raise ValueError("read-only skill store")
@@ -497,12 +545,13 @@ class DesignStore:
             # Wait for readers and other writers before validating the offer at commit.
             # Closing an uncommitted connection rolls back any refused revision.
             db.execute("BEGIN EXCLUSIVE")
-            result = self._save(db, name, source=source, steps=steps, summary=summary, revision=revision)
+            result = self._save(db, name, source=source, steps=steps, summary=summary, revision=revision,
+                                declaration=declaration)
             with commit_guard():
                 db.commit()
             return result
 
-    def _save(self, db, name, *, source=None, steps=None, summary=None, revision=None):
+    def _save(self, db, name, *, source=None, steps=None, summary=None, revision=None, declaration=None):
         name = self._design_name(name)
         _check_revision(revision)
         if (source is None) == (steps is None):
@@ -541,4 +590,14 @@ class DesignStore:
             INSERT INTO designs (scope, name, revision, summary, digest, source, steps)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (self.scope, name, latest + 1, summary, digest, source, encoded_steps))
+        if declaration is not None:
+            result.update(declaration=normalize(declaration), declaration_revision=latest + 1)
+        elif latest and ("steps" in current) == (steps is not None):
+            result.update(self._declaration(db, name, latest))
+        if "declaration" in result:
+            db.execute("""
+                INSERT INTO design_declarations (scope, name, revision, authored_revision, declaration)
+                VALUES (?, ?, ?, ?, ?)
+            """, (self.scope, name, latest + 1, result["declaration_revision"],
+                  json.dumps(result["declaration"])))
         return result

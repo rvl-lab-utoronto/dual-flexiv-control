@@ -64,6 +64,20 @@ def test_inspection_tool_docs_match_executable_skills():
         assert "source" not in api
 
 
+def test_review_reference_requires_matching_digest_and_supports_docs_only(monkeypatch):
+    image = "sha256:" + "1" * 64
+    bundle = {"image_id": image, "topics": {"robot": {"members": ["robot.hold"]}}}
+    monkeypatch.setattr(tool_docs, "_reference", lambda _: bundle)
+    for invalid in (None, "latest", "sha256:" + "2" * 64):
+        assert tool_docs.review_reference(invalid) == {}
+    reference = tool_docs.review_reference(image)
+    assert set(reference) == {"docs"}
+    assert reference["docs"][""]["topics"] == ["robot"]
+    assert reference["docs"]["robot"] == tool_docs.lookup(image, "robot")
+    monkeypatch.setattr(tool_docs, "_reference", lambda _: pytest.fail("must not probe mutable tags"))
+    assert tool_docs.review_reference("worker:latest") == {}
+
+
 def test_source_index_is_cached_per_image_and_never_falls_back_to_local_source(monkeypatch):
     calls = []
 

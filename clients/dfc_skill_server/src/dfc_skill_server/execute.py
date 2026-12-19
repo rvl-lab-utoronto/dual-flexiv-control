@@ -219,7 +219,7 @@ def _await_control(episode, settings, stopped, deadline):
 def run_episode(episode, rig: Rig, source: str = "", filename: str = "<rollout>", *, settle_s: float = 0.5,
                 policy_streams=None, depth: bool = False, stop: threading.Event | None = None,
                 on_progress=None, success=None, decisions=None, isolated=None, launch=None,
-                skills=None, origin=None, programs=None, designs=None, task_arguments=None) -> dict:
+                skills=None, origin=None, programs=None, designs=None, task_arguments=None, skill_bank=None) -> dict:
     """Drive one live eval run with the program and report what happened.
 
     Rows are dispatched at ``rig.rate_hz``. With ordered lookahead the generator
@@ -394,7 +394,7 @@ def run_episode(episode, rig: Rig, source: str = "", filename: str = "<rollout>"
 
             rollout = Rollout(skills, decisions, rig, episode, home, policy_streams, isolated,
                               held, stopped, report, on_progress, programs=programs, designs=designs,
-                              task_arguments=task_arguments)
+                              task_arguments=task_arguments, skill_bank=skill_bank)
         else:
             robot = rig.robot(home, policy_streams=policy_streams,
                               native_streams=None if isolated else episode.streams)

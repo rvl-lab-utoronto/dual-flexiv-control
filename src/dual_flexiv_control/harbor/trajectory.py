@@ -22,12 +22,10 @@ FIELDS = {
     "topic",
     "camera",
     "attempt",
-    "priority",
     "simulation",
     "ok",
     "submitted",
     "digest",
-    "plan_recorded",
     "image_omitted",
 }
 SECRET = re.compile(
@@ -143,7 +141,7 @@ def _checkpoint(db, request, media):
             continue
         if isinstance(context, dict) and "task" in context:
             public = {
-                k: context[k] for k in ("task", "choices", "last_skill", "planning_priority") if k in context
+                k: context[k] for k in ("task", "choices", "last_skill") if k in context
             }
             parts.append(_text(json.dumps(clean(public), ensure_ascii=False)))
     return parts + _images(blocks, media)

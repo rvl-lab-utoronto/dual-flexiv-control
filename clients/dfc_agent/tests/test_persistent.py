@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -34,7 +35,7 @@ def offer(**kwargs):
 
 
 @pytest.mark.parametrize("images", [False, True])
-def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch, images):
+def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch, images, dashboard_prompt):
     sdk = MagicMock()
     monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=sdk))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
@@ -44,8 +45,7 @@ def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch
     source = "def run(robot):\n    yield from robot.handoff('look again')"
     digest = hashlib.sha256(source.encode()).hexdigest()
     calls = [use("python", code="before = streams.last('right/q', 5)"),
-             use("check", source=source, rows=5), use("run"), use("plan", **PLAN),
-             use("run"), use("choose", choice="resume")]
+             use("check", source=source, rows=5), use("run"), use("choose", choice="resume")]
     create.side_effect = calls
     inbox = [offer()]
 
@@ -75,11 +75,9 @@ def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch
     assert [json.loads(item.args[0])["type"] for item in ws.send.call_args_list] == [
         "tool", "tool", "run", "choice"]
     requests = [c.kwargs for c in create.call_args_list]
-    assert [len(r["messages"]) for r in requests] == [1, 3, 5, 7, 9, 11]
-    assert "Call plan first" in str(requests[3]["messages"][-1])
-    assert all("physical robot" in r["system"] and 0 < r["timeout"] <= 60 for r in requests)
-    assert all("save and combine skills" not in r["system"] for r in requests)
-    assert [t["name"] for t in requests[0]["tools"]] == ["choose", "python", "check", "run", "plan"]
+    assert [len(r["messages"]) for r in requests] == [1, 3, 5, 7]
+    assert all(r["system"] == dashboard_prompt.read_text() and 0 < r["timeout"] <= 60 for r in requests)
+    assert [t["name"] for t in requests[0]["tools"]] == ["choose", "python", "check", "run"]
     history = requests[-1]["messages"]
     assert requests[1]["messages"][1]["content"] is calls[0].content
     # The legacy schema gained "resume", invalidating the earlier signatures.
@@ -93,42 +91,35 @@ def test_opus_attach_reuses_context_and_runs_only_the_checked_source(monkeypatch
     assert ("PYTHONJPEG" in str(history)) == images
 
 
+AGENT_PROMPT = "Shared dashboard instructions with operator_steering."
+
+
 def make_conversation(*replies):
     client = MagicMock()
     client.messages.create.side_effect = replies
-    peer = persistent.Conversation(client, "claude-opus-5-5", False)
+    peer = persistent.Conversation(client, "claude-opus-5-5", False, system_prompt=AGENT_PROMPT)
     request = MagicMock(data=offer())
     return peer, request
 
 
 DESIGN_TOOLS = ["python", "check", "run", "design", "inspect", "compose"]
-PLAN = dict(priority="correctness", strategy="Align the ends while keeping the blocks centered.",
-            verification="Check both ends and the group center after release.")
 
 
-def planned_conversation(*replies):
-    peer, req = make_conversation(*replies)
-    peer.plan = PLAN.copy()
-    return peer, req
-
-
-def test_local_prompt_is_snapshotted_per_design_session(tmp_path):
-    socket = tmp_path / "agent.sock"
-    path = tmp_path / "system_prompt.txt"
-    assert attach._system_prompt(socket) is None
-    path.write_text("custom instructions")
+def test_dashboard_prompt_is_snapshotted_once_across_tool_changes(dashboard_prompt):
     client = MagicMock()
-    peer = persistent.Conversation(client, "opus", False, system_prompt=attach._system_prompt(socket))
-    path.write_text("new instructions")
-    peer._reply([{"name": "design"}], [], time.monotonic_ns() + 10**9, 100)
-    assert client.messages.create.call_args.kwargs["system"] == "custom instructions"
-    assert attach._system_prompt(socket) == "new instructions"
-    peer._reply([], [], time.monotonic_ns() + 10**9, 100)
-    assert client.messages.create.call_args.kwargs["system"] == persistent._LEGACY_SYSTEM_PROMPT
+    saved = attach.read_prompt(dashboard_prompt.parent)
+    peer = persistent.Conversation(client, "opus", False, system_prompt=saved)
+    dashboard_prompt.write_text("new instructions")
+    for tools in ([{"name": "design"}], []):
+        peer._reply(tools, [], time.monotonic_ns() + 10**9, 100)
+        assert client.messages.create.call_args.kwargs["system"] == saved
+    assert attach.read_prompt(dashboard_prompt.parent) == "new instructions"
+
+
 SOURCE = "def run(robot):\n    yield from robot.handoff('inspect')"
 
 
-def test_queue_sysid_is_local_and_leaves_the_same_offer_open(monkeypatch, tmp_path):
+def test_queue_sysid_is_local_and_leaves_the_same_offer_open(monkeypatch, tmp_path, dashboard_prompt):
     launch = "a" * 32
     outbox = tmp_path / "outbox"
     sdk, ws = MagicMock(), MagicMock()
@@ -145,7 +136,7 @@ def test_queue_sysid_is_local_and_leaves_the_same_offer_open(monkeypatch, tmp_pa
                 for k, v in hypotheses.items()]
     create.side_effect = requests + [use("choose", choice="hold")]
     assert attach.main(["--agent", "opus", "--sysid-outbox", str(outbox),
-                        "--socket", str(tmp_path / "agent.sock"), "--send-images"]) == 0
+                        "--socket", str(dashboard_prompt.parent / "agent.sock"), "--send-images"]) == 0
     ws.send.assert_called_once()
     assert json.loads(ws.send.call_args.args[0]) == {
         "type": "choice", "choice": "hold", "id": "first", "model": "anthropic:claude-opus-5-5"}
@@ -232,29 +223,64 @@ def design_offer(*results, tools=DESIGN_TOOLS, **context):
     return next(session.Session(ws, 60).events()), sent
 
 
-def test_planning_gate_rejects_commands_locally_and_always_allows_hold():
-    req, sent = design_offer()
-    req.data["choices"].append("resume")
-    peer, _ = make_conversation(
-        use("design", name="scan", source=SOURCE), use("choose", choice="look"),
-        use("choose", choice=["look"]), use("choose", choice="resume"), use("choose", choice="hold"))
-    assert peer.respond(req) == "hold"
-    assert [frame["type"] for frame in sent] == ["choice"]
-    for exchange in list(peer.history)[:-1]:
-        result = exchange[0][2][0]
-        assert result["is_error"] and "Call plan first" in result["content"][0]["text"]
+def test_review_is_optional_and_bound_to_the_newly_saved_revision(monkeypatch):
+    run = MagicMock(return_value=SimpleNamespace(stdout=b'{"advice":"Verify the second end."}'))
+    monkeypatch.setattr(subprocess, "run", run)
+    saved = dict(ok=True, name="align", summary="Align", revision=1, digest=hashlib.sha256(SOURCE.encode()).hexdigest())
+    request, sent = design_offer(saved, {**saved, "source": SOURCE, "extra": "private"})
+    peer, _ = make_conversation(use("design", name="align", source=SOURCE),
+                                use("request_review", question="Any gaps?", skill="align", evidence="One test."),
+                                use("choose", choice="hold"))
+    peer.design_reviewer = "/opt/dfc/scripts/dfc-reflect"
+    assert peer.respond(request) == "hold"
+    assert [f.get("name", f["type"]) for f in sent] == ["design", "inspect", "choice"]
+    run.assert_called_once()
+    command, = run.call_args.args
+    assert command[:3] == [peer.design_reviewer, "--codex", "--design"]
+    assert 0 < int(command[3]) < run.call_args.kwargs["timeout"] < 60
+    calls = peer.client.messages.create.call_args_list
+    assert json.loads(run.call_args.kwargs["input"]) == {
+        "acting_tools": {t["name"]: t["description"] for t in calls[1].kwargs["tools"]},
+        "task": "Look at the blocks",
+        "question": "Any gaps?", "designer_evidence": "One test.",
+        "skill": {"name": "align", "revision": 1, "source": SOURCE}}
+    assert calls[0].kwargs["tools"] == calls[-1].kwargs["tools"]
+    result = calls[-1].kwargs["messages"][-1]["content"][0]
+    assert json.loads(result["content"][0]["text"]) == {
+        "advice": "Verify the second end.", "skill": "align", "revision": 1}
 
 
-def test_invalid_plan_does_not_unlock_actions_and_can_be_corrected_on_same_offer():
-    req, sent = design_offer()
-    peer, _ = make_conversation(
-        use("plan", strategy="only one field"), use("plan", **dict(PLAN, verification=" ")),
-        use("plan", **dict(PLAN, strategy="x" * 601)), use("plan", **dict(PLAN, strategy=1)),
-        use("choose", choice="look"), use("plan", **PLAN), use("choose", choice="look"))
-    assert peer.respond(req) == "look"
-    assert [frame["type"] for frame in sent] == ["choice"]
-    assert [ex[0][2][0]["is_error"] for ex in peer.history] == [True] * 5 + [False, False]
-    assert peer.plan == PLAN
+def test_review_requires_opt_in_and_rejects_stale_or_invalid_requests(monkeypatch):
+    run = MagicMock()
+    monkeypatch.setattr(subprocess, "run", run)
+    request, sent = design_offer(dict(ok=True, name="look", revision=1, digest="old", source=SOURCE),
+                                 options={"look": {"revision": 2, "digest": "new"}})
+    assert "request_review" not in {t["name"] for t in persistent._tools(request.data, False)}
+    assert "request_review" not in {t["name"] for t in persistent._tools(offer(), False, review=True)}
+    peer, _ = make_conversation(use("request_review", question=" "), use("request_review", question="?", path="x"),
+                                use("request_review", question="?", skill="look"), use("choose", choice="hold"))
+    peer.design_reviewer = "/review"
+    assert peer.respond(request) == "hold"
+    assert [f["type"] for f in sent] == ["tool", "choice"]
+    assert "verify the offered" in str(peer.client.messages.create.call_args.kwargs["messages"])
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", [subprocess.TimeoutExpired("review", 10), FileNotFoundError("private"),
+                                     SimpleNamespace(stdout=b'{"choice":"look"}')])
+def test_failed_review_leaves_decision_open(monkeypatch, outcome):
+    run = MagicMock(side_effect=[outcome])
+    monkeypatch.setattr(subprocess, "run", run)
+    request, sent = design_offer()
+    peer, _ = make_conversation(use("request_review", question="How could this fail?"),
+                                use("choose", choice="hold"))
+    peer.design_reviewer = "/review"
+    assert peer.respond(request) == "hold"
+    run.assert_called_once()
+    assert len(sent) == 1 and sent[0]["choice"] == "hold"
+    calls = peer.client.messages.create.call_args_list
+    assert calls[1].kwargs["messages"][-1]["content"][0]["is_error"]
+    assert "private" not in str(calls[1].kwargs["messages"][-1])
 
 
 def graded_offer(marks, **kwargs):
@@ -265,55 +291,26 @@ def graded_offer(marks, **kwargs):
     return data
 
 
-@pytest.mark.parametrize("marks,focus", [
-    ("correctness 4/5, generality 3/5, efficiency 4/5, smoothness 4/5", "correctness"),
-    ("correctness unknown, generality 1/5, efficiency 4/5, smoothness 2/5", "correctness"),
-    ("correctness 5/5, generality 3/5, efficiency 1/5, smoothness 0/5", "generality"),
-    ("correctness 5/5, generality 5/5, efficiency unknown, smoothness 4/5", "efficiency"),
-    ("correctness 5/5, generality 5/5, efficiency 5/5, smoothness 3/5", "smoothness"),
-    ("correctness 5/5, generality 5/5, efficiency 5/5, smoothness 5/5", "maintain"),
-    ("incomplete review", "correctness"),
-])
-def test_plan_schema_only_accepts_first_unresolved_grade(marks, focus):
-    data = graded_offer(marks)
+def test_review_is_its_own_field_and_names_no_priority_or_plan():
+    data = graded_offer("correctness 1/5, robustness 4/5")
+    note = data["context"]["memories"][0]
+    note["text"] = note["text"].splitlines()[0] + " [priority=robustness]\n\nRobustness is important."
     opening = json.loads(persistent._checkpoint(data, False, opening=True)[0]["text"])
-    assert opening["planning_priority"] == focus
-    assert opening["planning"].startswith(persistent._PLAN_FOCUS[focus])
-    tool = next(t for t in persistent._tools(data, False) if t["name"] == "plan")
-    schema = tool["input_schema"]
-    assert schema["properties"]["priority"]["enum"] == [focus]
-    assert ("variation" in schema["properties"]) == ("variation" in schema["required"]) == (focus == "generality")
-    args = dict(PLAN, priority=focus)
-    if focus == "generality":
-        with pytest.raises(ValueError, match="variation"):
-            persistent._validate_call("plan", args, data)
-        args["variation"] = "A different block starts farther forward."
-    persistent._validate_call("plan", args, data)
-
-
-def test_wrong_priority_cannot_unlock_execution_and_updated_grading_requires_new_plan():
-    general = dict(PLAN, priority="generality", variation="Swap the blocks.")
-    peer, req = make_conversation(use("plan", **general), use("choose", choice="look"),
-                                  use("plan", **PLAN), use("choose", choice="hold"),
-                                  use("choose", choice="look"), use("plan", **general), use("choose", choice="look"))
-    req.data = graded_offer("correctness 4/5, generality 1/5, efficiency 0/5, smoothness 0/5")
-    assert peer.respond(req) == "hold"
-    assert peer.plan == PLAN
-    req.respond.assert_called_once_with("hold", model="anthropic:claude-opus-5-5")
-    req.data = graded_offer("correctness 5/5, generality 1/5, efficiency 0/5, smoothness 0/5", id="second")
-    assert peer.respond(req) == "look" and peer.plan == general
-    assert [turn[0][2][0]["is_error"] for turn in peer.history] == [True, True, False, False, True, False, False]
-
-
-def test_plan_survives_trimming_without_requiring_another_plan():
-    inspect = use("inspect", code="1")
-    inspect.usage = SimpleNamespace(input_tokens=900_000)
-    peer, req = make_conversation(use("plan", **PLAN), inspect, use("choose", choice="look"))
-    req.data = offer(tools=DESIGN_TOOLS)
-    req.tool.return_value = {"ok": True}
+    assert opening["last_review"] == {"text": note["text"], "updated_at": 12}
+    assert not {"memories", "episode_review", "planning", "planning_priority", "episode_plan"} & opening.keys()
+    assert "plan" not in {t["name"] for t in persistent._tools(data, False)}
+    # Nothing has to precede a design or a launch.
+    peer, req = make_conversation(use("choose", choice="look"))
+    req.data = data
     assert peer.respond(req) == "look"
-    messages = peer.client.messages.create.call_args.kwargs["messages"]
-    assert json.loads(messages[0]["content"][0]["text"])["episode_plan"] == PLAN
+
+
+def test_pending_grading_is_delivered_as_a_recap_not_a_review():
+    data = offer(tools=[*DESIGN_TOOLS, "remember"])
+    data["context"]["memories"] = [{"key": "system.last_review", "updated_at": 3,
+                                    "text": "Episode 12 was unscored. The run had 2 attempts and 9 agent calls."}]
+    opening = json.loads(persistent._checkpoint(data, False, opening=True)[0]["text"])
+    assert opening["last_episode_recap"]["updated_at"] == 3 and "last_review" not in opening
 
 
 @pytest.mark.parametrize("choice", ["scan", ["look", "scan"]])
@@ -323,7 +320,6 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
     req, sent = design_offer(saved, {**saved, "source": SOURCE}, {"output": "streams"},
                              {"ok": True, "rows": 0, "handoff": "inspect"})
     peer, _ = make_conversation(
-        use("plan", **PLAN),
         use("design", name="scan", source=SOURCE, summary=saved["summary"]),
         use("inspect", skill="scan"), use("inspect", code="streams.names()"),
         use("check", choice=choice, rows=12), use("choose", choice=choice))
@@ -340,19 +336,15 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
     for call in calls:
         assert call["cache_control"] == {"type": "ephemeral"}
         assert call["max_tokens"] == 64_000
-        assert call["system"] == persistent.SYSTEM_PROMPT and 0 < call["timeout"] <= 60
+        assert call["system"] == AGENT_PROMPT and 0 < call["timeout"] <= 60
         assert call["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert "streams.image('cam/static/depth')" in call["tools"][1]["description"]
         for description in (call["tools"][0]["description"], call["tools"][1]["description"]):
             assert "robot.sensors" in description and "robot.model" in description
         assert "tools.sam3" in call["tools"][1]["description"]
         assert "tools.foundationstereo_fast" in call["tools"][1]["description"]
-        assert ("Sensor data, as well as rig calibration given to you, is authoritative "
-                "and you should assume it is correct.") in call["system"]
-        assert "custom motions" in call["system"]
-        assert "The left arm's gripper is disabled for now and is permanently closed." in call["system"]
         assert "Look at the blocks" not in call["system"]
-        assert [tool["name"] for tool in call["tools"]] == ["design", "inspect", "check", "choose", "plan"]
+        assert [tool["name"] for tool in call["tools"]] == ["design", "inspect", "check", "choose"]
         schema = {tool["name"]: tool["input_schema"]["properties"] for tool in call["tools"]}
         assert call["tools"] == calls[0]["tools"]
         assert json.loads(call["messages"][0]["content"][0]["text"])["choices"] == ["hold", "look"]
@@ -360,7 +352,7 @@ def test_design_inspect_check_and_choose_in_one_offer(choice):
     assert calls[1]["messages"][1]["content"][0].type == "thinking"
     for before, after in zip(calls, calls[1:]):
         assert before["messages"] == after["messages"][:-2]
-    assert json.loads(calls[2]["messages"][-1]["content"][0]["content"][0]["text"]) == saved
+    assert json.loads(calls[1]["messages"][-1]["content"][0]["content"][0]["text"]) == saved
     assert all(not exchange[0][2][0]["is_error"] for exchange in peer.history)
 
 
@@ -370,7 +362,7 @@ def test_edits_require_current_revision_and_failed_edits_keep_saved_skill():
     edited = {**saved, "revision": 2, "digest": "b" * 64, "steps": ["look", "look"]}
     req, sent = design_offer(saved, edited, {"ok": False, "error": "invalid definition"},
                              {"ok": False, "error": "check failed"})
-    peer, _ = planned_conversation(
+    peer, _ = make_conversation(
         use("design", name="scan", steps=["look"]),
         use("design", name="scan", steps=["look", "look"]),
         use("design", name="scan", steps=["look", "look"], revision=1),
@@ -402,7 +394,7 @@ def test_design_edits_expand_locally_without_replaying_source_to_claude():
              "digest": hashlib.sha256(replacement.encode()).hexdigest()}
     req, sent = edit_offer(saved)
     edits = [{"old": "inspect", "new": "verify"}]
-    peer, _ = planned_conversation(use("design", name="look", revision=2, edits=edits),
+    peer, _ = make_conversation(use("design", name="look", revision=2, edits=edits),
                                 use("choose", choice="look"))
     assert peer.respond(req) == "look"
     assert [(f["name"], f["arguments"]) for f in sent[:-1]] == [
@@ -421,7 +413,7 @@ def test_design_edits_expand_locally_without_replaying_source_to_claude():
 def test_malformed_or_stale_design_edits_stay_local():
     req, sent = edit_offer()
     edits = [{"old": "inspect", "new": "verify"}]
-    peer, _ = planned_conversation(
+    peer, _ = make_conversation(
         use("design", name="new_skill", edits=edits),
         use("design", name="look", edits=edits),
         use("design", name="look", revision=1, edits=edits),
@@ -442,7 +434,7 @@ def test_malformed_or_stale_design_edits_stay_local():
 def test_invalid_design_edit_batch_never_saves_a_partial_revision(inspection, old):
     req, sent = edit_offer(**inspection)
     edits = [{"old": "inspect", "new": "verify"}, {"old": old, "new": "updated"}]
-    peer, _ = planned_conversation(use("design", name="look", revision=2, edits=edits),
+    peer, _ = make_conversation(use("design", name="look", revision=2, edits=edits),
                                 use("choose", choice="hold"))
     assert peer.respond(req) == "hold"
     assert [f.get("name") for f in sent] == ["inspect", None]
@@ -456,7 +448,7 @@ def test_long_design_summary_saves_once_and_keeps_original_model_input():
     saved = {"ok": True, "name": "scan", "revision": 1, "summary": clipped,
              "digest": hashlib.sha256(SOURCE.encode()).hexdigest()}
     req, sent = design_offer(saved)
-    peer, _ = planned_conversation(use("design", name="scan", source=SOURCE, summary=summary),
+    peer, _ = make_conversation(use("design", name="scan", source=SOURCE, summary=summary),
                                 use("choose", choice="hold"))
     assert peer.respond(req) == "hold"
     assert [f.get("name") for f in sent] == ["design", None]
@@ -528,22 +520,39 @@ def test_agent_reads_indexed_memories_only_on_request():
     assert note["text"] in str(second["messages"][-1]) and sent[1]["type"] == "choice"
 
 
-def test_planner_can_open_old_experiments_without_changing_priority_or_repeating_reviews():
-    latest = "Latest (correctness 4/5, generality 3/5, efficiency 3/5, smoothness 3/5)"
+def test_agent_can_search_and_open_another_tasks_skill_on_demand():
+    hit = {"profile": "single_layer", "name": "packEdges", "revision": 5}
+    req, sent = design_offer({"ok": True, "skills": [hit]}, {"ok": True, **hit, "source": "reference code"},
+                             tools=[*DESIGN_TOOLS, "skill_bank"])
+    peer, _ = make_conversation(use("skill_bank", query="pack"),
+                                use("skill_bank", profile="single_layer", skill="packEdges", revision=5),
+                                use("choose", choice="hold"))
+    assert peer.respond(req) == "hold"
+    assert [f.get("name", f["type"]) for f in sent] == ["skill_bank", "skill_bank", "choice"]
+    assert "packEdges" not in req.data["choices"]
+    first, second, third = [c.kwargs for c in peer.client.messages.create.call_args_list]
+    assert "skill_bank()" in str(first["messages"]) and "packEdges" not in str(first)
+    assert "packEdges" in str(second) and "reference code" not in str(second)
+    assert "reference code" in str(third)
+
+
+def test_agent_can_open_old_experiments_without_repeating_reviews():
+    latest = "Episode 3 was unscored. Codex review (correctness 4/5, generality 3/5, efficiency 3/5, smoothness 3/5)"
     older = "Previous (correctness 5/5, generality 2/5, efficiency 3/5, smoothness 3/5)"
     note = {"key": "system.last_review", "text": latest, "updated_at": 4,
             "earlier_reviews": [{"text": text, "updated_at": i, "launch_id": f"{i:032x}"}
                                 for i, text in [(3, older), (2, "Third review"), (1, "Older review")]]}
     req, sent = design_offer({"ok": True, "experiment": {"review": "Older review"}},
                              tools=[*DESIGN_TOOLS, "remember", "recall", "experiments"], memories=[note])
-    peer, _ = make_conversation(use("experiments", launch_id=f"{1:032x}"), use("plan", **PLAN),
-                                use("choose", choice="hold"))
+    peer, _ = make_conversation(use("experiments", launch_id=f"{1:032x}"), use("choose", choice="hold"))
     assert peer.respond(req) == "hold"
-    assert sent[0]["name"] == "experiments" and peer.plan == PLAN
-    first, second, _ = [c.kwargs for c in peer.client.messages.create.call_args_list]
+    assert sent[0]["name"] == "experiments"
+    first, second = [c.kwargs for c in peer.client.messages.create.call_args_list]
     opening = json.loads(first["messages"][0]["content"][0]["text"])
-    assert opening["planning_priority"] == "correctness" and "experiment_history" in opening
-    assert [m["text"] for m in opening["memories"]] == [latest, older, "Third review"]
+    assert "planning_priority" not in opening and "experiment_history" in opening
+    assert "memories" not in opening and "episode_review" not in opening
+    assert opening["last_review"]["text"] == latest
+    assert [m["text"] for m in opening["earlier_reviews"]] == [older, "Third review"]
     assert "Older review" not in str(first) and "Older review" in str(second["messages"][-1])
     req.data["context"]["memories"][0]["text"] = "Updated assessment"
     updated = persistent._checkpoint(req.data, False)
@@ -574,9 +583,10 @@ def test_offline_review_reaches_next_memory_enabled_checkpoint():
     req.data["context"].update(attempt=0, memories=[{"key": "system.last_review", "text": "1 gap.",
                                                    "updated_at": 111.0}])
     prompt = json.loads(persistent._checkpoint(req.data, False)[0]["text"])
-    assert "episode_review" in prompt and "failure_review" not in prompt
+    assert prompt["last_episode_recap"]["text"] == "1 gap." and "failure_review" not in prompt
+    assert "episode_review" not in prompt and "memories" not in prompt
     req.data["tools"] = DESIGN_TOOLS
-    assert "episode_review" not in json.loads(persistent._checkpoint(req.data, False)[0]["text"])
+    assert "last_episode_recap" not in json.loads(persistent._checkpoint(req.data, False)[0]["text"])
 
 
 def test_docs_and_reserved_controls_stay_out_of_skills():
@@ -592,6 +602,22 @@ def test_docs_and_reserved_controls_stay_out_of_skills():
     tools = {t["name"]: t for t in peer.client.messages.create.call_args.kwargs["tools"]}
     assert "docs" in tools and "exit" not in str(tools)
     assert "source" not in tools
+
+
+def test_planning_capabilities_are_visible_before_any_docs_lookup():
+    req, _ = design_offer(tools=[*DESIGN_TOOLS, "docs", "source"])
+    peer, _ = make_conversation(use("choose", choice="hold"))
+    assert peer.respond(req) == "hold"
+    first = peer.client.messages.create.call_args_list[0].kwargs
+    descriptions = {tool["name"]: tool["description"] for tool in first["tools"]}
+    for name in ("joint_path", "pose_path", "cartesian_path", "bimanual_path"):
+        assert f"robot.planning.{name}" in descriptions["inspect"]
+    for helper in ("clear", "path_cost", "gripper_touches", "gripper_vertices"):
+        assert helper in descriptions["inspect"]
+    for tool in ("design", "docs", "source"):
+        assert "robot.planning.bimanual_path" in descriptions[tool]
+    assert "plan.actions(" in descriptions["design"]
+    assert "BimanualPlan.actions" in descriptions["source"]
 
 
 def test_source_returns_related_helpers_on_demand_and_keeps_the_prompt_prefix():
@@ -612,7 +638,7 @@ def test_source_returns_related_helpers_on_demand_and_keeps_the_prompt_prefix():
     assert schema["additionalProperties"] is False
     assert result["source"] not in str(first)
     assert first["tools"] == second["tools"] == third["tools"]
-    assert first["system"] == second["system"] == third["system"] == persistent.SYSTEM_PROMPT
+    assert first["system"] == second["system"] == third["system"] == AGENT_PROMPT
     for before, after, expected in ((first, second, result), (second, third, related)):
         assert before["messages"] == after["messages"][:-2]
         assert after["messages"][-2]["content"][0].type == "thinking"
@@ -789,7 +815,7 @@ def test_source_rejects_malformed_topics_before_requesting_the_tool():
 
 @pytest.mark.parametrize("tools", [DESIGN_TOOLS, ["python", "check", "run"], []])
 def test_exit_is_hidden_and_rejected_even_if_offered_by_older_server(tools):
-    peer, req = planned_conversation(use("choose", choice="exit"), use("choose", choice="resume"))
+    peer, req = make_conversation(use("choose", choice="exit"), use("choose", choice="resume"))
     req.data = offer(tools=tools, choices=["hold", "look", "resume", "exit"])
     req.data["context"]["options"]["exit"] = {}
     assert peer.respond(req) == "resume"
@@ -830,7 +856,7 @@ def test_only_choose_can_act_and_malformed_calls_stay_local():
     req.discard.assert_called_once()
 
 
-def test_reusable_policy_objective_is_shared_across_design_tasks_only():
+def test_dashboard_prompt_is_shared_across_all_tasks_and_tool_sets():
     def system_for(task, tools):
         peer, req = make_conversation(use("choose", choice="hold"))
         req.data = offer(tools=tools, context={"task": task, "options": {}})
@@ -842,14 +868,7 @@ def test_reusable_policy_objective_is_shared_across_design_tasks_only():
 
     prompt = system_for("Restore the tower", DESIGN_TOOLS)
     assert prompt == system_for("Sort the parts", [*DESIGN_TOOLS, "simulate"])
-    assert "one reusable top-level skill" in prompt
-    assert "Prefer design with edits and the current revision" in prompt
-    assert "decision loop in the saved policy" in prompt
-    assert "Do not rewrite coordinates for each move" in prompt
-    assert "test the same revision across varied starting states" in prompt
-    assert "Only when generality is the priority" in prompt
-    assert "Do not repeat the physical task for validation" in prompt
-    assert "one reusable top-level skill" not in system_for("Sort the parts", [])
+    assert prompt == system_for("Sort the parts", []) == AGENT_PROMPT
 
 
 def test_first_request_with_no_skills_includes_task_arguments_and_design_tools():
@@ -858,13 +877,11 @@ def test_first_request_with_no_skills_includes_task_arguments_and_design_tools()
                      context={"task": "Build a tower", "task_arguments": {"layers": 7}, "options": {}})
     assert peer.respond(req) == "hold"
     call = peer.client.messages.create.call_args.kwargs
-    assert call["system"] == persistent.SYSTEM_PROMPT
+    assert call["system"] == AGENT_PROMPT
     assert "design" in [t["name"] for t in call["tools"]]
     message, = call["messages"]
     assert json.loads(message["content"][0]["text"]) == {
-        "task": "Build a tower", "task_arguments": {"layers": 7}, "choices": ["hold"], "skills": {},
-        "planning_priority": "correctness",
-        "planning": persistent._PLAN_FOCUS["correctness"] + " " + persistent._PLANNING}
+        "task": "Build a tower", "task_arguments": {"layers": 7}, "choices": ["hold"], "skills": {}}
 
 
 def test_checkpoint_includes_remaining_steps_and_initial_check_errors():
@@ -882,7 +899,7 @@ def test_checkpoint_includes_remaining_steps_and_initial_check_errors():
 def test_truncated_design_is_regenerated_without_repeating_previous_tools():
     cut = use("design", name="partial", source="def run(robot):")
     cut.stop_reason = "max_tokens"
-    peer, req = planned_conversation(use("inspect", skill="look"), cut,
+    peer, req = make_conversation(use("inspect", skill="look"), cut,
                                   use("design", name="scan", source=SOURCE),
                                   use("choose", choice="hold"))
     req.data = offer(tools=DESIGN_TOOLS)
@@ -931,7 +948,7 @@ def test_context_budget_counts_cache_reads_and_preserves_earlier_outcomes():
 
 
 def test_run_permission_lasts_for_one_offer_and_failed_checks_revoke_it():
-    peer, req = planned_conversation(
+    peer, req = make_conversation(
         use("check", source="valid"), use("choose", choice="look"), use("run"),
         use("check", source="valid"), use("check", source="invalid"), use("run"),
         use("choose", choice="look"))
@@ -956,7 +973,7 @@ def test_unavailable_tools_invalid_selection_and_text_never_send_a_response():
     req.respond.assert_not_called()
     req.run_program.assert_not_called()
     req.discard.assert_called_once()
-    assert [t["name"] for t in peer.client.messages.create.call_args.kwargs["tools"]] == ["choose", "plan"]
+    assert [t["name"] for t in peer.client.messages.create.call_args.kwargs["tools"]] == ["choose"]
 
 
 def test_provider_error_and_late_completion_do_not_act(monkeypatch):
@@ -974,14 +991,13 @@ def test_provider_error_and_late_completion_do_not_act(monkeypatch):
         return use("choose", choice="look")
 
     peer.client.messages.create.side_effect = late
-    peer.plan = PLAN.copy()
     with pytest.raises(TimeoutError):
         peer.respond(req)
     req.respond.assert_not_called()
 
 
 def test_many_small_exchanges_keep_their_cacheable_prefix():
-    peer, req = planned_conversation(*[use("python", code=str(i)) for i in range(60)],
+    peer, req = make_conversation(*[use("python", code=str(i)) for i in range(60)],
                                   use("choose", choice="look"))
     req.tool.return_value = {"output": "data"}
     assert peer.respond(req) == "look"
@@ -995,7 +1011,7 @@ def test_many_small_exchanges_keep_their_cacheable_prefix():
 
 def test_native_images_and_signed_replay_after_image_budget_trim(monkeypatch):
     monkeypatch.setattr(persistent, "_HISTORY_BYTES", 6 << 20)
-    peer, req = planned_conversation(use("choose", choice="look"), use("inspect", code="show(rgb)"),
+    peer, req = make_conversation(use("choose", choice="look"), use("inspect", code="show(rgb)"),
                                   use("inspect", skill="look"), use("choose", choice="look"))
     peer.send_images = True
     req.data = offer(tools=DESIGN_TOOLS, images={"left": "A" * (4 << 20)})
@@ -1009,3 +1025,19 @@ def test_native_images_and_signed_replay_after_image_budget_trim(monkeypatch):
     assert [b.type for b in messages[1]["content"]] == ["tool_use"]
     assert messages[2]["content"][0]["content"][1] == persistent._image("WORKSPACE")
     assert [b.type for b in messages[3]["content"]] == ["thinking", "tool_use"]
+
+
+def test_declaration_aware_agent_validates_and_forwards_contract():
+    declaration = {"inputs": {}, "outputs": {"image": {"type": "RGBImage"}},
+                   "parameters": {}, "preconditions": ["camera available"]}
+    saved = dict(ok=True, name="scan", summary="", revision=1, digest=hashlib.sha256(SOURCE.encode()).hexdigest())
+    req, sent = design_offer(saved, {"ok": True, "compatible": True}, tools=[*DESIGN_TOOLS, "check_wiring"])
+    req.data["declaration_schema"] = "dfc.morsl.v1"
+    peer, _ = make_conversation(use("design", name="scan", source=SOURCE),
+                                use("design", name="scan", source=SOURCE, declaration=declaration),
+                                use("check_wiring", producer="skill:scan", output="image",
+                                    consumer="robot.tools.sam3", input="image"),
+                                use("choose", choice="hold"))
+    assert peer.respond(req) == "hold"
+    assert [f.get("name", f["type"]) for f in sent] == ["design", "check_wiring", "choice"]
+    assert sent[0]["arguments"]["declaration"] == declaration

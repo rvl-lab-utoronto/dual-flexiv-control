@@ -35,7 +35,9 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache, partial
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -76,6 +78,7 @@ class Resolution:
     options: dict | None = None
     calibration: dict | None = None
     task_arguments: dict | None = None
+    skill_bank: Callable | None = None
 
     @property
     def parameters_sha256(self):
@@ -420,16 +423,51 @@ class SkillServer:
         snapshot = self._snapshot()
         try:
             store = self._profile_store(profile, snapshot=snapshot)
-            available = store.list()
-            if name not in available:
-                raise Refused("Saved skill unavailable")
-            record = store.get(name, revision=revision)
-            if any(step not in available and step not in store.reserved
-                   for step in record.get("steps", ())):
-                raise Refused("Saved sequence unavailable")
+            record = store.available_definition(name, revision)
         except (ValueError, OSError, sqlite3.Error):
             raise Refused("Saved skill or revision unavailable") from None
         return {"profile": profile, "commit": snapshot[0].commit, **record}
+
+    @staticmethod
+    def _skill_bank(profiles, get_store, **filters):
+        """Browse the launch's committed profiles without adding any of their skills to the offer."""
+        from dfc_policy_client.session import validate_skill_bank
+
+        validate_skill_bank(filters)
+        profile = filters.get("profile")
+        if profile is not None and profile not in profiles:
+            raise ValueError("Unknown skill bank profile")
+        terms = filters.get("query", "").casefold().split()
+        matches = []
+        for key in ([profile] if profile else profiles):
+            task = profiles[key].task
+            try:
+                store = get_store(key)
+                if "skill" in filters:
+                    from .declarations import describe
+
+                    record = describe(store.available_definition(filters["skill"], filters.get("revision")))
+                    if filters.get("declaration_only"):
+                        record.pop("source", None)
+                        record.pop("steps", None)
+                    return {"profile": key, "task": task, "read_only": True, **record}
+                entries = store.list()
+                runs = store.last_reviewed_runs() if entries else {}
+            except (Refused, ValueError, OSError, sqlite3.Error):
+                if profile:
+                    raise ValueError("Skill bank profile or revision unavailable") from None
+                continue
+            for name, entry in entries.items():
+                text = f"{key} {task or ''} {name} {entry['summary']}".casefold()
+                if not all(term in text for term in terms):
+                    continue
+                matches.append({"profile": key, "task": task, "name": name, "revision": entry["revision"],
+                                "summary": entry["summary"], "last_reviewed_run": runs.get(name)})
+        matches.sort(key=lambda item: (-(item["last_reviewed_run"] or {}).get("ended", 0),
+                                       item["profile"], item["name"]))
+        offset = filters.get("offset", 0)
+        end = offset + 8
+        return {"skills": matches[offset:end], "next_offset": end if len(matches) > end else None}
 
     def file_source(self, name: str) -> dict:
         """Only files already loaded at this commit, including helper-only modules."""
@@ -466,7 +504,12 @@ class SkillServer:
         if commit and commit != state.commit:
             raise Refused(f"the skill library moved from {commit[:7]} to {state.short} since this "
                           "run was checked; start the run again")
-        profile = self._resources(skill, snapshot, self._rig_name())
+        rig_name = self._rig_name()
+        profile = self._resources(skill, snapshot, rig_name)
+        if self.agent_image:
+            # Resolve each read-only store lazily, once per rollout. Its queries still see new revisions.
+            stores = cache(partial(self._profile_store, snapshot=snapshot, rig_name=rig_name))
+            profile.skill_bank = partial(self._skill_bank, catalog.launches, stores)
         try:
             profile.call, profile.values = profile.entry.resolve(arguments, profile.parameters)
         except EntryError as exc:
@@ -670,6 +713,7 @@ class SkillServer:
                 designs = self._design_store(rig_name, resolution)
             report = run_episode(episode, rig, policy_streams=policy_streams,
                                  programs=programs, designs=designs,
+                                 skill_bank=resolution.skill_bank,
                                  depth=True, stop=self._cancel, on_progress=progress,
                                  skills=resolution.options, decisions=decisions, origin=origin,
                                  task_arguments=resolution.task_arguments,

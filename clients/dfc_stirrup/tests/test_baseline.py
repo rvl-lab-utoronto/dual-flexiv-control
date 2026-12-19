@@ -44,7 +44,18 @@ def offer():
     }
 
 
-def test_socket_and_stock_loop(monkeypatch):
+PROMPT = "Dashboard instructions.\n"
+
+
+@pytest.fixture
+def prompt_path(tmp_path):
+    path = tmp_path / "system_prompt.txt"
+    path.write_text(PROMPT)
+    path.chmod(0o600)
+    return path
+
+
+def test_socket_and_stock_loop(monkeypatch, prompt_path):
     model = Model(
         [call("inspect", code="robot.q('right')")],
         [call("design", name="lift", source="def run(robot): pass")],
@@ -86,7 +97,7 @@ def test_socket_and_stock_loop(monkeypatch):
                 "--launch-id",
                 "test",
                 "--socket",
-                "fake.sock",
+                str(prompt_path.parent / "fake.sock"),
             ]
         )
         == 0
@@ -96,6 +107,8 @@ def test_socket_and_stock_loop(monkeypatch):
     assert [r.get("name", r["type"]) for r in rows] == ["inspect", "design", "choice"]
     assert rows[-1]["choice"] == ["pick", "lift"]
     assert all(t == {"inspect", "design", "docs", "check", "choose"} for _, t in model.calls)
+    for messages, _ in model.calls:
+        assert [m.content for m in messages if m.role == "system"] == [PROMPT]
     assert "readings" in str(model.calls)
     outputs = [m.content for m in model.calls[-1][0] if m.role == "tool"]
     assert len(outputs) == 2 and all(isinstance(content, str) for content in outputs)
@@ -117,18 +130,18 @@ def test_ambiguous_finish_does_not_dispatch(args):
         blocks.append(call("docs"))
         request.tool.return_value = {"ok": True}
     with pytest.raises(ValueError, match="ambiguous"):
-        asyncio.run(cli.respond(request, Model(blocks), "test"))
+        asyncio.run(cli.respond(request, Model(blocks), "test", system_prompt=PROMPT))
     request.respond.assert_not_called()
 
 
 def test_expired_or_unavailable_choice_does_not_dispatch():
     request = MagicMock(data=offer())
     model = Model([call("choose", choice="unknown")])
-    asyncio.run(cli.respond(request, model, "test", turns=1))
+    asyncio.run(cli.respond(request, model, "test", system_prompt=PROMPT, turns=1))
     request.discard.assert_called_once()
     request.data["deadline_ns"] = 1
     with pytest.raises(TimeoutError):
-        asyncio.run(cli.respond(request, model, "test"))
+        asyncio.run(cli.respond(request, model, "test", system_prompt=PROMPT))
     request.respond.assert_not_called()
 
 
@@ -138,7 +151,7 @@ def test_openai_client_uses_native_responses(monkeypatch):
     assert client.model_slug == "example"
 
 
-def test_unix_socket_offer_and_end(tmp_path, monkeypatch):
+def test_unix_socket_offer_and_end(tmp_path, monkeypatch, prompt_path):
     """Real websocket handshake, with a disposable socket and scripted replies."""
     from threading import Thread
 
@@ -199,7 +212,7 @@ def test_trace_is_structural_and_exclusive(tmp_path):
     request.tool.return_value = {"output": "PRIVATE"}
     model = Model([call("inspect", code="PRIVATE")], [call("choose", choice="hold")])
     with cli.Trace(path, "test", "test-model") as trace:
-        asyncio.run(cli.respond(request, model, "test", trace=trace))
+        asyncio.run(cli.respond(request, model, "test", system_prompt=PROMPT, trace=trace))
     text = path.read_text()
     rows = [json.loads(line) for line in text.splitlines()]
     assert "PRIVATE" not in text
@@ -215,7 +228,7 @@ def test_openai_receives_checkpoint_images_but_only_text_tool_outputs():
     request.data["images"]["camera"] = pixel
     request.tool.return_value = {"output": "result", "image": "HIDDEN"}
     client = Model([call("inspect", code="1")], [call("choose", choice="hold")])
-    asyncio.run(cli.respond(request, client, "stirrup:openai:fake", images=True))
+    asyncio.run(cli.respond(request, client, "stirrup:openai:fake", system_prompt=PROMPT, images=True))
     history, offered = client.calls[-1]
     assert "replay" not in offered
     prompt = next(m for m in history if m.role == "user")
@@ -223,3 +236,11 @@ def test_openai_receives_checkpoint_images_but_only_text_tool_outputs():
     assert "HIDDEN" not in str(history)
     result = next(m for m in history if m.role == "tool")
     assert json.loads(result.content) == {"output": "result", "image_omitted": True}
+
+
+def test_declaration_fields_are_optional_and_forwarded():
+    declaration = {"inputs": {}, "outputs": {}, "parameters": {}, "preconditions": []}
+    assert cli.Design(name="scan", steps=["look"], declaration=declaration).model_dump(
+        exclude_none=True)["declaration"] == declaration
+    assert "declaration" in cli.Design.model_json_schema()["properties"]
+    assert cli.TOOLS["check_wiring"] is cli.CheckWiring

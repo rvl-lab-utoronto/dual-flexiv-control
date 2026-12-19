@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import ast
 import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 from functools import partial
 from pathlib import Path
@@ -15,13 +15,13 @@ from urllib.parse import quote, urlsplit
 import yaml
 from nicegui import run, ui
 
+from ..review_status import private_directory
 from . import skill_panel, stx, tasks
 from .session import _runtime_dir
 
 Selection = str | tuple[str, str]  # Catalog name or (profile, saved skill).
 _ROOT = Path(__file__).resolve().parents[3]
 _AGENT_SOURCE = _ROOT / "clients/dfc_agent/src/dfc_agent/persistent.py"
-_REVIEWER_SOURCE = _ROOT / "clients/dfc_agent/src/dfc_agent/reflection.py"
 
 
 def _policy_files(base: str, entry: dict) -> dict[str, Path]:
@@ -32,7 +32,7 @@ def _policy_files(base: str, entry: dict) -> dict[str, Path]:
     path = tasks.task_path(entry.get("task") or "")
     if path:
         paths["Task YAML"] = path
-    paths["Prompt source"] = paths["Agent decisions"] = _AGENT_SOURCE
+    paths["Agent decisions"] = _AGENT_SOURCE
     paths["Skill runner"] = _ROOT / "clients/dfc_skill_server/src/dfc_skill_server/rollout.py"
     return {label: path for label, path in paths.items()
             if path.is_file() and path.resolve() == path}
@@ -44,38 +44,6 @@ def local_runtime(base: str, status: dict) -> bool:
             and status.get("runtime_dir") == str(Path(_runtime_dir())))
 
 
-def read_system_prompt(reviewer: bool = False) -> str:
-    """Read a default prompt without importing or executing the agent or reviewer."""
-    source = _REVIEWER_SOURCE if reviewer else _AGENT_SOURCE
-    name = "REVIEWER_PROMPT" if reviewer else "SYSTEM_PROMPT"
-    allowed = {name} if reviewer else {"_STEERING_PROMPT", name}
-    if source.resolve() != source:
-        raise ValueError("Unexpected prompt source path")
-    strings = {}
-    for node in ast.parse(source.read_text(encoding="utf-8")).body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-            continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Name) or target.id not in allowed:
-            continue
-        # Adjacent literals are already joined by Python. Only expand the known
-        # steering block, and fail closed if the agent starts using dynamic text.
-        parts = node.value.values if isinstance(node.value, ast.JoinedStr) else [node.value]
-        text = []
-        for part in parts:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                text.append(part.value)
-            elif (isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name)
-                  and part.value.id in strings and part.conversion == -1 and part.format_spec is None):
-                text.append(strings[part.value.id])
-            else:
-                raise ValueError("Unsupported system prompt expression")
-        strings[target.id] = "".join(text)
-    if not strings.get(name, "").strip():
-        raise ValueError("System prompt unavailable")
-    return strings[name]
-
-
 def _verify_runtime(base: str) -> None:
     code, status = skill_panel.get(base, "/status")
     if code != 200 or not isinstance(status, dict) or not local_runtime(base, status):
@@ -83,25 +51,27 @@ def _verify_runtime(base: str) -> None:
 
 
 def _system_path(reviewer: bool = False) -> Path:
-    directory = Path(_runtime_dir()) / "agent"
-    info = directory.stat()
+    directory = private_directory(Path(_runtime_dir()) / "agent")
     path = directory / ("reviewer_prompt.txt" if reviewer else "system_prompt.txt")
-    if (directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077
-            or path.is_symlink()):
-        raise ValueError("The local agent directory must be private and use regular files.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("The system prompt must be a private local file.")
     return path
 
 
-def system_prompts(reviewer: bool = False) -> tuple[str, str]:
-    default = read_system_prompt(reviewer)
+def read_system_prompt(reviewer: bool = False) -> str:
+    """A new runtime starts with an empty editor until the operator saves a prompt."""
     path = _system_path(reviewer)
     try:
-        return default, path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return default, default
+        return ""
 
 
-def save_system_prompt(base: str, expected: tuple[str, str], prompt: str, reviewer: bool = False) -> None:
+def save_system_prompt(base: str, expected: str, prompt: str, reviewer: bool = False) -> None:
     if not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
         raise ValueError("Enter a non-empty text prompt.")
     _verify_runtime(base)
@@ -109,11 +79,8 @@ def save_system_prompt(base: str, expected: tuple[str, str], prompt: str, review
     # Serialize compares and publish a complete file to concurrent attachments.
     with (path.parent / ".system_prompt.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if system_prompts(reviewer) != expected:
+        if read_system_prompt(reviewer) != expected:
             raise ValueError("The prompt changed elsewhere. Copy your draft and reopen the editor.")
-        if prompt == expected[0]:
-            path.unlink(missing_ok=True)
-            return
         with tempfile.TemporaryDirectory(dir=path.parent) as temp:
             draft = Path(temp) / path.name
             draft.write_text(prompt, encoding="utf-8")
@@ -364,7 +331,8 @@ class LibraryView:
     def _show(self, filename: str, source: str, *, line: int = 1, highlight=False) -> None:
         self.filename.set_text(filename)
         self.lines.set_text(f"{len(source.splitlines())} lines")
-        self.editor.set_language({".json": "JSON", ".yaml": "YAML"}.get(Path(filename).suffix, "Python"))
+        languages = {".json": "JSON", ".yaml": "YAML", ".txt": "Markdown"}
+        self.editor.set_language(languages.get(Path(filename).suffix, "Python"))
         self.editor.decorations = []
         self.editor.set_value(source)
         self._message("")
@@ -446,6 +414,8 @@ class LibraryView:
     async def _policy(self, name: str) -> None:
         entry = self.profiles[name]
         files = _policy_files(self.base, entry)
+        if self._local:
+            files["Prompt source"] = Path(_runtime_dir()) / "agent/system_prompt.txt"
         if self.part not in files:
             self.part = "Profile"
         self._describe(entry).classes("cap-profile-summary")
@@ -465,15 +435,24 @@ class LibraryView:
             self.loaded = None
             self._message("Loading source…")
             try:
-                source = await run.io_bound(path.read_text, encoding="utf-8")
-            except OSError:
+                if self.part == "Prompt source":
+                    source = await run.io_bound(read_system_prompt)
+                else:
+                    source = await run.io_bound(path.read_text, encoding="utf-8")
+            except (OSError, ValueError):
                 if request == self._request:
                     self._message("Local source unavailable.")
                 return
             if request != self._request:
                 return
+            if self.part == "Prompt source":
+                if source:
+                    self._show(f"Local runtime · {path.name}", source)
+                else:
+                    self._message("Set the agent system prompt in Agent Manager → Agent.")
+                return
             filename = f"Local checkout · {path.name}"
-            anchor = {"Prompt source": "SYSTEM_PROMPT =", "Agent decisions": "    def respond(",
+            anchor = {"Agent decisions": "    def respond(",
                       "Skill runner": "    def _select("}.get(self.part)
             line = next((i for i, text in enumerate(source.splitlines(), 1)
                          if anchor and text.startswith(anchor)), 1)

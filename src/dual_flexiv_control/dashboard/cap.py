@@ -12,7 +12,7 @@ from nicegui import run, ui
 
 from . import skill_panel, stx
 from .cap_conversation import ConversationView, _last_transcript, decision_cost, transcript_path
-from .cap_library import LibraryView, Selection, local_runtime, save_system_prompt, system_prompts
+from .cap_library import LibraryView, Selection, local_runtime, read_system_prompt, save_system_prompt
 from .cap_memories import MemoriesView
 from .cap_reviews import ReviewsView
 from .cap_steering import conversation_model
@@ -24,21 +24,19 @@ class SystemPromptView:
         self.base = base
         self.reviewer = reviewer
         self.role = "Reviewer" if reviewer else "Agent"
-        self.original = ("", "")
+        self.original = ""
         self.button = ui.button("System prompt", icon="article", on_click=self.show).props(
             f'outline dense no-caps title="Edit {self.role.lower()} system prompt"').classes("cap-role-prompt")
         self.button.set_visibility(False)
         self.dialog = ui.dialog().props("persistent")
         with self.dialog, ui.card().classes("cap-prompt cap-system-prompt"):
             ui.label(f"{self.role} system prompt").classes("cap-prompt-title")
-            ui.label("Applies to new Codex and API reviews. The task rubric and tool instructions are added separately."
-                     if reviewer else "Applies to new local Opus and Astra skill design sessions.")
+            ui.label("This prompt defines the grading criteria, scales and recommendations for new Codex and API reviews."
+                     if reviewer else "All decision agents use this prompt when they attach to this runtime.")
             self.field = ui.textarea(on_change=self.changed).props(
                 f"outlined aria-label='{self.role} system prompt text' rows=18")
             self.error = ui.label().props("role=alert").classes("cap-prompt-error")
             with ui.row():
-                self.restore = ui.button("Restore default", on_click=lambda: self.field.set_value(
-                    self.original[0])).props("flat no-caps")
                 ui.button("Copy prompt", icon="content_copy").props("flat no-caps").on(
                     "click", js_handler="""async (event) => {
                         const field = event.currentTarget.closest('.cap-system-prompt').querySelector('textarea')
@@ -58,17 +56,16 @@ class SystemPromptView:
     def changed(self) -> None:
         draft = self.field.value or ""
         self.error.set_visibility(False)
-        self.restore.set_enabled(draft != self.original[0])
-        self.save.set_enabled(bool(draft.strip()) and draft != self.original[1])
+        self.save.set_enabled(bool(draft.strip()) and draft != self.original)
 
     async def submit(self) -> None:
         if not self.dialog.value or not self.save.enabled or not self.field.enabled:
             return
-        for control in (self.field, self.save, self.cancel, self.restore):
+        for control in (self.field, self.save, self.cancel):
             control.disable()
         try:
             await run.io_bound(save_system_prompt, self.base, self.original, self.field.value, self.reviewer)
-        except (OSError, SyntaxError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             self.error.set_text(str(exc) if isinstance(exc, ValueError) else "Could not save the system prompt.")
             self.error.set_visibility(True)
         else:
@@ -79,19 +76,18 @@ class SystemPromptView:
             self.field.enable()
             self.cancel.enable()
             self.save.enable()
-            self.restore.set_enabled(self.field.value != self.original[0])
 
     async def show(self) -> None:
         if not self.button.visible:
             return
         try:
-            prompts = await run.io_bound(system_prompts, self.reviewer)
-        except (OSError, SyntaxError, ValueError):
+            prompt = await run.io_bound(read_system_prompt, self.reviewer)
+        except (OSError, ValueError):
             ui.notify(f"Cannot read the local {self.role.lower()} system prompt.", type="negative")
             return
         if self.button.visible and not self.dialog.value:
-            self.original = prompts
-            self.field.set_value(prompts[1])
+            self.original = prompt
+            self.field.set_value(prompt)
             self.changed()
             self.dialog.open()
 
@@ -438,10 +434,10 @@ def decision_html(index: int, event: dict, *, persistent=False) -> str:
         if "design" in tools:
             visible = ("docs", "source", "simulate", "list_simulations", "inspect_simulation",
                        "save_simulation", "develop_simulation", "simulation_job")
-            tools = ["plan", "design", "inspect", *(t for t in visible if t in tools),
+            tools = ["design", "inspect", *(t for t in visible if t in tools),
                      "check", "choose", *(t for t in ("replay", "remember", "recall") if t in tools)]
         else:
-            tools = ["plan", "choose", *tools]
+            tools = ["choose", *tools]
     detail = ""
     if context or event.get("choices") or tools:
         detail = "<details><summary>Choices and controller context</summary>" + _fields({

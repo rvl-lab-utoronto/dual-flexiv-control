@@ -23,7 +23,8 @@ def _command(directory: Path, launch_id: str) -> tuple[str, list[str]] | None:
     if private.st_uid != os.getuid() or private.st_mode & 0o077:
         raise ValueError("agent directory must be private")
     settings = yaml.safe_load(config.read_text(encoding="utf-8"))
-    if not isinstance(settings, dict) or settings.keys() - {"agent", "registry", "login_shell", "send_images"}:
+    allowed = {"agent", "registry", "login_shell", "send_images", "design_reviewer"}
+    if not isinstance(settings, dict) or settings.keys() - allowed:
         raise ValueError("invalid attachment settings")
     alias = settings.get("agent")
     if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias):
@@ -37,6 +38,11 @@ def _command(directory: Path, launch_id: str) -> tuple[str, list[str]] | None:
     if "registry" in settings:
         registry = Path(settings["registry"]).expanduser()
         command.extend(["--registry", str(directory / registry)])
+    if "design_reviewer" in settings:
+        reviewer = settings["design_reviewer"]
+        if not isinstance(reviewer, str) or not reviewer.strip():
+            raise ValueError("design_reviewer must be the path to scripts/dfc-reflect")
+        command.extend(["--design-reviewer", str(directory / Path(reviewer).expanduser())])
     for option in ("login_shell", "send_images"):
         if type(settings.get(option, False)) is not bool:
             raise ValueError(f"{option} must be boolean")

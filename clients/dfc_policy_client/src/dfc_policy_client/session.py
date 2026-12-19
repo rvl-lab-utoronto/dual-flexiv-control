@@ -27,6 +27,7 @@ from urllib.parse import quote
 from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.sync.client import unix_connect
 
+from .declarations import normalize, validate_wiring
 from .protocol import ProtocolError
 
 _CONTINUOUS_HISTORY_ENTRIES = 2048
@@ -35,8 +36,8 @@ CONTROL_CHOICES = ("hold", "resume", "exit")
 SIMULATION_LIBRARY_TOOLS = ("list_simulations", "inspect_simulation", "save_simulation", "simulation_job")
 SIMULATION_TOOLS = ("simulate", *SIMULATION_LIBRARY_TOOLS, "develop_simulation")
 DECISION_TOOLS = ("python", "check", "design", "inspect", "docs", "source", "remember", "recall", "replay",
-                  "experiments", *SIMULATION_TOOLS)
-EXPERIMENT_AXES = ("correctness", "generality", "efficiency", "smoothness", "precision")
+                  "experiments", "skill_bank", "check_wiring", *SIMULATION_TOOLS)
+EXPERIMENT_AXIS_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 REPLAY_CAMERA_PATTERN = r"^cam/[A-Za-z0-9_-]{1,64}/[A-Za-z0-9_-]{1,64}$"
 SIMULATION_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,63}$"
 SIMULATION_FILE_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,62}\.(py|json|txt|xml|obj|csv)$"
@@ -96,6 +97,29 @@ def validate_replay(args: dict) -> None:
         raise ValueError("count must be an integer from 1 to 8")
 
 
+def validate_skill_bank(args: dict) -> None:
+    """Search metadata or open one profile-qualified definition."""
+    if "profile" in args and (not isinstance(args["profile"], str)
+                              or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", args["profile"])):
+        raise ValueError("skill_bank requires a valid profile name")
+    if "skill" in args:
+        if ("profile" not in args or args.keys() - {"profile", "skill", "revision", "declaration_only"}
+                or type(args.get("declaration_only", False)) is not bool
+                or not isinstance(args["skill"], str)
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", args["skill"])):
+            raise ValueError("skill_bank lookup requires profile and skill, with optional revision and declaration_only")
+        if "revision" in args and (type(args["revision"]) is not int or not 1 <= args["revision"] <= 256):
+            raise ValueError("skill_bank revision must be an integer from 1 to 256")
+        return
+    if args.keys() - {"query", "profile", "offset"}:
+        raise ValueError("skill_bank search accepts only query, profile and offset")
+    if "query" in args and (not isinstance(args["query"], str) or not args["query"].strip()
+                            or len(args["query"]) > 120):
+        raise ValueError("skill_bank query must be 1 to 120 characters")
+    if "offset" in args and (type(args["offset"]) is not int or not 0 <= args["offset"] <= 2**31 - 1):
+        raise ValueError("skill_bank offset must be a nonnegative integer")
+
+
 def validate_experiments(args: dict) -> None:
     """List scoped results or open a single returned launch ID."""
     if "launch_id" in args:
@@ -112,8 +136,9 @@ def validate_experiments(args: dict) -> None:
         if key in args and (type(args[key]) is not int or not 0 <= args[key] <= 2**31 - 1):
             raise ValueError(f"experiments {key} must be a nonnegative integer")
     if "axis" in args or "score" in args:
-        if args.get("axis") not in EXPERIMENT_AXES or type(args.get("score")) is not int or not 0 <= args["score"] <= 5:
-            raise ValueError("experiments requires both a grade axis and a score from 0 to 5")
+        if (not isinstance(args.get("axis"), str) or not re.fullmatch(EXPERIMENT_AXIS_PATTERN, args["axis"])
+                or type(args.get("score")) not in (int, float) or not 0 <= args["score"] <= sys.float_info.max):
+            raise ValueError("experiments requires both a grade axis and a nonnegative score")
 
 
 def validate_recall(args: dict) -> None:
@@ -553,6 +578,10 @@ class Session:
         if name not in DECISION_TOOLS:
             raise ValueError(f"expected one of {', '.join(DECISION_TOOLS)}")
         timeout = self._require_tool(request_id, name)
+        if name == "check_wiring":
+            validate_wiring(args)
+        if name == "design" and "declaration" in args:
+            normalize(args["declaration"])
         if name == "source":
             validate_source_request(args)
         if name == "remember":
@@ -561,6 +590,8 @@ class Session:
             validate_recall(args)
         if name == "experiments":
             validate_experiments(args)
+        if name == "skill_bank":
+            validate_skill_bank(args)
         if name == "replay":
             validate_replay(args)
         if name in SIMULATION_TOOLS:

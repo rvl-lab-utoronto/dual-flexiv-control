@@ -320,11 +320,6 @@
 .cap-usage b { color: #c6d2e2; font-weight: 600; }
 .cap-reason-text, .cap-prose, .cap-decision-note { white-space: pre-wrap; line-height: 1.58; }
 .cap-turn .cap-decision-note strong { color: #95d9cd; }
-.cap-episode-plan { background: #14272c; border: 1px solid #315156; border-radius: 0.65rem; padding: 1rem; }
-.cap-turn .cap-episode-plan strong { color: #95d9cd; font-size: 1rem; }
-.cap .cap-episode-plan dl { display: block; margin: 0; }
-.cap .cap-episode-plan dt { margin: 0.8rem 0 0.2rem; color: #bddbd8; font-weight: 600; }
-.cap .cap-episode-plan dd { font: inherit; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cap-reason > .cap-reason-text {
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
 }
@@ -463,7 +458,6 @@
 .cap .cap-role-prompt { color: var(--accent) !important; padding-inline: 0.75rem; }
 .cap-review-picker .cap-role-prompt, .cap-agent-meta.hidden ~ .cap-role-prompt { margin-left: auto; }
 .cap .cap-context-button { margin-left: auto; padding-inline: 0.75rem; color: var(--accent) !important; }
-.cap .cap-plan-button { padding-inline: 0.75rem; color: #95d9cd !important; }
 .q-dialog .q-card.cap-context-dialog {
   width: min(94vw, 62rem); max-width: none; max-height: 88dvh; padding: 0; gap: 0;
   background: #141b26; border: 1px solid var(--line); border-radius: 0.9rem; overflow: hidden;

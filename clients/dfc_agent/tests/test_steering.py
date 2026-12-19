@@ -10,7 +10,7 @@ import pytest
 
 from dfc_agent.model import ModelError
 from dfc_agent.transcript import Transcript
-from test_persistent import Block, DESIGN_TOOLS, PLAN, make_conversation, offer, use
+from test_persistent import Block, DESIGN_TOOLS, make_conversation, offer, use
 
 
 def enqueue(log, *messages, session=None):
@@ -49,37 +49,6 @@ def connect(tmp_path, *replies, during=None, retry=None, tools=DESIGN_TOOLS):
 
     peer.client.messages.create.side_effect = create
     return peer, req, log, calls
-
-
-def test_reconnect_restores_only_latest_accepted_plan_for_same_episode(tmp_path):
-    revised = dict(PLAN, strategy="Rank grasps by clearance and reachability.")
-    peer, req, log, _ = connect(tmp_path, use("plan", **PLAN), use("plan", **revised),
-                                 use("plan", **dict(PLAN, strategy=" ")), use("choose", choice="hold"))
-    assert peer.respond(req) == "hold"
-    assert query(log, "SELECT id FROM calls WHERE label='Episode plan' ORDER BY id") == [(1,), (2,)]
-    peer, req, _, calls = connect(tmp_path, use("choose", choice="look"))
-    assert peer.respond(req) == "look"
-    opening = json.loads(calls[0]["messages"][0]["content"][0]["text"])
-    assert opening["episode_plan"] == revised and "planning" not in opening
-
-    peer, req, _, calls = connect(tmp_path, use("choose", choice="look"), use("choose", choice="hold"))
-    req.data["run_id"] = "b" * 32
-    assert peer.respond(req) == "hold"
-    assert "planning" in json.loads(calls[0]["messages"][0]["content"][0]["text"])
-    assert "Call plan first" in str(calls[1]["messages"][-1])
-
-
-def test_correction_during_planning_rejects_the_stale_plan(tmp_path):
-    def during(log, index):
-        if index == 1:
-            enqueue(log, "Consider rotated blocks")
-
-    peer, req, log, calls = connect(tmp_path, use("plan", **PLAN), use("choose", choice="look"),
-                                   use("choose", choice="hold"), during=during)
-    assert peer.respond(req) == "hold"
-    assert "Consider rotated blocks" in str(calls[1]["messages"][-1])
-    assert "Call plan first" in str(calls[2]["messages"][-1])
-    assert log.latest_plan() is None
 
 
 def test_tool_loop_injects_ordered_steering_once_after_tool_result(tmp_path):
@@ -252,6 +221,6 @@ def test_failure_is_visible_without_retrying_or_logging_exception_details(tmp_pa
 
 
 def test_recorder_without_steering_support():
-    peer, req = make_conversation(use("plan", **PLAN), use("choose", choice="look"))
+    peer, req = make_conversation(use("choose", choice="look"))
     peer.transcript = MagicMock(spec=["begin", "result"])
     assert peer.respond(req) == "look"

@@ -249,7 +249,7 @@ def make_agent(model, rig, streams, tmp_path, episodes=(), **kwargs):
         waited.append(time.monotonic())
         return queue.pop(0).begin() if queue else None
 
-    agent = Agent(model, rig, open_streams=lambda: streams, next_episode=next_episode,
+    agent = Agent(model, rig, system_prompt="Dashboard instructions", open_streams=lambda: streams, next_episode=next_episode,
                   out_dir=tmp_path, api="(api reference)", say=lambda text: None, **kwargs)
     return agent, waited
 
@@ -279,7 +279,8 @@ def test_a_failed_check_is_repaired_then_run_then_judged(rig, streams, tmp_path)
     assert len(waited) == 1 and episode.closed and len(episode.commands) >= 100
 
     system, first = model.requests[0]
-    assert "(api reference)" in system and "Driven arms: right" in system
+    assert system == (d / "system_prompt.md").read_text() == "Dashboard instructions"
+    assert "(api reference)" in user_text(model, 0) and "Driven arms: right" in user_text(model, 0)
     assert "Task: Rotate joint 6 by 0.1 rad" in user_text(model, 0)
     assert sum(block["type"] == "image" for block in first[-1]["content"]) == 2
     assert "offline check failed (speed)" in user_text(model, 1) and "Nothing moved" in user_text(model, 1)

@@ -4,13 +4,9 @@ defaults:
 
 language_instruction: |-
   Use both hands to assemble exactly one Jenga layer from three loose wooden blocks.
-  Use the closed left fingertips to push, align or brace blocks and the right hand to
-  pick and place them. Both hands must physically contribute to the assembly.
   Lay all three blocks flat, parallel and tightly side by side with their short ends
   facing the static camera. Align the ends and center the group at the Jenga site
   (x = -11 mm, y = 529 mm on the tabletop, using the projected mount origin and axes).
-  Leave the layer stable and unsupported, with no second layer. Verify the final
-  placement after release. Aim for accurate placement, quick completion and smooth,
-  coordinated motion with few unnecessary stops.
+  Leave the layer stable and unsupported, with no second layer.
 collection:
   repo_id: dfc/jenga_layer_bimanual

@@ -21,7 +21,7 @@ _CONFIG = (
     # The CLI still reads its auth and the schema and writes its final answer. Tool
     # permissions are separate; even read-only sandbox mode would grant file reads.
     'default_permissions="sysid"', 'permissions.sysid.filesystem={":root"="none"}',
-    "permissions.sysid.network.enabled=false", f"developer_instructions={json.dumps(_INSTRUCTION)}",
+    "permissions.sysid.network.enabled=false",
 )
 
 
@@ -46,7 +46,7 @@ def _request_error(stderr):
 
 def propose(
     context: dict, schema: dict, *, model: str | None = None, timeout_s: int = 90,
-    usage: dict | None = None,
+    usage: dict | None = None, instruction: str = _INSTRUCTION,
 ) -> dict:
     """Send only the caller's prefiltered JSON. The caller validates the candidate."""
     if type(timeout_s) is not int or timeout_s <= 0:
@@ -75,7 +75,7 @@ def propose(
             ]
             for feature in _DISABLED:
                 command.extend(["--disable", feature])
-            for setting in _CONFIG:
+            for setting in (*_CONFIG, f"developer_instructions={json.dumps(instruction)}"):
                 command.extend(["-c", setting])
             if model is not None:
                 command.extend(["--model", model])

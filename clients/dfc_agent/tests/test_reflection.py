@@ -11,6 +11,7 @@ import pytest
 from dfc_agent import reflection
 
 
+PROMPT = "Review this run."
 EVIDENCE = {"call_ids": [7], "attempt_count": 1, "telemetry": {"matched": True}, "memories": []}
 NOTE = {"key": "timing", "text": "Queue expired.", "evidence": ["report", "call:7", "attempt:1", "telemetry"]}
 FINAL = ("finish_review", {"summary": "Timed out."})
@@ -37,10 +38,10 @@ def test_review_reads_archives_and_returns_only_assessment_and_audit():
     client = provider(reply(READ, ("read_image", {"call_id": 7, "index": 0}),
                             ("read_attempt", {"attempt": 1}), ("read_attempt", {"attempt": 1, "offset": 8000})),
                       reply(FINAL))
-    result = reflection.review(client, EVIDENCE, transcript, attempts)
+    result = reflection.review(client, EVIDENCE, transcript, attempts, reviewer_prompt=PROMPT)
     request = client.messages.create.call_args.kwargs
     assert {t["name"] for t in request["tools"]} == {"read_exchange", "read_image", "read_attempt", "finish_review"}
-    assert "call_ids" not in json.loads(request["messages"][0]["content"])
+    assert "call_ids" not in json.loads(request["messages"][0]["content"][1]["text"])
     exchange, image, first, last = [r["content"][0] for r in request["messages"][-1]["content"]]
     assert json.loads(exchange["text"]) == {"result": "expired"}
     assert image == transcript.image.return_value
@@ -55,12 +56,35 @@ def test_review_reads_archives_and_returns_only_assessment_and_audit():
     assert finish["tools"] == ["finish_review"] and "YWJj" not in json.dumps(result)
 
 
+def test_api_reference_stays_local_until_an_exact_topic_is_requested():
+    topic = "robot.planning.bimanual_path"
+    reference = {"docs": {"": {"topics": ["robot.planning"]}},
+                 "source": {topic: {"source": "selected implementation"},
+                            "robot.hold": {"source": "other implementation"}}}
+    client = provider(reply(("docs", {}), ("source", {"topic": topic}),
+                            ("source", {"topic": "/tmp/secret"}), ("docs", {"filename": "file"})),
+                      reply(FINAL))
+    result = reflection.review(client, {**EVIDENCE, "acting_tools": {"inspect": "Use " + topic}},
+                               None, [], reviewer_prompt=PROMPT, api_reference=reference)
+    request = client.messages.create.call_args.kwargs
+    assert {t["name"] for t in request["tools"]}.intersection({"docs", "source", "inspect"}) == {"docs", "source"}
+    assert topic in request["messages"][0]["content"][1]["text"]
+    assert "implementation" not in request["messages"][0]["content"][1]["text"]
+    docs, source, path, extra = request["messages"][-1]["content"]
+    assert json.loads(docs["content"][0]["text"]) == reference["docs"][""]
+    assert json.loads(source["content"][0]["text"]) == reference["source"][topic]
+    assert path["is_error"] and extra["is_error"]
+    assert "other implementation" not in str(request)
+    assert "implementation" not in str(result)
+    assert [t["name"] for t in reflection.api_tools({"docs": reference["docs"]})] == ["docs"]
+
+
 def test_unavailable_tools_and_invalid_reads_are_generic_errors():
     transcript = MagicMock()
     transcript.read.side_effect = KeyError("private detail")
     client = provider(reply(("run_skill", {}), ("remember", {}), ("read_attempt", {"attempt": 0}),
                             ("read_image", {"call_id": 7, "index": True}), READ), reply(FINAL))
-    result = reflection.review(client, EVIDENCE, transcript, [])
+    result = reflection.review(client, EVIDENCE, transcript, [], reviewer_prompt=PROMPT)
     errors = client.messages.create.call_args.kwargs["messages"][-1]["content"]
     assert len(errors) == 5 and all(e["is_error"] for e in errors)
     assert "private detail" not in json.dumps(errors)
@@ -77,7 +101,7 @@ def test_unavailable_tools_and_invalid_reads_are_generic_errors():
 def test_incomplete_or_mixed_review_fails_without_reads_or_retry(response):
     client, transcript = provider(response), MagicMock()
     with pytest.raises(ValueError):
-        reflection.review(client, EVIDENCE, transcript, [])
+        reflection.review(client, EVIDENCE, transcript, [], reviewer_prompt=PROMPT)
     client.messages.create.assert_called_once()
     assert not transcript.mock_calls
 
@@ -85,14 +109,14 @@ def test_incomplete_or_mixed_review_fails_without_reads_or_retry(response):
 @pytest.mark.parametrize("extra", [{"notes": [NOTE]}, {"skill_summary": "edit"}, {"simulation_summary": "edit"}])
 def test_review_rejects_writes(extra):
     with pytest.raises(ValueError):
-        reflection.validate_review({**FINAL[1], **extra}, EVIDENCE)
+        reflection.validate_review({**FINAL[1], **extra})
 
 
 def test_reviewer_does_not_receive_memory_bank():
     client = provider(reply(FINAL))
-    reflection.review(client, dict(EVIDENCE, memories=[NOTE]), None, [])
+    reflection.review(client, dict(EVIDENCE, memories=[NOTE]), None, [], reviewer_prompt=PROMPT)
     request = client.messages.create.call_args.kwargs
-    assert "memories" not in json.loads(request["messages"][0]["content"])
+    assert "memories" not in json.loads(request["messages"][0]["content"][1]["text"])
     assert "notes" not in request["tools"][-1]["input_schema"]["properties"]
 
 
@@ -101,7 +125,7 @@ def test_sixth_request_requires_finish_and_cannot_read():
     transcript.read.return_value = {}
     client = provider(*[reply(READ)] * 6)
     with pytest.raises(ValueError):
-        reflection.review(client, EVIDENCE, transcript, [])
+        reflection.review(client, EVIDENCE, transcript, [], reviewer_prompt=PROMPT)
     assert client.messages.create.call_count == 6 and transcript.read.call_count == 5
     assert client.messages.create.call_args.kwargs["tool_choice"] == {"type": "tool", "name": "finish_review"}
 
@@ -128,8 +152,8 @@ def test_astra_reviews_stay_on_the_recorded_model_with_read_only_tools(monkeypat
     assert json.loads(capsys.readouterr().out)["review"] == FINAL[1]
     request = create.call_args.kwargs
     assert request["model"] == "gpt-6.3-astra" and request["store"] is False
-    assert request["instructions"].startswith("Focus on the result.")
-    assert reflection.REVIEWER_PROMPT not in request["instructions"]
+    assert request["instructions"] == data["reviewer_prompt"]
+    assert request["input"][0]["content"][0]["text"] == reflection.REVIEW_PROTOCOL
     assert request["tool_choice"] == {"type": "function", "name": "finish_review"}
     assert {t["name"] for t in request["tools"]} == {"read_exchange", "read_image", "read_attempt", "finish_review"}
     results = [item for item in request["input"] if item.get("type") == "function_call_output"]
@@ -140,14 +164,14 @@ def test_deadline_bounds_request_timeout_and_stops_new_requests(monkeypatch):
     monkeypatch.setattr(reflection, "time", SimpleNamespace(monotonic=iter([0, 350, 361]).__next__))
     client = provider(reply(("read_attempt", {"attempt": 1})))
     with pytest.raises(TimeoutError):
-        reflection.review(client, EVIDENCE, None, [{}])
+        reflection.review(client, EVIDENCE, None, [{}], reviewer_prompt=PROMPT)
     client.messages.create.assert_called_once()
     assert client.messages.create.call_args.kwargs["timeout"] == 10
 
 
 def test_main_redacts_provider_errors_and_never_retries(monkeypatch, capsys):
     client = provider(RuntimeError("private provider details"))
-    data = {"transcript": "unused", "evidence": EVIDENCE, "attempts": []}
+    data = {"transcript": "unused", "evidence": EVIDENCE, "attempts": [], "reviewer_prompt": PROMPT}
     agent = SimpleNamespace(spec="anthropic:" + reflection.MODEL, api_key_env="FAKE")
     monkeypatch.setattr(reflection, "load_registry", lambda: {"opus": agent})
     monkeypatch.setattr(reflection.sys, "stdin", io.StringIO(json.dumps(data)))
@@ -159,33 +183,30 @@ def test_main_redacts_provider_errors_and_never_retries(monkeypatch, capsys):
     assert json.loads(out) == {"error": "RuntimeError"} and not err
 
 
-def test_single_layer_api_requires_evidence_and_does_not_change_other_tasks():
-    from dfc_agent import layer_review as layer
+@pytest.mark.parametrize("task", ["jenga_layer_bimanual", "jenga_tower_bimanual", "other"])
+def test_api_uses_only_the_supplied_grading_prompt(task):
+    grades = {"robustness": {"score": 8.5, "out_of": 10, "evidence": "One intervention."},
+              "efficiency": {"score": 5, "out_of": 5, "evidence": "No wasted movements."}}
+    evidence = dict(EVIDENCE, report={"task": task, "seconds": 2000})
+    client = provider(reply(("finish_review", dict(FINAL[1], grades=json.dumps(grades)))))
+    prompt = "Grade robustness out of ten and efficiency out of five."
+    result = reflection.review(client, evidence, None, [], reviewer_prompt=prompt)
+    assert result["review"] == dict(FINAL[1], grades=grades)
+    request = client.messages.create.call_args.kwargs
+    assert "priority" not in request["tools"][-1]["input_schema"]["properties"]
+    assert request["system"] == prompt
+    assert request["messages"][0]["content"][0]["text"] == reflection.REVIEW_PROTOCOL
+    assert "generality" not in str(request["tools"]).lower()
+    assert request["tools"][-1]["input_schema"]["required"] == ["summary"]
 
-    graded = dict(FINAL[1], hands="unknown", offset_mm="unknown", completion_s="unknown",
-                  correctness="unknown", correctness_evidence="Final frame occluded.",
-                  generality="unknown", generality_evidence="No executed strategy.", smoothness="unknown",
-                  efficiency_evidence="No verified completion.", smoothness_evidence="No motion data.")
-    graded.update(recommendation_axis="correctness",
-                  recommendation="The final layer was hidden. Its alignment still needs confirmation.")
-    evidence = dict(EVIDENCE, report={"task": layer.TASK})
-    client = provider(reply(("finish_review", graded)), reply(FINAL))
-    assert reflection.review(client, evidence, None, [])["review"] == graded
-    request = client.messages.create.call_args.kwargs
-    assert layer.RUBRIC in request["system"]
-    assert reflection.REVIEWER_PROMPT in request["system"]
-    assert "Use plain language" in request["system"] and "Do not prescribe" in request["system"]
-    assert "counterexample" in request["system"] and "goal for the next experiment" in request["system"]
-    assert set(layer.FIELDS) <= set(request["tools"][-1]["input_schema"]["required"])
-    props = request["tools"][-1]["input_schema"]["properties"]
-    assert props["summary"]["maxLength"] == 6000
-    assert props["generality_evidence"]["maxLength"] == 600
-    assert "Leave the method open" in props["recommendation"]["description"]
-    assert props["recommendation_axis"]["enum"] == [*layer.PRIORITY, "none"]
-    assert "only the first grade" in request["system"]
-    assert "One or two short sentences" in props["summary"]["description"]
-    assert "600 UTF-8 bytes" in props["correctness_evidence"]["description"]
-    assert reflection.review(client, EVIDENCE, None, [])["review"] == FINAL[1]
-    request = client.messages.create.call_args.kwargs
-    assert layer.RUBRIC not in request["system"]
-    assert set(request["tools"][-1]["input_schema"]["required"]) == {"summary"}
+
+@pytest.mark.parametrize("bad", [
+    {"grades": "not json"}, {"grades": "[]"},
+    {"grades": '{"x":{}, "x":{}}'}, {"grades": {"x": {"score": True, "out_of": 5, "evidence": "ok"}}},
+    {"grades": {"x": {"score": 10, "out_of": 4, "evidence": "out of range"}}},
+    {"grades": {"x": {"score": float("nan"), "out_of": 5, "evidence": "bad score"}}},
+    {"grades": {"x": {"score": 4, "out_of": 5, "evidence": "a" * 12000}}},
+])
+def test_bad_grade_format_rejected(bad):
+    with pytest.raises(reflection.ReviewInputError):
+        reflection.submission({**FINAL[1], **bad})

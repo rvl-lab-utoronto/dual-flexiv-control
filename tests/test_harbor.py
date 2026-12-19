@@ -178,6 +178,13 @@ def test_legacy_and_media(archive, tmp_path):
     )
 
 
+def test_export_normalizes_prompt_defined_scales(archive, tmp_path):
+    write(archive / "review.json", {"grades": {"correctness": {"score": 7, "out_of": 10},
+                                               "robustness": {"score": 1, "out_of": 2}}})
+    reward, _ = verifier.scores(tmp_path / "runtime", LAUNCH)
+    assert reward == {"reward": .7, "correctness": .7, "robustness": .5}
+
+
 def test_unscored_or_mismatched_review(archive, tmp_path):
     write(archive / "review.json", {"grades": {"precision": {"score": 5}}})
     assert cli.main(ARGS + ["--out", "bundle"]) == 0

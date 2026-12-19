@@ -24,7 +24,7 @@ two saying what you saw that supports it. Use `DONE: failure` when the task \
 cannot be done with what is available here, and say what is missing."""
 
 
-def system_prompt(*, sides, rate_hz: float, max_joint_vel: float, max_seconds: float,
+def program_instructions(*, sides, rate_hz: float, max_joint_vel: float, max_seconds: float,
                   cameras, api: str) -> str:
     sides = ", ".join(sides)
     cameras = ", ".join(cameras) if cameras else "none"

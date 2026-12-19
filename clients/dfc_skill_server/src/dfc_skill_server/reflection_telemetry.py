@@ -52,7 +52,6 @@ class _Trace:
     gap_count: int = 0
     gaps: deque = field(default_factory=lambda: deque(maxlen=_MAX_GAPS))
     forces: dict = field(default_factory=dict)
-    motion: list = field(default_factory=list)
 
     def add(self, timestamps, limit_ns):
         if not self.samples:
@@ -93,14 +92,12 @@ class _Trace:
             self.forces["peak_force_N"] = max(self.forces.get("peak_force_N", 0.), float(peak))
 
 
-def _scan(path, manifest, limit_ns, *, layer=False):
+def _scan(path, manifest, limit_ns):
     import pyarrow.parquet as pq  # Optional in a standalone skill server.
 
     info = manifest["streams"]
     keys = [key for side in _SIDES for key in
             (f"cmd/{side}/setpoint", f"{side}/q", f"{side}/gripper", f"{side}/wrench") if key in info]
-    if layer:
-        keys.extend(f"{side}/eef_vel" for side in _SIDES if f"{side}/eef_vel" in info)
     traces = {name: _Trace() for name in keys}
     with closing(pq.ParquetFile(path, read_dictionary=["stream"])) as reader:
         if reader.metadata.num_rows != manifest["samples"]:
@@ -121,16 +118,6 @@ def _scan(path, manifest, limit_ns, *, layer=False):
                 trace.add(stamps[indices], limit_ns if name.startswith("cmd/") else None)
                 if len(columns) == 3 and name.endswith(("/gripper", "/wrench")):
                     trace.record_force(name, batch.column(2), indices)
-                if len(columns) == 3 and name.endswith("/eef_vel"):
-                    values = batch.column(2)
-                    offsets = values.offsets.to_numpy()
-                    valid = indices[offsets[indices + 1] - offsets[indices] == 6]
-                    data = values.values.to_numpy(zero_copy_only=False)
-                    rows = data[offsets[valid, None] + np.arange(6)]
-                    finite = np.isfinite(rows).all(axis=1)
-                    if finite.any():
-                        times = stamps[valid[finite]] - manifest["episode_start_monotonic_ns"]
-                        trace.motion.append((times // 100_000_000, rows[finite]))
     for name, trace in traces.items():
         record = info[name]
         if (trace.samples != record["samples"] or
@@ -154,10 +141,6 @@ def _summarize(traces, manifest, caveats):
             row.update({k: round(v, 3) for k, v in trace.forces.items() if math.isfinite(v)})
             if not trace.forces:
                 caveats.append(f"No usable force measurements for {name}.")
-        if name.endswith("/eef_vel"):
-            from .layer_evidence import motion_summary
-
-            row["motion"] = motion_summary(trace.motion)
         streams[name] = row
     for side in _SIDES:
         cmd, q = f"cmd/{side}/setpoint", f"{side}/q"
@@ -282,8 +265,7 @@ def telemetry_evidence(dataset: Path, episode_index: int, report: dict) -> dict:
             limit = 50
             caveats.append("No runtime deadline recorded. Using 50 ms only as a gap comparison threshold.")
         out["gap_threshold_ms"] = limit
-        traces = _scan(folder / "samples.parquet", manifest, round(limit * 1e6),
-                       layer=report.get("task") == "jenga_layer_bimanual")
+        traces = _scan(folder / "samples.parquet", manifest, round(limit * 1e6))
         out["streams"] = _summarize(traces, manifest, caveats)
         gaps = None
         if all(f"cmd/{side}/setpoint" in traces for side in _SIDES):

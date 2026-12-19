@@ -10,6 +10,8 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
+from dfc_policy_client.declarations import DECLARATION_SCHEMA
+from dfc_policy_client.instructions import read_prompt
 from dfc_policy_client.session import Session, valid_steps
 from pydantic import BaseModel, ConfigDict, Field
 from stirrup import (
@@ -30,16 +32,17 @@ class Params(BaseModel):
 
 
 class Inspect(Params):
-    """Read skill source by skill name OR run code in the isolated read-only Python workspace.
+    """Read skill source and declaration by skill name OR run code in the isolated read-only Python workspace.
     Use np, robot.q(side), robot.sensors, tools, parameters, skills. Import cv2 if needed.
     """
 
     skill: str | None = None
     code: str | None = None
+    declaration_only: bool | None = Field(default=None, description="With skill, omit source and steps.")
 
 
 class Docs(Params):
-    """List documented Robot SDK topics or read the requested topic."""
+    """List documented Robot SDK topics or read a topic and its declaration."""
 
     topic: str | None = None
 
@@ -52,7 +55,8 @@ class Source(Params):
 
 class Design(Params):
     """Save a complete Python generator def run(robot) or a list of skill names.
-    Supply the current revision on updates. A successful save adds an offered choice.
+    Include a declaration for new skills. Supply the current revision on updates.
+    Same-kind changes inherit the authored declaration unless replaced.
     Source has np, cv2, math, skills and robot.target(side). No imports or workspace variables.
     """
 
@@ -60,7 +64,17 @@ class Design(Params):
     source: str | None = None
     steps: list[str] | None = None
     summary: str | None = None
+    declaration: dict | None = Field(default=None, json_schema_extra={"anyOf": [DECLARATION_SCHEMA, {"type": "null"}]})
     revision: int | None = None
+
+
+class CheckWiring(Params):
+    """Compare one declared output and input by SDK topic or skill:name. No execution or value transfer."""
+
+    producer: str
+    output: str
+    consumer: str
+    input: str
 
 
 class Check(Params):
@@ -95,6 +109,7 @@ class Replay(Params):
 class Choose(Params):
     """Finish this decision by selecting one offered choice or ordered skill sequence.
     Call alone. This executes on the rig. Select hold when uncertain if offered.
+    Never assume simulation confirms safety.
     """
 
     choice: str | list[str]
@@ -105,6 +120,7 @@ TOOLS = {
     "docs": Docs,
     "source": Source,
     "design": Design,
+    "check_wiring": CheckWiring,
     "check": Check,
     "simulate": Simulate,
     "replay": Replay,
@@ -154,7 +170,7 @@ def _finish(request):
     return Tool(name="choose", parameters=Choose, description=Choose.__doc__, executor=validate)
 
 
-async def respond(request, client, model, *, images=False, turns=32, trace=None):
+async def respond(request, client, model, *, system_prompt, images=False, turns=32, trace=None):
     data = request.data
     now = time.monotonic_ns()
     deadline = min(now + int(data["timeout_s"] * 1e9), data.get("deadline_ns", 2**63))
@@ -191,11 +207,12 @@ async def respond(request, client, model, *, images=False, turns=32, trace=None)
         max_turns=turns,
         run_sync_in_thread=False,
         logger=AgentLogger(show_spinner=False, level=logging.ERROR),
-        system_prompt="You are answering a DFC robot checkpoint. Use choose alone to finish. "
-        "Your choice may cause physical motion. Never assume simulation confirms safety.",
     )
     async with asyncio.timeout((deadline - time.monotonic_ns()) / 1e9):
         async with agent.session(cache_on_interrupt=False, clear_cache_on_success=False) as session:
+            # Stirrup 0.2.2 prepends its own instructions to the system_prompt argument.
+            # Customize this session alone so the dashboard text reaches the model verbatim.
+            session._build_system_prompt = lambda: system_prompt
             answer, history, _ = await session.run([UserMessage(content=content)])
     if answer is None:
         request.discard()
@@ -243,6 +260,10 @@ def _client(args):
 
 
 async def attach(args):
+    try:
+        system = read_prompt(args.socket.parent)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from None
     client = _client(args)
     model = "stirrup:" + args.model
     output = Trace(args.trajectory, args.launch_id, args.model) if args.trajectory else nullcontext()
@@ -261,7 +282,8 @@ async def attach(args):
                 continue
             try:
                 await respond(
-                    request, client, model, images=args.send_images, turns=args.turns, trace=trace
+                    request, client, model, system_prompt=system, images=args.send_images,
+                    turns=args.turns, trace=trace
                 )
             except TimeoutError:
                 request.discard()

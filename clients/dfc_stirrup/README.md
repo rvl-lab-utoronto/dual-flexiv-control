@@ -33,6 +33,10 @@ LiteLLM client. The client does not read the DFC key file.
 
 ## Attach manually
 
+Save the Agent system prompt in the target runtime's dashboard first.
+Stirrup reads `system_prompt.txt` beside the socket once when it attaches.
+Each checkpoint uses that text verbatim. A missing or empty file prevents attachment.
+
 Set `SIM_RUNTIME`, `LAUNCH`, `MODEL` and `CONTEXT_TOKENS` for the intended
 simulation, active launch, provider-prefixed model and its context window.
 The output directory must exist. The optional trace file must be new.
@@ -54,14 +58,20 @@ contain measurements and code regardless of this flag.
 Each checkpoint starts a fresh upstream agent session, with a default 32-turn
 limit and a 64,000-token output budget per model response. DFC supplies the
 deadline, options, current context and prior skill outcome. Stirrup receives
-the offered subset of `inspect`, `docs`, `source`, `design`, `check`, `simulate`
+the offered subset of `inspect`, `docs`, `source`, `design`, `check_wiring`, `check`, `simulate`
 and image-enabled `replay`. The only finish tool is `choose`. A single valid
 terminal choice is submitted through the DFC policy client. An expired decision
 or exhausted turn budget leaves the offer unanswered. The host owns execution,
 validation, stop behavior and all hardware checks.
 
+Use `inspect(skill=…, declaration_only=True)` to read a local skill contract.
+`design` accepts the [DFC declaration](../../docs/agentic-policies.md#skill-declarations)
+and `check_wiring` compares one output and input without running either endpoint.
+The [folder exporter](../../docs/harbor.md#portable-skill-folders) also works with
+Stirrup's standard skills loader.
+
 There is no host shell, web access tool, direct program launcher, memory opt-in,
-DFC planning protocol, automatic review or provider session resume. Use identical
+automatic review or provider session resume. Use identical
 initial stores, model, image permissions, worker revision and time limits when
 comparing against DFC. Record differences in tool access and history. The
 baseline tests the combined effect of these choices.

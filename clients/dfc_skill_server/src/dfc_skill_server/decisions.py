@@ -21,6 +21,7 @@ from urllib.parse import unquote
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import unix_serve
 
+from dfc_policy_client.declarations import SCHEMA, normalize, validate_inspect, validate_wiring
 from dfc_policy_client.session import (
     CONTROL_CHOICES,
     DECISION_TOOLS,
@@ -35,6 +36,7 @@ from dfc_policy_client.session import (
     validate_recall,
     validate_replay,
     validate_simulation_call,
+    validate_skill_bank,
     validate_source_request,
 )
 
@@ -70,7 +72,12 @@ def _invoke(tool, call, offer, commit_guard):
     if not isinstance(args, dict):
         return {"error": "expected an object of tool arguments"}
     try:
-        if name == "docs":
+        if name == "check_wiring":
+            try:
+                validate_wiring(args)
+            except ValueError as exc:
+                return {"error": str(exc)}
+        elif name == "docs":
             if args.keys() - {"topic"} or not isinstance(args.get("topic", ""), str):
                 return {"error": "docs accepts only an optional topic name"}
         elif name == "replay":
@@ -78,7 +85,7 @@ def _invoke(tool, call, offer, commit_guard):
                 validate_replay(args)
             except ValueError as exc:
                 return {"error": str(exc)}
-        elif name in ("source", "remember", "recall", "experiments") or name in SIMULATION_TOOLS:
+        elif name in ("source", "remember", "recall", "experiments", "skill_bank") or name in SIMULATION_TOOLS:
             try:
                 if name == "source":
                     validate_source_request(args)
@@ -88,16 +95,24 @@ def _invoke(tool, call, offer, commit_guard):
                     validate_recall(args)
                 elif name == "experiments":
                     validate_experiments(args)
+                elif name == "skill_bank":
+                    validate_skill_bank(args)
                 else:
                     validate_simulation_call(name, args, offer)
             except ValueError as exc:
                 return {"error": str(exc)}
         elif name == "inspect":
-            if (set(args) not in ({"skill"}, {"code"})
-                    or not isinstance(next(iter(args.values())), str)):
-                return {"error": "inspect requires a skill or code"}
+            try:
+                validate_inspect(args)
+            except ValueError as exc:
+                return {"error": str(exc)}
         elif name == "design":
-            if (args.keys() - {"name", "summary", "revision", "source", "steps"}
+            if "declaration" in args:
+                try:
+                    normalize(args["declaration"])
+                except ValueError as exc:
+                    return {"error": str(exc)}
+            if (args.keys() - {"name", "summary", "revision", "source", "steps", "declaration"}
                     or not isinstance(args.get("name"), str) or not args["name"].strip()
                     or args["name"] in CONTROL_CHOICES or ("source" in args) == ("steps" in args)
                     or ("summary" in args and not isinstance(args["summary"], str))
@@ -377,7 +392,7 @@ class Decisions:
         item.ready.set()
 
     def wait_for_skill(self, request, stopped, *, tool=None, designs=False,
-                       source_enabled=False, simulate_enabled=False,
+                       source_enabled=False, simulate_enabled=False, skill_bank=False,
                        simulation_library=False, simulation_coders=()) -> str | list[str] | dict | None:
         """Hold until a peer explicitly selects an offered skill, or the host stops.
 
@@ -396,6 +411,7 @@ class Decisions:
                     offer = {**snapshot, "mode": "continuous", "notify": False, "default": None}
                     choice = self.ask(offer, stopped, peer=peer, tool=tool, designs=designs,
                                       source_enabled=source_enabled, simulate_enabled=simulate_enabled,
+                                      skill_bank=skill_bank,
                                       simulation_library=simulation_library, simulation_coders=simulation_coders)
                 except Exception:
                     # A perception or serialization failure cannot authorize motion.
@@ -411,7 +427,7 @@ class Decisions:
         return None
 
     def ask(self, request, stopped, *, peer=None, tool=None, designs=False, source_enabled=False,
-            simulate_enabled=False, simulation_library=False, simulation_coders=()):
+            simulate_enabled=False, simulation_library=False, simulation_coders=(), skill_bank=False):
         """Only the policy generator waits. The independent host sender keeps running."""
         now = time.monotonic_ns()
         key = uuid.uuid4().hex
@@ -434,13 +450,16 @@ class Decisions:
         if continuous and tool is not None:
             frame["tools"] = ["python", "check", "run"]
             if designs:
-                frame["tools"].extend(["design", "inspect", "docs", "compose"])
+                frame["declaration_schema"] = SCHEMA
+                frame["tools"].extend(["design", "inspect", "docs", "compose", "check_wiring"])
                 if self.replay_enabled and frame["context"].get("replay"):
                     frame["tools"].append("replay")
                 if self.memories_enabled:
                     frame["tools"].append("remember")
                     if self.indexed_memories:
                         frame["tools"].extend(["recall", "experiments"])
+                        if skill_bank:
+                            frame["tools"].append("skill_bank")
                 if source_enabled:
                     frame["tools"].append("source")
                 if simulate_enabled or simulation_library:
@@ -551,6 +570,8 @@ class Decisions:
                         trace["stage"] = result["stage"][:100]
                 if name == "design" and ok:
                     trace.update(skill=result["name"], revision=result["revision"], digest=result["digest"])
+                if name == "skill_bank" and ok and "skill" in args:
+                    trace.update(profile=args["profile"], skill=args["skill"], revision=result["revision"])
                 record["tool_calls"] = [*record.get("tool_calls", [])[-19:], trace]
                 pending.call = None
                 pending.ready.clear()

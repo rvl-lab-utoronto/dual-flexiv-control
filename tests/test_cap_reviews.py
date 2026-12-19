@@ -91,14 +91,25 @@ def test_grades_show_only_on_completed_reviews_with_escaped_evidence(tmp_path):
     assert "Efficiency · 0/5 · Incomplete" in html and "Smoothness · Unknown" in html
 
 
-def test_four_layer_grades_use_rubric_order_even_with_sorted_json(tmp_path):
+def test_prompt_defined_grade_names_scales_and_order(tmp_path):
+    folder = _job(tmp_path, "completed", reviewer="codex")
+    (folder / "review.json").write_text(json.dumps({"grades": {
+        "robustness": {"score": 8.5, "out_of": 10, "evidence": "Recovered."},
+        "assembly_quality": {"score": 1, "out_of": 1, "evidence": "Complete."},
+    }}))
+    html = _history(tmp_path, "latest")[1]
+    assert html.index("Robustness · 8.5/10") < html.index("Assembly Quality · 1/1")
+    assert "Generality" not in html
+
+
+def test_grades_preserve_the_reviewers_order(tmp_path):
     folder = _job(tmp_path, "completed", reviewer="codex")
     (folder / "review.json").write_text(json.dumps({"grades": {
         "correctness": {"score": 5, "detail": "3 mm", "evidence": "Verified after release."},
         "generality": {"score": 3, "evidence": "Replans from <detections>.",
                        "recommendation": "Test <swapped> layouts."},
         "efficiency": {"score": 4, "detail": "96 s", "evidence": "Both hands helped."},
-        "smoothness": {"score": None, "evidence": "Missing velocity."}}}, sort_keys=True))
+        "smoothness": {"score": None, "evidence": "Missing velocity."}}}))
     html = _history(tmp_path, "latest")[1]
     labels = ("Correctness · 5/5 · 3 mm", "Generality · 3/5", "Efficiency · 4/5 · 96 s",
               "Smoothness · Unknown")

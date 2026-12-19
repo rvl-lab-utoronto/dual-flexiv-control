@@ -199,6 +199,15 @@ def _context_text(text):
     for key, value in data.items():
         if key == "memory_index" and isinstance(value, list):
             fields.append(_disclosure(f"Memory index · {len(value)}", _json(value), expanded=True))
+        elif key in ("last_review", "last_episode_recap") and isinstance(value, dict) and "text" in value:
+            metadata = {k: v for k, v in value.items() if k != "text"}
+            label = "Review of the last episode" if key == "last_review" else "Recap of the last episode"
+            fields.append(_disclosure(label, value_html(value["text"]) + (_json(metadata) if metadata else ""),
+                                      expanded=True))
+        elif key == "earlier_reviews" and isinstance(value, list) and value:
+            notes = [_disclosure(f"Earlier review · {str(note.get('launch_id'))[:8]}", value_html(note["text"]))
+                     if isinstance(note, dict) and "text" in note else _json(note) for note in value]
+            fields.append(_disclosure(f"Earlier reviews · {len(notes)}", "".join(notes)))
         elif key == "memories" and isinstance(value, list) and value:
             notes = []
             for note in value:
@@ -300,14 +309,6 @@ def reasoning_summary(text):
         f'{_icon("open_in_full")}View full summary</button></div>'
         f'<div class="cap-reason-text">{esc(text.rstrip())}</div></div>'
     )
-
-
-def _plan_card(plan):
-    fields = (("priority", "Priority"), ("strategy", "Strategy"), ("variation", "Different starting configuration"),
-              ("verification", "How to verify"))
-    sections = "".join(f'<dt>{label}</dt><dd>{esc(plan[key])}</dd>' for key, label in fields if key in plan)
-    return (f'<section class="cap-episode-plan"><strong>{_icon("route")}Episode plan</strong>'
-            f'<dl>{sections}</dl></section>')
 
 
 def _action(block, result):
@@ -422,9 +423,6 @@ def _trace(call):
                 result = results.get(block.get("id"))
                 if limit:
                     parts.append(_disclosure(f'Incomplete tool request · {block.get("name", "")}', _json(block)))
-                elif block.get("name") == "plan" and result and not result.get("is_error"):
-                    has_explanation = True
-                    parts.append(_plan_card(block["input"]))
                 else:
                     has_action = True
                     note = (block.get("input") or {}).get("decision_note")
@@ -507,10 +505,6 @@ class ConversationView:
                 "Standard token prices for decision requests across all sessions in this run. "
                 "Episode reviews are separate. Partial estimates have missing usage, pricing or cache counts."))
             self.initial = EpisodeContext()
-            self.plan_key = None
-            self.view_plan = ui.button("View plan", icon="route", on_click=self._open_plan).props(
-                'outline dense no-caps title="Go to the latest accepted episode plan"').classes("cap-plan-button")
-            self.view_plan.set_visibility(False)
         self.bar.set_visibility(False)
         with stx.el("div", "cap-conversation") as self.reader:
             with stx.el("aside", "cap-requests"):
@@ -542,19 +536,12 @@ class ConversationView:
                 self.steering = SteeringBox(base)
         self.reader.set_visibility(False)
 
-    def _open_plan(self):
-        if self.plan_key is not None:
-            self.raw.set_value(False)
-            self.picker.set_value(self.plan_key)
-
     def _toggle_follow(self):
         if self.revision:
             self.picker.set_value(0 if self.picker.value else self.revision[1][0])
 
     def _navigation(self, options, key):
         # The compact picker and the wide request list share one selection. Zero follows the latest.
-        self.plan_key = next((k for k in reversed(options) if options[k].label == "Episode plan"), None)
-        self.view_plan.set_visibility(self.plan_key is not None)
         choices = {0: f"Follow latest · #{max(options)}"}
         for i, item in reversed(options.items()):
             choices[i] = f"#{i} · {item.stamp} · {item.session} · {item.decision} · {item.label}"
@@ -629,8 +616,6 @@ class ConversationView:
             path = _last_transcript(self.base, status.get("runtime_dir"))
         if self.path != path:
             self.path = path
-            self.plan_key = None
-            self.view_plan.set_visibility(False)
             self.revision = self.call = self.navigation = None
             self.reader.set_visibility(False)
             self.bar.set_visibility(False)

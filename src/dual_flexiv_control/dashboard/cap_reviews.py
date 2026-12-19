@@ -175,19 +175,17 @@ def _content(folder, status):
         html.append('<h3>Rollout grades</h3>')
         observations, follow_up = _follow_up(folder)
         original = []
-        # Keep historical three-axis reviews under their original labels.
-        axes = ("precision",) if "precision" in grades else ("correctness", "generality")
-        for axis in (*axes, "efficiency", "smoothness"):
-            row = grades[axis]
+        for axis, row in grades.items():
+            title = esc(axis.replace("_", " ").title())
             score = row.get("score")
-            mark = "Unknown" if score is None else f"{score}/5"
+            mark = "Unknown" if score is None else f"{score}/{row.get('out_of', 5)}"
             if score is not None and row.get("detail"):
                 mark += f" · {row['detail']}"
             observation = row["evidence"]
             if axis in observations and not row.get("recommendation"):
-                original.append(f'<p><strong>{axis.title()}</strong> · {esc(observation)}</p>')
+                original.append(f'<p><strong>{title}</strong> · {esc(observation)}</p>')
                 observation = observations[axis]
-            html.append(f'<article><strong>{axis.title()} · {esc(mark)}</strong>'
+            html.append(f'<article><strong>{title} · {esc(mark)}</strong>'
                         f'<p>{esc(observation)}</p>')
             if recommendation := row.get("recommendation"):
                 html.append(f'<p><strong>Recommendation</strong> · {esc(recommendation)}</p>')

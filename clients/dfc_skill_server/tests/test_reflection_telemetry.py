@@ -189,13 +189,12 @@ def test_no_streams_when_sidecar_is_inconsistent(tmp_path, episode, mismatch):
     assert result["matched"] and "error" in result and "streams" not in result
 
 
-def test_layer_velocities_are_from_the_matched_recording_and_task_scoped(tmp_path, episode, monkeypatch):
+@pytest.mark.parametrize("task", ["jenga_layer_bimanual", "jenga_tower_bimanual"])
+def test_evidence_is_the_same_for_every_task(tmp_path, episode, monkeypatch, task):
     monkeypatch.setattr(telemetry, "_BATCH", 21)
     _write_streams(episode, motion=True)
     report = episode[0]
-    assert "left/eef_vel" not in telemetry.telemetry_evidence(tmp_path, 4, report)["streams"]
-    report["task"] = "jenga_layer_bimanual"
-    rows = telemetry.telemetry_evidence(tmp_path, 4, report)["streams"]
-    assert rows["left/eef_vel"]["motion"]["active_s"] == 0
-    assert rows["right/eef_vel"]["motion"]["internal_pauses_ge_0_5s"] == 1
-    assert rows["right/eef_vel"]["motion"]["paused_s"] == .6
+    generic = telemetry.telemetry_evidence(tmp_path, 4, report)
+    report["task"] = task
+    assert telemetry.telemetry_evidence(tmp_path, 4, report) == generic
+    assert not any("motion" in row or name.endswith("/eef_vel") for name, row in generic["streams"].items())

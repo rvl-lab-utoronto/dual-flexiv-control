@@ -125,12 +125,19 @@ def test_library_clears_previous_code_and_follows_saved_skills_without_refetchin
     assert requests == ["/catalog", "/files/wave.py", "/catalog"]
 
 
-def test_profile_opens_committed_declaration_and_shared_code(client, monkeypatch):
+def test_profile_opens_committed_declaration_and_shared_code(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(cap_library, "_runtime_dir", lambda: str(tmp_path))
+    folder = tmp_path / "agent"
+    folder.mkdir(mode=0o700)
+    prompt = folder / "system_prompt.txt"
+    prompt.write_text("My dashboard instructions")
+    prompt.chmod(0o600)
     view = cap_library.LibraryView("http://127.0.0.1:28100", "jenga_reset")
     monkeypatch.setattr(view.editor, "reveal_line", lambda line: None)
     catalog = {**PROFILE_CATALOG, "profile_inspection": True, "profiles": [
         {"name": "jenga_reset", "task": "jenga_reset", "summary": "Build a tower"}]}
-    status = {**STATUS, "library": catalog["library"], "catalog_digest": catalog["digest"]}
+    status = {**STATUS, "library": catalog["library"], "catalog_digest": catalog["digest"],
+              "runtime_dir": str(tmp_path)}
     source = json.dumps({"jenga_reset": {"arguments": {"blocks_per_layer": {"value": 3}}}})
     responses = {"/catalog": catalog, "/profiles/jenga_reset/source":
                  {"profile": "jenga_reset", "file": "skills/profiles.json", "commit": "def", "source": source}}
@@ -138,94 +145,60 @@ def test_profile_opens_committed_declaration_and_shared_code(client, monkeypatch
     asyncio.run(view.update(status))
     assert view.selection == "jenga_reset" and view.editor.value == source
     assert view.editor.language == "JSON" and not view.editor.enabled
-    for label, language, expected in (("Prompt source", "Python", "SYSTEM_PROMPT ="),
+    for label, language, expected in (("Prompt source", "Markdown", prompt.read_text()),
                                       ("Agent decisions", "Python", "def respond(self, request)"),
                                       ("Skill runner", "Python", "def _select(self)"),
                                       ("Task YAML", "YAML", "language_instruction")):
         asyncio.run(view.select("jenga_reset", part=label))
         assert view.editor.language == language and expected in view.editor.value
-        assert "Local checkout" in view.filename.text
+        assert ("Local runtime" if label == "Prompt source" else "Local checkout") in view.filename.text
         if language == "Python":
             assert expected in view.editor.value.splitlines()[view.editor.decorations[0]["line"] - 1]
     assert not cap_library._policy_files(BASE, catalog["profiles"][0])
     assert "Task YAML" not in cap_library._policy_files(view.base, {"task": "../private"})
 
 
-def test_system_prompt_includes_steering_without_executing_agent(monkeypatch, tmp_path):
-    prompt = cap_library.read_system_prompt()
-    assert prompt.startswith("You control a physical robot")
-    assert prompt.count("operator_steering") == 1
-    assert "_STEERING_PROMPT" not in prompt and "SYSTEM_PROMPT =" not in prompt
-    source = tmp_path / "persistent.py"
-    monkeypatch.setattr(cap_library, "_AGENT_SOURCE", source)
-    source.write_text('raise AssertionError\n_STEERING_PROMPT = "hello"\n'
-                      'SYSTEM_PROMPT = f"first {_STEERING_PROMPT}!"\n'
-                      '_LEGACY_SYSTEM_PROMPT = "other"\n')
-    assert cap_library.read_system_prompt() == "first hello!"
-    source.write_text('SYSTEM_PROMPT = f"{dangerous()}"')
-    with pytest.raises(ValueError):
-        cap_library.read_system_prompt()
-
-
-def test_system_prompt_dialog_saves_and_restores(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_prompt_editor_uses_only_the_saved_role_text(client, monkeypatch, tmp_path, reviewer):
     base = "http://localhost:28100"
-    (tmp_path / "agent").mkdir(mode=0o700)
     monkeypatch.setattr(cap_library, "_runtime_dir", lambda: str(tmp_path))
     monkeypatch.setattr(skill_panel, "get", lambda *_: (200, {**STATUS, "runtime_dir": str(tmp_path)}))
     monkeypatch.setattr(nicegui.ui, "notify", lambda *a, **kw: None)
-    view = cap.SystemPromptView(base)
+    view = cap.SystemPromptView(base, reviewer=reviewer)
     assert not view.button.visible
     asyncio.run(view.show())
     assert not view.dialog.value
     view.button.set_visibility(True)
     asyncio.run(view.show())
-    default = view.field.value
-    assert default == cap_library.read_system_prompt() and not view.save.enabled
+    assert view.field.value == "" and not view.save.enabled
     view.field.set_value(" ")
     assert not view.save.enabled
-    view.field.set_value("new\noperator instructions")
+    draft = "My instructions.\nKeep this trailing newline.\n"
+    view.field.set_value(draft)
     assert view.save.enabled
     with pytest.raises(ValueError, match="local skill server"):
-        cap_library.save_system_prompt(BASE, view.original, "remote")
+        cap_library.save_system_prompt(BASE, view.original, "remote", reviewer)
     asyncio.run(view.submit())
     assert not view.dialog.value
+    path = tmp_path / "agent" / ("reviewer_prompt.txt" if reviewer else "system_prompt.txt")
+    assert path.read_text() == draft and path.stat().st_mode & 0o777 == 0o600
+    assert cap_library.read_system_prompt(not reviewer) == ""
     with pytest.raises(ValueError, match="changed elsewhere"):
-        cap_library.save_system_prompt(base, view.original, "stale")
+        cap_library.save_system_prompt(base, view.original, "stale", reviewer)
     asyncio.run(view.show())
-    assert view.field.value == "new\noperator instructions"
-    view.field.set_value(default)
+    assert view.field.value == draft and not view.save.enabled
+    view.field.set_value("Edited")
     asyncio.run(view.submit())
-    assert not (tmp_path / "agent/system_prompt.txt").exists()
+    assert cap_library.read_system_prompt(reviewer) == "Edited"
 
 
-def test_reviewer_editor_keeps_agent_prompt_and_checks_concurrent_edits(client, monkeypatch, tmp_path):
-    base = "http://localhost:28100"
-    folder = tmp_path / "agent"
-    folder.mkdir(mode=0o700)
+def test_prompt_editor_rejects_symlinks(tmp_path, monkeypatch):
     monkeypatch.setattr(cap_library, "_runtime_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(skill_panel, "get", lambda *_: (200, {**STATUS, "runtime_dir": str(tmp_path)}))
-    monkeypatch.setattr(nicegui.ui, "notify", lambda *a, **kw: None)
-    cap_library.save_system_prompt(base, cap_library.system_prompts(), "agent only")
-    view = cap.SystemPromptView(base, reviewer=True)
-    view.button.set_visibility(True)
-    asyncio.run(view.show())
-    default = view.field.value
-    assert "counterexample" in default and "agent only" not in default
-    view.field.set_value("reviewer only")
-    asyncio.run(view.submit())
-    assert cap_library.system_prompts(True) == (default, "reviewer only")
-    assert cap_library.system_prompts()[1] == "agent only"
-    assert (folder / "reviewer_prompt.txt").stat().st_mode & 0o777 == 0o600
-    with pytest.raises(ValueError, match="changed elsewhere"):
-        cap_library.save_system_prompt(base, view.original, "stale", reviewer=True)
-    with pytest.raises(ValueError, match="local skill server"):
-        cap_library.save_system_prompt(BASE, cap_library.system_prompts(True), "remote", reviewer=True)
-    asyncio.run(view.show())
-    assert view.field.value == "reviewer only"
-    view.field.set_value(default)
-    asyncio.run(view.submit())
-    assert not (folder / "reviewer_prompt.txt").exists()
-    assert (folder / "system_prompt.txt").read_text() == "agent only"
+    directory = tmp_path / "agent"
+    directory.mkdir(mode=0o700)
+    (directory / "system_prompt.txt").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="private"):
+        cap_library.read_system_prompt()
 
 
 def test_prompt_editor_uses_local_task_and_rechecks_policy(client, monkeypatch, tmp_path):
@@ -656,42 +629,6 @@ def test_conversation_follows_latest_and_pins_earlier_requests(client, transcrip
     assert not view.call and not view.body.content and "No local" in view.title.text
 
 
-def test_plan_card_includes_priority_and_only_requested_fields():
-    from dual_flexiv_control.dashboard.cap_conversation import _plan_card
-
-    html = _plan_card({"priority": "correctness", "strategy": "Align ends", "verification": "Check release"})
-    assert "correctness" in html and "Align ends" in html and "Check release" in html
-    assert "Different starting configuration" not in html
-
-
-def test_view_plan_selects_latest_accepted_revision_only(client, transcript):
-    from dual_flexiv_control.dashboard.cap_conversation import ConversationView
-
-    view = ConversationView("http://127.0.0.1:28100")
-    status = {"current": {"launch_id": "a" * 32}}
-    for i, strategy in enumerate(["", "Original", "Measure <poses>", ""], start=1):
-        _send(transcript, [{"role": "user", "content": [{"type": "text", "text": "Task"}]}])
-        plan = {"strategy": strategy, "variation": "Reverse order", "verification": "Compare final poses"}
-        block = {"type": "tool_use", "name": "plan", "id": str(i), "input": plan}
-        response = {"role": "assistant", "content": [block], "stop_reason": "tool_use"}
-        transcript.response(SimpleNamespace(is_success=True, read=lambda: json.dumps(response).encode()))
-        transcript.result({"type": "tool_result", "tool_use_id": str(i), "is_error": not strategy,
-                           "content": [{"type": "text", "text": "ok" if strategy else "invalid"}]},
-                          label="Episode plan" if strategy else None)
-        asyncio.run(view.update(status))
-        if i == 1:
-            assert not view.view_plan.visible
-    assert view.view_plan.visible and "cap-episode-plan" not in view.body.content
-    view.raw.set_value(True)
-    view._open_plan()
-    asyncio.run(view.refresh())
-    assert view.picker.value == 3 and not view.raw.value
-    assert "cap-episode-plan" in view.body.content and "Measure &lt;poses&gt;" in view.body.content
-    assert "Reverse order" in view.body.content and "Compare final poses" in view.body.content
-    asyncio.run(view.update({"current": {"launch_id": "b" * 32}}))
-    assert not view.view_plan.visible and view.plan_key is None
-
-
 def test_transcript_reconnect_and_network_failure(client, transcript):
     from dfc_agent.transcript import Transcript
     from dual_flexiv_control.dashboard.cap_conversation import _read, transcript_path
@@ -730,6 +667,8 @@ def test_episode_context_reads_first_request_across_sessions(client, transcript)
             "memory_index": ["grasp", "system.last_failure"],
             "memories": [{"key": "system.last_review", "text": "line one\n<line two>", "updated_at": 42},
                          {"launch_id": "a" * 32, "text": "prior\n<assessment>", "updated_at": 41}],
+            "last_review": {"text": "graded\n<now>", "updated_at": 43, "launch_id": "c" * 32},
+            "earlier_reviews": [{"launch_id": "b" * 32, "text": "before\n<that>", "updated_at": 40}],
             "unfamiliar_field": {"extra": True}}
     message = {"role": "user", "content": [
         {"type": "text", "text": json.dumps(task)},
@@ -751,6 +690,8 @@ def test_episode_context_reads_first_request_across_sessions(client, transcript)
     assert "Build &lt;one&gt; layer" in html and "base64,anBlZw==" in html
     assert "system.last_review" in html and "line one\n&lt;line two&gt;" in html
     assert "Earlier review · aaaaaaaa" in html and "prior\n&lt;assessment&gt;" in html
+    assert "Review of the last episode" in html and "graded\n&lt;now&gt;" in html
+    assert "Earlier review · bbbbbbbb" in html and "before\n&lt;that&gt;" in html
     assert "Memory index · 2" in html and "system.last_failure" in html
     assert all(k in html for k in ("updated_at", "unfamiliar_field", "inspect", "input_schema", "1024"))
     assert "Later" not in html and "<prompt>" not in html

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from conftest import FakeEpisode
-from test_agent import fenced, make_agent
+from test_agent import fenced, make_agent, user_text
 
 from dfc_agent import mine
 from dfc_agent.execute import preflight, run_episode
@@ -85,8 +85,9 @@ def test_the_model_is_told_about_skills_and_the_outcome_names_the_library(
     agent, _ = make_agent(model, skill_rig, streams, tmp_path / "sessions", check_only=True)
     agent.api = None                                     # the real reference
     outcome = agent.run("nudge joint 6")
-    system = model.requests[0][0]
-    assert "`skills` is the skill library" in system and "def nudge" in system
+    assert model.requests[0][0] == "Dashboard instructions"
+    instructions = user_text(model, 0)
+    assert "`skills` is the skill library" in instructions and "def nudge" in instructions
     saved = json.loads((outcome.session_dir / "outcome.json").read_text())
     assert outcome.status == "checked" and saved["skills"] == skill_rig.skills.digest()
 

@@ -1,5 +1,10 @@
 # dfc-agent
 
+Save **Agent Manager → Agent → System prompt** before using a model. Every
+attachment reads `system_prompt.txt` beside the decision socket. The direct
+runner reads `agent/system_prompt.txt` under its runtime directory. Both use
+the saved text verbatim for the session. Human decisions require no prompt.
+
 From the DFC checkout, `dfc-agent attach --agent fable` resolves the
 [alias registry](src/dfc_agent/agents.yaml) in the agent process. The registry
 contains environment variable names only for credentials. For automatic

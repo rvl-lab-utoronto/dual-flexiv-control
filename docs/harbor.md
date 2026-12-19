@@ -14,6 +14,25 @@ timer manages a separate directory for automatic exports.
 | Inspect one launch | `dfc harbor export` | Local archive with instruction, trajectory, grades and hashes |
 | Run an independent agent | [dfc-stirrup](../clients/dfc_stirrup/README.md) | Separate client on the existing DFC decision socket |
 
+## Portable skill folders
+
+Export the checkout's public SDK references or the exact saved revisions in a
+launch's final skill list. Each command requires a new directory.
+
+```bash
+scripts/dfc harbor skills --out outputs/sdk-skills
+scripts/dfc harbor skills --launch "$launch_id" --out outputs/launch-skills
+```
+
+Each child directory contains a `SKILL.md` with flat `name` and `description`
+frontmatter, a readable interface summary and a `declaration.json` file
+with the [DFC declaration](agentic-policies.md#skill-declarations) and provenance.
+The launch export checks each digest against the local revision store.
+Point Stirrup's skills loader or Harbor's `--skill` option at the directory.
+These are reference materials. The host retains the executable implementation
+and control permissions. Review summaries, defaults and preconditions before
+sharing. Automatic archives stay unchanged.
+
 ## Automatic launch exports
 
 `scripts/dfc harbor sync` scans finished native DFC launches and writes one
@@ -165,8 +184,8 @@ The archive contains the following files.
   For [Harbor's 1.8 reader](https://docs.harborframework.com/agents/atif),
   `--atif-version 1` writes `agent/trajectory.json` and uses `extra`.
 - `verifier/report.json` describes the review status, scoring rule and missing axes.
-  A completed four-axis review with known correctness produces `verifier/reward.json`.
-  Each known grade is divided by five. The primary reward equals normalized correctness.
+  A completed review with known correctness produces `verifier/reward.json`.
+  Each known grade is divided by its submitted scale. Older reviews used five. The primary reward equals normalized correctness.
   This is a reviewer score. It is distinct from the synthetic benchmark's all-correct reward.
 - `manifest.json` records SHA-256 checksums, model, task, attempts, available image
   and skill revisions, configuration hashes and optional dataset provenance.

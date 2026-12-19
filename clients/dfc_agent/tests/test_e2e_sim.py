@@ -118,7 +118,7 @@ def test_agent_drives_a_simulated_run_through_the_real_service(tmp_path):
             if "start a stream eval" in text:
                 waiting.set()
 
-        agent = Agent(model, rig, open_streams=lambda: Streams.open(runtime_dir),
+        agent = Agent(model, rig, system_prompt="Dashboard instructions", open_streams=lambda: Streams.open(runtime_dir),
                       next_episode=lambda: client.wait_for_episode(timeout_s=120.0),
                       out_dir=tmp_path / "sessions", say=say)
         result: dict = {}

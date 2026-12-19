@@ -13,8 +13,9 @@
     the flange's -y side. Flexiv's macro mounts it unturned.
   * Two rigid cable stubs, the stiff cable ends plugged into the ports, as
     plain cylinders (meshes/GRAV/gn01/cable/cable_stub.stl, 24 mm across,
-    reaching 60 mm out from the port face; the user's measure is "a couple of
-    inches"). gripper_cable_stub sits in the GN01's own port (at the port
+    reaching 60 mm out from the port face). The collision cylinders extend
+    25% farther along local z, reaching 75 mm from each port face.
+    gripper_cable_stub sits in the GN01's own port (at the port
     boss of base.stl). flange_cable_stub is on the arm's side of the flange,
     in the arm's flange frame: the arm meshes have no port, so its place
     (above the gripper port, 25 mm up link 7) is our estimate.
@@ -368,7 +369,7 @@
       </visual>
       <collision>
         <geometry>
-          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" scale="1 1 1.25" />
         </geometry>
       </collision>
     </link>
@@ -387,7 +388,7 @@
       </visual>
       <collision>
         <geometry>
-          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" />
+          <mesh filename="../meshes/GRAV/gn01/cable/cable_stub.stl" scale="1 1 1.25" />
         </geometry>
       </collision>
     </link>

@@ -19,8 +19,6 @@ import re
 import sqlite3
 import stat
 
-from .transcript import read_latest_plan
-
 
 # Project only visible output blocks. Provider request headers, system prompts,
 # signed blocks, replayed assistant history and free-form failures stay out.
@@ -67,6 +65,14 @@ def clean_evidence(value):
     return value
 
 
+def acting_tool_descriptions(tools):
+    """Share only the acting model's public tool names and descriptions."""
+    return {t["name"]: clean_evidence(t["description"]) for t in tools
+            if isinstance(t, dict) and isinstance(t.get("name"), str)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", t["name"])
+            and isinstance(t.get("description"), str)}
+
+
 def _text(text):
     # Checkpoints and tool results are usually JSON serialized as a text block.
     try:
@@ -107,19 +113,6 @@ def _open_transcript(path):
     return closing(db)
 
 
-def archived_plan(path):
-    """Older transcripts can lack a plan. Never infer a strategy from model prose."""
-    try:
-        with _open_transcript(path) as db:
-            plan = read_latest_plan(db) or {}
-        fields = {k: v.strip() for k, v in plan.items()
-                  if k in ("priority", "strategy", "variation", "verification")
-                  and isinstance(v, str) and 0 < len(v.strip()) <= 600}
-        return clean_evidence(fields) if fields.get("strategy") else None
-    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, RecursionError):
-        return None
-
-
 class TranscriptEvidence:
     """A fixed snapshot of sanitized exchanges. Only integer handles are accepted by the tools."""
 
@@ -131,6 +124,10 @@ class TranscriptEvidence:
         self._counts = Counter(images=0, errors=0, partial_calls=0, missing_call_ids=0,
                                duplicate_parts=0, history_trims=0)
         self._fragments = {}
+        # Counted from the recorded tool calls alone. No task, threshold or score enters this.
+        self._first_launch = None
+        self._activity = Counter()
+        self._after = Counter()
         try:
             with _open_transcript(path) as db:
                 db.execute("BEGIN")
@@ -141,6 +138,36 @@ class TranscriptEvidence:
     @property
     def call_ids(self):
         return list(self._pages)
+
+    @property
+    def interventions(self):
+        """How often the agent acted again after first launching a skill in this episode."""
+        counts = self._activity
+        return {
+            "first_launch": self._first_launch,
+            "skill_edits_before_first_launch": counts["edits_before"],
+            "interventions": counts["relaunches"] + counts["resumes"],
+            "relaunches": counts["relaunches"], "resumes": counts["resumes"],
+            "skill_edits_after_first_launch": counts["edits_after"],
+            "agent_calls_after_first_launch": dict(sorted(self._after.items())),
+        }
+
+    def _count(self, call_id, tools, outcome):
+        for tool in tools:
+            name, choice = tool["name"], tool["input"].get("choice")
+            done = outcome == "ok"
+            launch = done and (name == "run" or (name == "choose" and choice
+                                                 and choice not in ("hold", "resume", "exit")))
+            edit = done and name == "design"
+            if self._first_launch is None:
+                if launch:
+                    self._first_launch = {"call_id": call_id, "skill": choice if name == "choose" else "run"}
+                self._activity["edits_before"] += edit
+                continue
+            self._after[name] += 1
+            self._activity["relaunches"] += bool(launch)
+            self._activity["resumes"] += done and name == "choose" and choice == "resume"
+            self._activity["edits_after"] += edit
 
     def _image(self, source, handles):
         data = source.get("data") if isinstance(source, dict) else None
@@ -188,6 +215,14 @@ class TranscriptEvidence:
         return {"same_as_call": first[0], "part": first[1], "sha256": digest}
 
     def _load(self, db):
+        # Use the actual offer, including optional tools, even when replaying an
+        # older launch with a different client. Never copy the full request.
+        row = db.execute("""
+            SELECT json_extract(request, '$.tools') FROM calls
+            WHERE json_valid(request) AND json_type(request, '$.tools') = 'array'
+            ORDER BY id DESC LIMIT 1
+        """).fetchone()
+        self.acting_tools = acting_tool_descriptions(json.loads(row[0])) if row else {}
         sessions, decisions, prior, seen_results = {}, {}, {}, set()
         previous = 0
         for row in db.execute(_CALLS):
@@ -255,6 +290,7 @@ class TranscriptEvidence:
                 outcome = "error"
             else:
                 outcome = "ok" if tools else "text"
+            self._count(key, tools, outcome)
             item = {"call_id": key, "decision": decision, "tool": ",".join(t["name"] for t in tools),
                     "outcome": outcome, "images": len(handles)}
             if issues:

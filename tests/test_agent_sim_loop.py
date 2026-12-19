@@ -60,16 +60,6 @@ def script(samples, native):
         return q
 
     opening = yield
-    if native:
-        result = yield (
-            "plan",
-            {
-                "priority": "correctness",
-                "strategy": "Probe joint 6 and return.",
-                "verification": "Read the measured joint at every checkpoint.",
-            },
-        )
-        assert result["plan_recorded"]
     start = yield from pose(opening)
     result = yield "design", {"name": "sweep", "source": JUMP}
     assert result["ok"] and result["revision"] == 1, result
@@ -104,6 +94,7 @@ def endpoint(stack, samples, errors, native):
             try:
                 assert self.path == "/v1/responses"
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert data["instructions"] == "Follow the simulated task."
                 assert data["parallel_tool_calls"] is False
                 last = data["input"][-1]
                 if last.get("role") == "user":
@@ -167,6 +158,10 @@ def endpoint(stack, samples, errors, native):
 def prepare(root):
     from dual_flexiv_control.tools.rig_model import base_in_mount
 
+    prompt = root / "runtime/agent/system_prompt.txt"
+    prompt.parent.mkdir(parents=True, mode=0o700)
+    prompt.write_text("Follow the simulated task.")
+    prompt.chmod(0o600)
     calibration = root / "runtime/calibrations/static_stereo.json"
     calibration.parent.mkdir(parents=True)
     table, camera = np.eye(4), np.diag([1.0, -1.0, -1.0, 1.0])

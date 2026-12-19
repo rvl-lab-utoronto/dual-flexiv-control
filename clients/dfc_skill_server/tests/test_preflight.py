@@ -251,11 +251,11 @@ def run(robot):
 
 @pytest.mark.skipif(not os.getenv("DFC_TEST_WORKER_IMAGE"), reason="opt-in local Docker worker")
 @pytest.mark.parametrize("simulate", [False, True])
-def test_docker_layer_task_is_available_inside_worker(simulate):
+@pytest.mark.parametrize("task", ["jenga_layer_bimanual", "jenga_tower_bimanual"])
+def test_docker_layer_task_is_available_inside_worker(simulate, task):
     """Exercise Hydra in the actual pinned worker, with a frozen two-hand hold."""
     from dfc_skill_server.catalog import Entry
 
-    task = "jenga_layer_bimanual"
     entry = Entry(task, "", "", task=task, sides=["left", "right"],
                   cameras=["static/left", "static/right", "static/depth", "wrist_right/depth"])
     skills = SkillLibrary(load=False)
@@ -276,7 +276,8 @@ def test_docker_layer_task_is_available_inside_worker(simulate):
             "K": [[700, 0, 320], [0, 700, 240], [0, 0, 1]], "image_size": [640, 480],
             "T_base_camera": np.diag([1., -1., -1., 1.]).tolist(),
         }
-        job["simulation"] = {"blocks": [[x, 0., .015, 0.] for x in (-.2, 0., .2)]}
+        rows = (-.2, 0., .2) if task == "jenga_tower_bimanual" else (0.,)
+        job["simulation"] = {"blocks": [[x, y, .015, 0.] for y in rows for x in (-.2, 0., .2)]}
     obs = io.BytesIO()
     np.savez(obs, **{"observation.state": np.concatenate([rig.home[s] for s in rig.sides]),
                     "observation.gripper.right": .05,

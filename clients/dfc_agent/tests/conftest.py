@@ -12,6 +12,17 @@ import pytest
 HOME = np.array([0.0, -0.7, 0.0, 1.57, 0.0, 0.7, 0.0])
 
 
+@pytest.fixture
+def dashboard_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("DFC_RUNTIME_DIR", str(tmp_path))
+    folder = tmp_path / "agent"
+    folder.mkdir(mode=0o700)
+    path = folder / "system_prompt.txt"
+    path.write_text("Shared instructions.\nUse operator_steering.\n")
+    path.chmod(0o600)
+    return path
+
+
 class FakeStreams:
     """Live joints and camera frames; every read is 'now'."""
 

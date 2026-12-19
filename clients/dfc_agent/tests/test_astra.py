@@ -9,7 +9,7 @@ import pytest
 
 from dfc_agent import cli, persistent, transcript
 from dfc_policy_client import session
-from test_persistent import PLAN, offer
+from test_persistent import offer
 from test_steering import enqueue, query
 
 
@@ -29,6 +29,9 @@ def response(*items):
 
 @pytest.fixture
 def astra(monkeypatch, tmp_path):
+    prompt = tmp_path / "system_prompt.txt"
+    prompt.write_text("Shared dashboard prompt")
+    prompt.chmod(0o600)
     sdk, ws = MagicMock(), MagicMock()
     monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=sdk))
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
@@ -39,6 +42,24 @@ def astra(monkeypatch, tmp_path):
     argv = ["attach", "--agent", "astra63", "--socket", str(socket), "--launch-id", launch]
     return SimpleNamespace(argv=argv, launch=launch, ws=ws,
                            create=sdk.return_value.with_options.return_value.responses.create)
+
+
+def test_astra_can_ask_for_advice_before_planning(astra, tmp_path):
+    reviewer = tmp_path / "review"
+    reviewer.write_text('#!/bin/sh\necho \'{"advice":"Check the corner case."}\'\n')
+    reviewer.chmod(0o700)
+    astra.ws.recv.side_effect = [
+        json.dumps(offer(run_id=astra.launch, tools=["design", "inspect"])),
+        '{"type":"end","reason":"done"}']
+    astra.create.side_effect = [
+        response(call(1, "request_review", question="What is missing?", decision_note="Check assumptions.")),
+        response(call(2, "choose", choice="hold"))]
+    assert cli.main([*astra.argv, "--design-reviewer", str(reviewer)]) == 0
+    astra.ws.send.assert_called_once()
+    assert json.loads(astra.ws.send.call_args.args[0])["choice"] == "hold"
+    result = astra.create.call_args.kwargs["input"][-1]
+    assert result["call_id"] == "call_1"
+    assert json.loads(result["output"][0]["text"]) == {"advice": "Check the corner case."}
 
 
 @pytest.mark.parametrize("images", [False, True])
@@ -75,7 +96,6 @@ def test_astra_shares_tools_and_replays_check_before_choice(astra, tmp_path, ima
     astra.create.side_effect = [
         response(reasoning, commentary, call(1, "check", choice="look", rows=5,
                                              decision_note="Check that the skill starts at this pose.")),
-        response(call(4, "plan", **PLAN)),
         response(call(2, "choose", choice="look", decision_note="The check passed. Inspect the table.")),
         response(call(3, "choose", choice="hold")),
     ]
@@ -103,18 +123,17 @@ def test_astra_shares_tools_and_replays_check_before_choice(astra, tmp_path, ima
         assert request["reasoning"] == {"summary": "detailed"}
         assert request["include"] == ["reasoning.encrypted_content"]
         assert {tool["name"] for tool in request["tools"]} == expected
-        assert "plan" in expected and "planning" in json.loads(request["input"][0]["content"][0]["text"])
-        assert all(("decision_note" in tool["parameters"]["required"]) == (tool["name"] != "plan")
-                   for tool in request["tools"])
+        opening = json.loads(request["input"][0]["content"][0]["text"])
+        assert "plan" not in expected and not {"planning", "planning_priority"} & opening.keys()
+        assert all("decision_note" in tool["parameters"]["required"] for tool in request["tools"])
         assert all(tool["type"] == "function" and tool["strict"] is False
                    and "parameters" in tool for tool in request["tools"])
     history = requests[-1]["input"]
     assert "The check passed. Inspect the table." in str(history)
     results = [item for item in history if item.get("type") == "function_call_output"]
-    assert [item["call_id"] for item in results] == ["call_1", "call_4", "call_2"]
+    assert [item["call_id"] for item in results] == ["call_1", "call_2"]
     assert json.loads(results[0]["output"][0]["text"])["ok"] is True
-    assert json.loads(results[1]["output"][0]["text"])["plan_recorded"] is True
-    assert json.loads(results[2]["output"][0]["text"]) == {"submitted": "look"}
+    assert json.loads(results[1]["output"][0]["text"]) == {"submitted": "look"}
     assert next(item for item in history if item.get("role") == "assistant")["phase"] == "commentary"
     assert "opaque-state" in str(history) and "last_skill" in str(history)
     for image in ("CAMERA", "PREVIEW"):
@@ -126,7 +145,7 @@ def test_astra_shares_tools_and_replays_check_before_choice(astra, tmp_path, ima
     assert b"opaque-state" not in saved and b"offline-test-key" not in saved
     assert b"private-content" not in saved
     log = SimpleNamespace(path=path)
-    assert query(log, "SELECT label FROM calls WHERE id=2") == [("Episode plan",)]
+    assert query(log, "SELECT label FROM calls WHERE id=2") == [("look",)]
     expected_summary = {"type": "thinking", "thinking": "Check the scene.\n\nVerify the result."}
     first = json.loads(query(log, "SELECT response FROM calls WHERE id=1")[0][0])
     assert first["content"][0] == expected_summary

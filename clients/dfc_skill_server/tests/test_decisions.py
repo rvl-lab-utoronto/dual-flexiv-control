@@ -513,7 +513,8 @@ def test_designs_and_compositions_are_available_without_a_new_offer():
     with continuous_offer(tool=tool, designs=True, choices=choices, context=context) as (session, answer):
         with Session.attach(session.channel.path, timeout_s=2) as client:
             event = next(client.events())
-            assert event.data["tools"] == ["python", "check", "run", "design", "inspect", "docs", "compose"]
+            assert event.data["tools"] == ["python", "check", "run", "design", "inspect", "docs",
+                                           "compose", "check_wiring"]
             assert event.tool("inspect", skill="retry") == {"source": "private code"}
             assert event.tool("inspect", code="private code") == {"output": "private output"}
             event.tool("design", name="take", source="private code")

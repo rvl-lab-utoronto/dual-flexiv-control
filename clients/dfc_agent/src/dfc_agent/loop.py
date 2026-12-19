@@ -40,7 +40,7 @@ def _same_home(a: dict, b: dict) -> bool:
 
 
 class Agent:
-    def __init__(self, model, rig: Rig, *, open_streams, next_episode, out_dir,
+    def __init__(self, model, rig: Rig, *, system_prompt: str, open_streams, next_episode, out_dir,
                  max_runs: int = 5, max_repairs: int = 3, max_seconds: float = 120.0,
                  examples: dict[str, str] | None = None, check_only: bool = False,
                  api: str | None = None, say=print, runner=None):
@@ -54,6 +54,7 @@ class Agent:
         in the form :func:`.execute.run_episode` reports, or None to stop.
         """
         self.model, self.rig = model, rig
+        self.system = system_prompt
         self.open_streams, self.next_episode = open_streams, next_episode
         self.out_dir = Path(out_dir).expanduser()
         self.max_runs, self.max_repairs = int(max_runs), int(max_repairs)
@@ -129,7 +130,7 @@ class Agent:
         self.session_dir = self.out_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
         self.session_dir.mkdir(parents=True)
         (self.session_dir / "task.txt").write_text(task + "\n")
-        self.system = prompts.system_prompt(
+        instructions = prompts.program_instructions(
             sides=self.rig.sides, rate_hz=self.rig.rate_hz, max_joint_vel=self.rig.max_joint_vel,
             max_seconds=self.max_seconds, cameras=[camera_key(c) for c in self.rig.cameras],
             api=self.api if self.api is not None else api_reference(self.rig.skills),
@@ -157,9 +158,10 @@ class Agent:
         state = observation["observation.state"]
         joints = {side: [round(float(v), 4) for v in state[self.rig.q_slices[side]]]
                   for side in self.rig.sides}
-        decision = self._ask(prompts.task_message(
+        message = prompts.task_message(
             task, frames=frames, joints=joints, parameters=self.rig.parameters,
-            examples=self.examples, home=self._home))
+            examples=self.examples, home=self._home)
+        decision = self._ask([{"type": "text", "text": instructions}, *message])
 
         while True:
             if decision.kind == "done":

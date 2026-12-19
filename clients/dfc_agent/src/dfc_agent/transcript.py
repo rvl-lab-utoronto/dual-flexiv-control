@@ -71,18 +71,6 @@ def _visible_blocks(blocks):
     return visible
 
 
-def read_latest_plan(db):
-    """Read the final accepted public plan, excluding failed calls and operator notes."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'").fetchone():
-        return None
-    row = db.execute("SELECT response FROM calls WHERE label='Episode plan' AND result IS NOT NULL "
-                     "ORDER BY id DESC LIMIT 1").fetchone()
-    if row:
-        for block in json.loads(row[0])["content"]:
-            if block.get("type") == "tool_use" and block.get("name") == "plan":
-                return {k: v for k, v in block["input"].items() if k != "decision_note"}
-
-
 class Transcript:
     def __init__(self, socket: Path):
         self.directory = socket.parent / "transcripts"
@@ -232,14 +220,10 @@ class Transcript:
 
         self._access(save)
 
-    def latest_plan(self):
-        """Restore only a successful local plan from this launch, never a rejected draft."""
-        return self._access(read_latest_plan)
-
-    def result(self, block, *, label=None):
+    def result(self, block):
         if self.call is not None:
-            self._access(lambda db: db.execute("UPDATE calls SET result=?, label=coalesce(?, label) WHERE id=?",
-                                              (json.dumps(block), label, self.call)))
+            self._access(lambda db: db.execute("UPDATE calls SET result=? WHERE id=?",
+                                              (json.dumps(block), self.call)))
 
     def failure(self, exc):
         if self.call is not None:

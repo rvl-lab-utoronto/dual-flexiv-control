@@ -63,3 +63,17 @@ def test_bimanual_layer_has_its_own_dataset_and_two_hand_goal():
     assert set(task.collection.start_qpos) == {"left", "right"}
     assert task.language_instruction == tasks.read_task_prompt(name)
     assert all(word in task.language_instruction for word in ("both hands", "one Jenga layer", "three loose"))
+
+
+def test_bimanual_tower_is_a_separate_nine_block_task():
+    from dual_flexiv_control.session import compose_config
+
+    name = "jenga_tower_bimanual"
+    assert name in {entry.name for entry in tasks.discover_tasks()}
+    task = compose_config(["rig=bimanual", f"task={name}", "policy=skills"]).task
+    assert task.collection.repo_id == "dfc/" + name
+    assert set(task.collection.start_qpos) == {"left", "right"}
+    assert task.eval.num_timesteps == 21600
+    assert task.language_instruction == tasks.read_task_prompt(name)
+    for phrase in ("both hands", "three-layer", "nine loose wooden blocks", "90 degrees"):
+        assert phrase in task.language_instruction

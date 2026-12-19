@@ -3,6 +3,7 @@
 import inspect
 import json
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -105,6 +106,7 @@ def reference(*, bindings=None):
             group(key, cls)
             topics[key].update(original)
             if name != "sam3":
+                topics[key]["signature"] = key + signature(cls.__call__)
                 topics[prefix]["members"].append(key)
         topics[prefix]["doc"] += (
             " Expand sam3 for point, box and video tracking. Molmo answers visual questions. "
@@ -235,4 +237,31 @@ def lookup(image, topic=""):
                                       if "members" in v or k in ("simulate", "simulation_project")]}
     if topic not in topics:
         return {"ok": False, "error": "unknown documentation topic", "topics": sorted(topics)}
-    return {"ok": True, "topic": topic, **topics[topic]}
+    from dual_flexiv_control.tools.declarations import topic_declaration
+
+    result = {"ok": True, "topic": topic, **topics[topic]}
+    # Pre-declaration images listed the __call__ aliases as groups only.
+    alias = {"molmo": "query", "curobo": "plan_to_pose", "cutamp": "plan"}.get(topic.rsplit(".", 1)[-1])
+    if alias and "signature" not in result:
+        method = f"{topic}.{alias}"
+        if method in topics:
+            result["signature"] = topics[method]["signature"].replace(method, topic, 1)
+    if declaration := topic_declaration(topic, result):
+        result.update(declaration=declaration, declaration_origin="sdk")
+    return result
+
+
+def review_reference(image):
+    """Snapshot public lookups for offline reviewers, including the isolated API client."""
+    if not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        return {}
+    bundle = _capabilities(image)
+    if bundle.get("image_id") != image:
+        return {}
+    # Keep this index local. The reviewer only sees the topic it requests.
+    index = {}
+    if topics := bundle.get("topics"):
+        index["docs"] = {topic: lookup(image, topic) for topic in ("", *topics)}
+    if sources := bundle.get("sources"):
+        index["source"] = {topic: lookup_source(image, topic) for topic in sources}
+    return index

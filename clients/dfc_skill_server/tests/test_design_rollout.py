@@ -271,6 +271,9 @@ def test_read_only_source_in_pinned_worker(tmp_path, episode):  # noqa: F811
         assert "Model.J" in first.tool("docs", topic="robot.model.studio.jacobian")["rdk"]["entries"]
         assert "RobotStates.tcp_pose" in first.tool("docs", topic="rdk.signals.eef")["rdk"]["entries"]
         info = first.tool("docs", topic="robot.kinematics.ik")
+        assert info["declaration"]["outputs"]["q"] == {"type": "JointVector", "unit": "rad"}
+        assert first.tool("check_wiring", producer="robot.kinematics.ik", output="q",
+                          consumer="robot.planning.joint_path", input="goal")["compatible"]
         assert "source" not in info and "tool=None" in info["details"]
         ik = first.tool("source", topic="robot.kinematics.ik")
         assert ik["image_id"] == image_id(IMAGE) and "self.model.ik(" in ik["source"]

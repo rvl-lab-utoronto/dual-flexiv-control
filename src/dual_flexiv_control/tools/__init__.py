@@ -48,6 +48,26 @@ class ToolLibrary:
             raise ToolError(f"unknown tool {name!r}; available: {self.names}")
         return self._tools[name](*args, **kwargs)
 
+    def declaration(self, name: str) -> dict:
+        """Describe a registered tool or its public method without invoking it."""
+        import inspect
+
+        from .declarations import topic_declaration
+
+        root, dot, method = name.partition(".")
+        target = self._tools.get(root)
+        if dot:
+            if method.startswith("_") or not method.isidentifier():
+                raise ToolError(f"unknown method {name!r}")
+            target = getattr(target, method, None)
+        if not callable(target):
+            raise ToolError(f"unknown tool {name!r}")
+        topic = "robot.tools." + name
+        declaration = topic_declaration(topic, {"signature": topic + str(inspect.signature(target))})
+        if declaration is None:
+            raise ToolError(f"no signature for {name!r}")
+        return declaration
+
 
 #: How long a program's tool call waits for a server that is serving another caller.
 BUSY_WAIT_S = 5.0

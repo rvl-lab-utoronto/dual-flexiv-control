@@ -62,6 +62,7 @@ def main(argv=None) -> int:
         return attach_main(argv[1:])
     args = _parser().parse_args(argv)
     from dfc_policy_client import PolicyClient, Streams
+    from dfc_policy_client.instructions import read_prompt
 
     from .loop import Agent
     from .model import ClaudeModel, ModelError
@@ -81,6 +82,11 @@ def main(argv=None) -> int:
             examples[path.name] = path.read_text()
 
     runtime_dir = str(Path(args.runtime_dir).expanduser())
+    try:
+        system = read_prompt(Path(runtime_dir) / "agent")
+    except ValueError as exc:
+        print(f"[dfc-agent] stopped: {exc}", file=sys.stderr)
+        return 2
     rig = Rig.from_config(
         args.rig, args.sides, task=args.eval_task, cameras=args.cameras, rate_hz=args.rate_hz, parameters=parameters,
         max_joint_vel=args.max_joint_vel, sam3_url=args.sam3_url, stereo_url=args.stereo_url,
@@ -104,7 +110,7 @@ def main(argv=None) -> int:
     try:
         model = ClaudeModel(args.model, effort=args.effort, fallback=not args.no_fallback)
         agent = Agent(
-            model, rig, open_streams=lambda: Streams.open(runtime_dir), next_episode=next_episode,
+            model, rig, system_prompt=system, open_streams=lambda: Streams.open(runtime_dir), next_episode=next_episode,
             out_dir=args.out, max_runs=args.max_runs, max_repairs=args.max_repairs,
             max_seconds=args.max_seconds, examples=examples, check_only=args.check_only,
             runner=runner,

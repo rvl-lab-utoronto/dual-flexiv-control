@@ -1,6 +1,7 @@
 """Completed episode -> private evidence -> isolated reviewer -> scoped feedback, with no live client."""
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -20,6 +21,27 @@ RESULT = {"review": {"summary": "Only one attempt ran."},
           "requests": [{"tools": ["finish_review"]}]}
 
 
+def test_design_consultation_is_isolated_from_grading(monkeypatch, tmp_path, capsys):
+    from dual_flexiv_control.real2sim.sysid import codex
+
+    run = Mock(return_value={"advice": "Consider an offset starting position."})
+    monkeypatch.setattr(codex, "propose", run)
+    context = {"task": "Place three blocks.", "question": "What assumption is fragile?"}
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(json.dumps(context)))
+    args = ["--runtime", str(tmp_path), "--design", "30"]
+    with pytest.raises(SystemExit):
+        worker.main(args)
+    run.assert_not_called()
+    assert worker.main([*args, "--codex"]) == 0
+    assert json.loads(capsys.readouterr().out) == run.return_value
+    run.assert_called_once()
+    assert run.call_args.args[0] == context
+    assert run.call_args.args[1]["required"] == ["advice"]
+    assert run.call_args.kwargs["timeout_s"] == 30
+    assert "independent design reviewer" in run.call_args.kwargs["instruction"]
+    assert not list(tmp_path.iterdir())
+
+
 def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data))
@@ -30,6 +52,9 @@ def recorded_run(tmp_path):
     runtime = tmp_path / "runtime"
     agent = runtime / "agent"
     agent.mkdir(parents=True, mode=0o700)
+    prompt = agent / "reviewer_prompt.txt"
+    prompt.write_text("Dashboard grading policy.")
+    prompt.chmod(0o600)
     folder = runtime / "skill_runs" / LAUNCH
     folder.mkdir(parents=True)
     source = b"def run(robot): pass"
@@ -44,7 +69,9 @@ def recorded_run(tmp_path):
     write(folder / "report.json", report)
     log = Transcript(agent / "agent.sock")
     log.begin(LAUNCH, "one")
-    request = {"messages": [{"role": "user", "content": [{"type": "text", "text": "stack the blocks"}]}]}
+    request = {"messages": [{"role": "user", "content": [{"type": "text", "text": "stack the blocks"}]}],
+               "tools": [{"name": "inspect", "description": "Use robot.planning.bimanual_path",
+                          "input_schema": {"description": "hidden schema"}}]}
     log.request(SimpleNamespace(method="POST", url=SimpleNamespace(path="/v1/messages"),
                                 content=json.dumps(request).encode()))
     reply = {"content": [{"type": "tool_use", "input": {"choice": "transfer"}, "id": "t1", "name": "choose"}],
@@ -74,10 +101,12 @@ def test_preview_then_one_paid_review_even_after_reopen(run, spec):
     result = worker.process(run, LAUNCH, invoke=provider)
     assert result["status"] == "completed" and result["keys"] == []
     data = provider.call_args.args[0]
-    assert data["reviewer_prompt"] == worker.REVIEWER_PROMPT and "reviewer_prompt" not in data["evidence"]
+    assert data["reviewer_prompt"] == "Dashboard grading policy." and "reviewer_prompt" not in data["evidence"]
     assert "memories" not in data["evidence"]
     assert data["agent_model"] == spec
     assert data["evidence"]["transcript"]["calls"] == 1
+    assert data["evidence"]["acting_tools"] == {"inspect": "Use robot.planning.bimanual_path"}
+    assert data["api_reference"] == {}
     assert data["attempts"][0]["source"].startswith("def run")
     assert data["evidence"]["telemetry"]["episode_index"] == 3
     assert "error" in data["evidence"]["telemetry"]  # missing full-rate sidecar is explicit
@@ -89,15 +118,7 @@ def test_preview_then_one_paid_review_even_after_reopen(run, spec):
     assert provider.call_count == 1
 
 
-def test_offline_index_recovers_accepted_plan_without_regrading_or_disclosing_transcript(run):
-    transcript = run.runtime / "agent/transcripts" / (LAUNCH + ".sqlite3")
-    with sqlite3.connect(transcript) as db:
-        for label, strategy in [("Episode plan", "first"), ("Episode plan", "align both ends"), ("plan", "draft")]:
-            reply = {"content": [{"type": "tool_use", "name": "plan", "input": {
-                "strategy": strategy, "decision_note": "private", "credentials": "private",
-                "verification": "check alignment"}}]}
-            db.execute("INSERT INTO calls(response,label,result) VALUES (?,?,?)",
-                       (json.dumps(reply), label, "accepted"))
+def test_offline_index_does_not_regrade_or_disclose_the_transcript(run):
     write(run.job / "status.json", {"launch_id": LAUNCH, "status": "completed", "reviewer": "codex"})
     write(run.job / "review.json", {**RESULT, "requests": ["private"]})
     write(run.job / "evidence.json", {"report": {"launch_id": LAUNCH}, "telemetry": {"episode_index": 0},
@@ -107,27 +128,54 @@ def test_offline_index_recovers_accepted_plan_without_regrading_or_disclosing_tr
     for _ in range(2):
         assert worker.index_history(run) == {"indexed": 1, "skipped": 0}
     entry, = run.store.experiments()["experiments"]
-    assert entry["episode"] == 0 and entry["strategy"] == "align both ends"
+    assert entry["episode"] == 0 and not {"plan", "strategy"} & entry.keys()
     assert entry["skills"] == [{"name": "align", "revision": 7}] and not run.store.memories()
     detail = run.store.experiments(launch_id=LAUNCH)["experiment"]
     assert "Only one attempt ran." in detail["review"] and "private" not in str(detail)
+    assert "plan" not in detail
+
+
+def test_recap_and_review_state_the_measured_interventions():
+    count = {"first_launch": {"call_id": 4, "skill": "layer"}, "skill_edits_before_first_launch": 0,
+             "interventions": 3, "relaunches": 2, "resumes": 1, "skill_edits_after_first_launch": 1,
+             "agent_calls_after_first_launch": {"choose": 3, "design": 1, "inspect": 6}}
+    evidence = {"attempt_count": 3, "transcript": {"calls": 14}, "report": {}, "interventions": count,
+                "telemetry": {"episode_index": 4}}
+    line = "Interventions — 3 after the first launch (2 relaunches, 1 resume, 1 skill edit)."
+    assert line in worker.local_summary(evidence)
+    text = worker._review_text({"summary": "Reviewed."}, None, evidence, codex=True)
+    assert text.split("\n\n")[1] == line and "[priority" not in text
+    evidence["interventions"] = dict(count, first_launch=None)
+    assert "Interventions — the agent launched no skill." in worker.local_summary(evidence)
+    del evidence["interventions"]  # Evidence saved before the count existed.
+    assert "Interventions" not in worker.local_summary(evidence)
 
 
 def test_reviewer_reads_fresh_private_prompt_without_following_links(run):
     root = run.runtime / "agent"
     agent = root / "system_prompt.txt"
     agent.write_text("acting agent")
-    assert worker._reviewer_prompt(root) == worker.REVIEWER_PROMPT
     path = root / "reviewer_prompt.txt"
+    path.unlink()
+    with pytest.raises(ValueError, match="Agent Manager → Reviewer"):
+        worker.read_prompt(root, reviewer=True)
     path.symlink_to(agent)
     with pytest.raises(ValueError):
-        worker._reviewer_prompt(root)
+        worker.read_prompt(root, reviewer=True)
     path.unlink()
     path.write_text("first review")
     path.chmod(0o600)
-    assert worker._reviewer_prompt(root) == "first review"
+    assert worker.read_prompt(root, reviewer=True) == "first review"
     path.write_text("second review")
-    assert worker._reviewer_prompt(root) == "second review"
+    assert worker.read_prompt(root, reviewer=True) == "second review"
+
+
+def test_missing_dashboard_review_prompt_stops_before_provider_call(run):
+    (run.runtime / "agent/reviewer_prompt.txt").unlink()
+    invoke = Mock()
+    result = worker.process(run, LAUNCH, invoke=invoke)
+    assert result["status"] == "failed" and "Agent Manager → Reviewer" in result["reason"]
+    invoke.assert_not_called()
 
 
 def test_cancelled_episode_is_skipped_before_reading_evidence_in_every_mode(run, monkeypatch):

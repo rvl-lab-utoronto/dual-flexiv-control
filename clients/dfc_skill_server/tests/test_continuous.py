@@ -202,7 +202,7 @@ class Live(Episode):
 
 
 @contextmanager
-def running(tmp_path, *, sequences=False):
+def running(tmp_path, *, sequences=False, skill_bank=None):
     (tmp_path / "demo.py").write_text(SOURCE)
     robot_rig = rig()
     robot_rig.skills = SkillLibrary(tmp_path)
@@ -212,7 +212,7 @@ def running(tmp_path, *, sequences=False):
     if sequences:
         from dfc_skill_server.designs import DesignStore
 
-        settings = {"programs": (robot_rig, "fake", options["recover"].entry),
+        settings = {"programs": (robot_rig, "fake", options["recover"].entry), "skill_bank": skill_bank,
                     "designs": DesignStore(tmp_path / "designs", {"profile": "recover"}, set(options))}
     episode = Live()
     origin = {s: np.full(7, 0.001) for s in episode.sides}
@@ -257,14 +257,14 @@ def test_full_review_reaches_the_next_agent_privately(tmp_path):
 
     store = DesignStore(tmp_path / "designs", {"profile": "recover"}, set())
     store.remember_review({"launch_id": "prior", "t": 2}, "preliminary")
-    text = "Assessment " + "界" * 1500 + "\nGenerality — Fixed crop missed a shifted block."
+    text = "Codex review " + "界" * 1500 + "\nGenerality — Fixed crop missed a shifted block."
     store.apply_reflection([], launch_id="prior", previous=[], started=1, summary=text)
     with running(tmp_path, sequences=True) as (_, channel, report):
         with Session.attach(channel.path, timeout_s=3, memories=True) as agent:
             offer = next(agent.events()).data
             prompt = json.loads(_checkpoint(offer, False)[0]["text"])
-            assert prompt["memories"][0]["text"] == text
-            assert "episode_review" in prompt
+            assert prompt["last_review"]["text"] == text
+            assert "episode_review" not in prompt and "memories" not in prompt
             assert "Fixed crop" not in json.dumps([agent.history(), channel.active.inspection()])
     assert "Fixed crop" not in json.dumps(report.result())
 
@@ -283,12 +283,11 @@ def test_indexed_offer_includes_full_review_and_reads_only_requested_profile_key
         catalog.apply_reflection([], launch_id=launch, previous=[], started=i,
                                  summary=f"private review #{i}.", experiment={
                                      "ended": i, "episode": i, "scores": {"correctness": i % 6},
-                                     "plan": {"strategy": f"Rotate group {i}", "verification": "check ends"},
                                      "skills": [{"name": "align", "revision": i + 1}]})
     store.remember("grip", "private grip note", launch_id="prior")
     store.remember("geometry", "private geometry note", launch_id="prior")
     store.remember_review({"launch_id": "prior", "t": 11}, "preliminary")
-    text = "Assessment " + "界" * 1500 + "\nGenerality — Fixed crop missed a shifted block."
+    text = "Codex review " + "界" * 1500 + "\nGenerality — Fixed crop missed a shifted block."
     store.apply_reflection([], launch_id="prior", previous=[], started=1, summary=text)
     with running(tmp_path, sequences=True) as (_, channel, report):
         with Session.attach(channel.path, timeout_s=3, memories="indexed") as agent:
@@ -297,21 +296,22 @@ def test_indexed_offer_includes_full_review_and_reads_only_requested_profile_key
             assert "private grip" not in str(event.data) and "foreign" not in str(event.data)
             prompt = json.loads(_checkpoint(event.data, False)[0]["text"])
             assert set(prompt["memory_index"]) == {"grip", "geometry"}
-            assert prompt["memories"][0]["text"] == text
-            assert [r["text"] for r in prompt["memories"][1:]] == ["private review #9.", "private review #8."]
-            assert "Rotate group" not in str(prompt) and "private review #7." not in str(prompt)
+            assert prompt["last_review"]["text"] == text and "memories" not in prompt
+            assert [r["text"] for r in prompt["earlier_reviews"]] == ["private review #9.", "private review #8."]
+            assert "private review #7." not in str(prompt)
             page = event.tool("experiments")
             assert page["next_offset"] == 8 and "private review" not in str(page)
             assert [r["episode"] for r in page["experiments"]] == list(range(9, 1, -1))
             page = event.tool("experiments", offset=8)
             assert page["next_offset"] is None and len(page["experiments"]) == 2
-            match, = event.tool("experiments", query="ROTATE", axis="correctness", score=0, episode=0)["experiments"]
-            assert match["strategy"] == "Rotate group 0"
+            match, = event.tool("experiments", query="REVIEW #0.", axis="correctness", score=0, episode=0)["experiments"]
+            assert "strategy" not in match and "plan" not in match
             detail = event.tool("experiments", launch_id=match["launch_id"])["experiment"]
-            assert detail["review"] == "private review #0." and detail["plan"]["verification"] == "check ends"
+            assert detail["review"] == "private review #0." and "plan" not in detail
             assert event.tool("experiments", launch_id=f"{10:032x}").get("error")
             for args in ({"offset": -1}, {"episode": True}, {"launch_id": "../file"}, {"axis": "correctness"},
-                         {"score": 6, "axis": "smoothness"}, {"scope": "other"}, {"query": ""}):
+                         {"score": -1, "axis": "smoothness"}, {"axis": "../", "score": 5},
+                         {"scope": "other"}, {"query": ""}):
                 with pytest.raises(ValueError, match="experiments"):
                     event.tool("experiments", **args)
             for args in ({"keys": []}, {"keys": ["grip", "grip"]}, {"keys": [None]},
@@ -331,6 +331,40 @@ def test_indexed_offer_includes_full_review_and_reads_only_requested_profile_key
             assert not {"experiments", "recall"}.intersection(event.data["tools"])
             assert "memories" not in event.data["context"]
     assert "private" not in str(report.result())
+
+
+def test_skill_bank_is_optional_read_only_and_keeps_other_tasks_out_of_choices(tmp_path):
+    calls = []
+
+    def bank(**args):
+        calls.append(args)
+        return {"read_only": True, "name": "align", "revision": 2, "source": "foreign source"}
+
+    with running(tmp_path, sequences=True, skill_bank=bank) as (_, channel, report):
+        with Session.attach(channel.path, timeout_s=3, memories="indexed") as agent:
+            event = next(agent.events())
+            assert "skill_bank" in event.data["tools"] and not calls
+            assert "align" not in event.data["choices"]
+            for bad in ({"skill": "align"}, {"profile": "../"}, {"offset": True}, {"query": ""},
+                        {"revision": 1}, {"profile": "other", "skill": "align", "revision": False},
+                        {"profile": "other", "skill": "align", "query": "x"}, {"scope": "other"}):
+                with pytest.raises(ValueError, match="skill_bank"):
+                    event.tool("skill_bank", **bad)
+            assert not calls
+            args = {"profile": "other", "skill": "align", "revision": 2}
+            assert event.tool("skill_bank", **args)["source"] == "foreign source"
+            assert calls == [args] and "align" not in event.data["choices"]
+            assert not event.tool("inspect", skill="align")["ok"]
+            with pytest.raises(ValueError):
+                event.respond("align")
+            assert "foreign source" not in str([agent.history(), channel.active.inspection()])
+        wait_for(lambda: channel.peer is None)
+        with Session.attach(channel.path, timeout_s=3) as agent:
+            event = next(agent.events())
+            assert "skill_bank" not in event.data["tools"]
+            with pytest.raises(ValueError, match="not offered"):
+                event.tool("skill_bank")
+    assert "foreign source" not in str(report.result())
 
 
 def test_agent_memories_require_opt_in_and_persist_across_rollouts(tmp_path):
@@ -633,3 +667,26 @@ def test_ordered_workspace_refusal_returns_to_same_agent_for_replacement(tmp_pat
     assert result["finished"] and not result["error"]
     assert result["attempts"][0]["outcome"] == "error" and result["attempts"][0]["end_row"] == 0
     assert all(grip is None and force is None for _, grip, force in ep.commands)
+
+
+def test_declared_skill_wiring_is_read_only_and_on_demand(tmp_path):
+    declaration = {"inputs": {"image": {"type": "RGBImage"}}, "outputs": {"image": {"type": "RGBImage"}},
+                   "parameters": {}, "preconditions": ["fresh image"]}
+    with running(tmp_path, sequences=True) as (_, channel, report):
+        with Session.attach(channel.path, timeout_s=3) as agent:
+            event = next(agent.events())
+            assert event.data["declaration_schema"] == "dfc.morsl.v1"
+            assert "check_wiring" in event.data["tools"]
+            saved = event.tool("design", name="observe", source="def run(robot): yield from robot.hold()",
+                               declaration=declaration)
+            assert saved["declaration_origin"] == "declared" and "source" not in saved
+            assert "declaration" not in event.data["context"]["options"]["observe"]
+            brief = event.tool("inspect", skill="observe", declaration_only=True)
+            assert "source" not in brief and brief["declaration"] == saved["declaration"]
+            choices = list(event.data["choices"])
+            args = dict(output="image", consumer="skill:observe", input="image")
+            check = event.tool("check_wiring", producer="skill:observe", **args)
+            assert check["compatible"] and check["revisions"] == [1, 1]
+            assert not event.tool("check_wiring", producer="bank:other/foreign", **args)["ok"]
+            assert choices == event.data["choices"]
+    assert "fresh image" not in str(report.result())

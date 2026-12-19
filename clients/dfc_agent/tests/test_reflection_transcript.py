@@ -90,6 +90,10 @@ def test_visible_delta_order_disjoint_launches_and_camera_handles(transcript):
     assert overview["errors"] == 1 and overview["partial_calls"] == overview["omitted_calls"] == 0
     assert [r["decision"] for r in overview["timeline"]] == [1, 1, 2]
     assert [r["tool"] for r in overview["timeline"]] == ["inspect", "choose", "check"]
+    assert t.interventions == {
+        "first_launch": {"call_id": 2, "skill": "grasp"}, "skill_edits_before_first_launch": 0,
+        "interventions": 0, "relaunches": 0, "resumes": 0, "skill_edits_after_first_launch": 0,
+        "agent_calls_after_first_launch": {"check": 1}}
     assert "unreachable" in overview["timeline"][2]["detail"]
     pages = [exchange(t, key, 13) for key in (1, 2, 3)]
     rendered = json.dumps([pages, overview])

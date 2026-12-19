@@ -1,0 +1,10 @@
+defaults:
+  - wooden_jenga_handoff
+  - _self_
+
+language_instruction: "Use both hands to build one stable, three-layer Jenga tower from nine loose wooden blocks.\nLay three blocks flat, parallel and tightly side by side in each layer, with their\nends aligned. Face the short ends of the bottom layer toward the static camera.\nTurn each successive layer 90 degrees relative to the one below so the top and\nbottom layers run in the same direction. Center all three layers over the Jenga\nsite (x = -11 mm, y = 529 mm on the tabletop, using the projected mount origin\nand axes)."
+collection:
+  repo_id: dfc/jenga_tower_bimanual
+eval:
+  # Allow eight minutes per layer at 15 Hz.
+  num_timesteps: 21600

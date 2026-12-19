@@ -115,3 +115,58 @@ def test_unavailable_sequences_stay_hidden_after_a_catalog_change(library):
     other = SOURCE.replace("scan", "other_scan")
     assert library.http(other + "?revision=1")[0] == 404
     assert library.http(other + "?revision=2")[1]["source"] == "new"
+
+
+def test_skill_bank_indexes_saved_revisions_across_tasks_on_one_rig(library):
+    (library.repo / "skills/profiles.json").write_text(json.dumps({
+        "tower": PROFILE, "layer": {**PROFILE, "task": "place_blocks"}}))
+    _git(library.repo, "add", "skills")
+    _commit(library.repo)
+    assert library.refresh()
+    tower = library.resolve("tower", {"layers": 3})
+    layer = library.resolve("layer", {"layers": 1})
+    local = library._design_store("test_rig", tower)
+    foreign = library._design_store("test_rig", layer)
+    library._design_store("different_rig", layer).save("hidden", source="different rig")
+    local.save("align", source="local")
+    foreign.save("align", source="foreign", summary="Square corners")
+    foreign.save("align", source="updated", revision=1)
+    foreign.save("pack", steps=["align", "align"])
+    for i in range(7):
+        foreign.save(f"scan{i}", source="unrequested")
+    foreign.remember("note", "private note", launch_id="prior")
+    foreign.apply_reflection([], launch_id="prior", previous=[], started=1,
+                             summary="private review", experiment={
+                                 "ended": 2, "episode": 9, "scores": {"correctness": 4},
+                                 "skills": [{"name": "align", "revision": 1}]})
+    bank = tower.skill_bank
+    first = bank()
+    assert len(first["skills"]) == first["next_offset"] == 8
+    second = bank(offset=first["next_offset"])
+    assert second["next_offset"] is None and len(second["skills"]) == 2
+    rows = first["skills"] + second["skills"]
+    assert len({(r["profile"], r["name"]) for r in rows}) == 10
+    assert all(word not in str(rows) for word in ("hidden", "source", "steps", "private", "unrequested"))
+    match, = bank(query="CORNERS")["skills"]
+    assert match == rows[0] and match["name"] == "align" and match["revision"] == 2
+    assert match["profile"] == "layer" and match["task"] == "place_blocks"
+    assert match["last_reviewed_run"] == {"episode": 9, "revision": 1, "ended": 2, "scores": {"correctness": 4}}
+    assert bank(query="place_blocks") == bank(profile="layer")
+    assert bank(query="blocks corners")["skills"] == [match]
+    assert bank(query="no match") == {"skills": [], "next_offset": None}
+    assert bank(profile="layer", skill="align", revision=1)["source"] == "foreign"
+    assert bank(profile="layer", skill="align")["source"] == "updated"
+    brief = bank(profile="layer", skill="align", declaration_only=True)
+    assert brief["declaration_origin"] == "inferred" and "source" not in brief
+    assert bank(profile="layer", skill="pack")["steps"] == ["align", "align"]
+    assert bank(profile="tower", skill="align")["source"] == "local"
+    assert local.list().keys() == {"align"} and local.memories() == []
+    assert not library.rigs
+    for args in ({"profile": "absent"}, {"profile": "layer", "skill": "hidden"},
+                 {"profile": "layer", "skill": "align", "revision": 3}):
+        with pytest.raises(ValueError):
+            bank(**args)
+    with closing(sqlite3.connect(foreign.path)) as db, db:
+        db.execute("UPDATE designs SET source='corrupt' WHERE scope=? AND name='align'", (foreign.scope,))
+    with pytest.raises(ValueError, match="unavailable"):
+        bank(profile="layer", skill="align")

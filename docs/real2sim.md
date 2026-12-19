@@ -281,6 +281,46 @@ The [configuration](../src/dual_flexiv_control/conf/real2sim_jenga.yaml) fixes t
 DFC run IDs and nominal geometry for this rig. For a different corpus pass `--config` with
 quoted session IDs. Keep whole sessions together. Use a new output root if redefining the task.
 
+## What was measured here
+
+On December 11, 2026 the local datasets contained 82,620 frames in 58 episodes. Failures,
+interruptions and negative rewards remain useful if they include valid motion. The empty
+`jenga_stack_eval_jenga_stack` dataset contributed no episodes.
+
+| Recorded task | Episodes | Moving episodes | Contact windows |
+|---|---:|---:|---:|
+| Jenga reset | 12 | 10 | 0 |
+| Jenga stack, stream | 3 | 3 | 0 |
+| Wooden Jenga | 3 | 3 | 0 |
+| Right-side wooden | 3 | 2 | 0 |
+| Wooden sweep | 5 | 4 | 9 |
+| Wooden handoff | 32 | 25 | 82 |
+
+The test set contains **one DFC session** with three handoff sweeps (27–29) and one
+reset episode. Validation has two sessions with contacts and two additional sessions
+with arm motion. All results below describe conditional replay of recorded commands.
+A withdrawal can reflect a force-triggered decision made by the real policy. This
+benchmark cannot establish how a new policy will behave in closed loop.
+
+| Metric | Validation | Test | Test comparison |
+|---|---:|---:|---:|
+| Arm joint RMSE | 0.00263 rad | 0.00335 rad | 0.01542 rad using commanded joints directly |
+| Axial load MAE | 0.140 N | 0.235 N | 0.722 N repeating the last observation |
+| Peak load MAE | 0.294 N | 0.549 N | 0.337 N repeating the last observation |
+| Far-face protrusion MAE | 0.97 mm (2) | 3.46 mm (3) | Camera measurements after the push |
+
+As a physics baseline, replaying validation with the same trained median friction
+(0.1017) on every block gave 1.25 mm mean error. The fitted slot values improved
+handoff 24 from 2.41 to 0.52 mm and worsened handoff 25 from 0.09 to 1.41 mm.
+Both labels refer to the same layer and slot. To reproduce the baseline, pass only
+`config`, `layers` and `manifest["model"]["friction"]` to `scene.build_xml` and
+reuse the validation probes with `scene.replay` and `validation.protrusion_mm`.
+
+Peak prediction **regressed** on the test session. The simulated block stuck out 5.65 mm
+too far in handoff 27 and 4.55 mm too far in 28. Handoff 29 came within 0.18 mm.
+The sample is small and the camera is itself an estimate. Do not infer force thresholds,
+grasp feasibility, tower stability or success rates from these numbers.
+
 ## How the pipeline works
 
 1. **Ingest.** Read DFC's `meta/dfc.json` through its metadata API. Resolve each

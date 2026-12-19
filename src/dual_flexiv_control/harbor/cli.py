@@ -20,7 +20,8 @@ def write_bundle(
     out, runtime, report, episode, *, atif_version=2, include_content=False, include_images=False
 ):
     launch = report["launch_id"]
-    reward, reason = verifier.scores(runtime, launch)
+    unscored = []
+    reward, reason = verifier.scores(runtime, launch, unscored=unscored)
     agent, results, snapshot = out / "agent", out / "verifier", out / "task"
     for folder in (agent, results, snapshot):
         folder.mkdir()
@@ -41,9 +42,9 @@ def write_bundle(
         {
             "launch_id": launch,
             "source": reason,
-            "primary": "correctness / 5",
+            "primary": "normalized correctness",
             "scores": reward,
-            "unscored_axes": [axis for axis in verifier.AXES if axis not in reward],
+            "unscored_axes": unscored,
         },
     )
     # Physical launches do not have an equivalent runnable Harbor environment.
@@ -97,6 +98,15 @@ def write_bundle(
 
 
 def _export(args, target):
+    if args.command == "skills":
+        try:
+            from dfc_skill_server.skill_packs import export_skills
+        except ImportError as exc:
+            raise ValueError("Install the matching DFC clients or use scripts/dfc harbor skills") from exc
+        runtime = args.runtime_dir.expanduser()
+        report = verifier.launch_report(runtime, args.launch) if args.launch else None
+        export_skills(target, runtime, report)
+        return
     if args.command == "task":
         task.export_task(target)
         return
@@ -138,6 +148,7 @@ def main(argv=None):
     auto.add_argument("--out", type=Path, default=Path("outputs/harbor/auto"))
     for cmd, help_text in (
         ("task", "Package the synthetic Jenga reset decision benchmark"),
+        ("skills", "Export reference-only SKILL.md folders from the SDK or a launch's saved skills"),
         ("trajectory", "Export a launch transcript as ATIF"),
         ("reward", "Export normalized scores from a completed review"),
         ("export", "Archive one launch with its task snapshot, ATIF, scores and checksums"),
@@ -147,8 +158,10 @@ def main(argv=None):
         if cmd == "task":
             p.add_argument("name", choices=[task.NAME, "jenga_reset"])
             continue
-        p.add_argument("--launch", required=True)
+        p.add_argument("--launch", required=cmd != "skills")
         p.add_argument("--runtime-dir", type=Path, default=Path("runtime"))
+        if cmd == "skills":
+            continue
         if cmd != "reward":
             p.add_argument("--atif-version", type=int, choices=(1, 2), default=2)
             p.add_argument(
@@ -175,7 +188,7 @@ def main(argv=None):
         out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=out.parent) as temp:
             target = Path(temp) / "export"
-            if args.command in ("task", "export"):
+            if args.command in ("task", "export", "skills"):
                 target.mkdir(mode=0o700)
             _export(args, target)
             if target.is_dir():

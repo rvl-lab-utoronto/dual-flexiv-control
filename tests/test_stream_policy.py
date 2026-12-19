@@ -1775,6 +1775,12 @@ def test_auto_agent_images_require_explicit_opt_in(tmp_path):
         listener.bind(str(tmp_path / "agent.sock"))
         settings.write_text("agent: opus\n")
         assert "--send-images" not in _command(tmp_path, "launch")[1]
+        assert "--design-reviewer" not in _command(tmp_path, "launch")[1]
+        settings.write_text("agent: opus\ndesign_reviewer: /opt/dfc/scripts/dfc-reflect\n")
+        assert _command(tmp_path, "launch")[1][-2:] == ["--design-reviewer", "/opt/dfc/scripts/dfc-reflect"]
+        settings.write_text("agent: opus\ndesign_reviewer: true\n")
+        with pytest.raises(ValueError, match="design_reviewer"):
+            _command(tmp_path, "launch")
         settings.write_text("agent: opus\nsend_images: 'false'\n")
         with pytest.raises(ValueError, match="send_images"):
             _command(tmp_path, "launch")

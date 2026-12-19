@@ -114,7 +114,7 @@ class Rollout:
     """Replaceable skills under a single sender, recording and operator stop."""
 
     def __init__(self, skills, decisions, rig, episode, home, streams, isolated,
-                 held, stopped, report, progress, *, programs=None, designs=None, task_arguments=None):
+                 held, stopped, report, progress, *, programs=None, designs=None, task_arguments=None, skill_bank=None):
         self.skills, self.decisions = skills, decisions
         self.task_arguments = task_arguments
         self.rig, self.episode, self.home = rig, episode, home
@@ -123,6 +123,7 @@ class Rollout:
         if designs is not None and not programs:
             raise ValueError("skill design requires the isolated program worker")
         self.designs = designs
+        self.skill_bank = skill_bank
         self.source_enabled = False
         self.simulate_enabled = False
         self.simulations = None
@@ -131,7 +132,8 @@ class Rollout:
 
             self.source_enabled = source_available(image)
             self.simulate_enabled = (
-                programs[2].task in ("jenga_reset", "wooden_jenga_handoff", "jenga_layer_bimanual")
+                programs[2].task in ("jenga_reset", "wooden_jenga_handoff", "jenga_layer_bimanual",
+                                     "jenga_tower_bimanual")
                 and programs[0].workspace_file is not None
                 and simulation_available(image)
             )
@@ -308,19 +310,43 @@ class Rollout:
         return {**result, **identity}
 
     def _inspect(self, name):
+        from .declarations import describe
+
         if name in self.saved:
-            return self._definition(name)
+            return describe(self._definition(name))
         if name in self.skills:
-            return {"name": name, "source": self.skills[name].entry.source, "read_only": True}
+            entry = self.skills[name].entry
+            return describe({"name": name, "source": entry.source, "read_only": True}, entry)
         if name in self.rig.skills.names():
             for source in self.rig.skills.files().values():
                 if any(line.startswith(f"def {name}(") for line in source.splitlines()):
-                    return {"name": name, "source": source, "read_only": True}
+                    return describe({"name": name, "source": source, "read_only": True})
         raise ValueError(f"unknown skill {name!r}")
+
+    def _endpoint(self, name):
+        if name.startswith("skill:"):
+            result = self._inspect(name[6:])
+        elif name.startswith("bank:"):
+            profile, _, skill = name[5:].partition("/")
+            if not profile or not skill or not self.decisions.memories_enabled:
+                raise ValueError("expected an available bank:profile/skill")
+            result = self._tool("skill_bank", profile=profile, skill=skill, declaration_only=True)
+        else:
+            result = self._tool("docs", topic=name)
+        if "declaration" not in result:
+            raise ValueError(f"no declaration for {name!r}")
+        return result
 
     def _tool(self, tool_name, **args):
         try:
             if self.designs is not None:
+                if tool_name == "check_wiring":
+                    from dfc_policy_client.declarations import check_edge
+
+                    src, dst = (self._endpoint(args[k]) for k in ("producer", "consumer"))
+                    check = check_edge(src["declaration"], args["output"], dst["declaration"], args["input"])
+                    return {"ok": True, **check, "origins": [src["declaration_origin"], dst["declaration_origin"]],
+                            "revisions": [src.get("revision"), dst.get("revision")]}
                 if tool_name == "replay":
                     if not self.decisions.replay_enabled or self.stopped():
                         raise ValueError("Replay is unavailable for this offer.")
@@ -338,9 +364,13 @@ class Rollout:
 
                     read = lookup_source if tool_name == "source" else lookup
                     return read(self.programs[0].skills.image, **args)
-                if tool_name in ("recall", "experiments"):
+                if tool_name in ("recall", "experiments", "skill_bank"):
                     if self.stopped() or not self.decisions.indexed_memories:
                         raise ValueError("memory offer is no longer active")
+                    if tool_name == "skill_bank":
+                        if self.skill_bank is None:
+                            raise ValueError("skill bank unavailable")
+                        return {"ok": True, **self.skill_bank(**args)}
                     if tool_name == "experiments":
                         return {"ok": True, **self.designs.experiments(**args)}
                     return {"ok": True, "memories": self.designs.recall(**args)}
@@ -355,14 +385,20 @@ class Rollout:
                         raise ValueError("rollout stopped")
                     if args.get("name") in self.rig.skills.names():
                         raise ValueError("library skills are read-only, save a variant under a new name")
-                    record = self.designs.save(**args)
+                    from .declarations import describe
+
+                    record = describe(self.designs.save(**args))
                     record.pop("source", None)
                     name = record.pop("name")
-                    self.saved[name] = record
+                    self.saved[name] = {k: v for k, v in record.items() if not k.startswith("declaration")}
                     self._state("holding", self.report["rollout"]["reason"])
                     return {"ok": True, "name": name, **record}
                 if tool_name == "inspect" and "skill" in args:
-                    return {"ok": True, **self._inspect(args["skill"])}
+                    result = self._inspect(args["skill"])
+                    if args.get("declaration_only"):
+                        result.pop("source", None)
+                        result.pop("steps", None)
+                    return {"ok": True, **result}
                 if tool_name == "check" and "choice" in args:
                     self.checked = None
                     skill, *rest = self._plan(args["choice"])
@@ -425,6 +461,7 @@ class Rollout:
                 choice = self.decisions.wait_for_skill(
                     self._offer, self.stopped, tool=self._tool if self.programs else None,
                     designs=self.designs is not None, source_enabled=self.source_enabled,
+                    skill_bank=self.skill_bank is not None,
                     simulate_enabled=self.simulate_enabled,
                     simulation_library=self.simulations is not None)
                 if self.stopped() or choice is None:

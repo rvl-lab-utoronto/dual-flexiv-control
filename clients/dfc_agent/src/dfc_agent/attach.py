@@ -13,37 +13,19 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
+from dfc_policy_client.instructions import read_prompt
+
 from .model import ModelError
 from .registry import PERSISTENT_MODELS, load_registry
 
 
-def _system_prompt(socket: Path) -> str | None:
-    """Snapshot the operator override once per local persistent attachment."""
-    if socket.name != "agent.sock":
-        return None
-    directory = socket.parent
-    try:
-        info = directory.stat()
-        if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            return None
-        path = directory / "system_prompt.txt"
-        if path.is_symlink():
-            raise ValueError("Invalid agent system prompt path")
-        prompt = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    if not prompt.strip() or "\x00" in prompt:
-        raise ValueError("Invalid agent system prompt")
-    return prompt
-
-
-def _anthropic(client, model, text, images, schema, timeout):
+def _anthropic(client, model, system, text, images, schema, timeout):
     content = [{"type": "text", "text": text}]
     for image in images:
         content.append({"type": "image", "source": {
             "type": "base64", "media_type": "image/jpeg", "data": image}})
     response = client.messages.create(
-        model=model, messages=[{"role": "user", "content": content}],
+        model=model, system=system, messages=[{"role": "user", "content": content}],
         output_config={"format": {"type": "json_schema", "schema": schema}},
         max_tokens=4096, timeout=timeout,
     )
@@ -52,12 +34,12 @@ def _anthropic(client, model, text, images, schema, timeout):
     return "".join(block.text for block in response.content if block.type == "text")
 
 
-def _openai(client, model, text, images, schema, timeout):
+def _openai(client, model, system, text, images, schema, timeout):
     content = [{"type": "input_text", "text": text}]
     for image in images:
         content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}"})
     response = client.responses.create(
-        model=model, input=[{"role": "user", "content": content}],
+        model=model, instructions=system, input=[{"role": "user", "content": content}],
         text={"format": {"type": "json_schema", "name": "decision", "strict": True,
                          "schema": schema}},
         max_output_tokens=4096, timeout=timeout, store=False,
@@ -197,6 +179,8 @@ def main(argv=None) -> int:
                              "and enable recording replay for Opus and Astra")
     parser.add_argument("--sysid-outbox", type=Path, metavar="PATH",
                         help="let Opus or Astra queue local offline force replay requests in this directory")
+    parser.add_argument("--design-reviewer", type=Path, metavar="PATH",
+                        help="path to scripts/dfc-reflect to enable on-demand Codex design advice")
     args = parser.parse_args(argv)
     if args.registry is not None and args.agent is None:
         parser.error("--registry requires --agent")
@@ -210,18 +194,24 @@ def main(argv=None) -> int:
         persistent = spec in PERSISTENT_MODELS
         if args.sysid_outbox is not None and not persistent:
             raise ModelError("--sysid-outbox requires an Opus or Astra decision agent")
+        if args.design_reviewer is not None and not persistent:
+            raise ModelError("--design-reviewer requires an Opus or Astra decision agent")
         launch = {"launch_id": args.launch_id} if args.launch_id is not None else {}
+        socket = args.socket.expanduser()
+        system = read_prompt(socket.parent) if spec != "human" else None
         transcript = None
         if persistent:
             from .transcript import Transcript
 
-            transcript = Transcript(args.socket.expanduser())
+            transcript = Transcript(socket)
             launch["memories"] = "indexed"
             if args.send_images:
                 launch["replay"] = True
         with _backend(spec, api_key_env, transcript=transcript,
                       bundled=args.registry is None) as (backend, client), Session.attach(
-                args.socket.expanduser(), model=spec, **launch) as session:
+                socket, model=spec, **launch) as session:
+            if system is not None:
+                backend = partial(backend, system)
             conversation = None
             if persistent:
                 from .persistent import Conversation
@@ -233,7 +223,9 @@ def main(argv=None) -> int:
                 conversation = Conversation(client.with_options(max_retries=2), model,
                                             args.send_images, provider=provider,
                                             transcript=transcript, sysid_outbox=outbox,
-                                            system_prompt=_system_prompt(args.socket.expanduser()))
+                                            design_reviewer=(args.design_reviewer.expanduser().absolute()
+                                                             if args.design_reviewer else None),
+                                            system_prompt=system)
             for request in session.events():
                 if request.data.get("notify") is True and request.data["choices"] == ["ack"]:
                     # An informational event needs no remote inference or operator input.
