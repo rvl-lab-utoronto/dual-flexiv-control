@@ -8,19 +8,26 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-pytest.importorskip("mujoco")
 pytest.importorskip("cv2")
 
 from dfc_skill_server import sim_agent
 from dfc_skill_server.server import SkillServer
 
-from dual_flexiv_control.real2sim import layouts
+from dual_flexiv_control.real2sim import layouts, tower_world
+
+try:
+    tower_world.sim_python()
+    SIMULATOR = True
+except tower_world.SimulatorMissing:
+    SIMULATOR = False
+needs_simulator = pytest.mark.skipif(not SIMULATOR, reason="RoboSimStudio is not installed (~/dfc-sim/.venv)")
 
 LAUNCH = "0123456789abcdef0123456789abcdef"
 TASK = "jenga_tower_bimanual"
 PARAMETERS = {
     "side": "right", "image_size": [1280, 720], "baseline_m": .12, "gripper_max_open_m": .1,
     "block_size_m": [.15, .05, .03],
+    "T_flange_tcp": [[1., 0, 0, 0], [0, 1., 0, 0], [0, 0, 1., .19], [0, 0, 0, 1]],
     "K": [[990., 0, 667.], [0, 990., 344.], [0, 0, 1]],
     "T_base_camera": [[-.0061, -.7071, .7071, .1394], [-.7071, -.4969, -.5031, .3449],
                       [.7071, -.5031, -.4969, -.0522], [0, 0, 0, 1]],
@@ -97,18 +104,58 @@ def test_an_axis_the_operator_switched_off_stays_off(store):
         store.save(TASK, SOURCE, [{**stacked, "name": "Not A Name"}], LAUNCH, "bad")
 
 
-def test_layouts_settle_and_overlaps_are_refused():
+def test_scene_facts_and_overlapping_layouts_are_refused_before_the_simulator():
     facts = layouts.scene_facts(PARAMETERS)
     assert facts["table_size_uv_m"] == [1.6, .96] and set(facts["arm_base_uv"]) == {"left", "right"}
     with pytest.raises(layouts.WorldUnavailable):
         layouts.scene_facts({"table": {"size": [1, 1, .1]}})
-    blocks, report, _ = layouts.settle(PARAMETERS, [[0., 0., .015, 0.], [0., 0., .05, .5]])
-    assert report["came_to_rest"] and report["off_table"] == 0
-    assert blocks[1][2] == pytest.approx(.045, abs=.002)  # the dropped block rests on the first
+    size = PARAMETERS["block_size_m"]
+    flat = [0., 0., .015, 1., 0., 0., 0.]
+    assert layouts.overlap(flat, [0., .2, .015, 1., 0., 0., 0.], size) < 0          # apart
+    assert layouts.overlap(flat, [0., 0., .045, 1., 0., 0., 0.], size) <= 1e-9      # one resting on the other
+    assert layouts.overlap(flat, [0., .01, .015, 1., 0., 0., 0.], size) > .02       # pushed into each other
+    with pytest.raises(ValueError, match="overlap of block0 and block1"):
+        layouts.check_overlaps(PARAMETERS, [[0., 0., .015, 0.], [0., .01, .015, 0.]])
     with pytest.raises(ValueError, match="overlap"):
-        layouts.settle(PARAMETERS, [[0., 0., .015, 0.], [0., .01, .015, 0.]])
+        layouts.settle(PARAMETERS, [[0., 0., .015, 0.], [0., .01, .015, 0.]])    # refused without a simulator
     with pytest.raises(ValueError):
         layouts.check_layout([[0., 0., float("nan"), 0.]])
+
+
+@needs_simulator
+def test_a_dropped_block_comes_to_rest_on_the_one_below():
+    blocks, report = layouts.settle(PARAMETERS, [[0., 0., .015, 0.], [0., 0., .05, .5]])
+    assert report["came_to_rest"] and report["off_table"] == 0
+    assert blocks[1][2] == pytest.approx(.045, abs=.002)
+
+
+def test_the_link_passes_joints_and_only_unseen_camera_frames(tmp_path):
+    link = tower_world.link()
+    out, back = link.Joints(tmp_path, create=True), link.Joints(tmp_path)
+    assert back.read() is None                                   # nothing reported yet
+    out.write({"left": np.arange(7.), "right": np.arange(7.) + 10})
+    assert back.read()["right"].tolist() == (np.arange(7.) + 10).tolist()
+    assert back.read(max_age_s=-1.) is None                      # too old to act on
+    writer, reader = link.Frames(tmp_path, (8, 4), create=True), link.Frames(tmp_path, (8, 4))
+    assert reader.read() is None
+    writer.write(np.full((4, 8, 3), 7, np.uint8), np.full((4, 8, 3), 9, np.uint8), np.full((4, 8), .5, np.float32))
+    pair = reader.read()
+    assert pair["left"][0, 0, 0] == 7 and pair["right"][0, 0, 0] == 9 and reader.read() is None
+    assert link.server(tmp_path) is None                         # nobody serves this folder
+    link.announce(tmp_path, port=1)
+    assert link.server(tmp_path)["port"] == 1
+
+
+def test_the_fingertips_reach_past_the_tool_centre_as_the_hand_closes():
+    import sys
+
+    sys.path.insert(0, str(tower_world.CLIENT))
+    from dfc_sim_world import robot
+
+    shut, block, wide = (float(robot.pad_reach(gap / 2) + robot.PAD_HALF[2]) for gap in (0., .05, .1))
+    assert shut == pytest.approx(.0093, abs=5e-4) and block == pytest.approx(.0078, abs=5e-4) and wide < -.005
+    fitted = np.polyval([*robot._reach_polynomial(.1)[::-1], 0.], np.linspace(0., .05, 50))
+    assert np.abs(fitted - (robot.pad_reach(np.linspace(0., .05, 50)) - robot.pad_reach(0.))).max() < 1e-4
 
 
 def test_finish_saves_a_checked_revision_or_records_no_change(store, fake_samples):

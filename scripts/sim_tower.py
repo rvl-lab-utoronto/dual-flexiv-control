@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""One agent episode of the three-layer Jenga task on a simulated table.
+"""One episode of the three-layer Jenga task on a simulated table.
 
-Starts a private skill server and a ``runtime.sim=true`` session whose static
-camera is rendered from simulated blocks (``real2sim.tower_world``), launches
-the saved skill with the configured agent attached, and stops the run when the
-ground-truth tower stands or the time limit passes. Nothing here connects to
-an arm, a gripper or a camera, and the live runtime directory is only read.
+Starts a private skill server and a ``runtime.sim=true`` session on a table
+simulated by RoboSimStudio (``clients/dfc_sim_world``), launches the saved
+skill, and stops the run when the ground-truth tower stands or the time limit
+passes. Nothing here connects to an arm, a gripper or a camera, and the live
+runtime directory is only read.
 
     .venv/bin/python scripts/sim_tower.py --root outputs/sim-tower --episode 1 --seed 1
 
+Who drives the run:
+
+- by default the configured agent is attached, as on the rig;
+- ``--scripted`` attaches no agent and runs the saved skills once, in order;
+- ``--no-agent`` attaches nobody and leaves the launch waiting for a client.
+
+``--world <folder>`` runs on a table that is already being served (the one the
+Sim tab shows), from whatever scene it holds, instead of starting its own.
+
 The private runtime under ``--root`` persists between episodes, so skills,
-notes and reviews carry over as they do on the rig.
+notes and reviews carry over as they do on the rig. ``--fresh-skills`` copies
+the live skill store again first.
 """
 
 import argparse
@@ -29,36 +39,37 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
-CLIENTS = [REPO / "clients" / name / "src" for name in ("dfc_policy_client", "dfc_skill_server", "dfc_program_server")]
+CLIENTS = [REPO / "clients" / name / "src"
+           for name in ("dfc_policy_client", "dfc_skill_server", "dfc_program_server", "dfc_sim_world")]
 sys.path[:0] = [str(REPO / "src"), *map(str, CLIENTS)]
 
-START_Q = {  # where the arms rested when the last recorded tower episode began
-    "left": [-1.0249, -1.0548, 1.1691, 2.0099, -0.2166, 0.9276, -1.4958],
-    "right": [0.9383, -0.6913, -0.5466, 2.2607, -0.5628, 0.8706, -0.6193],
-}
 
-
-def prepare(root, live):
-    """Copy the rig calibration, the operator's prompts and the skill stores once."""
+def prepare(root, live, fresh_skills=False):
+    """Copy the rig calibration, the operator's prompts and the skill stores, the first time or on request."""
     runtime = root / "runtime"
-    if (runtime / "agent/designs/designs.sqlite3").exists():
-        return runtime
-    (runtime / "agent/designs").mkdir(parents=True, mode=0o700)
-    (runtime / "agent").chmod(0o700)
-    shutil.copytree(live / "calibrations", runtime / "calibrations")
-    for name in ("system_prompt.txt", "reviewer_prompt.txt"):
-        shutil.copy2(live / "agent" / name, runtime / "agent" / name)
-        (runtime / "agent" / name).chmod(0o600)
-    for name in ("designs.sqlite3", "simulations.sqlite3"):
-        source = sqlite3.connect(f"file:{live / 'agent/designs' / name}?mode=ro", uri=True)
-        target = sqlite3.connect(runtime / "agent/designs" / name)
-        with target:
-            source.backup(target)
-        source.close()
-        target.close()
-    (runtime / "agent/auto-attach.yaml").write_text(
-        "agent: astra63\nlogin_shell: true\nsend_images: true\n"
-        f"design_reviewer: {REPO / 'scripts/dfc-reflect'}\n")
+    first = not (runtime / "agent/designs/designs.sqlite3").exists()
+    if first:
+        (runtime / "agent/designs").mkdir(parents=True, mode=0o700)
+        (runtime / "agent").chmod(0o700)
+    if first or fresh_skills:
+        shutil.rmtree(runtime / "calibrations", ignore_errors=True)
+        shutil.copytree(live / "calibrations", runtime / "calibrations")
+        for name in ("system_prompt.txt", "reviewer_prompt.txt"):
+            shutil.copy2(live / "agent" / name, runtime / "agent" / name)
+            (runtime / "agent" / name).chmod(0o600)
+        for name in ("designs.sqlite3", "simulations.sqlite3"):
+            for stale in (runtime / "agent/designs").glob(name + "*"):
+                stale.unlink()
+            source = sqlite3.connect(f"file:{live / 'agent/designs' / name}?mode=ro", uri=True)
+            target = sqlite3.connect(runtime / "agent/designs" / name)
+            with target:
+                source.backup(target)
+            source.close()
+            target.close()
+    if first:
+        (runtime / "agent/auto-attach.yaml").write_text(
+            "agent: astra63\nlogin_shell: true\nsend_images: true\n"
+            f"design_reviewer: {REPO / 'scripts/dfc-reflect'}\n")
     return runtime
 
 
@@ -78,28 +89,42 @@ def generated_pile(live, task, parameters, seed):
 
 
 def write_world(folder, runtime, seed, generated=None):
-    from omegaconf import OmegaConf
-
     from dual_flexiv_control.real2sim import tower_world
 
     folder.mkdir(parents=True, exist_ok=True)
-    parameters = json.loads((runtime / "calibrations/static_stereo.json").read_text())
-    parameters.update(json.loads((runtime / "calibrations/wooden_jenga_right.parameters.json").read_text()))
-    rig = OmegaConf.load(REPO / "src/dual_flexiv_control/conf/rig/bimanual.yaml")
-    arms = {str(rig.arms[side].serial): {"side": side, "q": START_Q[side], "jaw": side == "right"}
-            for side in ("left", "right")}
-    spec = {"camera": "static", "seed": seed, "parameters": parameters, "width": 0., "arms": arms}
+    parameters = tower_world.rig_parameters(runtime)
+    extra = {"seed": seed}
     if generated:
-        spec["blocks"], spec["generator"] = generated_pile(*generated, parameters, seed)
+        blocks, extra["generator"] = generated_pile(*generated, parameters, seed)
     else:
-        spec["blocks"] = tower_world.pile(parameters, seed)
+        blocks = tower_world.pile(parameters, seed)
+    spec = tower_world.world_spec(parameters, blocks, tower_world.rig_arms(), **extra)
     path = folder / "world.json"
     path.write_text(json.dumps(spec))
-    for stale in ("state.f64", "depth.f32", "blocks.jsonl"):
+    for stale in ("state.f64", "depth.f32", "blocks.jsonl", "joints.f64", "frame.f64", "left.u8", "right.u8"):
         (folder / stale).unlink(missing_ok=True)
     spec["dir"] = folder
     tower_world.open_state(spec, create=True)
     return path, spec
+
+
+def run_skills(socket, launch, skills, say):
+    """No agent: run the saved skills once, in the order given, and report how the run ended."""
+    from dfc_policy_client.session import Session
+
+    with Session.attach(socket, timeout_s=900, launch_id=launch) as session:
+        offer = session.observe()
+        if offer["type"] == "end":
+            return "the launch ended before any skill ran"
+        # "hold" is the server's own do-nothing step, offered beside the task's skills.
+        steps = skills or [name for name in offer["choices"] if name != "hold"]
+        if not steps:
+            return "this task has no saved skill to run"
+        say("running", ", ".join(steps))
+        reply = session.run(steps if len(steps) > 1 else steps[0])
+        context = reply.get("context", {})
+        say("skills returned", json.dumps({key: context.get(key) for key in ("skill", "reason", "results")}, default=str)[:2000])
+        return str(context.get("reason") or context.get("result") or reply["type"])[:300]
 
 
 def last_blocks(folder):
@@ -116,8 +141,8 @@ def last_blocks(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--episode", type=int, required=True)
-    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--episode", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--live", type=Path, default=REPO / "runtime", help="runtime directory to copy from, read only")
     parser.add_argument("--port", type=int, default=28110)
     parser.add_argument("--minutes", type=float, default=25.)
@@ -125,6 +150,12 @@ def main():
     parser.add_argument("--task", default="jenga_tower_bimanual")
     parser.add_argument("--no-run", action="store_true", help="bring the session up, save one frame and exit")
     parser.add_argument("--no-agent", action="store_true", help="do not attach the configured agent to this run")
+    parser.add_argument("--scripted", action="store_true",
+                        help="attach no agent and run the saved skills once (--skills, or every offered one in order)")
+    parser.add_argument("--skills", default="", help="comma-separated skills for --scripted")
+    parser.add_argument("--world", type=Path, help="folder of a table that is already being served; run on it as it stands")
+    parser.add_argument("--fresh-skills", action="store_true", help="copy the live skill store again before the run")
+    parser.add_argument("--viewer-port", type=int, default=0, help="serve this episode's own table on a page")
     parser.add_argument("--generated", action="store_true",
                         help="start from the sim agent's environment generator for --task (read from --live) "
                              "instead of the built-in knocked-over tower")
@@ -134,27 +165,36 @@ def main():
     from dual_flexiv_control.session_socket import SessionClient
 
     root = args.root.resolve()
-    runtime = prepare(root, args.live.resolve())
-    folder = root / f"ep{args.episode:02d}"
-    world, spec = write_world(folder, runtime, args.seed,
-                              (args.live.resolve(), args.task) if args.generated else None)
+    runtime = prepare(root, args.live.resolve(), args.fresh_skills)
+    shared = tower_world.link()
+    if args.world:
+        folder = args.world.resolve()
+        world = folder / "world.json"
+        if shared.server(folder) is None:
+            raise SystemExit(f"no simulated table is being served for {folder}")
+        spec = tower_world.load_spec(world)
+    else:
+        folder = root / f"ep{args.episode:02d}"
+        world, spec = write_world(folder, runtime, args.seed,
+                                  (args.live.resolve(), args.task) if args.generated else None)
     parameters = spec["parameters"]
     env = dict(
         os.environ,
         PYTHONPATH=os.pathsep.join(map(str, [REPO / "src", *CLIENTS])),
         PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1",
-        MUJOCO_GL="egl", DFC_SIM_WORLD=str(world),
+        DFC_SIM_WORLD=str(world),
         DFC_SKILLS_DIR=str(Path.home() / "cap-skills/skills"),
         DFC_AGENT_IMAGE=os.environ.get("DFC_AGENT_IMAGE", "dfc-policy:agent"),
     )
     procs = {}
     attach = runtime / "agent/auto-attach.yaml"
-    if args.no_agent and attach.exists():
+    unattended = args.no_agent or args.scripted
+    if unattended and attach.exists():
         attach.rename(attach.with_suffix(".off"))
 
-    def start(name, command):
+    def start(name, command, environment=env):
         log = (folder / f"{name}.log").open("w")
-        procs[name] = subprocess.Popen(list(map(str, command)), env=env, cwd=REPO, stdin=subprocess.DEVNULL,
+        procs[name] = subprocess.Popen(list(map(str, command)), env=environment, cwd=REPO, stdin=subprocess.DEVNULL,
                                        stdout=log, stderr=subprocess.STDOUT)
 
     def say(*message):
@@ -166,6 +206,14 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)  # a background job ignores SIGINT
     owner = None
     try:
+        if not args.world:
+            start("world", [tower_world.sim_python(), "-m", "dfc_sim_world.server", "--world", folder,
+                            "--port", args.viewer_port], tower_world.sim_env())
+            deadline = time.monotonic() + 300
+            while shared.server(folder) is None:
+                if procs["world"].poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"the simulated table did not start, see {folder / 'world.log'}")
+                time.sleep(.5)
         start("skills", [sys.executable, "-m", "dfc_skill_server", "--runtime-dir", runtime, "--port", args.port])
         start("daemon", [sys.executable, "-m", "dual_flexiv_control.session", "--detached", "--on-orphan=shutdown",
                          "rig=bimanual", "runtime.sim=true", f"runtime.runtime_dir={runtime}",
@@ -229,8 +277,25 @@ def main():
         standing = None
         reason = "time limit"
         shown = None
+        script = None
+        if args.scripted:
+            import threading
+
+            script = {}
+            skills = [name for name in args.skills.split(",") if name]
+
+            def play():
+                try:
+                    script["ended"] = run_skills(runtime / "agent/agent.sock", launch, skills, say)
+                except Exception as exc:  # reported as the reason the run stopped
+                    script["ended"] = f"{type(exc).__name__}: {exc}"
+
+            threading.Thread(target=play, daemon=True).start()
         while time.monotonic() - began < 60 * args.minutes:
             time.sleep(2)
+            if script and "ended" in script:
+                reason = f"the skills ended: {script['ended']}"
+                break
             for name, proc in procs.items():
                 if proc.poll() is not None:
                     raise RuntimeError(f"{name} exited with {proc.returncode}, see {folder / name}.log")
@@ -254,20 +319,21 @@ def main():
         if (owner.state or {}).get("state") == "eval":
             owner.request({"cmd": "stop"}, timeout_s=30)
         state = owner.wait_state(lambda s: s.get("state") == "viewing", 300)
-        result = {"episode": args.episode, "seed": args.seed, "launch_id": launch, "reason": reason,
+        result = {"episode": args.episode, "seed": spec.get("seed", args.seed), "launch_id": launch, "reason": reason,
                   "seconds": round(time.monotonic() - began, 1), "final": final,
                   "last_outcome": state.get("last_outcome"), "eval_saved_episode": state.get("eval_saved_episode")}
         (folder / "result.json").write_text(json.dumps(result, indent=1))
         say("result", json.dumps(result))
+        say(f"{reason}; layers {final['per_layer']}, tower {'standing' if final['tower'] else 'not standing'}")
         return 0
     finally:
-        if args.no_agent and attach.with_suffix(".off").exists():
+        if unattended and attach.with_suffix(".off").exists():
             attach.with_suffix(".off").rename(attach)
         if owner is not None:
             with suppress(Exception):
                 owner.request({"cmd": "shutdown"})
             owner.close()
-        for name in ("daemon", "skills"):
+        for name in ("daemon", "skills", "world"):
             proc = procs.get(name)
             if proc is None or proc.poll() is not None:
                 continue

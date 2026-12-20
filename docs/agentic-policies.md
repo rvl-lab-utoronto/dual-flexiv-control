@@ -838,6 +838,51 @@ simulated world exists only for tasks whose parameters describe the Jenga table
 and block. For other tasks the agent can still write a generator, but it cannot
 sample or see it.
 
+#### Simulated table
+
+The table, both arms and the blocks are simulated with
+[RoboSimStudio](https://github.com/robosimstudio/robosimstudio). It runs under
+its own interpreter, `~/dfc-sim/.venv` (or `DFC_SIM_PYTHON`), as the package
+`clients/dfc_sim_world`, which imports nothing from DFC. The rig's interpreter
+never imports the simulator. The two sides share one folder:
+
+| File | Written by | Holds |
+| --- | --- | --- |
+| `world.json` | rig | Calibration, block poses, arm bases and start joints the scene is built from. |
+| `joints.f64` | session | Where the session's arms are, newest only. |
+| `state.f64` | both | Grip command and force from the session; jaw width, force and motion from the table. |
+| `left.u8`, `right.u8`, `depth.f32`, `frame.f64` | table | The static camera's newest stereo pair and depth. |
+| `blocks.jsonl` | table | Block poses once a second, with how the loop kept up. |
+| `server.json` | table | The process serving this folder and its page's port. |
+
+The table runs in real time whether or not a session is attached: targets are
+taken 250 times a second over 500 Hz of physics, and the camera is rendered at
+25 Hz while a session reports joints. A simulated session's static camera,
+depth stream and gripper read these files in place of the hardware, so skills
+run unchanged. The fingertips follow the arc of the real GN01 linkage.
+
+`deploy/dfc-sim-studio.service` serves one table for the Agent Manager's Sim
+tab on port 8506. Its page has two buttons:
+
+- **Randomize scene** draws a seed, runs the task's generator from the live
+  runtime in the code sandbox and drops the result on the table.
+- **Simulate rollout** starts a private session under `outputs/sim-studio`,
+  copies the live skill library into it and runs the task's saved skills once
+  with no agent on the scene as it stands. The status line reports how it
+  ended. **Stop rollout** ends it.
+
+| Command | Effect |
+| --- | --- |
+| `scripts/sim_studio.py --port 8506` | Serve the table and its page (what the service runs). |
+| `scripts/sim_tower.py --root R --episode N --seed S` | One simulated episode with the agent on its own table. |
+| `scripts/sim_tower.py --root R --world <folder> --scripted` | Run the saved skills with no agent on a table that is already served. |
+| `python -m dual_flexiv_control.real2sim.layouts --runtime runtime --task T --seed S` | Print one settled layout from the task's generator. |
+
+Limits: the session's arm still reports the commanded joints, so a collision
+does not hold the simulated arm back in what the skill reads. The jaw closes
+with a fixed 25 N whatever force the skill commands. The offline skill-design
+checks in [real2sim.md](real2sim.md) still use the fitted MuJoCo contact model.
+
 #### Bimanual Jenga assembly
 
 Select `jenga_layer_bimanual` on the bimanual rig. Start with three loose wooden

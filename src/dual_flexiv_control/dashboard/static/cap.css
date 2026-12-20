@@ -508,3 +508,9 @@
 .cap-sim-axis dt { color: var(--muted); }
 .cap-sim-axis dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) { .cap-sim-axis { grid-template-columns: minmax(0, 1fr); } }
+
+.cap-sim-studio { margin-bottom: 1.2rem; }
+.cap-sim-studio iframe {
+  display: block; width: 100%; height: min(72vh, 760px); min-height: 420px;
+  border: 1px solid var(--line); border-radius: 0.4rem; background: #fff;
+}

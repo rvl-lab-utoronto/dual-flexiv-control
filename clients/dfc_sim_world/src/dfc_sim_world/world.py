@@ -1,0 +1,272 @@
+"""The rig's table in RoboSimStudio: the blocks, both arms and the static stereo camera.
+
+Needs ``robosimstudio``, so it runs under the simulator's own interpreter
+(``~/dfc-sim/.venv``) and imports nothing from the DFC platform. The rig side
+writes the spec this is built from and talks to the running world through
+:mod:`dfc_sim_world.link`.
+
+Poses in and out are in the tabletop frame the rest of DFC uses: origin at the
+centre of the table top, metres, a block as ``x y z`` then ``w x y z``. Inside
+the simulator the table top stands :data:`TABLE_TOP` above the floor.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from . import robot as rss_robot
+
+TABLE_TOP = .75
+BLOCK_MASS = .12
+WOOD_FRICTION = .3
+# Surface colours under the lights below: a lit top face of a block reads about 225 of 255 in the camera
+# and the table about 76, which is what the skills' picture checks were written against.
+WOOD = ((.74, .65, .48), (.78, .69, .51), (.71, .62, .45))
+TABLE = (.215, .215, .225)
+GRIP_FORCE = 25.  # N, each jaw
+CONTROL_HZ = 250.
+FINGER_KP = 2000.
+SIDES = rss_robot.SIDES
+
+
+def _xyzw(matrix, lift: float = 0.) -> tuple[float, ...]:
+    """A 4x4 pose as the simulator's ``x y z qx qy qz qw``."""
+    m = np.asarray(matrix, dtype=float)
+    w, x, y, z = rss_robot._quat(m[:3, :3])
+    return (float(m[0, 3]), float(m[1, 3]), float(m[2, 3] + lift), float(x), float(y), float(z), float(w))
+
+
+def _block(pose) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    """A DFC block pose (yaw or ``w x y z``) as position and ``x y z w``."""
+    x, y, z = (float(v) for v in pose[:3])
+    if len(pose) == 4:
+        return (x, y, z + TABLE_TOP), (0., 0., float(np.sin(pose[3] / 2)), float(np.cos(pose[3] / 2)))
+    w, i, j, k = (float(v) for v in pose[3:])
+    return (x, y, z + TABLE_TOP), (i, j, k, w)
+
+
+class World:
+    """One table with ``len(spec["blocks"])`` loose blocks. Step it with joint targets."""
+
+    def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto") -> None:
+        import robosimstudio as rss
+        from robosimstudio.robots.registry import register_gripper
+        from robosimstudio.specs import CellSpec, GripperSpec, StaticSpec
+
+        parameters = spec["parameters"]
+        self.parameters = parameters
+        self.opening = float(parameters["gripper_max_open_m"])
+        width = float(np.clip(spec.get("width", self.opening), 0., self.opening))
+        self.jaws = tuple(arm["side"] for arm in spec["arms"].values() if arm.get("jaw"))
+        self.start_q = {arm["side"]: tuple(float(v) for v in arm["q"]) for arm in spec["arms"].values()}
+        half = np.array(parameters["table"]["size"], dtype=float)[:2] / 2
+        self.half = half
+        self.size = np.array(parameters["block_size_m"], dtype=float)
+
+        cell = f"dfc_table_{half[0]:.3f}_{half[1]:.3f}"
+        if cell not in rss.list_cells():
+            rss.register_cell(CellSpec(
+                name=cell, ground_z=0., surface_z=TABLE_TOP, center=(0., 0., 0.),
+                half=(half[0], half[1], TABLE_TOP / 2),
+                statics=(StaticSpec(name="table", half_extents=(half[0], half[1], TABLE_TOP / 2),
+                                    xform=(0., 0., TABLE_TOP / 2, 0., 0., 0., 1.), color=TABLE),)))
+        for side in self.jaws:
+            register_gripper(GripperSpec(
+                name=f"dfc_gn01_{side}", finger_names=(f"{side}_finger_a", f"{side}_finger_b"),
+                finger_open_q=(self.opening / 2,) * 2, finger_closed_q=(0., 0.), open_width=self.opening / 2,
+                tcp_body=f"{side}_hand", approach_axis=(0., 0., 1.), close_axis=(1., 0., 0.),
+                finger_bodies=((f"{side}_finger_a", f"{side}_tip_a"), (f"{side}_finger_b", f"{side}_tip_b")), open_axis_signs=(1., 1.),
+                actuation=rss.ActuationSpec(target_ke=FINGER_KP, target_kd=60., effort_limit=GRIP_FORCE)))
+
+        # The simulator reads the robot from a file. It is only needed while the scene is built.
+        with tempfile.TemporaryDirectory(prefix="dfc-rss-") as folder:
+            path = Path(folder) / "dual_rizon4s.xml"
+            path.write_text(rss_robot.mjcf(spec["assets"], parameters["T_flange_tcp"], self.opening, self.jaws))
+            robot = rss.EmbodimentSpec(
+                name="rizon_pair", asset=rss.AssetSpec(path=str(path)), hull_colliders=True, gravcomp=True,
+                arms=tuple(rss.ArmSpec(
+                    name=side, joint_names=tuple(f"{side}_{joint}" for joint in rss_robot.JOINTS),
+                    ee_body_name=f"{side}_flange", base_body_name=f"{side}_base_link",
+                    gripper=f"dfc_gn01_{side}" if side in self.jaws else "", home_q=self.start_q[side],
+                    home_gripper_q=(width / 2,) * 2 if side in self.jaws else ())
+                    for side in SIDES),
+                arm_actuation=rss.ActuationSpec(target_ke=4000., target_kd=300.))
+            # The preset a hand can lift a rigid body in, with two changes. A longer line search: at the
+            # preset's 20 the solver reports running out while a jaw squeezes a block. And targets taken 250
+            # times a second instead of 50, at the same 500 Hz of physics: at 50 a block held off its middle
+            # creeps along the pads about 3 mm for every second the arm moves, at 250 it stays put (measured).
+            physics = dataclasses.replace(
+                rss.MUJOCO_500HZ.with_backend("*", rss.backend(
+                    "mujoco", nconmax=512, njmax=512, enable_multiccd=True, ls_iterations=50)),
+                control_hz=CONTROL_HZ, substeps=2)
+            scene = rss.Scene(cell=cell, name="dfc_table", physics=physics)
+            self._refs = []
+            for i, pose in enumerate(spec["blocks"]):
+                at, quat = _block(pose)
+                self._refs.append(scene.add(rss.box(
+                    name=f"block{i}", half=tuple(self.size / 2), at=(at[0], at[1], at[2] - TABLE_TOP), quat=quat,
+                    mass=BLOCK_MASS, friction=WOOD_FRICTION, color=WOOD[i % 3])))
+            scene.add(rss.robot(robot, arms_at={side: _xyzw(spec["bases"][side]) for side in SIDES}))
+            self.views = ()
+            if cameras:
+                K = np.array(parameters["K"], dtype=float)
+                width, height = (int(v) for v in parameters["image_size"])
+                camera = np.array(spec["camera_pose"], dtype=float)
+                for view, shift in (("left", 0.), ("right", float(parameters["baseline_m"]))):
+                    pose = camera.copy()
+                    pose[:3, 3] += shift * camera[:3, 0]
+                    scene.add(rss.CameraSpec(
+                        name=f"static_{view}", width=width, height=height, fx=K[0, 0], fy=K[1, 1],
+                        cx=K[0, 2], cy=K[1, 2], near=.05, far=20., xform=_xyzw(pose, TABLE_TOP),
+                        channels=("rgb", "depth")))
+                self.views = ("left", "right")
+            self.sim = scene.build(control_mode="joint_position", device=device)
+
+        sim = self.sim
+        self.dt = 1. / float(sim.request.physics.control_hz)
+        self.n = len(self._refs)
+        model = sim.model
+        child = model.joint_child.numpy()
+        q_start, qd_start = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+        self._bodies = np.array([int(ref.bodies[0]) for ref in self._refs], dtype=int)
+        joints = [int(np.flatnonzero(child == body)[0]) for body in self._bodies]
+        self._block_q = np.array([int(q_start[j]) for j in joints], dtype=int)
+        self._block_qd = np.array([int(qd_start[j]) for j in joints], dtype=int)
+        labels = [str(label).rsplit("/", 1)[-1] for label in model.joint_label]
+        self._joint_q = {label: int(q_start[i]) for i, label in enumerate(labels)}
+        self._action = np.array(sim.idle_action(), dtype=float)
+        if len(self._action) != 8 * len(SIDES):
+            raise RuntimeError("unexpected action layout: expected seven joints and a grip value per arm")
+        self._slot = {side: 8 * i for i, side in enumerate(SIDES)}
+        self.goal = self.width
+        self._renderer = None
+        if self.views:
+            from robosimstudio.core.render.spec import RenderSpec
+
+            # One light straight down that casts shadows, and one along the camera's view that fills the faces
+            # the first leaves dark. This renderer has no brightness per light, only directions.
+            view = tuple(float(v) for v in np.array(spec["camera_pose"], dtype=float)[:3, 2])
+            self._renderer = sim.make_renderer("tiled", channels=("rgb", "depth"), render=RenderSpec(
+                shadows=True, light_direction=(0., 0., -1.), fill_lights=((view, 1.),)))
+        self._rng = np.random.default_rng(0)
+
+    # State ---------------------------------------------------------------
+
+    @property
+    def blocks(self) -> np.ndarray:
+        """``x y z`` and ``w x y z`` of every block in the tabletop frame."""
+        self.sim.sync()
+        q = self.sim.state.body_q.numpy()[self._bodies]
+        out = np.empty((self.n, 7))
+        out[:, :3] = q[:, :3]
+        out[:, 2] -= TABLE_TOP
+        out[:, 3] = q[:, 6]
+        out[:, 4:] = q[:, 3:6]
+        return out
+
+    @property
+    def block_speed(self) -> float:
+        self.sim.sync()
+        speed = self.sim.state.body_qd.numpy()[self._bodies]
+        return float(np.abs(speed).max()) if self.n else 0.
+
+    def joints(self, side: str) -> np.ndarray:
+        q = self.sim.state.joint_q.numpy()
+        return np.array([q[self._joint_q[f"{side}_{joint}"]] for joint in rss_robot.JOINTS])
+
+    @property
+    def width(self) -> float:
+        """The gap between the pads of the first jaw, metres."""
+        if not self.jaws:
+            return 0.
+        q = self.sim.state.joint_q.numpy()
+        side = self.jaws[0]
+        return float(q[self._joint_q[f"{side}_finger_a"]] + q[self._joint_q[f"{side}_finger_b"]])
+
+    @property
+    def grip_force(self) -> float:
+        """What each jaw presses with once it has stopped short of where it was sent."""
+        return float(np.clip(FINGER_KP * (self.width - self.goal) / 2, 0., GRIP_FORCE))
+
+    def set_blocks(self, poses) -> None:
+        """Put every block somewhere, at rest."""
+        if len(poses) != self.n:
+            raise ValueError(f"this world was built with {self.n} blocks, not {len(poses)}")
+        pipeline = self.sim.pipeline
+        pipeline.sync()
+        for state in (pipeline.state_0, pipeline.state_1):
+            q, qd = state.joint_q.numpy(), state.joint_qd.numpy()
+            for i, pose in enumerate(poses):
+                at, quat = _block(pose)
+                q[self._block_q[i]:self._block_q[i] + 7] = (*at, *quat)
+                qd[self._block_qd[i]:self._block_qd[i] + 6] = 0.
+            state.joint_q.assign(q)
+            state.joint_qd.assign(qd)
+
+    # Stepping ------------------------------------------------------------
+
+    def step(self, q=None, grip=None) -> None:
+        """One control period. ``q`` maps a side to seven joint targets, ``grip`` is 0 open to 1 closed."""
+        for side, target in (q or {}).items():
+            slot = self._slot[side]
+            self._action[slot:slot + 7] = target
+        if grip is not None and self.jaws:
+            grip = float(np.clip(grip, 0., 1.))
+            self.goal = (1 - grip) * self.opening
+            for side in self.jaws:
+                self._action[self._slot[side] + 7] = grip
+        self.sim.apply_action(self._action, "joint_position")
+        self.sim.step_teleop()
+
+    def hold(self) -> None:
+        """Send both arms back to where the scene started them."""
+        for side in SIDES:
+            slot = self._slot[side]
+            self._action[slot:slot + 7] = self.start_q[side]
+
+    def settle(self, poses, seconds: float = 6.) -> tuple[list, dict]:
+        """Drop a layout and wait for it to rest. Returns the resting poses and what happened."""
+        self.set_blocks(poses)
+        start = self.blocks
+        still = False
+        check = max(1, round(.1 / self.dt))
+        for step in range(int(seconds / self.dt)):
+            self.step()
+            if step >= 4 * check and step % check == 0 and self.block_speed < .02:
+                still = True
+                break
+        final = self.blocks
+        if not np.isfinite(final).all():
+            raise ValueError("the layout is physically unstable: objects overlap or cannot come to rest")
+        off = (np.abs(final[:, :2]) > self.half).any(axis=1) | (final[:, 2] < 0)
+        report = {
+            "objects": int(self.n),
+            "came_to_rest": still,
+            "off_table": int(off.sum()),
+            "moved_while_settling_mm": (1000 * np.linalg.norm(final[:, :3] - start[:, :3], axis=1)).round(1).tolist(),
+        }
+        return final.round(6).tolist(), report
+
+    # Pictures ------------------------------------------------------------
+
+    def render(self, noise: bool = True) -> dict:
+        """``left`` and ``right`` colour frames and ``depth`` of the left one, metres along the view axis."""
+        frames = self._renderer.render(self.sim.state)
+        out = {}
+        for view in self.views:
+            rgb = np.asarray(frames[f"static_{view}"]["rgb"])
+            if noise:
+                # A little sensor noise keeps flat faces from being perfectly uniform.
+                rgb = np.clip(rgb.astype(np.int16) + self._rng.integers(-3, 4, size=rgb.shape, dtype=np.int16), 0, 255)
+            out[view] = np.ascontiguousarray(rgb, dtype=np.uint8)
+        out["depth"] = np.ascontiguousarray(frames["static_left"]["depth"], dtype=np.float32)
+        return out
+
+    def close(self) -> None:
+        if self._renderer is not None:
+            self._renderer.close()
+        self.sim.close()

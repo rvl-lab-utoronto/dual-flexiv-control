@@ -1,40 +1,63 @@
 """A simulated Jenga table for hardware-free sessions.
 
-Block and fingertip contact come from :mod:`manipulation`. The static stereo
-pair is rendered from the same scene through the rig calibration, so a skill
-that measures the table from images sees what its commands did. Arm links are
-neither drawn nor collided with. Only the fingertip pads touch the blocks.
+The table itself is simulated by RoboSimStudio in a program of its own
+(``clients/dfc_sim_world``, under the interpreter in ``~/dfc-sim/.venv``): the
+blocks, both arms with their hands, and the static stereo pair rendered through
+the rig calibration, so a skill that measures the table from images sees what
+its commands did. This module is the rig's side of it: what the world is built
+from, and what a session's camera and arm nodes read and write.
 
-A session opts in with ``DFC_SIM_WORLD=<spec.json>`` and ``runtime.sim=true``.
-The static camera node then owns the world, and the fake right arm reads its
-jaw width from the small state file beside the spec.
+A session opts in with ``DFC_SIM_WORLD=<folder>/world.json`` and
+``runtime.sim=true`` while a world server serves that folder. The static camera
+node then reports the arms' joints to the world and reads its frames, and the
+fake arm whose hand opens reads the jaw from the state file beside the spec.
 """
 
 import json
 import os
-import time
-import xml.etree.ElementTree as ET
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 ENV = "DFC_SIM_WORLD"
-#: [commanded grip 0..1, commanded force N, width m, grip force N, moving, steps]
-STATE_FIELDS = 6
-TABLE_RGBA = (.26, .26, .27, 1.)
-WOOD_RGBA = ((.80, .70, .52, 1.), (.84, .74, .55, 1.), (.77, .67, .49, 1.))
-PAD_RGBA = (.12, .12, .13, 1.)
-# The contact model prescribes each hand's velocity, which is fine for a short
-# trial but lets a commanded path drive the fingertips through a stack with
-# unbounded force. A session runs arbitrary skills for minutes, so here each
-# hand is a light body servoed to the commanded pose with capped force, about
-# what a joint-impedance arm applies before its tracking error grows.
-HAND_MASS = 2.
-HAND_INERTIA = .01
-SERVO_HZ = 20.
-PUSH_LIMIT_N = 50.
-TWIST_LIMIT_NM = 5.
-BLOCK_SPEED_LIMIT = 1.
+PYTHON_ENV = "DFC_SIM_PYTHON"
+REPO = Path(__file__).resolve().parents[3]
+CLIENT = REPO / "clients" / "dfc_sim_world" / "src"
+ASSETS = Path(__file__).resolve().parents[1] / "dashboard" / "assets" / "robot"
+START_Q = {  # where the arms rested when the last recorded tower episode began
+    "left": [-1.0249, -1.0548, 1.1691, 2.0099, -0.2166, 0.9276, -1.4958],
+    "right": [0.9383, -0.6913, -0.5466, 2.2607, -0.5628, 0.8706, -0.6193],
+}
+
+
+class SimulatorMissing(RuntimeError):
+    """RoboSimStudio is not installed where this rig looks for it."""
+
+
+def link():
+    """The file contract shared with the world server (``dfc_sim_world.link``)."""
+    if str(CLIENT) not in sys.path:
+        sys.path.append(str(CLIENT))
+    from dfc_sim_world import link as module
+
+    return module
+
+
+def sim_python() -> Path:
+    """The interpreter that has RoboSimStudio."""
+    path = Path(os.environ.get(PYTHON_ENV) or Path.home() / "dfc-sim" / ".venv" / "bin" / "python")
+    if not path.exists():
+        raise SimulatorMissing(f"no simulator interpreter at {path}; install RoboSimStudio there or set {PYTHON_ENV}")
+    return path
+
+
+def sim_env() -> dict:
+    """The environment of a simulator process: the client package and nothing of the rig's own."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+    return {**env, "PYTHONPATH": str(CLIENT), "PYTHONUNBUFFERED": "1"}
 
 
 def spec_path():
@@ -51,12 +74,57 @@ def load_spec(path=None):
 
 def open_state(spec, *, create=False):
     """The jaw command and measurement shared by the arm and the world."""
-    path = Path(spec["dir"]) / "state.f64"
-    if create or not path.exists():
-        state = np.lib.format.open_memmap(path, mode="w+", dtype=np.float64, shape=(STATE_FIELDS,))
-        state[:] = [np.nan, np.nan, float(spec.get("width", spec["parameters"]["gripper_max_open_m"])), 0., 0., 0.]
-        state.flush()
-    return np.load(path, mmap_mode="r+")
+    return link().open_state(spec["dir"], float(spec.get("width", spec["parameters"]["gripper_max_open_m"])),
+                             create=create)
+
+
+def rig_parameters(runtime, name="wooden_jenga_right"):
+    """The static camera calibration and one task's parameters file, as a skill launch merges them."""
+    runtime = Path(runtime)
+    parameters = json.loads((runtime / "calibrations" / "static_stereo.json").read_text())
+    parameters.update(json.loads((runtime / "calibrations" / f"{name}.parameters.json").read_text()))
+    return parameters
+
+
+def rig_arms(rig="bimanual"):
+    """Each arm of the rig by serial, which is how a session's arm node finds its own entry."""
+    from omegaconf import OmegaConf
+
+    conf = OmegaConf.load(Path(__file__).resolve().parents[1] / "conf" / "rig" / f"{rig}.yaml")
+    return {str(conf.arms[side].serial): {"side": side, "q": START_Q[side], "jaw": side == "right"} for side in START_Q}
+
+
+def world_spec(parameters, blocks, arms=None, **extra):
+    """Everything the world server builds a table from. ``arms`` maps a serial to side, start joints and jaw."""
+    if arms is None:
+        arms = {side: {"side": side, "q": START_Q[side], "jaw": side == parameters["side"]} for side in START_Q}
+    frames = bases(parameters)
+    camera = frames[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float)
+    return {"camera": "static", "parameters": parameters, "width": 0., "arms": arms, "blocks": blocks,
+            "bases": {side: pose.tolist() for side, pose in frames.items()}, "camera_pose": camera.tolist(),
+            "assets": str(ASSETS), **extra}
+
+
+def drop(parameters, layouts, *, picture=False, timeout_s=600.):
+    """Let each layout fall and come to rest in the simulator, with no page and no session.
+
+    One entry per layout: the resting ``blocks`` and a ``report``, with ``picture`` also
+    the left camera's view as ``jpeg`` bytes, or ``error`` when it cannot come to rest.
+    """
+    with tempfile.TemporaryDirectory(prefix="dfc-sim-") as folder:
+        request, reply = Path(folder) / "request.json", Path(folder) / "reply.json"
+        request.write_text(json.dumps({"spec": world_spec(parameters, layouts[0]), "layouts": layouts,
+                                       "picture": bool(picture)}))
+        done = subprocess.run([str(sim_python()), "-m", "dfc_sim_world.sample", str(request), str(reply)],
+                              env=sim_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout_s)
+        if done.returncode or not reply.exists():
+            raise RuntimeError("the simulator failed: " + (done.stderr or done.stdout).strip()[-600:])
+        rows = json.loads(reply.read_text())
+        for row in rows:
+            if "jpeg" in row:
+                row["jpeg"] = (Path(folder) / row["jpeg"]).read_bytes()
+    return rows
 
 
 def bases(parameters):
@@ -79,150 +147,6 @@ def site(parameters, x=-.011, y=.529):
     return point[:2]
 
 
-def _scene_class():
-    import mujoco
-
-    from . import manipulation
-
-    class Scene(manipulation.Manipulation):
-        @staticmethod
-        def _build(parameters, sides, blocks, dt):
-            root = manipulation._xml(parameters, sides, blocks, dt)
-            width, height = parameters["image_size"]
-            visual = ET.SubElement(root, "visual")
-            ET.SubElement(visual, "global", offwidth=str(width), offheight=str(height))
-            ET.SubElement(visual, "headlight", ambient=".55 .55 .55", diffuse=".35 .35 .35", specular="0 0 0")
-            ET.SubElement(visual, "map", znear=".05", zfar="20")
-            world = root.find("worldbody")
-            world.find("light").attrib.update(pos="0 0 1.5", dir="0 0 -1", diffuse=".45 .45 .45",
-                                              specular="0 0 0", castshadow="true")
-            camera = bases(parameters)[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float)
-            K = np.array(parameters["K"], dtype=float)
-            for view, shift in (("left", 0.), ("right", float(parameters["baseline_m"]))):
-                # OpenCV looks along +z with y down. MuJoCo looks along -z with y up.
-                ET.SubElement(
-                    world, "camera", name=f"static_{view}",
-                    pos=" ".join(map(str, camera[:3, 3] + shift * camera[:3, 0])),
-                    xyaxes=" ".join(map(str, [*camera[:3, 0], *-camera[:3, 1]])),
-                    resolution=f"{width} {height}",
-                    sensorsize=f"{width * 1e-5} {height * 1e-5}",  # only its ratio to the focal length matters
-                    focalpixel=f"{K[0, 0]} {K[1, 1]}",
-                    principalpixel=f"{width / 2 - K[0, 2]} {height / 2 - K[1, 2]}",
-                )
-            model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
-            for side in sides:
-                model.body(side).mass = HAND_MASS
-                model.body(side).inertia = HAND_INERTIA
-            model.geom("table").rgba = TABLE_RGBA
-            for i in range(len(blocks)):
-                model.geom_rgba[model.body(f"block{i}").geomadr[0]] = WOOD_RGBA[i % 3]
-            for side in sides:
-                for sign in (-1, 1):
-                    model.geom(f"{side}{sign}").rgba = PAD_RGBA
-            return model
-
-        def advance(self, poses, grip=None, force=None):
-            if grip is not None:
-                self.goal = (1 - grip) * self.opening
-            limit = min(force or manipulation.GRIP_FORCE, manipulation.GRIP_FORCE)
-            dt = self.dt * self.substeps
-            omega = 2 * np.pi * SERVO_HZ
-            goals = getattr(self, "_goals", None)
-            if goals is None:
-                goals = self._goals = {side: hand.qpos.copy() for side, hand in self.hands.items()}
-            moves = {}
-            for side in self.hands:
-                self.paths[side].append(poses[side][:3, 3].copy())
-                target = manipulation._pad_pose(poses[side], self.width if side == "right" else 0.)
-                moves[side] = goals[side], target
-                goals[side] = target
-            self._reset_loads()
-            twist = np.empty(3)
-            for step in range(self.substeps):
-                for side, hand in self.hands.items():
-                    start, target = moves[side]
-                    mass = HAND_MASS + .24
-                    want = start[:3] + (step + 1) / self.substeps * (target[:3] - start[:3])
-                    push = mass * (omega**2 * (want - hand.qpos[:3])
-                                   + 2 * omega * ((target[:3] - start[:3]) / dt - hand.qvel[:3]))
-                    size = np.linalg.norm(push)
-                    if size > PUSH_LIMIT_N:
-                        push *= PUSH_LIMIT_N / size
-                    # A free joint's angular velocity and torque are in the body's own frame.
-                    mujoco.mju_subQuat(twist, target[3:], hand.qpos[3:])
-                    torque = HAND_INERTIA * (omega**2 * twist - 2 * omega * hand.qvel[3:])
-                    size = np.linalg.norm(torque)
-                    if size > TWIST_LIMIT_NM:
-                        torque *= TWIST_LIMIT_NM / size
-                    hand.qfrc_applied[:3] = push
-                    hand.qfrc_applied[3:] = torque
-                for slide in self.slides:
-                    delta = np.clip(self.goal / 2 - slide.qpos[0], -manipulation.GRIP_SPEED / 2 * self.dt,
-                                    manipulation.GRIP_SPEED / 2 * self.dt)
-                    drive = .12 * (delta / self.dt - slide.qvel[0]) / self.dt + 35 * delta / self.dt
-                    slide.qfrc_applied[0] = np.clip(drive, -limit, limit)
-                mujoco.mj_step(self.model, self.data)
-                # A block pinched between a 50 N hand and the stack shoots out like a
-                # seed and leaves the table; a real one skids a few centimetres.
-                speed = self.data.qvel[:self.n * 6].reshape(-1, 6)[:, :3]
-                fast = np.linalg.norm(speed, axis=1)
-                speed[fast > BLOCK_SPEED_LIMIT] *= (BLOCK_SPEED_LIMIT / fast[fast > BLOCK_SPEED_LIMIT])[:, None]
-                self._contacts(step)
-            if np.any(self.data.warning.number) or not np.isfinite(self.data.qpos).all():
-                raise RuntimeError("unstable simulation")
-            delta = self.blocks[:, :3] - self.initial[:, :3]
-            self.peak_shift = np.maximum(self.peak_shift, np.linalg.norm(delta, axis=1))
-            self.peak_lift = np.maximum(self.peak_lift, delta[:, 2])
-
-    return Scene
-
-
-class TowerWorld:
-    """Nine loose blocks, two fingertip pairs and the static stereo camera."""
-
-    def __init__(self, parameters, blocks, q, width, rate_hz, *, render=True):
-        import mujoco
-
-        from ..tools.kinematics import ArmKinematics
-
-        self.parameters = parameters
-        self.kin = ArmKinematics()
-        self.tool = np.array(parameters["T_flange_tcp"], dtype=float)
-        self.bases = bases(parameters)
-        self.sides = tuple(q)
-        self.scene = _scene_class()(parameters, blocks, self._poses(q), width, 1 / rate_hz)
-        self.renderer = None
-        if render:
-            w, h = parameters["image_size"]
-            self.renderer = mujoco.Renderer(self.scene.model, height=h, width=w)
-        self._rng = np.random.default_rng(0)
-
-    def _poses(self, q):
-        return {s: self.bases[s] @ self.kin.fk(np.asarray(q[s], dtype=float)) @ self.tool for s in q}
-
-    def step(self, q, grip=None, force=None):
-        self.scene.advance(self._poses(q), grip, force)
-
-    @property
-    def blocks(self):
-        return self.scene.blocks.copy()
-
-    def render(self, depth=True):
-        frames = {}
-        for view in ("left", "right"):
-            self.renderer.update_scene(self.scene.data, camera=f"static_{view}")
-            rgb = self.renderer.render().astype(np.int16)
-            # A little sensor noise keeps flat faces from being perfectly uniform.
-            rgb += self._rng.integers(-3, 4, size=rgb.shape, dtype=np.int16)
-            frames[view] = np.clip(rgb, 0, 255).astype(np.uint8)
-        if depth:
-            self.renderer.enable_depth_rendering()
-            self.renderer.update_scene(self.scene.data, camera="static_left")
-            frames["depth"] = self.renderer.render().astype(np.float32)
-            self.renderer.disable_depth_rendering()
-        return frames
-
-
 def tower(parameters, center, yaw=0., layers=3):
     """Poses of a finished tower, bottom layer first."""
     length, width, height = parameters["block_size_m"]
@@ -238,45 +162,35 @@ def tower(parameters, center, yaw=0., layers=3):
 
 def pile(parameters, seed, center=None):
     """A knocked-over tower near the site, settled. Returns xyz + wxyz per block."""
-    import mujoco
-
-    from . import manipulation
-
     rng = np.random.default_rng(seed)
     center = site(parameters) if center is None else np.asarray(center, dtype=float)
-    camera = np.linalg.inv(bases(parameters)[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float))
-    K = np.array(parameters["K"], dtype=float)
-    width, height = parameters["image_size"]
-    for _ in range(50):
+    height = parameters["block_size_m"][2]
+    candidates = []
+    for _ in range(8):
+        # The bottom layer stays put. The upper blocks tumble from where a push left them in the air.
         start = center + rng.uniform(-.05, .05, size=2)
-        blocks = tower(parameters, start, yaw=rng.uniform(0, np.pi))
-        world = manipulation.Manipulation(parameters, blocks, {}, None, .01)
-        n = world.n
+        layout = [[*block[:3], *_yaw_quat(block[3])]
+                  for block in tower(parameters, start, yaw=rng.uniform(0, np.pi), layers=1)]
         push = rng.uniform(0, 2 * np.pi)
-        speed = rng.uniform(.5, 1.1)
-        velocity = world.data.qvel[:6 * n].reshape(n, 6)
-        for i in range(3, n):  # the bottom layer stays put, the upper layers are swept off
-            direction = push + rng.normal(0, .5)
-            scale = speed * rng.uniform(.6, 1.2) * (1 if i >= 6 else .7)
-            velocity[i, :2] = scale * np.array([np.cos(direction), np.sin(direction)])
-            velocity[i, 3:] = rng.normal(0, 3., size=3)
-        for i in range(3):
-            velocity[i, :2] = rng.normal(0, .15, size=2)
-            velocity[i, 5] = rng.normal(0, 1.)
-        try:
-            for _ in range(400):
-                world.advance({})
-        except RuntimeError:
+        for i in range(6):
+            reach = rng.uniform(.03, .12) * (1.4 if i >= 3 else 1.)
+            angle = push + rng.normal(0, .5)
+            quat = rng.normal(size=4)
+            layout.append([*(start + reach * np.array([np.cos(angle), np.sin(angle)])),
+                           2 * height + .06 * (i + 1), *(quat / np.linalg.norm(quat))])
+        candidates.append(layout)
+    for row in drop(parameters, candidates):
+        if "error" in row:
             continue
-        final = world.blocks
-        still = np.abs(world.data.qvel[:6 * n]).max() < .02
+        final = np.array(row["blocks"])
         spread = np.linalg.norm(final[:, :2] - center, axis=1).max()
-        pixels = (K @ (camera[:3, :3] @ final[:, :3].T + camera[:3, 3:])).T
-        pixels = pixels[:, :2] / pixels[:, 2:]
-        seen = ((pixels > [160, 90]) & (pixels < [width - 160, height - 110])).all()
-        if still and seen and spread < .22 and (final[:, 2] > .005).all():
+        if row["report"]["came_to_rest"] and not row["report"]["off_table"] and spread < .25:
             return final.round(6).tolist()
     raise RuntimeError("no settled pile near the site")
+
+
+def _yaw_quat(yaw):
+    return [float(np.cos(yaw / 2)), 0., 0., float(np.sin(yaw / 2))]
 
 
 def score(parameters, blocks, center=None):
@@ -323,17 +237,18 @@ def score(parameters, blocks, center=None):
 
 
 class WorldCamera:
-    """What the static camera node reads in a simulated session with a world."""
+    """What the static camera node reads in a simulated session with a world.
+
+    The world runs in its own program at its own pace. Each poll reports where the
+    session's arms are and returns the newest stereo pair, if there is a new one.
+    """
 
     def __init__(self, cam, spec, runtime_dir, run_id):
         self.cam = cam
         self.spec = spec
         self.runtime_dir = runtime_dir
         self.run_id = run_id
-        self.world = None
         self._readers = {}
-        self._log = None
-        self._logged = 0.
 
     def _joints(self, side):
         """The arm's newest measured joints, or the last known ones before it publishes."""
@@ -350,38 +265,23 @@ class WorldCamera:
         return self._q[side] if sample.n == 0 else np.asarray(sample.newest, dtype=float).reshape(-1)[:7]
 
     def open(self):
-        spec = self.spec
-        parameters = spec["parameters"]
-        self.state = open_state(spec)
-        q = {arm["side"]: np.array(arm["q"], dtype=float) for arm in spec["arms"].values()}
-        self._q = q
-        self.world = TowerWorld(parameters, spec["blocks"], q, float(self.state[2]), float(self.cam.fps))
-        self._depth = np.lib.format.open_memmap(
-            Path(spec["dir"]) / "depth.f32", mode="w+", dtype=np.float32,
-            shape=tuple(parameters["image_size"][::-1]))
-        self._log = (Path(spec["dir"]) / "blocks.jsonl").open("a")
+        shared, folder = link(), self.spec["dir"]
+        if shared.server(folder) is None:
+            raise RuntimeError(f"no simulated table is being served for {folder}; start one with scripts/sim_studio.py")
+        self._q = {arm["side"]: np.array(arm["q"], dtype=float) for arm in self.spec["arms"].values()}
+        self._frames = shared.Frames(folder, self.spec["parameters"]["image_size"])
+        self._out = shared.Joints(folder)
 
     def read(self):
         for side in self._q:
             self._q[side] = self._joints(side)
-        grip, force = self.state[0], self.state[1]
-        self.world.step(self._q, None if np.isnan(grip) else float(grip), None if np.isnan(force) else float(force))
-        scene = self.world.scene
-        moving = any(abs(j.qvel[0]) > .0005 for j in scene.slides)
-        self.state[2:6] = [scene.width, scene.grip_forces.get("right", 0.), float(moving), self.state[5] + 1]
-        frames = self.world.render()
-        self._depth[:] = frames.pop("depth")
-        now = time.time()
-        if now - self._logged >= 1.:
-            self._logged = now
-            self._log.write(json.dumps({"t": round(now, 3), "blocks": self.world.blocks.round(5).tolist(),
-                                        "width": round(scene.width, 5)}) + "\n")
-            self._log.flush()
-        return {view: frames[view] for view in self.cam.views if view in frames}
+        self._out.write(self._q)
+        pair = self._frames.read()
+        if pair is None:
+            return None
+        return {view: pair[view] for view in self.cam.views if view in pair}
 
     def close(self):
         for reader in self._readers.values():
             reader.close()
         self._readers = {}
-        if self._log is not None:
-            self._log.close()

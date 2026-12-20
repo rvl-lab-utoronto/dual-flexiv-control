@@ -2,8 +2,8 @@
 
 One generator per task: Python source with ``generate(rng, scene, enabled)`` and a
 list of the axes it varies. The source is untrusted and only ever runs in the
-offline code sandbox. The host drops what it returns under gravity and uses the
-settled poses as the starting scene.
+offline code sandbox. The simulator drops what it returns under gravity and
+uses the settled poses as the starting scene.
 
 Everything lives under ``<runtime>/agent/sim``:
 
@@ -146,52 +146,69 @@ def run_generator(image: str, source: str, scene: dict, seed: int, enabled) -> l
     return check_layout(reply.get("layout"))
 
 
-def settle(parameters: dict, layout, seconds: float = 6.):
-    """Drop a layout under gravity. Returns the resting poses, what happened and the scene."""
+def _corners(pose, size) -> tuple[np.ndarray, np.ndarray]:
+    """A block's centre and its three axes, each scaled to half the block."""
+    if len(pose) == 4:
+        c, s_ = np.cos(pose[3]), np.sin(pose[3])
+        rotation = np.array([[c, -s_, 0.], [s_, c, 0.], [0., 0., 1.]])
+    else:
+        w, x, y, z = pose[3:]
+        rotation = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                             [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                             [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+    return np.array(pose[:3], dtype=float), rotation * (np.asarray(size, dtype=float) / 2)
+
+
+def overlap(first, second, size) -> float:
+    """How far two blocks reach into each other, metres. Zero or less when they are apart."""
+    (a, u), (b, v) = _corners(first, size), _corners(second, size)
+    axes = [*u.T, *v.T, *(np.cross(i, j) for i in u.T for j in v.T)]
+    depth = np.inf
+    for axis in axes:
+        norm = np.linalg.norm(axis)
+        if norm < 1e-12:
+            continue  # parallel edges give no new direction
+        axis = axis / norm
+        reach = np.abs(axis @ u).sum() + np.abs(axis @ v).sum()
+        depth = min(depth, reach - abs(axis @ (b - a)))
+    return float(depth)
+
+
+def check_overlaps(parameters: dict, layout) -> None:
+    """Refuse a layout whose blocks start inside each other or inside the table."""
+    size = parameters["block_size_m"]
+    for i, first in enumerate(layout):
+        if _corners(first, size)[0][2] - np.abs(_corners(first, size)[1][2]).sum() < -.0005:
+            raise ValueError(f"initial overlap of block{i} and the table; correct blocks")
+        for j in range(i):
+            depth = overlap(layout[j], first, size)
+            if depth > .0005:
+                raise ValueError(f"initial overlap of block{j} and block{i} by {1000 * depth:.2f} mm; correct blocks")
+
+
+def settle(parameters: dict, layout):
+    """Drop a layout under gravity in the simulator. Returns the resting poses and what happened."""
+    return _dropped(parameters, layout, picture=False)[:2]
+
+
+def _dropped(parameters: dict, layout, *, picture: bool):
     from . import tower_world
 
-    scene = tower_world._scene_class()(parameters, check_layout(layout), {}, None, .01)
-    start = scene.blocks.copy()
-    still = False
-    try:
-        for step in range(int(seconds / .01)):
-            scene.advance({})
-            if step >= 20 and np.abs(scene.data.qvel[:6 * scene.n]).max() < .02:
-                still = True
-                break
-    except RuntimeError:
-        raise ValueError("the layout is physically unstable: objects overlap or cannot come to rest") from None
-    final = scene.blocks.copy()
-    half = np.array(parameters["table"]["size"][:2], dtype=float) / 2
-    off = (np.abs(final[:, :2]) > half).any(axis=1) | (final[:, 2] < 0)
-    report = {
-        "objects": int(scene.n),
-        "came_to_rest": still,
-        "off_table": int(off.sum()),
-        "moved_while_settling_mm": (1000 * np.linalg.norm(final[:, :3] - start[:, :3], axis=1)).round(1).tolist(),
-    }
-    return final.round(6).tolist(), report, scene
-
-
-def render(parameters: dict, scene) -> np.ndarray:
-    """The settled scene as the static left camera would see it. Needs ``MUJOCO_GL=egl``."""
-    import mujoco
-
-    width, height = parameters["image_size"]
-    renderer = mujoco.Renderer(scene.model, height=height, width=width)
-    try:
-        renderer.update_scene(scene.data, camera="static_left")
-        return renderer.render().copy()
-    finally:
-        renderer.close()
+    layout = check_layout(layout)
+    check_overlaps(parameters, layout)
+    row = tower_world.drop(parameters, [layout], picture=picture)[0]
+    if "error" in row:
+        raise ValueError(row["error"])
+    return row["blocks"], row["report"], row.get("jpeg")
 
 
 def sample(image: str, source: str, parameters: dict, seed: int, enabled, *, picture: bool = True) -> dict:
     """Generate, settle and optionally render one starting scene."""
-    blocks, report, scene = settle(parameters, run_generator(image, source, scene_facts(parameters), seed, enabled))
+    blocks, report, jpeg = _dropped(parameters, run_generator(image, source, scene_facts(parameters), seed, enabled),
+                                    picture=picture)
     result = {"seed": int(seed), "blocks": blocks, "report": report}
     if picture:
-        result["jpeg"] = _jpeg(render(parameters, scene))
+        result["jpeg"] = jpeg
     return result
 
 
@@ -404,3 +421,37 @@ def thumbnail(jpeg: bytes, width: int = 480) -> bytes:
     if image is None:
         raise ValueError("not an image")
     return _jpeg(image[..., ::-1], width)
+
+
+def main(argv=None) -> int:
+    """Print one unsettled layout from a task's saved generator, as JSON on the last line."""
+    import argparse
+
+    from . import tower_world
+    from .sysid import codebox
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--parameters", default="wooden_jenga_right", help="the task's parameters file")
+    parser.add_argument("--seed", type=int, required=True)
+    args = parser.parse_args(argv)
+    saved = Store(args.runtime).generator(args.task)
+    if saved is None:
+        print(json.dumps({"error": f"The sim agent has saved no generator for {args.task}."}))
+        return 1
+    parameters = tower_world.rig_parameters(args.runtime, args.parameters)
+    enabled = [axis["name"] for axis in saved["axes"] if axis.get("enabled", True)]
+    image = codebox.resolve_image(os.environ.get("DFC_AGENT_IMAGE", "dfc-policy:agent"))
+    try:
+        layout = run_generator(image, saved["source"], scene_facts(parameters), args.seed, enabled)
+        check_overlaps(parameters, layout)
+    except ValueError as exc:
+        print(json.dumps({"error": f"The generator's layout for seed {args.seed} was refused: {exc}"}))
+        return 1
+    print(json.dumps({"layout": layout, "seed": args.seed, "revision": saved["revision"], "enabled": enabled}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

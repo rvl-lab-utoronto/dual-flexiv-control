@@ -1,19 +1,24 @@
-"""The sim agent's environment generator per task, and what it made of each real rollout."""
+"""The simulated table, the sim agent's environment generator per task, and what it made of each real rollout."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import os
+import socket
 from datetime import datetime
 from pathlib import Path
 
 from nicegui import run, ui
 
-from . import stx
+from . import skill_panel, stx
 from .cap_library import local_runtime
 from .session import _runtime_dir
 from .stx import esc
+
+STUDIO_PORT_ENV = "DFC_SIM_STUDIO_PORT"
+STUDIO_PORT = 8506
 
 _STATUS = {"completed": "Analyzed", "analyzing": "Analyzing…", "failed": "Failed",
            "no_prompt": "Waiting for a sim agent prompt"}
@@ -28,6 +33,19 @@ def _when(t) -> str:
         return datetime.fromtimestamp(t).strftime("%b %d · %H:%M")
     except (TypeError, ValueError, OverflowError, OSError):
         return ""
+
+
+def studio_port() -> int:
+    return int(os.environ.get(STUDIO_PORT_ENV) or STUDIO_PORT)
+
+
+def _studio_up() -> bool:
+    """Whether the simulated table's page answers on this machine."""
+    try:
+        with socket.create_connection(("127.0.0.1", studio_port()), timeout=.3):
+            return True
+    except OSError:
+        return False
 
 
 def _snapshot(runtime: Path, task: str | None) -> dict:
@@ -81,6 +99,16 @@ class SimView:
         with stx.el("div", "cap-review-picker") as self.actions:
             self.picker = ui.select({}, label="Task").props('outlined dense aria-label="Task"')
             self.picker.on_value_change(self._forget)
+        # The simulator's own page, served by the world server. It is built once and never rebuilt, so the
+        # view and its camera stay put while the rest of the tab refreshes.
+        with stx.el("div", "cap-sim-studio") as self.studio:
+            stx.raw("<h3>Simulated table</h3><p>Randomize scene draws a starting layout from this task's "
+                    "generator. Simulate rollout runs the saved skill on the scene as it stands, with no agent.</p>",
+                    "cap-review-content")
+            stx.raw(f'<iframe title="Simulated table" src="{esc(skill_panel.sibling_url(studio_port()))}" '
+                    'allow="fullscreen"></iframe>')
+        self.studio.set_visibility(False)
+        self.studio_note = ui.label().classes("cap-sim-note")
         self.note = ui.label().classes("cap-sim-note")
         self.body = stx.el("div", "cap-sim-body")
 
@@ -100,9 +128,15 @@ class SimView:
         if not local_runtime(self.base, status):
             self.picker.set_visibility(False)
             self.body.set_visibility(False)
+            self.studio.set_visibility(False)
+            self.studio_note.set_text("")
             self.note.set_text("The sim agent is available on the local DFC server.")
             return
         runtime = Path(_runtime_dir())
+        up = await run.io_bound(_studio_up)
+        self.studio.set_visibility(up)
+        self.studio_note.set_text("" if up else "The simulated table is not running. Start it with: "
+                                  "systemctl --user start dfc-sim-studio")
         selected = self.picker.value
         try:
             snapshot = await run.io_bound(_snapshot, runtime, selected)

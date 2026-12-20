@@ -1,0 +1,21 @@
+[Unit]
+Description=DFC simulated table (RoboSimStudio world and its viewer page for the Agent Manager's Sim tab), port 8506
+# Its own process under its own interpreter (~/dfc-sim/.venv): the rig's venv
+# never imports the simulator. Nothing here connects to an arm or a camera,
+# and the live runtime folder is only read. A rollout started from the page
+# runs in a private session under outputs/sim-studio.
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+Environment=PYTHONPATH=%h/dual-flexiv-control/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/dual-flexiv-control/.venv/bin/python scripts/sim_studio.py --port 8506
+Restart=on-failure
+RestartSec=10
+# A rollout's session and skill server are children of this unit; stop them with it.
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
