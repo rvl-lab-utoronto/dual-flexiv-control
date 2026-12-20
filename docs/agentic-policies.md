@@ -866,16 +866,21 @@ tab on port 8506. Its page has two buttons:
 
 - **Randomize scene** draws a seed, runs the task's generator from the live
   runtime in the code sandbox and drops the result on the table.
+- **Skill** picks what a rollout runs. It lists every skill saved for the task
+  in the live skill library ("live library") and in the store that simulated
+  episodes under `outputs/sim-tower` refined ("refined in sim"). The list is
+  looked up again every 20 s, so a newly saved skill appears on its own.
 - **Simulate rollout** starts a private session under `outputs/sim-studio`,
-  copies the live skill library into it and runs the task's saved skills once
-  with no agent on the scene as it stands. The status line reports how it
-  ended. **Stop rollout** ends it.
+  copies the chosen skill store into it and runs the picked skill once with no
+  agent on the scene as it stands. It always runs the newest saved revision.
+  The status line reports how it ended. **Stop rollout** ends it.
 
 | Command | Effect |
 | --- | --- |
 | `scripts/sim_studio.py --port 8506` | Serve the table and its page (what the service runs). |
 | `scripts/sim_tower.py --root R --episode N --seed S` | One simulated episode with the agent on its own table. |
-| `scripts/sim_tower.py --root R --world <folder> --scripted` | Run the saved skills with no agent on a table that is already served. |
+| `scripts/sim_tower.py --root R --world <folder> --scripted --skills a,b` | Run saved skills with no agent on a table that is already served. `--skills-from <runtime>` takes the skill store from another runtime. |
+| `scripts/sim_studio.py --list` | Print the rollouts the page's dropdown offers. |
 | `python -m dual_flexiv_control.real2sim.layouts --runtime runtime --task T --seed S` | Print one settled layout from the task's generator. |
 
 Limits: the session's arm still reports the commanded joints, so a collision

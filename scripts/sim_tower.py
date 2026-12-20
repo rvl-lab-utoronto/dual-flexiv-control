@@ -44,8 +44,14 @@ CLIENTS = [REPO / "clients" / name / "src"
 sys.path[:0] = [str(REPO / "src"), *map(str, CLIENTS)]
 
 
-def prepare(root, live, fresh_skills=False):
-    """Copy the rig calibration, the operator's prompts and the skill stores, the first time or on request."""
+def prepare(root, live, fresh_skills=False, skills_from=None):
+    """Copy the rig calibration, the operator's prompts and the skill stores, the first time or on request.
+
+    Calibration and prompts always come from ``live``. The skill stores come from
+    ``skills_from`` when given: another runtime, such as one earlier simulated
+    episodes refined skills in.
+    """
+    stores = (skills_from or live) / "agent/designs"
     runtime = root / "runtime"
     first = not (runtime / "agent/designs/designs.sqlite3").exists()
     if first:
@@ -60,7 +66,7 @@ def prepare(root, live, fresh_skills=False):
         for name in ("designs.sqlite3", "simulations.sqlite3"):
             for stale in (runtime / "agent/designs").glob(name + "*"):
                 stale.unlink()
-            source = sqlite3.connect(f"file:{live / 'agent/designs' / name}?mode=ro", uri=True)
+            source = sqlite3.connect(f"file:{stores / name}?mode=ro", uri=True)
             target = sqlite3.connect(runtime / "agent/designs" / name)
             with target:
                 source.backup(target)
@@ -154,7 +160,8 @@ def main():
                         help="attach no agent and run the saved skills once (--skills, or every offered one in order)")
     parser.add_argument("--skills", default="", help="comma-separated skills for --scripted")
     parser.add_argument("--world", type=Path, help="folder of a table that is already being served; run on it as it stands")
-    parser.add_argument("--fresh-skills", action="store_true", help="copy the live skill store again before the run")
+    parser.add_argument("--fresh-skills", action="store_true", help="copy the skill store again before the run")
+    parser.add_argument("--skills-from", type=Path, help="runtime directory whose skill store is copied, when not --live")
     parser.add_argument("--viewer-port", type=int, default=0, help="serve this episode's own table on a page")
     parser.add_argument("--generated", action="store_true",
                         help="start from the sim agent's environment generator for --task (read from --live) "
@@ -165,7 +172,8 @@ def main():
     from dual_flexiv_control.session_socket import SessionClient
 
     root = args.root.resolve()
-    runtime = prepare(root, args.live.resolve(), args.fresh_skills)
+    runtime = prepare(root, args.live.resolve(), args.fresh_skills,
+                      args.skills_from.resolve() if args.skills_from else None)
     shared = tower_world.link()
     if args.world:
         folder = args.world.resolve()

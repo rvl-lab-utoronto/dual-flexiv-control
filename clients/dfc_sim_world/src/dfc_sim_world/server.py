@@ -38,6 +38,8 @@ CLOCK = re.compile(r"^\d\d:\d\d:\d\d\s+")
 FRAME_S = .04       # between camera frames while a session is attached: 25 Hz
 IDLE_FRAME_S = .5   # between camera frames otherwise
 SHOW_S = .04        # between draws of the page
+REFRESH_S = 20.     # between looks at which rollouts are on offer
+NO_SKILL = "no saved skill"
 
 
 class Job:
@@ -92,12 +94,59 @@ class Job:
             os.killpg(self.proc.pid, signal.SIGTERM)
 
 
+class Rollouts:
+    """The rollouts the page offers, as a rig-side command lists them, looked up again every so often."""
+
+    def __init__(self, command: str) -> None:
+        self._command = shlex.split(command)
+        self._items: dict[str, list[str]] = {}
+        self._shown: tuple = ()
+        self._lock = threading.Lock()
+        if self._command:
+            threading.Thread(target=self._watch, daemon=True).start()
+
+    def refresh(self) -> None:
+        if not self._command:
+            return
+        try:
+            done = subprocess.run(self._command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            rows = json.loads(done.stdout.strip().splitlines()[-1])
+            items = {str(row["label"]): [str(part) for part in row["command"]] for row in rows}
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+            return  # keep what was on offer; the next look may succeed
+        with self._lock:
+            self._items = items
+
+    def _watch(self) -> None:
+        while True:
+            time.sleep(REFRESH_S)
+            self.refresh()
+
+    @property
+    def labels(self) -> tuple:
+        with self._lock:
+            return tuple(self._items)
+
+    def command(self, label: str):
+        with self._lock:
+            return self._items.get(label)
+
+    def changed(self) -> bool:
+        """Whether the offer differs from the last time this was asked."""
+        labels = self.labels
+        if labels == self._shown:
+            return False
+        self._shown = labels
+        return True
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--world", type=Path, required=True, help="folder holding world.json")
     parser.add_argument("--port", type=int, default=8506, help="where the page is served; 0 serves none")
     parser.add_argument("--randomize", default="", help="command that prints a layout; {seed} is replaced")
-    parser.add_argument("--rollout", default="", help="command that runs the skill on this world")
+    parser.add_argument("--rollouts", default="", help="command that prints the rollouts on offer as JSON: "
+                        'a list of {"label": text for the dropdown, "command": [program, argument, ...]}')
     parser.add_argument("--title", default="DFC simulated table")
     args = parser.parse_args(argv)
 
@@ -116,7 +165,9 @@ def main(argv=None) -> int:
     wanted = {"randomize": False, "rollout": False, "stop": False, "quit": False}
     signal.signal(signal.SIGTERM, lambda *_: wanted.update(quit=True))
 
-    viewer = status = seed_box = None
+    offered = Rollouts(args.rollouts)
+    offered.refresh()
+    viewer = status = seed_box = picker = None
     buttons = {}
     if args.port:
         import robosimstudio as rss
@@ -129,7 +180,8 @@ def main(argv=None) -> int:
             status = gui.add_markdown("Idle.")
             seed_box = gui.add_number("Seed", initial_value=int(spec.get("seed", 0)), disabled=True)
             buttons["randomize"] = gui.add_button("Randomize scene", disabled=not args.randomize)
-            buttons["rollout"] = gui.add_button("Simulate rollout", disabled=not args.rollout)
+            picker = gui.add_dropdown("Skill", options=offered.labels or (NO_SKILL,))
+            buttons["rollout"] = gui.add_button("Simulate rollout", disabled=not offered.labels)
             buttons["stop"] = gui.add_button("Stop rollout", disabled=True)
         # A viser callback runs on viser's thread. It only raises a flag; the loop below acts on it.
         for name, button in buttons.items():
@@ -161,6 +213,7 @@ def main(argv=None) -> int:
 
     def finished(kind: str, code: int, last: str) -> None:
         if kind == "rollout":
+            last = CLOCK.sub("", last)
             say(f"Rollout ended. {last}" if code == 0 else f"Rollout failed (exit {code}). {last}")
             return
         try:
@@ -196,8 +249,15 @@ def main(argv=None) -> int:
                     randomize()
             if wanted["rollout"]:
                 wanted["rollout"] = False
-                if not job.running and args.rollout:
-                    job.start("rollout", shlex.split(args.rollout))
+                command = offered.command(picker.value) if picker is not None else None
+                if not job.running and command:
+                    job.start("rollout", command)
+            if picker is not None and offered.changed():
+                # Skills saved since the page was built. Keep the selection when it is still on offer.
+                labels = offered.labels or (NO_SKILL,)
+                chosen = picker.value
+                picker.options = labels
+                picker.value = chosen if chosen in labels else labels[0]
             if wanted["stop"]:
                 wanted["stop"] = False
                 job.stop()
@@ -210,7 +270,7 @@ def main(argv=None) -> int:
                 busy = job.running
                 buttons["stop"].disabled = not (busy and job.kind == "rollout")
                 buttons["randomize"].disabled = busy or not args.randomize
-                buttons["rollout"].disabled = busy or not args.rollout
+                buttons["rollout"].disabled = busy or not offered.labels
 
             began = time.perf_counter()
             if viewer is None or viewer.should_step():

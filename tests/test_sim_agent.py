@@ -312,3 +312,55 @@ def test_the_agent_can_look_at_earlier_rollouts_of_the_same_task_only(store):
     for launch in (later, other, "../x"):
         with pytest.raises(ValueError):
             workspace.call("frame", camera="static_left", launch=launch)
+
+
+def test_the_page_offers_the_rollouts_a_command_lists(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(tower_world.CLIENT))
+    from dfc_sim_world.server import Rollouts
+
+    listing = tmp_path / "offer.json"
+    listing.write_text(json.dumps([{"label": "assemble · live library", "command": ["run", "--skills", "assemble"]}]))
+    offered = Rollouts(f"{sys.executable} -c \"print(open(r'{listing}').read())\"")
+    assert offered.labels == () and not offered.changed()
+    offered.refresh()
+    assert offered.changed() and not offered.changed()            # told once, then quiet
+    assert offered.command("assemble · live library") == ["run", "--skills", "assemble"]
+    assert offered.command("gone") is None
+    listing.write_text("not json")
+    offered.refresh()
+    assert offered.labels == ("assemble · live library",)         # a failed look keeps the last offer
+
+
+def test_a_simulated_rollout_can_take_its_skills_from_another_runtime(tmp_path):
+    import importlib.util
+    import sqlite3
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "sim_tower", Path(__file__).resolve().parents[1] / "scripts/sim_tower.py")
+    sim_tower = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sim_tower)
+    for name in ("live", "refined"):
+        runtime = tmp_path / name
+        (runtime / "calibrations").mkdir(parents=True)
+        (runtime / "calibrations/rig.json").write_text(name)
+        (runtime / "agent/designs").mkdir(parents=True)
+        for prompt in ("system_prompt.txt", "reviewer_prompt.txt"):
+            (runtime / "agent" / prompt).write_text(name)
+        for store in ("designs.sqlite3", "simulations.sqlite3"):
+            with sqlite3.connect(runtime / "agent/designs" / store) as db:
+                db.execute("CREATE TABLE origin (name TEXT)")
+                db.execute("INSERT INTO origin VALUES (?)", (name,))
+
+    def origin(runtime):
+        with sqlite3.connect(runtime / "agent/designs/designs.sqlite3") as db:
+            return db.execute("SELECT name FROM origin").fetchone()[0]
+
+    private = sim_tower.prepare(tmp_path / "root", tmp_path / "live")
+    assert origin(private) == "live"
+    private = sim_tower.prepare(tmp_path / "root", tmp_path / "live", True, tmp_path / "refined")
+    assert origin(private) == "refined"                                        # skills from the other runtime
+    assert (private / "calibrations/rig.json").read_text() == "live"           # calibration always from the rig
+    assert (private / "agent/system_prompt.txt").read_text() == "live"
