@@ -1,4 +1,4 @@
-"""Agent Manager. Each browser tab stays on the server it opened from."""
+"""Agent Manager page. ``agent_manager.py`` serves it for one skill server."""
 
 from __future__ import annotations
 
@@ -98,7 +98,12 @@ class SystemPromptView:
             self.dialog.open()
 
 
-def build(server: str, skill: str) -> None:
+def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
+    """The Agent Manager page for the skill server at ``base``.
+
+    ``base`` comes from the service's command line, never from the browser.
+    ``dashboard`` is the dashboard's address when one runs beside this service.
+    """
     ui.add_head_html('<link rel="stylesheet" href="/_dfc/static/stx.css">')
     # NiceGUI caches static URLs for an hour. Pair a new layout with its matching CSS.
     css_version = (Path(__file__).parent / "static/cap.css").stat().st_mtime_ns
@@ -106,20 +111,15 @@ def build(server: str, skill: str) -> None:
     ui.add_head_html('<link rel="stylesheet" href="/_dfc/static/cap_memories.css">')
     summary_version = (Path(__file__).parent / "static/cap_summary.js").stat().st_mtime_ns
     ui.add_head_html(f'<script defer src="/_dfc/static/cap_summary.js?v={summary_version}"></script>')
-    base = skill_panel.inspector_server(server)
     with stx.el("main", "stApp cap"):
         with stx.el("header", "cap-header"):
-            with stx.el("a", "cap-back", href="/"):
-                ui.icon("arrow_back")
-                ui.label("Dashboard")
+            if dashboard:
+                with stx.el("a", "cap-back", href=dashboard):
+                    ui.icon("arrow_back")
+                    ui.label("Dashboard")
             stx.raw("Agent Manager", tag="h1")
-            if base:
-                ui.label(base.removeprefix("http://")).classes("cap-endpoint")
-                state = ui.label("Connecting…").classes("cap-state")
-        if not base:
-            ui.label("This server link has expired. Open Agent Manager from the dashboard.").classes(
-                "cap-notice")
-            return
+            ui.label(base.removeprefix("http://")).classes("cap-endpoint")
+            state = ui.label("Connecting…").classes("cap-state")
         with stx.el("div", "cap-toolbar"):
             with ui.tabs(value="library").props("inline-label no-caps") as tabs:
                 ui.tab("library", "Skill library", icon="folder_open")

@@ -118,7 +118,6 @@ def main(argv: list[str] | None = None) -> None:
     from dual_flexiv_control.viser.service import stop_service as stop_viser
 
     from . import camera_stream
-    from . import cap
     from . import fold
     from . import logic
     from .bus import SessionBus
@@ -179,10 +178,6 @@ def main(argv: list[str] | None = None) -> None:
             pedal.close()
         stop_viser()
         stop_plots()
-
-    @ui.page("/cap", title="Agent Manager · dual-flexiv experiments")
-    def inspector(server: str = "", skill: str = "") -> None:
-        cap.build(server, skill)
 
     @ui.page("/")
     def index() -> None:

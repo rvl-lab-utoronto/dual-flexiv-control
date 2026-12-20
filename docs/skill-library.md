@@ -29,8 +29,11 @@ recorded joint trajectories). The two share a word and nothing else.
 | `wood_reset.py`, `wood_policy.py` | [General reset and one turn of wooden Jenga](wooden-jenga.md) |
 
 `dfc-agent-skills list` prints the local functions with their first docstring line.
-In the dashboard, choose **Agent Manager** beside the skill or profile selector to open the
-selected server in a separate tab. **Skill library** searches launchable skills,
+Agent Manager is its own web service on port 8505 of the rig machine
+(`python -m dual_flexiv_control.dashboard.agent_manager --server http://127.0.0.1:28100`,
+user unit `deploy/dfc-agent-manager.service`). It shows the skill server named on its
+command line and keeps its address when the dashboard restarts. In the dashboard,
+**Agent Manager** beside the skill or profile selector opens it in a separate tab. **Skill library** searches launchable skills,
 helper functions and filenames. Select a function to jump to its definition or
 a filename to read from the top. The viewer shows the full Python file from the
 commit loaded by that server. Local edits appear only after the server loads a

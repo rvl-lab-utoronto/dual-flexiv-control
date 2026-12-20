@@ -1,0 +1,17 @@
+[Unit]
+Description=DFC Agent Manager (skill library, agent, reviewer and sim agent pages), port 8505
+# Its own process: it reads the skill server over HTTP and the runtime folder,
+# and keeps its address when the dashboard restarts.
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+Environment=PYTHONPATH=%h/dual-flexiv-control/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/dual-flexiv-control/.venv/bin/python -m dual_flexiv_control.dashboard.agent_manager --server http://127.0.0.1:28100 --host 0.0.0.0 --port 8505 --dashboard-port 8504
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

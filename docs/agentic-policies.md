@@ -965,7 +965,8 @@ servers the decision client indexes that private snapshot locally before contact
 the model. Recalled notes can appear in the local transcript. Verify observations
 against current readings. Never store credentials or commands.
 
-Open **Agent Manager → Active run** in the dashboard to follow the session,
+Open **Agent Manager → Active run** (port 8505, or the dashboard's Agent Manager
+button) to follow the session,
 tool calls, check results and queued steps. When idle, Agent Manager lists
 saved skills by profile. The controller context includes fields that the agent
 can query but does not automatically receive.

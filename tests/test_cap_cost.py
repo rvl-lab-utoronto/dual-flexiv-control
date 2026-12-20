@@ -176,10 +176,9 @@ def test_active_run_cost_follows_local_launch_and_hides_unrelated_data(client, t
     status = {"serving_backend": "dfc-skill-server", "runtime_dir": str(transcript.path.parents[2]),
               "current": item}
     polls = []
-    monkeypatch.setattr(cap.skill_panel, "inspector_server", lambda key: "http://localhost:28100")
     monkeypatch.setattr(cap.skill_panel, "get", lambda *args, **kwargs: (200, status))
     monkeypatch.setattr(cap.ui, "timer", lambda interval, poll: polls.append(poll))
-    cap.build("server", "")
+    cap.build("http://localhost:28100", "")
     tabs, = [element for element in client.elements.values() if isinstance(element, cap.ui.tabs)]
     tabs.set_value("run")
     poll, = polls

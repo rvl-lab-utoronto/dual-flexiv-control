@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-import secrets
+import os
 import urllib.error
 import urllib.request
 from http.client import HTTPException
@@ -34,9 +34,9 @@ log = logging.getLogger(__name__)
 START_HINT = "clients/dfc_skill_server/serve.sh start"
 POLL_S = 1.0
 
-# Only allow inspection of endpoints selected by the dashboard. Never take a
-# host, port or arbitrary request URL from the browser on the inspector page.
-_servers: dict[str, str] = {}
+# The Agent Manager is its own service (``agent_manager.py``) on this host.
+AGENT_MANAGER_PORT_ENV = "DFC_AGENT_MANAGER_PORT"
+AGENT_MANAGER_PORT = 8505
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -49,18 +49,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _http = urllib.request.build_opener(_NoRedirect)
 
 
-def inspector_url(base: str, skill: str | None) -> str:
-    key = next((k for k, v in _servers.items() if v == base), None)
-    if key is None:
-        if len(_servers) >= 128:
-            _servers.pop(next(iter(_servers)))
-        key = secrets.token_urlsafe(16)
-        _servers[key] = base
-    return "/cap?" + urlencode({"server": key, "skill": skill or ""})
+def sibling_url(port: int, query: dict | None = None) -> str:
+    """Another service on this machine, under the name the browser used to reach this page."""
+    try:
+        url = ui.context.client.request.url
+    except RuntimeError:  # built outside a page request
+        url = None
+    host = getattr(url, "hostname", None) or "localhost"
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = "https" if getattr(url, "scheme", "http") == "https" else "http"
+    return f"{scheme}://{host}:{int(port)}/" + ("?" + urlencode(query) if query else "")
 
 
-def inspector_server(key: str) -> str | None:
-    return _servers.get(key)
+def agent_manager_url(skill: str | None) -> str:
+    port = int(os.environ.get(AGENT_MANAGER_PORT_ENV) or AGENT_MANAGER_PORT)
+    return sibling_url(port, {"skill": skill} if skill else None)
 
 
 def _t(text: object) -> str:
@@ -377,9 +381,10 @@ class SkillPanel:
             )
         with cols[2]:
             stx.link_button(
-                "Agent Manager", inspector_url(self.base, selected), key="cap_inspector",
+                "Agent Manager", agent_manager_url(selected), key="cap_inspector",
                 icon="open_in_new", help="Open policy and skill source, agent memories and the live run "
-                "for this server in a new tab.",
+                "in a new tab. Agent Manager is its own service and shows the skill server it was "
+                "started for.",
             )
         if self.reachable is None:
             stx.caption(":gray[Skill server · checking…]")

@@ -43,7 +43,13 @@ def client(monkeypatch):
         client.delete()
 
 
-def test_link_belongs_to_the_selected_server_and_preserves_skill(client):
+def _at(client, host):
+    """As if the browser had reached this page under ``host``."""
+    client._request = SimpleNamespace(url=SimpleNamespace(hostname=host, scheme="http"))
+
+
+def test_dashboard_link_opens_the_agent_manager_service_on_the_same_host(client, monkeypatch):
+    _at(client, "rig.example.ts.net")
     panel = skill_panel.SkillPanel(SimpleNamespace(task_name=None))
     panel.point_at("selected-server", 28101)
     panel.catalog, panel.reachable, panel.choice = CATALOG, True, "wave"
@@ -51,13 +57,47 @@ def test_link_belongs_to_the_selected_server_and_preserves_skill(client):
     link, = [e for e in client.elements.values() if e.tag == "a" and "href" in e.props]
     assert any("Agent Manager" in e.content for e in link if isinstance(e, nicegui.ui.html))
     url = urlsplit(link.props["href"])
-    assert url.path == "/cap" and link.props["target"] == "_blank"
-    assert BASE not in url.query and "selected-server" not in url.query
-    query = parse_qs(url.query)
-    assert query["skill"] == ["wave"]
-    panel.point_at("another-server", 28102)
-    assert skill_panel.inspector_server(query["server"][0]) == BASE
-    assert skill_panel.inspector_server("http://arbitrary-host:1234") is None
+    assert link.props["target"] == "_blank"
+    assert (url.scheme, url.hostname, url.port, url.path) == ("http", "rig.example.ts.net", 8505, "/")
+    # The skill server's address never travels through the browser.
+    assert parse_qs(url.query) == {"skill": ["wave"]}
+    monkeypatch.setenv(skill_panel.AGENT_MANAGER_PORT_ENV, "9001")
+    _at(client, "::1")
+    assert skill_panel.agent_manager_url(None) == "http://[::1]:9001/"
+
+
+def test_agent_manager_service_takes_its_server_from_the_command_line_only(client, monkeypatch):
+    from dual_flexiv_control.dashboard import agent_manager
+
+    args = agent_manager.parse_args(["--server", "http://127.0.0.1:28100/"])
+    assert (args.server, args.host, args.port, args.dashboard_port) == ("http://127.0.0.1:28100", "127.0.0.1", 8505, None)
+    for bad in ("127.0.0.1:28100", "https://127.0.0.1:28100", "http://127.0.0.1", "http://u:p@host:1",
+                "http://host:1/status", "http://host:1?x=1", "http://host:notaport"):
+        with pytest.raises(SystemExit):
+            agent_manager.parse_args(["--server", bad])
+
+    pages = {}
+    served = {}
+    monkeypatch.setattr(nicegui.ui, "page", lambda path, **kw: lambda fn: pages.setdefault(path, fn))
+    monkeypatch.setattr(nicegui.ui, "run", lambda **kw: served.update(kw))
+    monkeypatch.setattr(nicegui.app, "add_static_files", lambda *a, **kw: None)
+    monkeypatch.setattr(cap.ui, "timer", lambda *a, **kw: None)
+    agent_manager.main(["--server", "http://127.0.0.1:28100", "--host", "0.0.0.0", "--dashboard-port", "8504"])
+    assert (served["host"], served["port"], served["reload"]) == ("0.0.0.0", 8505, False)
+    assert set(pages) == {"/"}
+    _at(client, "rig.example.ts.net")
+    pages["/"](skill="wave")
+    back, = [e for e in client.elements.values() if e.tag == "a" and "cap-back" in e.classes]
+    assert back.props["href"] == "http://rig.example.ts.net:8504/"
+    assert any(getattr(e, "text", "") == "127.0.0.1:28100" for e in client.elements.values())
+
+
+def test_the_dashboard_does_not_serve_the_agent_manager_page():
+    from dual_flexiv_control.dashboard import launch
+    import inspect
+
+    source = inspect.getsource(launch)
+    assert "/cap" not in source and "import cap" not in source
 
 
 def test_run_can_select_a_task_only_profile_alongside_legacy_skills(client, monkeypatch):
