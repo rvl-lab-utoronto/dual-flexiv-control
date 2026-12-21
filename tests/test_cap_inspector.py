@@ -985,3 +985,28 @@ def test_truncated_response_distinguishes_partial_tool_from_earlier_completed_ca
     assert "<design>" not in html and "<script>" not in html
     response["content"] = []
     assert "Output token limit reached." in format_call(call)
+
+
+def test_saved_skills_are_listed_under_their_task(client, monkeypatch):
+    catalog = {**PROFILE_CATALOG, "profiles": [{"name": "reset", "task": "reset"}, {"name": "stack", "task": "stack"}]}
+    saved = {"reset": {"scan": {"revision": 2, "summary": "Find blocks"}, "sweep": {"revision": 1, "summary": "Clear"}},
+             "stack": {"place": {"revision": 5, "summary": "Find a gap"}},
+             "retired": {"old": {"revision": 1, "summary": "Find nothing"}}}
+    status = {**STATUS, "library": catalog["library"], "catalog_digest": catalog["digest"], "saved_skills": saved}
+    monkeypatch.setattr(skill_panel, "get", lambda base, path: (200, catalog))
+    view = cap_library.LibraryView(BASE, "reset")
+    monkeypatch.setattr(view.editor, "reveal_line", lambda line: None)
+    asyncio.run(view.update(status))
+
+    def rows():
+        return [e.text for e in view.nav.descendants() if isinstance(e, nicegui.ui.label)]
+
+    # Only the task in view is open; the others show how many skills they hold.
+    # Skills saved for a profile the library no longer has keep their own group.
+    assert rows() == ["Tasks · 2", "reset", "2", "scan · v2", "sweep · v1", "stack", "1",
+                      "Saved skills · retired", "old · v1"]
+    view.search.set_value("find")
+    assert rows() == ["Tasks · 2", "reset", "2", "scan · v2", "stack", "1", "place · v5",
+                      "Saved skills · retired", "old · v1"]
+    view.search.set_value("reset")
+    assert rows() == ["Tasks · 1", "reset", "2"]

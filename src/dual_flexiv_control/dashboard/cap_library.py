@@ -255,12 +255,15 @@ class LibraryView:
         self.profiles = profiles
         return True
 
-    def _row(self, name: Selection, icon: str, kind: str) -> None:
+    def _row(self, name: Selection, icon: str, kind: str, saved: int = 0) -> None:
         active = name == self.selection
         with stx.el("button", f"cap-row {kind}" + (" selected" if active else ""),
                     type="button", aria_pressed=str(active).lower()) as button:
             ui.icon(icon)
             ui.label(f"{name[1]} · v{self.saved[name]['revision']}" if isinstance(name, tuple) else name)
+            if saved:
+                ui.label(str(saved)).classes("cap-row-count").props(
+                    f'title="{saved} saved skill{"" if saved == 1 else "s"}"')
         button.on("click", partial(self.select, name))
 
     def _list(self) -> None:
@@ -269,25 +272,38 @@ class LibraryView:
         def matches(entry: dict) -> bool:
             return query in " ".join([entry["name"], entry.get("file", ""), entry.get("summary") or ""]).casefold()
 
-        profiles = [e for e in self.profiles.values() if matches(e)]
+        def hits(items: list) -> list:
+            return [key for key, entry in items if query in f"{key[1]} {entry['summary'] or ''}".casefold()]
+
+        # A task's saved skills are its contents: they are listed under it, for the task in view or a search.
+        by_task: dict[str, list] = {}
+        for key, entry in self.saved.items():
+            by_task.setdefault(key[0], []).append((key, entry))
+        viewing = self.selection[0] if isinstance(self.selection, tuple) else self.selection
+        tasks_shown = []
+        for entry in self.profiles.values():
+            items = by_task.pop(entry["name"], [])
+            found = hits(items) if query else [key for key, _ in items] if entry["name"] == viewing else []
+            if matches(entry) or found:
+                tasks_shown.append((entry["name"], len(items), found))
+        # Skills saved for a profile the library no longer has.
+        orphans = [(profile, hits(items)) for profile, items in by_task.items()]
+        orphans = [(profile, found) for profile, found in orphans if found]
         skills = [e for e in self.catalog.get("skills", []) if matches(e)]
         helpers = [e for e in self.catalog.get("helpers", []) if matches(e)]
         files = [f for f in self.files if query in f.casefold() or any(e["file"] == f for e in helpers)]
         self.nav.clear()
         with self.nav:
-            if profiles:
-                ui.label(f"Policies · {len(profiles)}").classes("cap-kicker")
-                for entry in profiles:
-                    self._row(entry["name"], "account_tree", "policy")
-            group = None
-            for key, entry in self.saved.items():
-                profile, name = key
-                if query not in f"{profile} {name} {entry['summary'] or ''}".casefold():
-                    continue
-                if group != profile:
-                    ui.label(f"Saved skills · {profile}").classes("cap-kicker")
-                    group = profile
-                self._row(key, "bookmark", "skill")
+            if tasks_shown:
+                ui.label(f"Tasks · {len(tasks_shown)}").classes("cap-kicker")
+                for name, count, found in tasks_shown:
+                    self._row(name, "account_tree", "policy", saved=count)
+                    for key in found:
+                        self._row(key, "bookmark", "skill nested")
+            for profile, found in orphans:
+                ui.label(f"Saved skills · {profile}").classes("cap-kicker")
+                for key in found:
+                    self._row(key, "bookmark", "skill")
             if skills:
                 ui.label(f"Launchable skills · {len(skills)}").classes("cap-kicker")
                 for entry in skills:
@@ -299,7 +315,7 @@ class LibraryView:
                     for entry in helpers:
                         if entry["file"] == filename:
                             self._row(entry["name"], "functions", "helper")
-            if group is None and not profiles and not skills and not files:
+            if not tasks_shown and not orphans and not skills and not files:
                 ui.label("No matches" if query else "Empty library").classes("cap-muted")
 
     def _describe(self, entry: dict) -> ui.label | None:

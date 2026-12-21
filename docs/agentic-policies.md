@@ -657,10 +657,12 @@ agent="$HOME/dfc-agent/decision-venv"
 # --model also accepts anthropic:<model-id> and openai:<model-id>.
 ```
 
-Open **Agent Manager → Skill library** and choose a saved skill to read its
-Python source or ordered steps. **Latest** follows edits. Choose a specific
-revision to keep it on screen. Under **Policies**, a profile such as
-`jenga_reset` shows its committed definition, including fixed arguments.
+Open **Agent Manager → Skill library**. Under **Tasks**, a profile such as
+`jenga_reset` shows its committed definition, including fixed arguments, and
+the number beside it counts its saved skills. Selecting the task lists them
+under it; a search lists every match under its task. Choose a saved skill to
+read its Python source or ordered steps. **Latest** follows edits. Choose a
+specific revision to keep it on screen.
 When the server is local, the task YAML is also available from the
 dashboard's checkout.
 
@@ -1144,7 +1146,7 @@ the simulation projects. It is this profile's rows in
 `runtime/agent/designs/designs.sqlite3` and `simulations.sqlite3`, beside the
 rows of other tasks.
 
-In the Agent Manager's **Skill library** tab, select the task under Policies and
+In the Agent Manager's **Skill library** tab, select the task under Tasks and
 open **Skill bank** (a saved skill's page has the same button). It shows the
 task's live bank and its snapshots:
 
