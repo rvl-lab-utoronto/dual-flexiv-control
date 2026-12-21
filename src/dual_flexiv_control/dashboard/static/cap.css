@@ -516,6 +516,8 @@
 }
 
 /* Skill bank: the live bank of one task and its saved snapshots. */
+.cap-detail .cap-bank { flex: 1; min-height: 0; overflow-y: auto; padding: 0.4rem 1.3rem 1.3rem; }
+.cap .cap-design-meta .cap-open-bank { color: var(--accent) !important; }
 .cap-bank-body { max-width: 60rem; }
 .cap-bank-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; margin: 1rem 0 0.4rem; }
 .cap-bank-form .q-field { width: 15rem; }

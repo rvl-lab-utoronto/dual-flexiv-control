@@ -16,7 +16,7 @@ import yaml
 from nicegui import run, ui
 
 from ..review_status import private_directory
-from . import skill_panel, stx, tasks
+from . import cap_bank, skill_panel, stx, tasks
 from .session import _runtime_dir
 
 Selection = str | tuple[str, str]  # Catalog name or (profile, saved skill).
@@ -141,6 +141,7 @@ class LibraryView:
         self.entries: dict[str, dict] = {}
         self.saved: dict[tuple[str, str], dict] = {}
         self.files: list[str] = []
+        self.status: dict = {}
         self.revision = self.loaded = None
         self._design_meta: dict = {}
         self.version: int | None = None  # None follows the latest saved revision.
@@ -168,6 +169,8 @@ class LibraryView:
             self.message = ui.label().classes("cap-muted")
             self.editor = ui.codemirror(language="Python", theme="githubDark").classes("cap-source")
             self.editor.disable()
+            # A task's saved skills, notes and reviews: save them, start the task over, or put a snapshot back.
+            self.bank = cap_bank.BankView(base)
             self._message("Loading library…")
 
     def _message(self, text: str) -> None:
@@ -175,6 +178,7 @@ class LibraryView:
         self.message.set_visibility(bool(text))
         self.filebar.set_visibility(not text)
         self.editor.set_visibility(not text)
+        self.bank.panel.set_visibility(False)
 
     def focus(self, selection: Selection, version: int | None = None) -> None:
         self.search.set_value("")
@@ -182,6 +186,9 @@ class LibraryView:
         self._focus = True
 
     async def update(self, status: dict) -> None:
+        self.status = status
+        if self.bank.panel.visible and self.selection in self.profiles:
+            await self.bank.update(status, self.selection)
         local = local_runtime(self.base, status)
         if self._local != local:
             self._local = local
@@ -416,7 +423,8 @@ class LibraryView:
         files = _policy_files(self.base, entry)
         if self._local:
             files["Prompt source"] = Path(_runtime_dir()) / "agent/system_prompt.txt"
-        if self.part not in files:
+        parts = ("Profile", *files, *([cap_bank.PART] if self._local else []))
+        if self.part not in parts:
             self.part = "Profile"
         self._describe(entry).classes("cap-profile-summary")
         with self.description:
@@ -426,9 +434,17 @@ class LibraryView:
                     ui.button("Edit task prompt", icon="edit",
                               on_click=partial(self._edit_prompt, name, entry["task"])).props(
                         "flat dense no-caps").classes("cap-edit-prompt")
-                for part in ("Profile", *files):
+                for part in parts:
                     ui.button(part, on_click=partial(self.select, name, part=part)).props(
                         "flat dense no-caps").classes("is-selected" if part == self.part else "")
+        if self.part == cap_bank.PART:
+            self.loaded = None
+            self._message("")
+            self.filebar.set_visibility(False)
+            self.editor.set_visibility(False)
+            self.bank.panel.set_visibility(True)
+            await self.bank.update(self.status, name)
+            return
         if self.part in files:
             path = files[self.part]
             request = self._request
@@ -500,6 +516,10 @@ class LibraryView:
                 options = {0: f"Latest · v{latest}", **{n: f"v{n}" for n in range(latest, 0, -1)}}
                 ui.select(options, value=self.version or 0, on_change=pick).props(
                     "outlined dense options-dense aria-label='Skill version'").classes("cap-version")
+                if self._local and profile in self.profiles:
+                    ui.button(cap_bank.PART, icon="inventory_2",
+                              on_click=partial(self.select, profile, part=cap_bank.PART)).props(
+                        "flat dense no-caps").classes("cap-open-bank")
         if cached:
             return
         data = await self._fetch(f"/profiles/{quote(profile, safe='')}/designs/{quote(skill, safe='')}"

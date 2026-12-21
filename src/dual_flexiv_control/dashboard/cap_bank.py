@@ -12,9 +12,16 @@ from nicegui import run, ui
 
 from .. import skill_snapshots
 from . import skill_panel, stx
-from .cap_library import local_runtime
 from .session import _runtime_dir
 from .stx import esc
+
+PART = "Skill bank"  # The part of a task's page in the Skill library that shows this view.
+
+
+def local_runtime(base: str, status: dict) -> bool:
+    from .cap_library import local_runtime as local
+
+    return local(base, status)
 
 
 def _when(t) -> str:
@@ -87,15 +94,19 @@ def act(base: str, profile: str, action: str, **arguments) -> dict:
 
 
 class BankView:
-    def __init__(self, base: str, profile: str = "") -> None:
+    """The skill bank of one task, shown inside the Skill library when that task's bank is opened."""
+
+    def __init__(self, base: str) -> None:
         self.base = base
-        self.asked = profile
+        self.profile: str | None = None
         self.signature = None
         self.shown: dict | None = None
         self._pending = None
-        with stx.el("div", "cap-review-picker") as self.actions:
-            self.picker = ui.select([], label="Task").props('outlined dense aria-label="Task"')
-            self.picker.on_value_change(self._forget)
+        self.panel = stx.el("div", "cap-bank")
+        with self.panel:
+            self._build()
+
+    def _build(self) -> None:
         self.note = ui.label().classes("cap-sim-note")
         with stx.el("div", "cap-bank-body") as self.body:
             stx.raw("<h3>Live bank</h3><p>Everything the loop has learned for this task: the saved skills with "
@@ -122,11 +133,6 @@ class BankView:
                 ui.button("Cancel", on_click=self.dialog.close).props("flat no-caps")
                 self.confirm = ui.button("Confirm", on_click=self._confirmed).props("unelevated no-caps")
 
-    def _forget(self) -> None:
-        self.signature = None
-        self.label.set_value("")
-        self.text.set_value("")
-
     def _typed(self) -> None:
         self._enable()
 
@@ -139,27 +145,19 @@ class BankView:
         # A bank that is already saved needs no new label to be emptied.
         self.fresh.set_enabled(not empty and (saved or labelled) and not (shown and shown["blocked"]))
 
-    async def update(self, status: dict) -> None:
+    async def update(self, status: dict, profile: str) -> None:
+        if profile != self.profile:
+            self.profile, self.signature, self.shown = profile, None, None
+            self.label.set_value("")
+            self.text.set_value("")
+            self.body.set_visibility(False)
+            self.note.set_text("Reading the skill bank…")
+        self._status = status
         if not local_runtime(self.base, status):
-            self.picker.set_visibility(False)
             self.body.set_visibility(False)
             self.note.set_text("Skill banks are managed on the local DFC server.")
             return
-        names = {*(status.get("skills") or []), *(status.get("saved_skills") or {})}
-        saved = sorted(name for name in (status.get("saved_skills") or {}) if isinstance(name, str))
-        profiles = sorted(name for name in names if isinstance(name, str) and name)
-        selected = self.picker.value
-        if profiles != list(self.picker.options):
-            recent = [(status.get(key) or {}).get("profile") for key in ("current", "last_run")]
-            value = next((name for name in (selected, self.asked, *recent, *saved, *profiles) if name in profiles),
-                         None)
-            self.picker.set_options(profiles, value=value)
-            selected = value
-        self.picker.set_visibility(bool(profiles))
-        if not selected:
-            self.body.set_visibility(False)
-            self.note.set_text("No task is available in the skill library.")
-            return
+        selected = profile
         try:
             shown = await run.io_bound(view, self.base, selected)
         except skill_snapshots.Refused as exc:
@@ -170,7 +168,7 @@ class BankView:
         except (OSError, ValueError, KeyError, TypeError):
             self.note.set_text("Cannot read the skill bank. Retrying…")
             return
-        if selected != self.picker.value:
+        if selected != self.profile:
             return
         running = (status.get("current") or {}).get("profile") == selected
         shown["blocked"] = ("This task is running. Stop the run before changing its bank." if running else
@@ -228,7 +226,7 @@ class BankView:
                     button.set_enabled(not is_live and not shown["blocked"])
 
     async def _run(self, action: str, done: str, **arguments) -> None:
-        profile = self.picker.value
+        profile = self.profile
         for control in (self.save, self.fresh, self.confirm):
             control.disable()
         try:
@@ -245,6 +243,8 @@ class BankView:
             self.confirm.enable()
             self.signature = None
             self._enable()
+        if profile == self.profile:
+            await self.update(self._status, profile)
 
     async def _save(self) -> None:
         await self._run("save", "Saved as “{label}”.", label=self.label.value or "", note=self.text.value or "")

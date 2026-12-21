@@ -1146,8 +1146,9 @@ the simulation projects. It is this profile's rows in
 `runtime/agent/designs/designs.sqlite3` and `simulations.sqlite3`, beside the
 rows of other tasks.
 
-The Agent Manager's **Skill bank** tab shows the live bank of the chosen task and
-its snapshots:
+In the Agent Manager's **Skill library** tab, select the task under Policies and
+open **Skill bank** (a saved skill's page has the same button). It shows the
+task's live bank and its snapshots:
 
 - **Save a copy** writes a snapshot under a label.
 - **Save and start fresh** saves, then removes the task's rows. The next run of

@@ -11,7 +11,6 @@ from pathlib import Path
 from nicegui import run, ui
 
 from . import skill_panel, stx
-from .cap_bank import BankView
 from .cap_conversation import ConversationView, _last_transcript, decision_cost, transcript_path
 from .cap_library import LibraryView, Selection, local_runtime, read_system_prompt, save_system_prompt
 from .cap_memories import MemoriesView
@@ -125,7 +124,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             with ui.tabs(value="library").props("inline-label no-caps") as tabs:
                 ui.tab("library", "Skill library", icon="folder_open")
                 ui.tab("memories", "Memories", icon="bookmarks")
-                ui.tab("bank", "Skill bank", icon="inventory_2")
                 ui.tab("run", "Active run", icon="timeline")
                 ui.tab("agent", "Agent", icon="forum")
                 ui.tab("reviewer", "Reviewer", icon="fact_check")
@@ -160,9 +158,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
                 sim = SimView(base)
                 with sim.actions:
                     sim_prompt = SystemPromptView(base, sim=True)
-            with stx.el("section", "cap-card cap-reviews cap-bank") as bank_panel:
-                bank = BankView(base, skill)
-            bank_panel.bind_visibility_from(tabs, "value", value="bank")
             sim_panel.bind_visibility_from(tabs, "value", value="sim")
             reviews_panel.bind_visibility_from(tabs, "value", value="reviewer")
             library_panel.bind_visibility_from(tabs, "value", value="library")
@@ -234,9 +229,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             elif tab == "memories":
                 source.set_visibility(False)
                 await memories.update(status)
-            elif tab == "bank":
-                source.set_visibility(False)
-                await bank.update(status)
             elif show_run:
                 cost_html = ""
                 if local_runtime(base, status):
