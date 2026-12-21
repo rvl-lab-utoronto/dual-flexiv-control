@@ -519,6 +519,11 @@ def _checkpoint(data, send_images, *, opening=False):
                 "Open a launch_id for the full review.")
     if context.get("task_arguments"):
         prompt["task_arguments"] = context["task_arguments"]
+    if context.get("design_session"):
+        # No rig is under this session: the host says what a choice and a design call do instead.
+        prompt["design_session"] = context["design_session"]
+    if context.get("trials"):
+        prompt["trials"] = context["trials"]
     if _replay_available(data, send_images):
         if context.get("replay"):
             prompt["replay"] = context["replay"]

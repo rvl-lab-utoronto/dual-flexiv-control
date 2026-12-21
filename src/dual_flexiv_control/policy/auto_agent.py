@@ -16,8 +16,11 @@ from .. import agent_profiles
 log = logging.getLogger(__name__)
 
 
-def _command(directory: Path, launch_id: str) -> tuple[str, list[str]] | None:
-    """Read only the local attachment settings. The agent resolves its own credentials."""
+def _command(directory: Path, launch_id: str, socket: Path | None = None) -> tuple[str, list[str]] | None:
+    """Read only the local attachment settings. The agent resolves its own credentials.
+
+    ``socket`` is where the decision channel listens when it is not this directory's own.
+    """
     config = directory / "auto-attach.yaml"
     if not config.is_file():
         return None
@@ -35,7 +38,7 @@ def _command(directory: Path, launch_id: str) -> tuple[str, list[str]] | None:
     alias = profile["agent"] if profile else settings.get("agent")
     if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias):
         raise ValueError("invalid agent alias")
-    socket = directory / "agent.sock"
+    socket = socket or directory / "agent.sock"
     if not socket.is_socket():
         raise FileNotFoundError("no local decision socket")
     executable = Path(os.environ.get("DFC_AGENT_BIN", "~/dfc-agent/decision-venv/bin/dfc-agent"))

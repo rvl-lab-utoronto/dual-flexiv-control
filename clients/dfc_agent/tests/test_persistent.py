@@ -291,6 +291,16 @@ def graded_offer(marks, **kwargs):
     return data
 
 
+def test_a_design_session_checkpoint_carries_the_test_set_result():
+    """With no rig under the session, the host's own account of it and the last trials reach the model."""
+    data = offer(tools=DESIGN_TOOLS)
+    assert not {"design_session", "trials"} & json.loads(persistent._checkpoint(data, False)[0]["text"]).keys()
+    trials = [{"skill": "build", "status": "finished", "passed": 3, "layouts": 97, "before": {"passed": 1}}]
+    data["context"].update(design_session="No robot is under you.", trials=trials)
+    prompt = json.loads(persistent._checkpoint(data, False)[0]["text"])
+    assert prompt["design_session"] == "No robot is under you." and prompt["trials"] == trials
+
+
 def test_review_is_its_own_field_and_names_no_priority_or_plan():
     data = graded_offer("correctness 1/5, robustness 4/5")
     note = data["context"]["memories"][0]

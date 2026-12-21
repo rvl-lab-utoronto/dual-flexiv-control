@@ -226,6 +226,12 @@ class TableBackend:
             reply["data"] = data.tobytes()
         return reply
 
+    def picture(self, name: str) -> np.ndarray:
+        """The newest frame of one camera stream, shaped as the interface declares it."""
+        declared = self.interface["streams"][name]
+        data = self.samples(name, 1, payload=True)["data"]
+        return np.frombuffer(data, dtype=declared["dtype"]).reshape(declared["shape"])
+
     def serve(self, message: dict) -> dict:
         """The reply to one ``backend`` message of a check (see ``dfc_skill_server.backend_sim``)."""
         op = message.get("op")

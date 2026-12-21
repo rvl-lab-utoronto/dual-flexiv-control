@@ -958,6 +958,65 @@ robot model's. `robot.scene_depth()` answers that it has no shot, and
 `robot.image` has no per-row camera copies: a skill reads cameras through
 `robot.sensors` or `robot.stream`.
 
+#### Design sessions
+
+`scripts/sim_design.py` lets an agent improve a task's saved skills with no
+robot, no session and no simulated table under it. The agent is never in the
+loop of a simulated run: it edits a skill, the skill as saved is tried on the
+test set with no agent, and the agent is shown the result.
+
+```bash
+scripts/sim_design.py --profile jenga_tower_bimanual --minutes 60
+```
+
+The test set is the settled layout of each seed, the ones `scripts/sim_trials.py`
+uses, the same every time. Nothing judges a change: one that passes fewer
+layouts is saved like any other, and the agent sees that it did.
+
+The agent is the one the runtime's agent profile (or `agent/auto-attach.yaml`)
+names. It attaches as it does to a rollout and has the same tools, which here
+mean:
+
+| Tool | In a design session |
+| --- | --- |
+| `design` | Saves the change, then runs every saved skill the change is part of that is itself no step of another (a change to `edges` runs `build`) on the whole test set. The call returns with the result. |
+| Choosing a skill or a sequence | Runs it on the test set. Nothing is saved. |
+| `check` | Runs a skill or a source on the first layout until a program has sent the rows asked for. Returns what the programs put in `robot.results`, the score and a picture of the table. |
+| `inspect` | With a skill name, its definition. With code it answers that there is no live scene. |
+| `docs`, `source`, notes, the skill bank | As in a rollout. |
+
+For each set the agent is shown:
+
+- how many layouts pass, and which;
+- the last result of the same skill and the best so far, with the layouts
+  newly passing and newly failing;
+- how the trials ended, grouped (endings that differ only in a row number or a
+  distance are one kind), with how each group left the blocks;
+- per program, in how many trials it ran, failed and returned without moving;
+- one example trial of each of the commonest endings, and a picture of those
+  tables at the end.
+
+The same summary is in every later checkpoint under `trials`.
+
+A set of 97 layouts takes two to three minutes with 40 trials at once, and the
+`design` call waits for it. An offer lasts 30 minutes; a set that outlasts its
+offer is carried by the next checkpoint. A newer change calls off a set still
+running. The same programs on the same layouts are never simulated twice: the
+kept result is shown again.
+
+| Where | Holds |
+| --- | --- |
+| `<runtime>/agent/design/system_prompt.txt` | The agent's instructions for a design session. Written with a starting text on the first run; edit it. A rollout's instructions are not used. |
+| `<runtime>/agent/design/transcripts` | The agent's transcripts of design sessions. The Agent tab does not show them yet. |
+| `outputs/sim-trials/piles` | The layouts, by seed. |
+| `outputs/sim-trials/results/<key>` | One set: `summary.json`, each table's log, each table's last picture. |
+| `outputs/sim-trials/history.jsonl` | One line per set shown, which is where "before" and "best" come from. |
+
+Limits: the layouts and the score are the tower task's
+(`real2sim.tower_world`), so only that task has a test set. A sequence with a
+skill of the library in it is not run. The agent cannot run read-only code on a
+scene; it measures through `robot.results` in a `check`.
+
 #### Bimanual Jenga assembly
 
 Select `jenga_layer_bimanual` on the bimanual rig. Start with three loose wooden

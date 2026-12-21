@@ -27,9 +27,11 @@ import json
 import os
 import re
 import time
+import shutil
+import tempfile
 from contextlib import contextmanager
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -56,6 +58,12 @@ class Setup:
     wall_timeout_s: float = 3600.0
     device: str = "cpu"
     identity: dict = field(default_factory=dict)
+    cancel: str | None = None  # a file whose appearance ends every trial of this set early
+    picture: str | None = None  # the camera stream drawn when a trial ends, for a trial given somewhere to save it
+
+
+class Cancelled(RuntimeError):
+    """The set this trial belongs to was called off."""
 
 
 @contextmanager
@@ -124,9 +132,6 @@ def setup(runtime, profile: str, skill: str, *, image: str, rig: str | None = No
 
     ``definitions`` (see :func:`folder_definitions`) replaces the task's saved skills.
     """
-    from dual_flexiv_control import rig_interface
-
-    from .execute import jsonable
     from .isolated import program_rig
     from .server import SkillServer
 
@@ -152,16 +157,39 @@ def setup(runtime, profile: str, skill: str, *, image: str, rig: str | None = No
                 raise ValueError(f"no skill {name!r} in the folder (it has: {sorted(definitions)})")
             return definitions[name]
 
-    programs = plan(skill, definition)
+    return launch(view, rig_name, entry, runtime, resolution.calibration_path, image=server.agent_image,
+                  profile=profile, **options).of(skill, plan(skill, definition))
+
+
+@dataclass
+class Launch:
+    """What the trials of every skill of one launch share: the rig, the task and the worker image."""
+
+    setup: Setup
+
+    def of(self, skill, programs: list) -> Setup:
+        """The trials of one skill: ``programs`` as :func:`plan` lists them."""
+        identity = {**self.setup.identity, "skill": skill,
+                    "programs": [{key: program[key] for key in ("name", "revision", "digest")}
+                                 for program in programs]}
+        return replace(self.setup, programs=list(programs), identity=identity)
+
+
+def launch(view, rig_name: str, entry, runtime, calibration_path, *, image: str, profile: str, **options) -> Launch:
+    """From a launch as the skill server resolved it: ``view`` is its rig as a sandboxed program sees it."""
+    from dual_flexiv_control import rig_interface
+
+    from .execute import jsonable
+
     job = {"rig": rig_name, "sides": list(view.sides), "task": entry.task, "actions": view.layout.action_names,
            "digest": view.skills.digest(), "rate_hz": view.rate_hz, "max_joint_vel": view.max_joint_vel,
            "cameras": list(view.cameras), "depth": entry.stream_names, "parameters": jsonable(view.parameters)}
     interface = rig_interface.load(rig_name, runtime)
-    identity = {"profile": profile, "skill": skill, "rig": rig_name, "interface": interface["digest"],
-                "contract": interface["contract"], "image": server.agent_image,
-                "programs": [{key: program[key] for key in ("name", "revision", "digest")} for program in programs]}
-    return Setup(server.agent_image, job, view.skills.inputs(), interface, resolution.calibration_path,
-                 programs, identity=identity, **options)
+    identity = {"profile": profile, "rig": rig_name, "interface": interface["digest"],
+                "contract": interface["contract"], "image": image}
+    return Launch(Setup(image, job, view.skills.inputs(), interface,
+                        None if calibration_path is None else str(calibration_path), [],
+                        identity=identity, **options))
 
 
 def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
@@ -184,9 +212,13 @@ def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
 
     deadline = time.monotonic() + setup.wall_timeout_s + 120
     worker = sandbox.Worker(setup.image, files, "check", timeout_s=120)
+    messages = 0
     try:
         while True:
             message = worker.receive(deadline - time.monotonic())
+            messages += 1
+            if setup.cancel and not messages % 64 and os.path.exists(setup.cancel):
+                raise Cancelled("the set was called off")
             kind = message.get("type")
             if kind == "model":
                 sandbox.respond_model(worker, model, message)
@@ -202,14 +234,19 @@ def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
         worker.close()
 
 
-def trial(setup: Setup, seed, blocks, log=None) -> dict:
-    """One layout, the skill's programs in order, then the score of what stands."""
+def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
+    """One layout, the skill's programs in order, then the score of what stands.
+
+    ``picture`` is where the table's last look is saved (a JPEG of ``setup.picture``).
+    """
     from dual_flexiv_control.real2sim import tower_world
     from dual_flexiv_control.real2sim.table_backend import TableBackend
 
     started = time.monotonic()
     parameters = setup.job["parameters"]
     result = {"seed": seed, "passed": False, "programs": [], "ended": None}
+    if setup.cancel and os.path.exists(setup.cancel):
+        return {**result, "ended": "cancelled", "cancelled": True, "wall_s": 0.}
     stream = open(log, "wb") if log else None
     backend = None
     try:
@@ -224,6 +261,8 @@ def trial(setup: Setup, seed, blocks, log=None) -> dict:
             before, began = backend.rows, time.monotonic()
             try:
                 report = _run_program(setup, backend, program, home)
+            except Cancelled:
+                raise
             except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
                 report = {"ok": False, "stage": "worker", "error": f"{type(exc).__name__}: {exc}"[:2000]}
             rows = backend.rows - before
@@ -242,6 +281,16 @@ def trial(setup: Setup, seed, blocks, log=None) -> dict:
         result["score"] = tower_world.score(parameters, backend.blocks)
         result["passed"] = bool(result["score"]["tower"])
         result["seconds"] = round(backend.rows / backend.rate_hz, 2)
+        if picture and setup.picture:
+            try:  # a picture is an extra: the trial's result stands without it
+                import cv2
+
+                cv2.imwrite(str(picture), backend.picture(setup.picture)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 80])
+                result["picture"] = str(picture)
+            except Exception as exc:  # noqa: BLE001
+                result["picture_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    except Cancelled:
+        result.update(ended="cancelled", cancelled=True)
     except Exception as exc:  # noqa: BLE001 - one trial's fault is that trial's result
         result["ended"] = f"trial: {type(exc).__name__}: {exc}"[:2000]
     finally:
@@ -290,27 +339,57 @@ def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu"
         return dict(pool.map(one, seeds))
 
 
-def run(setup: Setup, layouts: dict, *, jobs: int, logs=None, on_result=lambda result: None) -> dict:
-    """Every layout's trial, ``jobs`` at a time. Returns the results by seed and the totals."""
+def run(setup: Setup, layouts: dict, *, jobs: int, logs=None, pictures=None, on_result=lambda result: None,
+        stopped=None) -> dict:
+    """Every layout's trial, ``jobs`` at a time. Returns the results by seed and the totals.
+
+    When ``stopped()`` turns true the set is called off: trials end where they are and
+    the summary says ``cancelled``, with only the trials that had finished.
+    """
     started = time.monotonic()
     results = {}
-    if logs is not None:
-        Path(logs).mkdir(parents=True, exist_ok=True)
-    with _one_thread_each(), ProcessPoolExecutor(max_workers=max(1, jobs), mp_context=get_context("spawn")) as pool:
-        futures = {pool.submit(trial, setup, seed, blocks, None if logs is None else str(Path(logs) / f"table-{seed}.log")): seed
-                   for seed, blocks in layouts.items()}
-        for future in as_completed(futures):
-            seed = futures[future]
-            try:
-                result = future.result()
-            except Exception as exc:  # noqa: BLE001 - a lost process is that trial's result
-                result = {"seed": seed, "passed": False, "programs": [], "ended": f"trial: {type(exc).__name__}: {exc}"}
-            results[seed] = result
-            on_result(result)
+    for folder in (logs, pictures):
+        if folder is not None:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="dfc-trials-") if stopped is not None and not setup.cancel else None
+    if scratch:
+        setup = replace(setup, cancel=os.path.join(scratch, "cancel"))
+    cancelled = False
+    try:
+        with _one_thread_each(), ProcessPoolExecutor(max_workers=max(1, jobs), mp_context=get_context("spawn")) as pool:
+            futures = {pool.submit(trial, setup, seed, blocks,
+                                   None if logs is None else str(Path(logs) / f"table-{seed}.log"),
+                                   None if pictures is None else str(Path(pictures) / f"end-{seed}.jpg")): seed
+                       for seed, blocks in layouts.items()}
+            pending = set(futures)
+            while pending:
+                done, pending = wait(pending, timeout=.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    seed = futures[future]
+                    try:
+                        result = future.result()
+                    except CancelledError:
+                        continue
+                    except Exception as exc:  # noqa: BLE001 - a lost process is that trial's result
+                        result = {"seed": seed, "passed": False, "programs": [],
+                                  "ended": f"trial: {type(exc).__name__}: {exc}"}
+                    if result.get("cancelled"):
+                        continue
+                    results[seed] = result
+                    on_result(result)
+                if not cancelled and stopped is not None and stopped():
+                    cancelled = True
+                    Path(setup.cancel).touch()
+                    for future in pending:
+                        future.cancel()
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     wall = time.monotonic() - started
     simulated = sum(result.get("seconds", 0.) for result in results.values())
     passed = sorted(seed for seed, result in results.items() if result["passed"])
-    return {"identity": setup.identity, "trials": len(results), "passed": len(passed), "passed_seeds": passed,
+    return {"identity": setup.identity, "cancelled": cancelled, "of": len(layouts),
+            "trials": len(results), "passed": len(passed), "passed_seeds": passed,
             "failed_seeds": sorted(set(results) - set(passed)), "jobs": jobs,
             "simulated_s": round(simulated, 1), "wall_s": round(wall, 1),
             "times_real_time": round(simulated / wall, 1) if wall else None,
