@@ -1,4 +1,8 @@
-"""Attach one external decision client to an operator-started local rollout."""
+"""Attach one external decision client to an operator-started local rollout.
+
+The agent switch (``agent_loop``) is followed for the whole rollout: on attaches the
+agent at the next hold, off ends it and leaves the rollout holding.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +12,11 @@ from pathlib import Path
 import re
 import subprocess
 import threading
+import time
 
 import yaml
 
-from .. import agent_profiles
+from .. import agent_loop, agent_profiles
 
 log = logging.getLogger(__name__)
 
@@ -97,41 +102,64 @@ class AutoAgent:
             return (self._closing.is_set() or stop_event.is_set()
                     or gateway.done is not None or gateway.lost is not None)
 
+        child = alias = None
+        first = True     # Until the first hold: an attempt someone else started keeps the agent out.
+        spent = False    # One agent per time the switch is on. Never restart one that exited.
+        wanted, check_at = False, 0.0
         try:
-            config = _command(directory, launch_id)
-            if not config:
-                return
-            alias, command = config
-            # START alone doesn't mean the server has opened its decision channel.
-            # First wait for the initial hold and at least one accepted target.
             while not stopping():
-                state = (gateway.progress or {}).get("_rollout") or {}
-                if state.get("attempt", 0) != 0:
-                    return
-                if state.get("state") == "holding" and gateway.accepted:
-                    break
-                self._closing.wait(0.02)
-            if stopping():
-                return
-            env = os.environ.copy()
-            for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "BASH_ENV"):
-                env.pop(name, None)
-            env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONNOUSERSITE="1")
-            log.info("Attaching decision agent %s to rollout %s", alias, launch_id)
-            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL) as child:
-                while child.poll() is None and not stopping():
-                    self._closing.wait(0.05)
-                if child.poll() is None:
-                    child.terminate()
+                now = time.monotonic()
+                if now >= check_at:
+                    check_at = now + 0.5
                     try:
-                        child.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                elif not stopping():
-                    log.warning("Decision agent exited (%s). Manual attachment available", child.returncode)
+                        wanted = agent_loop.enabled(directory.parent)
+                    except ValueError as exc:
+                        if wanted is not None:
+                            log.error("Agent switch unreadable (%s). No agent is attached", exc)
+                        wanted = None
+                if child is not None and child.poll() is not None:
+                    log.warning("Decision agent exited (%s). Switch the agent off and on to attach "
+                                "again, or attach by hand", child.returncode)
+                    child = None
+                if not wanted:
+                    if child is not None:
+                        log.info("Agent switched off. Detaching %s from rollout %s", alias, launch_id)
+                        self._end(child)
+                        child = None
+                    first = spent = False
+                elif child is None and not spent:
+                    # START alone doesn't mean the server has opened its decision channel.
+                    # Wait for a hold and at least one accepted target.
+                    state = (gateway.progress or {}).get("_rollout") or {}
+                    if first and state.get("attempt", 0) != 0:
+                        spent = True
+                    elif state.get("state") == "holding" and gateway.accepted:
+                        first, spent = False, True
+                        config = _command(directory, launch_id)
+                        if config:
+                            alias, command = config
+                            env = os.environ.copy()
+                            for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "BASH_ENV"):
+                                env.pop(name, None)
+                            env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONNOUSERSITE="1")
+                            log.info("Attaching decision agent %s to rollout %s", alias, launch_id)
+                            child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL)
+                self._closing.wait(0.05)
         except Exception as exc:  # Never forward config contents or credentials to logs.
             log.error("Automatic decision agent unavailable (%s). Check %s and the agent environment. "
                       "Manual attachment available", type(exc).__name__, directory / "auto-attach.yaml")
+        finally:
+            if child is not None:
+                self._end(child)
+
+    @staticmethod
+    def _end(child):
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                child.kill()
 
     def close(self):
         self._closing.set()

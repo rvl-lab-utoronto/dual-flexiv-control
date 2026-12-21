@@ -1,4 +1,4 @@
-"""The skill server's rollout profile or single skill and arguments, under Run.
+"""The skill server's rollout and its arguments, under Run.
 
 Shown when the Run row is "code as policy" (``stream``), where the skill is
 optional (none chosen: the run waits for a program the operator starts), or
@@ -7,8 +7,9 @@ says it is one), where a skill is required. The dashboard reads the
 server over plain HTTP on the same port (``/status``, ``/catalog``). Nothing
 here starts, arms or loads anything on the server: the chosen skill and its
 arguments travel with ▶ Run, and the session daemon checks them with the server
-before any arm moves. Continuous servers use the entry as a profile only. The
-agent selects the first skill after the rollout starts holding.
+before any arm moves. A continuous server offers no choice here: ▶ Run starts
+the Task row's own rollout profile holding, and the Agent Manager says who
+selects skills after that (the agent, or a person with its Run skill button).
 """
 
 from __future__ import annotations
@@ -160,11 +161,13 @@ def continuous_text(status: dict, choice: str | None) -> str | None:
         if status.get("agent_image"):
             return (f":orange[Continuous rollout] · {connection}. **Run** starts in hold. "
                     "An attached or automatically connected agent can save skills and execute "
-                    "sequences without another click. **Agent Manager** shows the agent session. "
+                    "sequences without another click. **Agent Manager** has the agent switch, "
+                    "the agent session and a Run button for any offered skill. "
                     "Use **Stop** to end the rollout.")
         return (f":orange[Continuous rollout] · {connection}. **Run** starts in hold at "
                 f"the current position. {selection} After completion or a recoverable error, "
-                "the controller holds the last target until the next choice. **Stop** ends the rollout.")
+                "the controller holds the last target until the next choice. **Agent Manager** "
+                "has the agent switch and a Run button for any offered skill. **Stop** ends the rollout.")
     if current.get("agent_mode") != "continuous":
         return None
     rollout = current.get("rollout") or {}
@@ -266,10 +269,12 @@ class SkillPanel:
         return skills + catalog.get("profiles", []) if self.continuous else skills
 
     def selection(self) -> str | None:
-        """Default to an unambiguous task profile, never auto-select an executable skill."""
+        """The Task row's own rollout profile on a continuous server; a legacy server's chosen skill."""
         task = self.page.task_name
         entries = self._entries()
-        if not self.continuous or not task or (self.optional and self._external_task == task):
+        if self.continuous and not task:
+            return None
+        if not self.continuous or (self.optional and self._external_task == task):
             return self.choice if any(e["name"] == self.choice for e in entries) else None
         if any(e["name"] == self.choice and e.get("task") in (task, None) for e in entries):
             return self.choice
@@ -295,7 +300,14 @@ class SkillPanel:
         if not self.reachable:
             return "the skill server is not answering"
         if entry is None:
-            return "choose a rollout profile" if self.continuous else "choose a skill"
+            if not self.continuous:
+                return "choose a skill"
+            task = self.page.task_name
+            if not task:
+                return "choose a task"
+            several = sum(e.get("task") == task for e in self._entries()) > 1
+            return (f"the skill library has several rollout profiles for task {task}" if several
+                    else f"the skill library has no rollout profile for task {task}")
         try:
             typed_arguments(entry, self.values.get(entry["name"], {}))
         except ValueError as exc:
@@ -353,37 +365,44 @@ class SkillPanel:
             self.choice = None
         selected = self.selection()
         if self.continuous:
-            label = "Profile"
-            placeholder = "Choose a rollout profile…"
-            help_text = ("The profile sets the task, arms, views and arguments. The agent "
-                         "chooses what to run after startup.")
-            summaries = {}
+            label = "Skill server"
         else:
             label = "Skill"
             placeholder = "Choose a skill…"
             help_text = ("What the skill server runs when you press ▶ Run. Choosing a skill "
                          "fills the Task row.")
             summaries = {entry["name"]: entry.get("summary") or "" for entry in entries}
-        if self.optional:
-            placeholder = "External program"
-            help_text += " Clear this field to wait for a program you start yourself."
+            if self.optional:
+                placeholder = "External program"
+                help_text += " Clear this field to wait for a program you start yourself."
         with stx.container("server_control_row"):
             cols = stx.columns(logic.SERVER_ROW_COLUMNS, gap="small", valign="center")
         with cols[0]:
             stx.markdown(f'<h4 class="dfc-inline-control-label">{label}</h4>')
         with cols[1]:
-            stx.selectbox(
-                names, selected, key="skill_choice", clearable=self.optional or not self.continuous,
-                placeholder=placeholder if self.reachable else "Skill server not answering",
-                on_change=self.choose, disabled=not self.reachable,
-                format_func=lambda n: f"{n} — {summaries.get(n, '')}" if summaries.get(n) else n,
-                help=help_text,
-            )
+            if self.continuous:
+                # No choice to make here: the Task row names the rollout, and the
+                # Agent Manager decides who drives it and which skill runs.
+                stx.caption(
+                    f"▶ Run starts the `{_t(selected)}` rollout holding at the current position."
+                    if selected else ":gray[▶ Run waits for a program you start yourself.]"
+                    if self.optional else f":red[{_t(self.problem() or 'no rollout profile')}]",
+                    help="The rollout streams a hold target until a skill is chosen. In Agent "
+                         "Manager, switch the agent in or out of the loop and run any offered "
+                         "skill yourself.")
+            else:
+                stx.selectbox(
+                    names, selected, key="skill_choice", clearable=True,
+                    placeholder=placeholder if self.reachable else "Skill server not answering",
+                    on_change=self.choose, disabled=not self.reachable,
+                    format_func=lambda n: f"{n} — {summaries.get(n, '')}" if summaries.get(n) else n,
+                    help=help_text,
+                )
         with cols[2]:
             stx.link_button(
                 "Agent Manager", agent_manager_url(selected), key="cap_inspector",
-                icon="open_in_new", help="Open policy and skill source, agent memories and the live run "
-                "in a new tab. Agent Manager is its own service and shows the skill server it was "
+                icon="open_in_new", help="Switch the agent in or out of the loop, run a skill "
+                "yourself, and open skill source, agent memories and the live run in a new tab. Agent Manager is its own service and shows the skill server it was "
                 "started for.",
             )
         if self.reachable is None:

@@ -189,10 +189,25 @@ file-based credential only to `https://api.openai.com/v1`. Keep keys out of
 YAML. A replacement registry supplied through `--registry /path/to/agents.yaml`
 always requires its configured environment variable.
 
+### Agent in the loop, or a skill you run yourself
+
+The dashboard's Skill server row has no choice to make: ▶ Run starts the Task
+row's own rollout profile holding at the current position. Who selects skills
+after that is the **Agent in the loop** switch on the Agent Manager's Active run
+tab (`runtime/agent/loop.json`, `{"agent": true}`; a runtime without the file
+has the agent in). The evaluation process follows the switch for the whole
+rollout. On, it attaches the configured agent at the next hold. Off, it ends
+that agent and the rollout keeps holding; choose any offered skill beside the
+switch and press **Run skill**. The Agent Manager then selects that skill on the
+decision channel as the peer `operator` and stays attached until the skill
+returns. The skill runs as its own Python program under the same gates, with no
+agent. An agent that exits by itself is not started again until the switch goes
+off and on.
+
 ### Automatic attachment
 
-The local evaluation process reads `runtime/agent/auto-attach.yaml` once per
-continuous rollout. In the private directory containing `agent.sock`, configure
+The local evaluation process reads `runtime/agent/auto-attach.yaml` each time it
+attaches the agent to a continuous rollout. In the private directory containing `agent.sock`, configure
 the agent for future runs. On this rig the active
 [agent profile](#skill-banks-in-git) names the agent, so the file has no `agent`
 line; a runtime without profiles names it here, as `agent: astra63`.

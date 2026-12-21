@@ -550,3 +550,11 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 .q-dialog .q-card.cap-bank-confirm { max-width: 38rem; line-height: 1.55; }
 /* Layered !important rules fix a disabled button's colour and opacity, so grey it with a filter. */
 .cap-bank .q-btn.disabled { filter: grayscale(1) brightness(0.6); cursor: not-allowed; }
+
+/* Who drives the rollout: the agent switch and the operator's own skill run. */
+.cap-manual {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1.25rem;
+  padding: 0.65rem 1.25rem; overflow: visible;
+}
+.cap-manual-skill { min-width: 16rem; }
+.cap-manual-note { flex: 1 1 18rem; }

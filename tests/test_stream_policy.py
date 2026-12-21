@@ -1328,9 +1328,10 @@ def test_auto_agent_skips_remote_manual_and_unconfirmed_rollouts(tmp_path, monke
 
     gw.accepted_run = {"launch_id": "a" * 32}
     handle = start(policy, gw, stop)
-    assert _wait(lambda: resolve.called)
     gw.progress = {"_rollout": {"state": "holding", "attempt": 0}}
+    time.sleep(0.2)
     handle.close()
+    resolve.assert_not_called()  # no accepted target yet
     launch.assert_not_called()
     gw.accepted = 1
     handle = start(policy, gw, stop)
@@ -1809,6 +1810,47 @@ def test_auto_agent_stops_child_when_gateway_finishes(monkeypatch, tmp_path):
     child.wait.assert_called_once_with(timeout=0.5)
     child.terminate.assert_called_once_with()
     child.kill.assert_not_called()
+
+
+def test_auto_agent_follows_the_agent_switch_during_a_rollout(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from dual_flexiv_control import agent_loop
+    from dual_flexiv_control.policy import auto_agent
+
+    directory = tmp_path / "agent"
+    directory.mkdir(mode=0o700)
+    agent_loop.switch(tmp_path, False)
+    gateway = SimpleNamespace(progress={"_rollout": {"state": "holding", "attempt": 0}}, accepted=1,
+                              done=None, lost=None)
+    children = []
+
+    def launch(*args, **kwargs):
+        child = MagicMock()
+        child.poll.return_value = None
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(auto_agent, "_command", lambda *a: ("opus", ["fake"]))
+    monkeypatch.setattr(auto_agent.subprocess, "Popen", launch)
+    agent = auto_agent.AutoAgent(directory, "a" * 32, gateway, threading.Event())
+    agent._thread.start()
+    try:
+        time.sleep(0.8)
+        assert not children  # switched off: the rollout holds with nobody attached
+        # An operator ran skills meanwhile. Switching on still attaches at the next hold.
+        gateway.progress = {"_rollout": {"state": "holding", "attempt": 3}}
+        agent_loop.switch(tmp_path, True)
+        assert _wait(lambda: len(children) == 1, timeout_s=3)
+        agent_loop.switch(tmp_path, False)
+        assert _wait(lambda: children[0].terminate.called, timeout_s=3)
+        # An agent that exits by itself is not started again while the switch stays on.
+        agent_loop.switch(tmp_path, True)
+        assert _wait(lambda: len(children) == 2, timeout_s=3)
+        children[1].poll.return_value = 1
+        time.sleep(0.8)
+        assert len(children) == 2
+    finally:
+        agent.close()
 
 
 def test_ordered_gate_refusal_returns_credit_and_allows_a_checked_replacement(rollout, skill_server):

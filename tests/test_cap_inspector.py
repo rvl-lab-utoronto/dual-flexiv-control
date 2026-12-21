@@ -1019,3 +1019,41 @@ def test_saved_skills_are_listed_under_their_task(client, monkeypatch):
                       "Saved skills · retired", "old · v1"]
     view.search.set_value("reset")
     assert rows() == ["Tasks · 1", "reset", "2"]
+
+
+def test_a_continuous_server_gets_no_profile_dropdown_on_the_dashboard(client):
+    _at(client, "localhost")
+    panel = skill_panel.SkillPanel(SimpleNamespace(task_name="reset"))
+    panel.point_at("127.0.0.1", 28100)
+    panel.catalog, panel.reachable = PROFILE_CATALOG, True
+    panel.status = {"agent": {"mode": "continuous", "attached": False}}
+    panel.visible = True
+    panel.build()
+    assert not [e for e in client.elements.values() if isinstance(e, nicegui.ui.select)]
+    text = " ".join(e.content for e in client.elements.values() if isinstance(e, nicegui.ui.html))
+    assert "reset" in text and "Agent Manager" in text
+    assert panel.launch() == {"skill": "reset", "arguments": {}, "continuous": True}
+
+
+def test_agent_manager_switch_and_operator_run(client, monkeypatch, tmp_path):
+    from dual_flexiv_control import agent_loop
+    from dual_flexiv_control.dashboard import cap_manual
+
+    monkeypatch.setattr(cap_manual, "local_runtime", lambda base, status: True)
+    started = []
+    monkeypatch.setattr(cap_manual, "start", lambda *args: started.append(args) or True)
+    view = cap_manual.ManualView("http://127.0.0.1:1")
+    status = {"runtime_dir": str(tmp_path), "agent": {"attached": False},
+              "current": {"launch_id": "a" * 32,
+                          "rollout": {"state": "holding", "skills": ["wave", "stack"]}}}
+    view.update(status)
+    assert view.switch.value is True and not view.button.enabled   # the agent chooses
+    assert view.select.options == ["wave", "stack"]
+    view.switch.set_value(False)                                   # as a click does
+    assert agent_loop.enabled(tmp_path) is False
+    view.select.set_value("stack")
+    assert view.button.enabled
+    view._run()
+    assert started == [("http://127.0.0.1:1", str(tmp_path), "a" * 32, "stack")]
+    view.update({**status, "current": None})
+    assert not view.button.enabled and "Press ▶ Run" in view.note.text

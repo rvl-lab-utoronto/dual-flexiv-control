@@ -152,7 +152,7 @@ def test_choosing_a_skill_follows_its_task_and_a_mismatch_blocks_run(served, pan
     panel.choose("wave")
     assert panel.page.task_name == "demo_task"
     panel.page.task_name = "other"  # the operator changed it back
-    assert panel.problem() == "choose a rollout profile"
+    assert panel.problem() == "the skill library has no rollout profile for task other"
 
 
 def test_no_server_reads_as_unreachable_and_blocks_run(panel):
@@ -201,7 +201,8 @@ def test_continuous_defaults_to_task_profile_only_and_respects_external_program(
     panel.page.task_name = "other"
     assert panel.selection() == "inspect"
     panel.catalog["skills"].append({"name": "inspect2", "task": "other"})
-    assert panel.problem() == "choose a rollout profile" and panel.launch() is None
+    assert panel.problem() == "the skill library has several rollout profiles for task other"
+    assert panel.launch() is None
     panel.optional = True
     panel.page.task_name = "demo_task"
     assert panel.selection() == "wave"
