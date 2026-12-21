@@ -218,6 +218,40 @@ def _yaw_quat(yaw):
     return [float(np.cos(yaw / 2)), 0., 0., float(np.sin(yaw / 2))]
 
 
+def block_masks(parameters, blocks, depth, margin_m=.002):
+    """One mask per block the static camera sees, from the simulator's own block poses.
+
+    ``blocks`` are ground-truth poses on the tabletop and ``depth`` is the static
+    camera's depth image. A pixel belongs to the block whose box its point lies
+    in, and to one block only. A stand-in for a segmenter while a skill is being developed: it knows what
+    no camera does, so it never merges two blocks or misses one, and a result
+    with it says nothing about the segmenter the rig runs.
+    """
+    depth = np.asarray(depth, dtype=float)
+    K = np.array(parameters["K"], dtype=float)
+    table = np.array(parameters["table"]["pose"], dtype=float)
+    table[:3, 3] += table[:3, 2] * (parameters["table"]["size"][2] / 2)
+    camera = np.linalg.inv(table) @ np.array(parameters["T_base_camera"], dtype=float)
+    v, u = np.indices(depth.shape)
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(depth.shape)], -1)
+    seen = np.isfinite(depth)
+    points = (rays * np.where(seen, depth, 0.)[..., None]) @ camera[:3, :3].T + camera[:3, 3]
+    half = np.array(parameters["block_size_m"], dtype=float) / 2
+    blocks = np.asarray(blocks, dtype=float).reshape(-1, 7)
+    outside = np.full((len(blocks), *depth.shape), np.inf)   # how far outside each block's box a pixel's point is
+    for index, block in enumerate(blocks):
+        w, i, j, k = block[3:]
+        turn = np.array([[1 - 2 * (j * j + k * k), 2 * (i * j - k * w), 2 * (i * k + j * w)],
+                         [2 * (i * j + k * w), 1 - 2 * (i * i + k * k), 2 * (j * k - i * w)],
+                         [2 * (i * k - j * w), 2 * (j * k + i * w), 1 - 2 * (i * i + j * j)]])
+        outside[index] = (np.abs((points - block[:3]) @ turn) - half).max(axis=2)
+    if not len(blocks):
+        return np.zeros((0, *depth.shape), dtype=bool)
+    # On a shared edge the point is within the margin of two boxes: it goes to the one it is deepest in.
+    owner = outside.argmin(axis=0)
+    return (outside < margin_m) & seen & (owner == np.arange(len(blocks))[:, None, None])
+
+
 def score(parameters, blocks, center=None):
     """How close ground-truth block poses are to the three-layer tower of the task."""
     blocks = np.asarray(blocks, dtype=float)

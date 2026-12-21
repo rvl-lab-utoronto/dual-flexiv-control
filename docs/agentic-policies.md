@@ -934,6 +934,25 @@ saved ones, which is how a candidate is tried before it is saved. Results go to
 `summary.json` in the output folder, with the rig interface's digest and each
 program's revision.
 
+A program's perception tool calls (`robot.tools.sam3` and the others) go to
+the rig's own servers (`--sam3-url`, `--stereo-url`, `--stereo-fast-url`), which
+must be running. They take no simulated time. Two switches trade that realism
+for speed while a skill is being developed:
+
+| Switch | Default | The other choice |
+| --- | --- | --- |
+| `--sam3` | `server`: the SAM3 server segments the drawn picture | `exact`: one mask per block in view, cut from the simulator's own block poses (`tower_world.block_masks`). Needs no server and never merges two blocks or misses one, which SAM3 does. Only the static camera's newest left picture and a text prompt, and the prompt is not read |
+| `--depth` | `exact`: the simulator's own depth, true to the surface | `stereo`: the rig's stereo model on the drawn left and right pictures, with the camera's focal length and baseline, as `cam/static/depth` is made on the rig |
+
+The defaults are not equally real: masks come from the real segmenter, depth
+does not come from the real stereo model. A pass counts for the rig only as far
+as the choices match it. `summary.json` does not record them yet. Seen
+on first looks of the same layouts on 2026-12-21: with exact masks a skill found
+no more blocks than with SAM3 (the ones it missed were half covered), and with
+stereo depth it found fewer than with exact depth, because block edges come out
+rounded. Design sessions do not pass any of this yet: a program's tool
+call fails there.
+
 The worker needs an image that has the backend check, built from this
 checkout: `docker build -f deploy/sandbox/Dockerfile -t dfc-policy:sim-backend .`
 

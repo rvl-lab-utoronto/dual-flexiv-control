@@ -53,13 +53,26 @@ def _wire():
     return wire
 
 
+def stereo_depth(arrays: dict, stereo) -> dict:
+    """``arrays`` of one fetch with its depth pictures made from the left and right ones by ``stereo``,
+    as the rig makes them, in place of the simulator's exact depth."""
+    made = [np.asarray(stereo(left, right), dtype=np.float32) for left, right in zip(arrays["left"], arrays["right"])]
+    if any(depth.shape != arrays["depth"].shape[1:] for depth in made):
+        raise RuntimeError("the stereo model's depth is not the size of the camera's pictures")
+    return {**arrays, "depth": np.stack(made)}
+
+
 class TableBackend:
     def __init__(self, interface: dict, parameters: dict, blocks, *, sides, rate_hz: float,
-                 workspace_file=None, device: str = "cpu", log=None) -> None:
+                 workspace_file=None, device: str = "cpu", log=None, stereo=None) -> None:
+        """``stereo``: a function of (left, right) pictures giving metric depth. With it the static
+        camera's depth is computed from the drawn pair, as on the rig; without it the depth is the
+        simulator's own, exact to the surface."""
         from ..tools.kinematics import ArmKinematics
         from .dynamics import ArmDynamics, controller_world_from_base
 
         self.interface, self.parameters = interface, parameters
+        self._stereo = stereo
         self.sides, self.rate_hz = list(sides), float(rate_hz)
         self.rows = 0
         self.refused = None
@@ -215,6 +228,8 @@ class TableBackend:
                 drawn, arrays = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": True})
                 if drawn["index"] != head["index"]:
                     raise RuntimeError("the simulated table moved between two reads of one frame")
+                if self._stereo is not None:
+                    arrays = stereo_depth(arrays, self._stereo)
                 kept = self._frames[rate] = (head["index"], arrays)
             data = kept[1][view]
             if view == "depth":

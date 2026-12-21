@@ -62,7 +62,10 @@ class Setup:
     identity: dict = field(default_factory=dict)
     cancel: str | None = None  # a file whose appearance ends every trial of this set early
     picture: str | None = None  # the camera stream drawn when a trial ends, for a trial given somewhere to save it
-    tools: dict = field(default_factory=dict)  # perception servers a program may call: ``sam3_url`` and the like
+    # Perception servers a program may call: ``sam3_url`` and the like. With ``sam3`` set to ``exact``, sam3 is
+    # answered from the simulator's own block poses instead (development only: no segmenter is that good).
+    # ``depth``: ``exact`` (default), the simulator's own depth, or ``stereo``, the rig's stereo model on the drawn pair.
+    tools: dict = field(default_factory=dict)
 
 
 class Cancelled(RuntimeError):
@@ -195,7 +198,52 @@ def launch(view, rig_name: str, entry, runtime, calibration_path, *, image: str,
                         identity=identity, **options))
 
 
-def _tool(setup: Setup, library: list, message: dict) -> dict:
+def _stereo(setup: Setup, parameters: dict):
+    """The static camera's depth as the rig makes it (``Setup.tools["depth"] == "stereo"``): the rig's stereo
+    model on the drawn pair, with the camera's own focal length and baseline. None for the simulator's exact depth."""
+    if setup.tools.get("depth", "exact") != "stereo":
+        return None
+    from dual_flexiv_control.tools.perception import FastFoundationStereo, FoundationStereo
+
+    made = (setup.interface.get("depth") or {}).get("static") or {}
+    slow = made.get("model") == "foundationstereo"
+    url = setup.tools.get("foundationstereo_url" if slow else "foundationstereo_fast_url", "")
+    tool = (FoundationStereo if slow else FastFoundationStereo)(url, timeout_s=float(setup.tools.get("timeout_s", 120.)))
+    tool._endpoint.busy_wait_s = TOOL_WAIT_S  # many trials share one server: wait a turn instead of failing
+    focal, baseline = float(parameters["K"][0][0]), float(parameters["baseline_m"])
+    return lambda left, right: tool(left, right, focal_length_px=focal, baseline_m=baseline).depth_m
+
+
+EXACT_MASK_PIXELS = 50  # a block showing fewer pixels than this is not reported
+
+
+def _exact_masks(setup: Setup, backend, arrays: dict, options: dict) -> dict:
+    """``sam3`` answered from the simulator's own block poses (``Setup.tools["sam3"] == "exact"``).
+
+    For developing a skill without the segmenter's server. Only the static camera's
+    newest picture, and only a text prompt: every block in view comes back as one
+    mask with score 1, whatever the prompt says.
+    """
+    import numpy as np
+
+    from dual_flexiv_control.real2sim import tower_world
+
+    if options.get("op") is not None:
+        raise ValueError("exact masks answer a text prompt only")
+    image = np.asarray(arrays["image"])
+    current = np.asarray(backend.picture("cam/static/left"))
+    if image.size != current.size or not np.array_equal(image, current.reshape(image.shape)):
+        raise ValueError("exact masks are made for the static camera's newest left picture only")
+    masks = tower_world.block_masks(setup.job["parameters"], backend.blocks, backend.picture("cam/static/depth"))
+    masks = masks[masks.reshape(len(masks), -1).sum(1) >= EXACT_MASK_PIXELS]
+    boxes = np.zeros((len(masks), 4), np.float32)
+    for index, mask in enumerate(masks):
+        rows, columns = np.nonzero(mask)
+        boxes[index] = [columns.min(), rows.min(), columns.max() + 1, rows.max() + 1]
+    return {"masks": masks, "boxes": boxes, "scores": np.ones(len(masks), np.float32)}
+
+
+def _tool(setup: Setup, library: list, message: dict, backend=None) -> dict:
     """A program's call of a perception tool, answered by the rig's own server for it."""
     from types import SimpleNamespace
 
@@ -204,6 +252,13 @@ def _tool(setup: Setup, library: list, message: dict) -> dict:
     name = message.get("name")
     if name not in ("sam3", "foundationstereo", "foundationstereo_fast", *GPU_CLIENTS):
         return {"tool_error": "unknown perception tool"}
+    if name == "sam3" and setup.tools.get("sam3") == "exact":
+        try:
+            arrays, kw = transport.decode(message["data"])
+            kw.pop("version", None)
+            return {"data": transport.encode(_exact_masks(setup, backend, arrays, kw), {})}
+        except Exception as exc:  # noqa: BLE001 - the program is told, as on the rig
+            return {"tool_error": f"{type(exc).__name__}: {exc}"[:2000]}
     if not library:
         urls = {key: setup.tools.get(key, "") for key in ("sam3_url", "foundationstereo_url",
                                                            "foundationstereo_fast_url", "molmo_url", "curobo_url",
@@ -257,7 +312,7 @@ def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
                     reply = {"backend_error": f"{type(exc).__name__}: {exc}"[:2000]}
                 sandbox.send(worker.sock, reply)
             elif kind == "tool":
-                sandbox.send(worker.sock, _tool(setup, tools, message))
+                sandbox.send(worker.sock, _tool(setup, tools, message, backend))
             else:
                 return message
     finally:
@@ -282,7 +337,7 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
     try:
         backend = TableBackend(setup.interface, parameters, blocks, sides=setup.job["sides"],
                                rate_hz=setup.job["rate_hz"], workspace_file=setup.workspace_file,
-                               device=setup.device, log=stream)
+                               device=setup.device, log=stream, stereo=_stereo(setup, parameters))
         result["ready_s"] = round(time.monotonic() - started, 2)
         result["physics"] = backend.physics
         home = backend.held()["q"]

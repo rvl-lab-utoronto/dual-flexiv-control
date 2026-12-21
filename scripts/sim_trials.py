@@ -54,6 +54,12 @@ def main(argv=None) -> int:
                         help="physics engine: cpu runs a table per core; cuda is the Sim tab's engine, "
                              "where tables at once are together no faster than one")
     parser.add_argument("--sam3-url", default="http://127.0.0.1:28091", help="the rig's SAM3 server, for robot.tools.sam3")
+    parser.add_argument("--sam3", choices=("server", "exact"), default="server",
+                        help="exact: answer robot.tools.sam3 from the simulator's own block poses, for development; "
+                             "a result with it says nothing about the real segmenter")
+    parser.add_argument("--depth", choices=("exact", "stereo"), default="exact",
+                        help="the static camera's depth: exact, the simulator's own (for development), or stereo, "
+                             "made from the drawn pair by the rig's stereo model as on the rig")
     parser.add_argument("--stereo-url", default="http://127.0.0.1:28092")
     parser.add_argument("--stereo-fast-url", default="http://127.0.0.1:28093")
     parser.add_argument("--minutes", type=float, default=sim_trials.ROWS / 6000,
@@ -73,7 +79,7 @@ def main(argv=None) -> int:
     setup.rows = int(round(args.minutes * 60 * setup.job["rate_hz"]))
     setup.device = args.device
     setup.tools = {"sam3_url": args.sam3_url, "foundationstereo_url": args.stereo_url,
-                   "foundationstereo_fast_url": args.stereo_fast_url}
+                   "foundationstereo_fast_url": args.stereo_fast_url, "sam3": args.sam3, "depth": args.depth}
     say(f"{args.skill}:", " -> ".join(f"{p['name']} r{p['revision']}" for p in setup.programs),
         f"| rig {setup.identity['rig']} interface {setup.identity['interface'][:12]}")
     layouts = sim_trials.piles(setup.job["parameters"], seeds, args.piles, jobs=args.jobs, device=args.device, say=say)
