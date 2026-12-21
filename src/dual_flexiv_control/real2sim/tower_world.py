@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +77,29 @@ def open_state(spec, *, create=False):
     """The jaw command and measurement shared by the arm and the world."""
     return link().open_state(spec["dir"], float(spec.get("width", spec["parameters"]["gripper_max_open_m"])),
                              create=create)
+
+
+class Scene:
+    """The simulated table a run is on, for putting it back to how the run found it."""
+
+    def __init__(self, world=None):
+        self.folder = Path(world or os.environ[ENV]).parent
+
+    def reset(self, stopped=lambda: False, timeout_s=30., settle_s=1.5):
+        """Blocks back to the starting layout; returns once cameras have seen them at rest there."""
+        shared = link()
+        if shared.server(self.folder) is None:
+            raise RuntimeError("no simulated table is being served")
+        token = shared.request_reset(self.folder)
+        deadline = time.monotonic() + timeout_s
+        while (done := shared.reset_done(self.folder, token)) is None:
+            if stopped():
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError("the simulated table did not reset")
+            time.sleep(.02)
+        while time.time() < done + settle_s and not stopped():
+            time.sleep(.02)
 
 
 def rig_parameters(runtime, name="wooden_jenga_right"):

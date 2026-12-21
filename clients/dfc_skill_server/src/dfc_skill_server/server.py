@@ -758,7 +758,7 @@ class SkillServer:
             report = run_episode(episode, rig, policy_streams=policy_streams,
                                  on_first=lambda observation: self._first_frames(
                                      launch_id, hello, entry, resolution, episode, observation, started),
-                                 programs=programs, designs=designs,
+                                 programs=programs, designs=designs, scene=self._sim_scene(),
                                  skill_bank=resolution.skill_bank,
                                  depth=True, stop=self._cancel, on_progress=progress,
                                  skills=resolution.options, decisions=decisions, origin=origin,
@@ -792,6 +792,15 @@ class SkillServer:
             except Exception:  # noqa: BLE001 - the original run report must survive a failed memory write
                 log.exception("Could not save the failure memory for launch %s", launch_id)
         self._record(run_id, hello, resolution, report, started, jsonable)
+
+    @staticmethod
+    def _sim_scene():
+        """The simulated table of this server's session, when it has one. Never on a real rig."""
+        if not os.environ.get("DFC_SIM_WORLD"):
+            return None
+        from dual_flexiv_control.real2sim.tower_world import Scene
+
+        return Scene()
 
     def _first_frames(self, launch_id, hello, entry, resolution: Resolution, episode, observation,
                       started: float) -> None:

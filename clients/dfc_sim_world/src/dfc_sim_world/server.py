@@ -232,6 +232,7 @@ def main(argv=None) -> int:
             return
         world.hold()
         world.set_blocks(layout)
+        spec["blocks"] = layout  # what a later reset returns to
         say(f"New scene from seed {int(seed_box.value) if seed_box is not None else '?'}: {len(layout)} objects.")
 
     period = world.dt
@@ -273,6 +274,11 @@ def main(argv=None) -> int:
                 buttons["rollout"].disabled = busy or not offered.labels
 
             began = time.perf_counter()
+            if step % 25 == 0 and (token := link.take_reset(folder)) is not None:
+                # A rig-side run asks for its starting scene again. The arms stay with the session.
+                world.set_blocks(spec["blocks"])
+                link.finish_reset(folder, token)
+                say("Scene reset to its starting layout.")
             if viewer is None or viewer.should_step():
                 q = joints.read()
                 grip = float(state[0])

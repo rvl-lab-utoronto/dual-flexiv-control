@@ -15,6 +15,10 @@ Who drives the run:
 - ``--scripted`` attaches no agent and runs the saved skills once, in order;
 - ``--no-agent`` attaches nobody and leaves the launch waiting for a client.
 
+With an agent attached, every skill it saves is tried from the start: before the
+next skill runs, the arms go home with open grippers and the blocks are put back
+where the episode began (simulated tables only, see ``Rollout.scene``).
+
 ``--world <folder>`` runs on a table that is already being served (the one the
 Sim tab shows), from whatever scene it holds, instead of starting its own.
 

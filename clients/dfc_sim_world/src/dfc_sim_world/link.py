@@ -103,6 +103,41 @@ class Frames:
         return time.time() - float(self._count[1])
 
 
+def request_reset(folder) -> str:
+    """Ask the server to put every object back where the scene started. Returns the request's token."""
+    token = f"{os.getpid()}-{time.time_ns()}"
+    draft = Path(folder) / "reset.tmp"
+    draft.write_text(token)
+    os.replace(draft, Path(folder) / "reset.request")
+    return token
+
+
+def take_reset(folder) -> str | None:
+    """Server side: the pending request's token, removed, or None."""
+    path = Path(folder) / "reset.request"
+    try:
+        token = path.read_text()
+        path.unlink()
+    except OSError:
+        return None
+    return token
+
+
+def finish_reset(folder, token: str) -> None:
+    draft = Path(folder) / "reset.tmp"
+    draft.write_text(json.dumps({"token": token, "frame": time.time()}))
+    os.replace(draft, Path(folder) / "reset.done")
+
+
+def reset_done(folder, token: str) -> float | None:
+    """When the server answered this request, or None while it has not."""
+    try:
+        done = json.loads((Path(folder) / "reset.done").read_text())
+    except (OSError, ValueError):
+        return None
+    return float(done["frame"]) if done.get("token") == token else None
+
+
 def announce(folder, **facts) -> None:
     path = Path(folder) / "server.json"
     draft = path.with_suffix(".tmp")

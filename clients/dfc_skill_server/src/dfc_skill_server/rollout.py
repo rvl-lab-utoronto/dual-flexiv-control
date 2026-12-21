@@ -63,6 +63,51 @@ def _result_context(results):
     return {"results": compact(results, _MAX_RESULTS_BYTES), "results_truncated": True}
 
 
+SCENE_RESET = "scene_reset"
+_SCENE_NOTE = ("Simulated table: before the next skill starts, the arms return home with open grippers "
+               "and every object is put back where this run found it.")
+
+
+def _homing_program(home):
+    """Open the grippers, lift each tool clear, then take one arm at a time to its home joints."""
+    return f"""def run(robot):
+    home = {json.dumps({side: np.asarray(q, dtype=float).tolist() for side, q in home.items()})}
+    Q = {{side: robot.target(side) for side in robot.sides}}
+    yield robot.action(Q)
+    grip = {{side: 0. for side in robot.sides}}
+    for _ in range(robot.steps(.8)):
+        yield robot.action(Q, grip)
+
+    def follow(side, path, seconds):
+        path = np.array(path)
+        n = len(path) - 1
+        count = robot.steps(seconds)
+        for t in np.arange(1, count + 1) / count:
+            u = n * t * t * (3 - 2 * t)
+            i = min(n - 1, int(u))
+            Q[side] = path[i] + (u - i) * (path[i + 1] - path[i])
+            yield robot.action(Q, grip)
+
+    for side in home:
+        base = robot.base_pose(side)
+        tool = base @ robot.kinematics.fk(side, Q[side])
+        path = [Q[side]]
+        try:
+            for rise in np.linspace(0, .10, 9)[1:]:
+                step = tool.copy()
+                step[2, 3] += rise
+                path.append(robot.kinematics.ik(side, np.linalg.inv(base) @ step, path[-1], max_joint_delta=.3).q)
+        except Exception:
+            path = path[:1]  # no straight lift from here: the joint move below starts where the arm is
+        if len(path) > 1:
+            yield from follow(side, path, 1.2)
+    for side, goal in home.items():
+        span = float(np.max(np.abs(np.array(goal) - Q[side])))
+        if span > 1e-4:
+            yield from follow(side, [Q[side], goal], max(.5, span / .5))
+"""
+
+
 @dataclass(frozen=True)
 class Skill:
     entry: Entry
@@ -114,8 +159,11 @@ class Rollout:
     """Replaceable skills under a single sender, recording and operator stop."""
 
     def __init__(self, skills, decisions, rig, episode, home, streams, isolated,
-                 held, stopped, report, progress, *, programs=None, designs=None, task_arguments=None, skill_bank=None):
+                 held, stopped, report, progress, *, programs=None, designs=None, task_arguments=None, skill_bank=None,
+                 scene=None):
         self.skills, self.decisions = skills, decisions
+        # A simulated table can be put back: there, every edited skill is tried from the starting scene.
+        self.scene, self.scene_stale = scene, False
         self.task_arguments = task_arguments
         self.rig, self.episode, self.home = rig, episode, home
         self.streams, self.isolated = streams, isolated
@@ -392,6 +440,9 @@ class Rollout:
                     name = record.pop("name")
                     self.saved[name] = {k: v for k, v in record.items() if not k.startswith("declaration")}
                     self._state("holding", self.report["rollout"]["reason"])
+                    if self.scene is not None and self.programs:
+                        self.scene_stale = True
+                        return {"ok": True, "name": name, **record, "scene": _SCENE_NOTE}
                     return {"ok": True, "name": name, **record}
                 if tool_name == "inspect" and "skill" in args:
                     result = self._inspect(args["skill"])
@@ -457,6 +508,17 @@ class Rollout:
             if queued:
                 skill, *rest = self.remaining
                 peer = self.sequence_peer
+                if self.scene_stale and self.report["attempts"][-1]["skill"] == SCENE_RESET:
+                    self._state("holding", "Resetting the simulated scene")
+                    try:
+                        self.scene.reset(self.stopped)
+                    except (OSError, RuntimeError) as exc:
+                        self.remaining.clear()
+                        self._refuse(f"Scene reset failed: {exc}")
+                        continue
+                    if self.stopped():
+                        return
+                    self.scene_stale = False
             else:
                 choice = self.decisions.wait_for_skill(
                     self._offer, self.stopped, tool=self._tool if self.programs else None,
@@ -493,6 +555,11 @@ class Rollout:
                     except ValueError as exc:
                         self._refuse(exc)
                         continue
+                if self.scene_stale:
+                    source = _homing_program(self.home)
+                    homing = Skill(Entry(SCENE_RESET, f"{SCENE_RESET}.py", source), {}, {},
+                                   hashlib.sha256(source.encode()).hexdigest())
+                    skill, rest = homing, [skill, *rest]
 
             if skill.revision is not None:
                 # A saved definition is never permission to execute. Test the
