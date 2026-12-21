@@ -101,7 +101,10 @@ class TableBackend:
         rates = sorted({rate for _, rate in self._on_demand.values()}) or [30.]
         self._proc = subprocess.Popen(
             [str(tower_world.sim_python()), "-m", "dfc_sim_world.table", str(path), "--device", device,
-             "--rates", ",".join(f"{rate:g}" for rate in rates), "--control-hz", f"{self.rate_hz:g}"],
+             "--rates", ",".join(f"{rate:g}" for rate in rates),
+             # On a CPU the table takes targets at the row rate: its cost is per control step there. On a
+             # GPU the engine's 500 Hz is not a whole even number of steps per row, so it keeps its own rate.
+             *(["--control-hz", f"{self.rate_hz:g}"] if device == "cpu" else [])],
             env={**tower_world.sim_env(), **ONE_THREAD}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=log if log is not None else subprocess.DEVNULL)
         try:
