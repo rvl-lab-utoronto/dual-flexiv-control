@@ -134,6 +134,8 @@ class LibraryView:
         self.saved: dict[tuple[str, str], dict] = {}
         self.files: list[str] = []
         self.status: dict = {}
+        self.open: set[str] = set()  # Tasks whose saved skills are listed in the sidebar.
+        self._opened: Selection | None = None
         self.revision = self.loaded = None
         self._design_meta: dict = {}
         self.version: int | None = None  # None follows the latest saved revision.
@@ -255,16 +257,34 @@ class LibraryView:
         self.profiles = profiles
         return True
 
-    def _row(self, name: Selection, icon: str, kind: str, saved: int = 0) -> None:
+    def _row(self, name: Selection, icon: str, kind: str) -> None:
         active = name == self.selection
         with stx.el("button", f"cap-row {kind}" + (" selected" if active else ""),
                     type="button", aria_pressed=str(active).lower()) as button:
             ui.icon(icon)
             ui.label(f"{name[1]} · v{self.saved[name]['revision']}" if isinstance(name, tuple) else name)
-            if saved:
-                ui.label(str(saved)).classes("cap-row-count").props(
-                    f'title="{saved} saved skill{"" if saved == 1 else "s"}"')
         button.on("click", partial(self.select, name))
+
+    def _task(self, name: str, saved: int, searching: bool) -> None:
+        """A task's row, with the number of its saved skills as the control that lists or hides them."""
+        with stx.el("div", "cap-task"):
+            self._row(name, "account_tree", "policy")
+            if not saved:
+                return
+            what = f"{saved} saved skill{'' if saved == 1 else 's'} of {name}"
+            if searching:  # A search lists every match, whatever is open.
+                ui.label(str(saved)).classes("cap-task-count").props(f'title="{what}"')
+                return
+            shown = name in self.open
+            with stx.el("button", "cap-task-count", type="button", aria_expanded=str(shown).lower(),
+                        aria_label=("Hide the " if shown else "Show the ") + what, title=what) as toggle:
+                ui.label(str(saved))
+                ui.icon("expand_more" if shown else "chevron_right")
+            toggle.on("click", partial(self._toggle, name))
+
+    def _toggle(self, name: str) -> None:
+        self.open ^= {name}
+        self._list()
 
     def _list(self) -> None:
         query = (self.search.value or "").strip().casefold()
@@ -279,11 +299,14 @@ class LibraryView:
         by_task: dict[str, list] = {}
         for key, entry in self.saved.items():
             by_task.setdefault(key[0], []).append((key, entry))
-        viewing = self.selection[0] if isinstance(self.selection, tuple) else self.selection
+        if self.selection != self._opened:
+            # Going to a task or one of its skills opens it once; after that the operator's toggle holds.
+            self._opened = self.selection
+            self.open.add(self.selection[0] if isinstance(self.selection, tuple) else self.selection)
         tasks_shown = []
         for entry in self.profiles.values():
             items = by_task.pop(entry["name"], [])
-            found = hits(items) if query else [key for key, _ in items] if entry["name"] == viewing else []
+            found = hits(items) if query else [key for key, _ in items] if entry["name"] in self.open else []
             if matches(entry) or found:
                 tasks_shown.append((entry["name"], len(items), found))
         # Skills saved for a profile the library no longer has.
@@ -297,7 +320,7 @@ class LibraryView:
             if tasks_shown:
                 ui.label(f"Tasks · {len(tasks_shown)}").classes("cap-kicker")
                 for name, count, found in tasks_shown:
-                    self._row(name, "account_tree", "policy", saved=count)
+                    self._task(name, count, bool(query))
                     for key in found:
                         self._row(key, "bookmark", "skill nested")
             for profile, found in orphans:

@@ -1005,6 +1005,15 @@ def test_saved_skills_are_listed_under_their_task(client, monkeypatch):
     # Skills saved for a profile the library no longer has keep their own group.
     assert rows() == ["Tasks · 2", "reset", "2", "scan · v2", "sweep · v1", "stack", "1",
                       "Saved skills · retired", "old · v1"]
+    # The count is the control that hides and lists a task's skills, and the operator's choice holds.
+    view._toggle("reset")
+    view._toggle("stack")
+    assert rows()[:6] == ["Tasks · 2", "reset", "2", "stack", "1", "place · v5"]
+    asyncio.run(view.update({**status, "last_run": {"launch_id": "f" * 32}}))
+    assert rows()[:6] == ["Tasks · 2", "reset", "2", "stack", "1", "place · v5"]
+    asyncio.run(view.select(("reset", "scan")))
+    assert rows()[:5] == ["Tasks · 2", "reset", "2", "scan · v2", "sweep · v1"]
+    view._toggle("stack")
     view.search.set_value("find")
     assert rows() == ["Tasks · 2", "reset", "2", "scan · v2", "stack", "1", "place · v5",
                       "Saved skills · retired", "old · v1"]
