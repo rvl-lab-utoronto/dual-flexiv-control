@@ -62,6 +62,19 @@ def _as_rgb(image: np.ndarray) -> np.ndarray:
     return image
 
 
+def depth_stream_spec(cam, request) -> StreamSpec:
+    """``cam/<camera>/depth`` as the rig makes it: the one definition (also what the rig interface declares)."""
+    shape = (int(cam.height), int(cam.width))
+    return StreamSpec(
+        name=camera_stream_name(request.camera, request.view),
+        dim=shape[0] * shape[1],
+        capacity=int(request.capacity),
+        dtype="float32",
+        rate_hz=min(float(request.rate_hz), float(cam.fps)),
+        sample_shape=shape,
+    )
+
+
 class StereoDepthInterface(StreamProducerNode):
     """Publish ``cam/<camera>/<view>`` from a camera's rectified stereo pair."""
 
@@ -103,17 +116,7 @@ class StereoDepthInterface(StreamProducerNode):
         return value if value > 0 else self.rate_hz
 
     def declare_streams(self) -> list[StreamSpec]:
-        shape = (int(self.cam.height), int(self.cam.width))
-        return [
-            StreamSpec(
-                name=self.stream_name,
-                dim=shape[0] * shape[1],
-                capacity=int(self.request.capacity),
-                dtype="float32",
-                rate_hz=min(float(self.request.rate_hz), float(self.cam.fps)),
-                sample_shape=shape,
-            )
-        ]
+        return [depth_stream_spec(self.cam, self.request)]
 
     def run(self, stop_event) -> None:
         self._stop_event = stop_event

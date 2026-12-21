@@ -119,6 +119,43 @@ def commanded_joint_stream_name(side: str) -> str:
     return _COMMAND_Q_STREAM.format(side=side)
 
 
+def arm_stream_specs(side: str, arm) -> list[StreamSpec]:
+    """Every stream one arm publishes: the one definition (also what the rig interface declares)."""
+    # Proprio streams (from config) + the dashboard-facing status stream. The
+    # latter is published like the camera streams: not part of the brain's
+    # observation set, only the dashboard's connection/mode indicator reads it.
+    specs = streams_to_specs(side, arm.streams)
+    specs.append(
+        StreamSpec(
+            name=f"{side}/{STATUS_SIGNAL}",
+            dim=STATUS_DIM,
+            capacity=64,
+            dtype="float64",
+            rate_hz=STATUS_RATE_HZ,
+        )
+    )
+    specs.append(
+        StreamSpec(
+            name=joint_limits_stream_name(side),
+            dim=2 * arm.dof,
+            capacity=4,
+            dtype="float64",
+            rate_hz=1.0,
+        )
+    )
+    if arm.gripper.enabled:
+        specs.append(
+            StreamSpec(
+                name=f"{side}/{GRIPPER_STATE_SIGNAL}",
+                dim=GRIPPER_STATE_DIM,
+                capacity=1024,
+                dtype="float64",
+                rate_hz=GRIPPER_STATE_RATE_HZ,
+            )
+        )
+    return specs
+
+
 def joint_limits_stream_name(side: str) -> str:
     """Per-arm stream carrying live follower lower then upper joint limits."""
     return f"{side}/{JOINT_LIMITS_SIGNAL}"
@@ -211,39 +248,7 @@ class FlexivInterface(StreamProducerNode):
         self._control_active = False
 
     def declare_streams(self) -> list[StreamSpec]:
-        # Proprio streams (from config) + the dashboard-facing status stream. The
-        # latter is published like the camera streams: not part of the brain's
-        # observation set, only the dashboard's connection/mode indicator reads it.
-        specs = streams_to_specs(self.side, self.arm.streams)
-        specs.append(
-            StreamSpec(
-                name=f"{self.side}/{STATUS_SIGNAL}",
-                dim=STATUS_DIM,
-                capacity=64,
-                dtype="float64",
-                rate_hz=STATUS_RATE_HZ,
-            )
-        )
-        specs.append(
-            StreamSpec(
-                name=joint_limits_stream_name(self.side),
-                dim=2 * self.arm.dof,
-                capacity=4,
-                dtype="float64",
-                rate_hz=1.0,
-            )
-        )
-        if self.arm.gripper.enabled:
-            specs.append(
-                StreamSpec(
-                    name=f"{self.side}/{GRIPPER_STATE_SIGNAL}",
-                    dim=GRIPPER_STATE_DIM,
-                    capacity=1024,
-                    dtype="float64",
-                    rate_hz=GRIPPER_STATE_RATE_HZ,
-                )
-            )
-        return specs
+        return arm_stream_specs(self.side, self.arm)
 
     def _attach_gripper_reader(self, now_ns: int) -> None:
         """While idle, enable the gripper so its measured width can be read.

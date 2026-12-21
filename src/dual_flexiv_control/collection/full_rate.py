@@ -147,6 +147,10 @@ def _value_metadata(stream_name: str, dim: int) -> tuple[list[str], list[str]]:
     return [f"value_{index}" for index in range(dim)], ["unknown"] * dim
 
 
+#: The one table of element names and units (also what the rig interface declares).
+value_metadata = _value_metadata
+
+
 def _setpoint_metadata(layout: list[tuple[str, int, int]]) -> tuple[list[str], list[str]]:
     """Use the configured field order, since pose and force can both be 13-wide."""
     names, units = [], []

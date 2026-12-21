@@ -136,6 +136,14 @@ def stereo_calibration_spec(name: str, cam) -> StreamSpec:
     )
 
 
+def camera_specs(name: str, cam) -> list[StreamSpec]:
+    """Every stream one camera publishes: its views, and its stereo calibration when it has one."""
+    specs = camera_streams_to_specs(name, cam)
+    if publishes_stereo_calibration(cam):
+        specs.append(stereo_calibration_spec(name, cam))
+    return specs
+
+
 def camera_stream_names(cameras) -> list[str]:
     """Every camera stream name across a ``cameras`` mapping (name -> CameraCfg).
 

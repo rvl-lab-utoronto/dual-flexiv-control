@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ...cameras import camera_stream_name
-from ...cameras import camera_streams_to_specs
+from ...cameras import camera_specs
 from ...cameras import publishes_stereo_calibration
 from ...cameras import stereo_calibration_spec
 from ...configs import CameraCfg
@@ -25,10 +25,7 @@ class RealSenseInterface(StreamProducerNode):
         self._source: RealSenseSource | FakeRealSenseSource | None = None
 
     def declare_streams(self) -> list[StreamSpec]:
-        specs = camera_streams_to_specs(self.cam_name, self.cam)
-        if publishes_stereo_calibration(self.cam):
-            specs.append(stereo_calibration_spec(self.cam_name, self.cam))
-        return specs
+        return camera_specs(self.cam_name, self.cam)
 
     def open_source(self) -> None:
         self._source = FakeRealSenseSource(self.cam) if self.sim else RealSenseSource(self.cam)

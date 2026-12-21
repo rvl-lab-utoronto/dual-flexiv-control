@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ...cameras import camera_stream_name
-from ...cameras import camera_streams_to_specs
+from ...cameras import camera_specs
 from ...configs import CameraCfg
 from ...configs import RuntimeCfg
 from ...process import StreamProducerNode
@@ -36,7 +36,7 @@ class ZedInterface(StreamProducerNode):
         self._source: ZedSource | FakeZedSource | None = None
 
     def declare_streams(self) -> list[StreamSpec]:
-        return camera_streams_to_specs(self.cam_name, self.cam)
+        return camera_specs(self.cam_name, self.cam)
 
     def open_source(self) -> None:
         self._source = self._sim_world() or (FakeZedSource(self.cam) if self.sim else ZedSource(self.cam))
