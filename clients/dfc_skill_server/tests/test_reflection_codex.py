@@ -98,7 +98,7 @@ def test_codex_reviews_read_only_and_records_once(run, monkeypatch):
     write(run.folder / "report.json", run.report)
     run.store.save("transfer", source="def run(robot): pass")
     run.store.remember("slip", "prior note", launch_id=LAUNCH)
-    projects = SimulationStore(run.store.path.parent, run.store.scope)
+    projects = SimulationStore(run.store.directory, run.store.fields)
     projects.save("table", template_files("empty"), "original")
     meta = json.loads(run.metadata.read_text())
     meta["episodes"]["3"]["metrics"] = {"success": False, "success_source": "operator"}
@@ -142,7 +142,7 @@ def test_codex_reviews_read_only_and_records_once(run, monkeypatch):
 def test_concurrent_edit_cancels_all_revisions_and_lessons(run):
     run.store.save("transfer", source="initial")
     run.store.remember_review(run.report, "preliminary")
-    projects = SimulationStore(run.store.path.parent, run.store.scope)
+    projects = SimulationStore(run.store.directory, run.store.fields)
     files = template_files("empty")
     projects.save("table", files, "concurrent edit")
     with pytest.raises(ValueError, match="revision"):

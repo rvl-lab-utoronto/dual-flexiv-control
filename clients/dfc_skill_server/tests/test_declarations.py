@@ -114,10 +114,8 @@ def test_legacy_read_only_db_and_archive_export(tmp_path):
     writer.save("cameraView", source=SOURCE, summary="Read camera\n---\nname: injection")
     report = {"launch_id": "a" * 32, "memory_scope": scope, "designs": writer.list()}
     writer.save("cameraView", source="never run", revision=1)
-    with sqlite3.connect(writer.path) as conn:
-        conn.execute("DROP TABLE design_declarations")
     reader = DesignStore(db, scope, set(), read_only=True)
-    before = reader.path.read_bytes()
+    before = reader.bank.repo.state()
     pack = tmp_path / "pack"
     pack.mkdir()
     export_skills(pack, tmp_path, report)
@@ -130,4 +128,4 @@ def test_legacy_read_only_db_and_archive_export(tmp_path):
     header = (folder / "SKILL.md").read_text().splitlines()
     assert header[1] == "name: " + folder.name and header[3] == "---"
     assert "source" not in data and "def run" not in str(header)
-    assert reader.path.read_bytes() == before
+    assert reader.bank.repo.state() == before

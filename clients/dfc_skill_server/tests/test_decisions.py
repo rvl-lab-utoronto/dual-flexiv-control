@@ -749,13 +749,7 @@ def test_blocked_save_revalidates_the_offer_before_commit(tmp_path, invalidate, 
             assert event.tool("design", name="scan", source="original")["revision"] == 1
             entered.clear()
             finished.clear()
-            with closing(sqlite3.connect(store.path)) as blocker:
-                if invalidate == "disconnect":
-                    # Readers can otherwise delay COMMIT while the channel lock blocks detach.
-                    blocker.execute("BEGIN")
-                    blocker.execute("SELECT name FROM designs").fetchall()
-                else:
-                    blocker.execute("BEGIN IMMEDIATE")
+            with store.bank.repo.lock():  # Another writer holds the store while the offer runs out.
                 client._ws.send(json.dumps({
                     "type": "tool", "id": event.data["id"], "call_id": "blocked", "name": operation,
                     "arguments": ({"name": "scan", "revision": 1, "source": "expired"} if operation == "design"

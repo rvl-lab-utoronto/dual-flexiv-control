@@ -203,7 +203,7 @@ def main(argv=None):
     image = sandbox.image_id(args.image)
     if not project_available(image):
         parser.error("rebuild the simulation worker image first")
-    queue = SimulationStore(args.runtime.expanduser() / "agent/designs", b"")
+    queue = SimulationStore(args.runtime.expanduser() / "agent/designs", None)
     with (queue.directory / "coder.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -214,7 +214,7 @@ def main(argv=None):
             request = wait_for_job(queue, tuple(args.agents), image, args.wait_s)
             if not request:
                 break
-            store = SimulationStore(queue.directory, request["scope"])
+            store = SimulationStore(queue.directory, request["fields"])
             try:
                 result = process(store, request, image, args)
             except KeyboardInterrupt:

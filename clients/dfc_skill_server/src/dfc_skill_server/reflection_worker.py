@@ -53,7 +53,9 @@ def _scope(runtime, report, skills_dir):
         profile = json.loads(profiles.stdout)[report["profile"]]
         scope = {"rig": session["rig"], "task": profile["task"], "profile": report["profile"],
                  "sides": profile["sides"], "cameras": sorted(profile["cameras"])}
-    if (set(scope) != {"rig", "task", "profile", "sides", "cameras"} or not scope["rig"]
+    # A launch under an agent profile also names that profile's cluster.
+    if (set(scope) - {"agent_profile"} != {"rig", "task", "profile", "sides", "cameras"} or not scope["rig"]
+            or not isinstance(scope.get("agent_profile", ""), str)
             or scope["task"] != report["task"] or scope["profile"] != report["profile"]
             or (report.get("home") and set(scope["sides"]) != set(report["home"]))):
         raise ValueError("inconsistent memory scope")

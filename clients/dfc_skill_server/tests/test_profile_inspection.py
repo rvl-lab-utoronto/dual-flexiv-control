@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 
 from dfc_skill_server.server import Refused
+from dual_flexiv_control import skill_bank
 from test_skill_server import _commit, _git, repo, server  # noqa: F401 - local repository fixtures
 
 
@@ -97,8 +98,9 @@ def test_reject_bad_revisions_names_and_changed_content(library):
     for name in ("_private", "wave", "hold", "..%2Fscan"):
         assert library.http(SOURCE.replace("scan", name) + "?revision=1")[0] == 404
     assert library.http(SOURCE + "?revision=2")[0] == 404
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("UPDATE designs SET source = 'changed' WHERE name = 'scan'")
+    with store.bank.write() as draft:  # A commit made outside the store that leaves the digest behind.
+        draft.write("skills/scan.py", "changed")
+        draft.commit("tamper")
     code, body = library.http(SOURCE + "?revision=1")
     assert code == 404 and "changed" not in str(body)
 
@@ -166,8 +168,9 @@ def test_skill_bank_indexes_saved_revisions_across_tasks_on_one_rig(library):
                  {"profile": "layer", "skill": "align", "revision": 3}):
         with pytest.raises(ValueError):
             bank(**args)
-    with closing(sqlite3.connect(foreign.path)) as db, db:
-        db.execute("UPDATE designs SET source='corrupt' WHERE scope=? AND name='align'", (foreign.scope,))
+    with foreign.bank.write() as draft:
+        draft.write("skills/align.py", "corrupt")
+        draft.commit("tamper")
     with pytest.raises(ValueError, match="unavailable"):
         bank(profile="layer", skill="align")
 
@@ -183,7 +186,36 @@ def test_scope_names_the_bank_and_the_saved_list_follows_the_store_file(library)
     assert library.http("/profiles/unknown/scope")[0] == 404
     store.save("scan", source="def run(robot): pass", summary="First")
     assert library.http("/status")[1]["saved_skills"]["tower"]["scan"]["revision"] == 1
-    # Another process empties the profile's rows, as starting a task fresh does.
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("DELETE FROM designs WHERE scope=?", (store.scope,))
+    # Another process points the bank's branch at an empty history, as starting a task fresh does.
+    skill_bank.start_fresh(Path(library.runtime_dir), store.fields, label="loop A")
     assert "tower" not in library.http("/status")[1]["saved_skills"]
+
+
+def test_the_active_agent_profile_keys_the_bank_and_the_saved_list(library):
+    from dual_flexiv_control import agent_profiles
+
+    runtime = Path(library.runtime_dir)
+    resolution = library.resolve("tower", {"layers": 1})
+    outside = library._design_store("test_rig", resolution)
+    outside.save("scan", source="def run(robot): pass", summary="Before profiles")
+    assert library.http("/status")[1]["agent_profile"] is None
+    (runtime / "agent").chmod(0o700)
+    agent_profiles.create(runtime, "Astra", "astra63")
+    agent_profiles.create(runtime, "Claude", "fable")
+    status = library.http("/status")[1]
+    assert status["agent_profile"] == {"id": "astra", "name": "Astra", "agent": "astra63"}
+    assert "tower" not in status["saved_skills"]
+    body = library.http("/profiles/tower/scope")[1]
+    assert body["scope"]["agent_profile"] == "astra" and body["scope_sha256"] != outside.scope.hex()
+    astra = library._design_store("test_rig", resolution)
+    assert astra.scope.hex() == body["scope_sha256"]
+    astra.save("place", source="def run(robot): pass", summary="Astra's")
+    assert list(library.http("/status")[1]["saved_skills"]["tower"]) == ["place"]
+    agent_profiles.activate(runtime, "claude")
+    status = library.http("/status")[1]
+    assert status["agent_profile"]["agent"] == "fable" and "tower" not in status["saved_skills"]
+    # A broken file refuses the bank instead of falling back to the unnamed cluster.
+    agent_profiles.path(runtime).write_text("{")
+    status = library.http("/status")[1]
+    assert status["agent_profile"] is None and "profiles.json" in status["agent_profile_error"]
+    assert status["saved_skills"] == {} and library.http("/profiles/tower/scope")[0] != 200

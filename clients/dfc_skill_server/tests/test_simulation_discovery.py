@@ -8,12 +8,12 @@ from dfc_skill_server.simulation_service import SimulationService
 
 
 def service(directory, scope):
-    return SimulationService(SimpleNamespace(path=directory / "designs.sqlite3", scope=scope), "test-image")
+    return SimulationService(SimpleNamespace(directory=directory, fields={"profile": scope}), "test-image")
 
 
 def test_offer_reports_recent_scoped_revisions_without_files_or_jobs(tmp_path):
-    local = service(tmp_path, b"local")
-    other = service(tmp_path, b"other")
+    local = service(tmp_path, "local")
+    other = service(tmp_path, "other")
     project = {"simulator.py": "raise AssertionError('never run this')", "scene.json": "private"}
     assert local.offer(False)["simulations"] == []
     for i in range(17):
@@ -24,7 +24,7 @@ def test_offer_reports_recent_scoped_revisions_without_files_or_jobs(tmp_path):
     other.store.save("other", project, "unrelated")
     local.store.enqueue("model0", "codex", "private request", 2, None, b"snapshot")
 
-    offer = service(tmp_path, b"local").offer(True)
+    offer = service(tmp_path, "local").offer(True)
     assert offer["simulation_default"] == "jenga" and offer["simulations_truncated"] is True
     rows = offer["simulations"]
     assert len(rows) == 16 and {row["name"] for row in rows} == {"model0", *(f"model{i}" for i in range(2, 17))}
@@ -37,11 +37,14 @@ def test_offer_reports_recent_scoped_revisions_without_files_or_jobs(tmp_path):
     assert len(local.store.catalog()["simulations"]) == 17
 
 
-def test_busy_simulation_database_does_not_prevent_an_offer(tmp_path):
-    local = service(tmp_path, b"local")
+def test_a_busy_mailbox_does_not_hide_projects_and_a_broken_store_is_reported(tmp_path):
+    local = service(tmp_path, "local")
+    local.store.save("model", {"simulator.py": "pass"}, "first")
     with closing(sqlite3.connect(local.store.path)) as db:
         db.execute("BEGIN EXCLUSIVE")
-        offer = local.offer(False)
+        # Projects are read from git, so a busy mailbox does not delay or hide them.
+        assert [row["name"] for row in local.offer(False)["simulations"]] == ["model"]
+    local.store.bank.repo.path.joinpath("objects").rename(tmp_path / "gone")
+    offer = local.offer(False)
     assert offer["simulations_unavailable"] is True
     assert offer["simulation_default"] is None
-    assert local.offer(False)["simulations"] == []

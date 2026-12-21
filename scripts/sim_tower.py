@@ -28,7 +28,6 @@ import json
 import os
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import time
@@ -45,15 +44,16 @@ sys.path[:0] = [str(REPO / "src"), *map(str, CLIENTS)]
 
 
 def prepare(root, live, fresh_skills=False, skills_from=None):
-    """Copy the rig calibration, the operator's prompts and the skill stores, the first time or on request.
+    """Copy the rig calibration, the operator's prompts and the skill store, the first time or on request.
 
-    Calibration and prompts always come from ``live``. The skill stores come from
-    ``skills_from`` when given: another runtime, such as one earlier simulated
-    episodes refined skills in.
+    Calibration and prompts always come from ``live``. The skill store, a git
+    repository, comes from ``skills_from`` when given: another runtime, such as
+    one earlier simulated episodes refined skills in. Its agent profiles come
+    with it: each bank is a branch under the active profile, which also names the agent.
     """
     stores = (skills_from or live) / "agent/designs"
     runtime = root / "runtime"
-    first = not (runtime / "agent/designs/designs.sqlite3").exists()
+    first = not (runtime / "agent/designs").exists()
     if first:
         (runtime / "agent/designs").mkdir(parents=True, mode=0o700)
         (runtime / "agent").chmod(0o700)
@@ -63,19 +63,25 @@ def prepare(root, live, fresh_skills=False, skills_from=None):
         for name in ("system_prompt.txt", "reviewer_prompt.txt"):
             shutil.copy2(live / "agent" / name, runtime / "agent" / name)
             (runtime / "agent" / name).chmod(0o600)
-        for name in ("designs.sqlite3", "simulations.sqlite3"):
-            for stale in (runtime / "agent/designs").glob(name + "*"):
-                stale.unlink()
-            source = sqlite3.connect(f"file:{stores / name}?mode=ro", uri=True)
-            target = sqlite3.connect(runtime / "agent/designs" / name)
-            with target:
-                source.backup(target)
-            source.close()
-            target.close()
-    if first:
-        (runtime / "agent/auto-attach.yaml").write_text(
-            "agent: astra63\nlogin_shell: true\nsend_images: true\n"
-            f"design_reviewer: {REPO / 'scripts/dfc-reflect'}\n")
+        # The whole store with its history and snapshots. The coding mailbox is not learned, and starts empty.
+        shutil.rmtree(runtime / "agent/designs/bank.git", ignore_errors=True)
+        for stale in (runtime / "agent/designs").glob("simulations.sqlite3*"):
+            stale.unlink()
+        if (stores / "bank.git").is_dir():
+            subprocess.run(["git", "clone", "-q", "--mirror", str(stores / "bank.git"),
+                            str(runtime / "agent/designs/bank.git")], check=True)
+        profiles, copied = stores.parent / "profiles.json", runtime / "agent/profiles.json"
+        copied.unlink(missing_ok=True)
+        if profiles.is_file():
+            shutil.copy2(profiles, copied)
+            copied.chmod(0o600)
+        attach = next((path for path in (runtime / "agent/auto-attach.yaml", runtime / "agent/auto-attach.off")
+                       if path.exists()), runtime / "agent/auto-attach.yaml" if first else None)
+        if attach:
+            # Without profiles the attachment settings name the agent.
+            attach.write_text(("" if profiles.is_file() else "agent: astra63\n")
+                              + "login_shell: true\nsend_images: true\n"
+                              f"design_reviewer: {REPO / 'scripts/dfc-reflect'}\n")
     return runtime
 
 

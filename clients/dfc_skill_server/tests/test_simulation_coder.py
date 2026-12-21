@@ -59,7 +59,7 @@ def _model(command, prompt, timeout_s):
 
 def test_two_cli_turns(monkeypatch, tmp_path):
     monkeypatch.setattr(coder.code_agents, "_invoke", _model)
-    store = SimulationStore(tmp_path / "private", b"test")
+    store = SimulationStore(tmp_path / "private", {"profile": "test"})
     snapshot = msgpack.packb({"check.json": json.dumps({
         "task": "test", "sides": ["right"], "rows": 1, "rate_hz": 100, "simulation": {}
     }).encode()})
@@ -86,7 +86,7 @@ def test_two_cli_turns(monkeypatch, tmp_path):
 
 
 def test_failed_replay_and_expired_lease(monkeypatch, tmp_path):
-    store = SimulationStore(tmp_path / "private", b"test")
+    store = SimulationStore(tmp_path / "private", {"profile": "test"})
     assert not available_coders(store.directory)["agents"]
     (store.directory / "coder.json").write_text(json.dumps(
         dict(agents=["codex"], updated=time.time() - 10, token="a" * 32)))

@@ -11,6 +11,8 @@ import threading
 
 import yaml
 
+from .. import agent_profiles
+
 log = logging.getLogger(__name__)
 
 
@@ -26,7 +28,11 @@ def _command(directory: Path, launch_id: str) -> tuple[str, list[str]] | None:
     allowed = {"agent", "registry", "login_shell", "send_images", "design_reviewer"}
     if not isinstance(settings, dict) or settings.keys() - allowed:
         raise ValueError("invalid attachment settings")
-    alias = settings.get("agent")
+    profile = agent_profiles.active(directory.parent)
+    if profile and "agent" in settings:
+        # One place names the agent: its skills are saved in that profile's cluster.
+        raise ValueError("the active agent profile names the agent; remove it from the attachment settings")
+    alias = profile["agent"] if profile else settings.get("agent")
     if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias):
         raise ValueError("invalid agent alias")
     socket = directory / "agent.sock"

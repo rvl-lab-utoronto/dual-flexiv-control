@@ -15,7 +15,7 @@ FILES = {"simulator.py": "raise AssertionError('never run in the host')", "parts
 
 @pytest.fixture
 def store(tmp_path):
-    return SimulationStore(tmp_path / "private", b"profile")
+    return SimulationStore(tmp_path / "private", {"profile": "sorting"})
 
 
 def enqueue(store, *, token="", agent="codex", revision=None, instruction="test", **kwargs):
@@ -27,14 +27,14 @@ def test_reopen_and_inspect_pinned_sources(store):
     first = store.save("sorting", FILES, "first")
     second = store.save("sorting", {"simulator.py": "pass"}, "changed", 1)
     assert first["digest"] != second["digest"]
-    reopened = SimulationStore(store.directory, store.scope)
+    reopened = SimulationStore(store.directory, store.fields)
     assert reopened.get("sorting", 1) == dict(first, files=FILES)
     assert reopened.inspect("sorting", 1, "parts.json") == dict(first, files=sorted(FILES), source='["é"]')
     assert reopened.inspect("sorting") == dict(second, files=["simulator.py"])
     assert reopened.catalog()["simulations"] == [{k: v for k, v in second.items() if k != "ok"}]
     with pytest.raises(ValueError, match="unknown"):
         reopened.inspect("sorting", filename="parts.json")
-    other = SimulationStore(store.directory, b"other")
+    other = SimulationStore(store.directory, {"profile": "other"})
     assert other.catalog()["simulations"] == []
     with pytest.raises(ValueError, match="unknown"):
         other.get("sorting")
@@ -55,8 +55,9 @@ def test_invalid_or_tampered_projects(store):
     with pytest.raises(ValueError, match="summary"):
         store.save("sorting", FILES, "é" * 2049)
     store.save("sorting", FILES, "first")
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("UPDATE simulations SET files=?", (json.dumps({"simulator.py": "altered"}),))
+    with store.bank.write() as draft:  # A commit made outside the store that leaves the digest behind.
+        draft.write("simulations/sorting/simulator.py", "altered")
+        draft.commit("tamper")
     with pytest.raises(ValueError, match="digest"):
         store.get("sorting")
     store.directory.chmod(0o755)
@@ -80,7 +81,7 @@ def test_guard_decline_rolls_back_both_writes(store):
 
 
 def test_scoped_mailbox_and_one_use_worker_lease(store):
-    worker = SimulationStore(store.directory, b"")
+    worker = SimulationStore(store.directory, None)
     job_id = enqueue(store, token="slot")
     assert store.job(job_id)["status"] == "queued"
     assert worker.catalog()["jobs"] == []
@@ -97,13 +98,13 @@ def test_scoped_mailbox_and_one_use_worker_lease(store):
         attempts = list(executor.map(lambda _: worker.claim(("codex",), token="slot"), range(2)))
     assert attempts.count(None) == 1
     claimed = next(job for job in attempts if job)
-    assert claimed == dict(scope=store.scope, job_id=job_id, name="sorting", revision=None,
+    assert claimed == dict(scope=store.scope, fields=store.fields, job_id=job_id, name="sorting", revision=None,
                            agent="codex", template="empty", instruction="test", snapshot=b"frozen")
     assert store.job(job_id)["status"] == "running"
     with pytest.raises(ValueError, match="inactive"):
         worker.finish(job_id, files=FILES, summary="wrong scope")
     completed = store.finish(job_id, files=FILES, summary="created", diagnostics={"contacts": 3})
-    assert completed == SimulationStore(store.directory, store.scope).job(job_id)
+    assert completed == SimulationStore(store.directory, store.fields).job(job_id)
     assert completed["revision"] == 1 and completed["status"] == "completed"
     assert completed["diagnostics"] == {"contacts": 3}
     assert store.get("sorting", completed["revision"])["files"] == FILES
@@ -149,7 +150,7 @@ def test_queue_bounds_failure_and_timeouts_release_snapshots(store, monkeypatch)
     with pytest.raises(ValueError, match="instruction"):
         enqueue(store, instruction="é" * 4097)
     failed, running, queued = [enqueue(store) for _ in range(3)]
-    separate = SimulationStore(store.directory, b"other")
+    separate = SimulationStore(store.directory, {"profile": "other"})
     with pytest.raises(ValueError, match="full"):
         enqueue(separate)
     assert store.claim(("codex",))["job_id"] == failed

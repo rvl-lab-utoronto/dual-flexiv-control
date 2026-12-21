@@ -1,7 +1,9 @@
 """Immutable simulation projects and a local coding worker's durable mailbox.
 
-Source and observations stay opaque here. A revision and the reply naming it
-become visible in the same transaction.
+A project's revisions are commits in the bank's branch of the git skill store,
+beside the skills they test. The worker's mailbox is a private SQLite queue.
+Source and observations stay opaque here. A revision is published before the
+reply that names it.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import time
 import uuid
 
 from dfc_policy_client.session import SIMULATION_NAME_PATTERN
+from dual_flexiv_control import skill_bank
 
 from .simulation_project import digest
 
@@ -45,22 +48,20 @@ def _token(token):
 
 
 class SimulationStore:
-    """Scope agent operations by the same digest as DesignStore."""
+    """The simulation projects of one bank, in the same branch as DesignStore, and that bank's coding jobs."""
 
-    def __init__(self, directory: Path, scope: bytes):
-        if not isinstance(scope, bytes):
-            raise ValueError("expected a binary profile scope")
-        self.scope = scope
+    def __init__(self, directory: Path, scope: dict | None):
+        """``scope`` is the bank's scope fields, as DesignStore has them; None is the worker's view of every job."""
+        if scope is not None and (not isinstance(scope, dict) or not scope):
+            raise ValueError("expected the profile scope fields")
+        self.fields = scope
+        self.scope = skill_bank.digest(scope) if scope else b""
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.bank = skill_bank.Bank(self.directory, scope) if scope else None
         self.path = self.directory / "simulations.sqlite3"
         with closing(self._connect()) as db:
             db.executescript("""
-                CREATE TABLE IF NOT EXISTS simulations (
-                    scope BLOB NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL,
-                    summary TEXT NOT NULL, digest TEXT NOT NULL, files TEXT NOT NULL,
-                    PRIMARY KEY (scope, name, revision)
-                );
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id TEXT PRIMARY KEY, scope BLOB NOT NULL, name TEXT NOT NULL,
                     agent TEXT NOT NULL, instruction TEXT NOT NULL, template TEXT,
@@ -78,6 +79,18 @@ class SimulationStore:
                     DELETE FROM snapshots WHERE job_id=NEW.job_id;
                 END;
             """)
+            # The worker claims jobs across banks: each job names the bank its revision goes to.
+            if "fields" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN fields TEXT")
+
+    def _view(self):
+        # The worker's view of the mailbox belongs to no bank and sees no project.
+        return (self.bank.view() if self.bank else None) or skill_bank.View(skill_bank.Repo(self.directory), None)
+
+    @staticmethod
+    def _projects(view):
+        return [{"name": name, **{key: entry[key] for key in ("revision", "summary", "digest")},
+                 "order": entry["order"]} for name, entry in view.json("simulations.json", {}).items()]
 
     def _connect(self, *, timeout=5):
         info = self.directory.lstat()
@@ -110,25 +123,15 @@ class SimulationStore:
 
     def recent_projects(self, limit):
         """A nonblocking offer must not expire jobs, read files or wait for a writer."""
-        with closing(self._connect(timeout=0)) as db:
-            rows = db.execute("""
-                SELECT s.name, s.revision, s.summary, s.digest
-                FROM simulations AS s
-                JOIN (SELECT scope, name, MAX(revision) AS revision FROM simulations
-                      WHERE scope=? GROUP BY scope, name) USING(scope, name, revision)
-                ORDER BY s.rowid DESC LIMIT ?
-            """, (self.scope, limit))
-            return [dict(row) for row in rows]
+        rows = sorted(self._projects(self._view()), key=lambda row: -row["order"])[:limit]
+        return [{key: value for key, value in row.items() if key != "order"} for row in rows]
 
     def catalog(self):
         with self._write() as db:
             self._expire(db)
-            projects = db.execute("""
-                SELECT name, revision, summary, digest FROM simulations
-                JOIN (SELECT scope, name, MAX(revision) AS revision FROM simulations
-                      WHERE scope=? GROUP BY scope, name) USING(scope, name, revision)
-                ORDER BY name
-            """, (self.scope,))
+            projects = sorted(self._projects(self._view()), key=lambda row: row["name"])
+            for row in projects:
+                del row["order"]
             jobs = db.execute("""
                 SELECT job_id, name, agent, status, base_revision, revision, created_at, updated_at
                 FROM jobs WHERE scope=? ORDER BY created_at DESC, rowid DESC LIMIT 16
@@ -137,18 +140,20 @@ class SimulationStore:
 
     def get(self, name, revision=None):
         _check(name, revision)
-        with closing(self._connect()) as db:
-            row = db.execute("""
-                SELECT name, revision, summary, digest, files FROM simulations
-                WHERE scope=? AND name=? AND (? IS NULL OR revision=?)
-                ORDER BY revision DESC LIMIT 1
-            """, (self.scope, name, revision, revision)).fetchone()
-        if row is None:
+        view = self._view()
+        entry = view.json("simulations.json", {}).get(name)
+        if entry is not None and revision is not None and revision != entry["revision"]:
+            # An earlier revision is the bank as the commit that saved it left it.
+            view = view.at(skill_bank.SIMULATION, f"{name} r{revision}")
+            entry = view.json("simulations.json", {}).get(name) if view else None
+        if entry is None or (revision is not None and entry["revision"] != revision):
             raise ValueError(f"unknown simulation or revision for {name!r}")
-        files = json.loads(row["files"])
-        if digest(files) != row["digest"]:
+        prefix = f"simulations/{name}/"
+        files = {path[len(prefix):]: data.decode() for path, data in view.many(view.paths(prefix)).items()}
+        if digest(files) != entry["digest"]:
             raise ValueError(f"simulation digest mismatch for {name!r}")
-        return {"ok": True, **row, "files": files}
+        return {"ok": True, "name": name, "revision": entry["revision"], "summary": entry["summary"],
+                "digest": entry["digest"], "files": files}
 
     def inspect(self, name, revision=None, filename=None):
         meta = self.get(name, revision)
@@ -159,29 +164,43 @@ class SimulationStore:
             meta["source"] = files[filename]
         return {**meta, "files": sorted(files)}
 
-    def _check_base(self, db, name, revision):
+    @staticmethod
+    def _check_base(view, name, revision):
         _check(name, revision)
-        current, = db.execute("SELECT MAX(revision) FROM simulations WHERE scope=? AND name=?",
-                              (self.scope, name)).fetchone()
+        current = view.json("simulations.json", {}).get(name, {}).get("revision")
         if current != revision:
             if current is None:
                 raise ValueError(f"unknown simulation or revision for {name!r}")
             raise ValueError(f"simulation {name!r} requires revision {current}")
 
-    def _save(self, db, name, files, summary, revision):
-        self._check_base(db, name, revision)
+    def _save(self, draft, name, files, summary, revision):
+        """Put the next revision of a project into a draft of the bank; the caller commits it."""
+        self._check_base(draft, name, revision)
         _text(summary, "summary", 4096)
         sha = digest(files)  # Validates all filenames, text and size bounds.
         next_revision = (revision or 0) + 1
-        db.execute("""
-            INSERT INTO simulations (scope, name, revision, summary, digest, files)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (self.scope, name, next_revision, summary, sha, json.dumps(files, ensure_ascii=False)))
+        prefix = f"simulations/{name}/"
+        for path in draft.paths(prefix):
+            if path[len(prefix):] not in files:
+                draft.write(path, None)
+        for filename, text in files.items():
+            draft.write(prefix + filename, text)
+        stored = draft.json("simulations.json", {})
+        stored[name] = {"revision": next_revision, "summary": summary, "digest": sha,
+                        "order": 1 + max((entry["order"] for entry in stored.values()), default=0)}
+        draft.put("simulations.json", stored)
         return dict(ok=True, name=name, revision=next_revision, summary=summary, digest=sha)
 
+    def _publish(self, name, files, summary, revision, guard=None):
+        with self.bank.write() as draft:
+            result = self._save(draft, name, files, summary, revision)
+            draft.commit(f"Simulation {name} r{result['revision']}: {summary.strip().splitlines()[0]}",
+                         trailers=[(skill_bank.SIMULATION, f"{name} r{result['revision']}")],
+                         guard=guard or nullcontext)
+            return result
+
     def save(self, name, files, summary, revision=None, *, commit_guard=None):
-        with self._write(commit_guard) as db:
-            return self._save(db, name, files, summary, revision)
+        return self._publish(name, files, summary, revision, commit_guard)
 
     def enqueue(self, name, agent, instruction, revision, template, snapshot, *,
                 commit_guard=None, token=""):
@@ -195,7 +214,7 @@ class SimulationStore:
             raise ValueError("expected a frozen simulation snapshot of up to 128 MiB")
         job_id = uuid.uuid4().hex
         with self._write(commit_guard) as db:
-            self._check_base(db, name, revision)
+            self._check_base(self._view(), name, revision)
             self._expire(db, global_queue=True)
             if token and db.execute("SELECT 1 FROM jobs WHERE token!='' AND token=?", (token,)).fetchone():
                 raise ValueError("this coding slot has already been used")
@@ -204,10 +223,10 @@ class SimulationStore:
                 raise ValueError("simulation coding queue is full")
             now = time.time()
             db.execute("""
-                INSERT INTO jobs (job_id, scope, name, agent, instruction, template, base_revision,
+                INSERT INTO jobs (job_id, scope, fields, name, agent, instruction, template, base_revision,
                                   token, status, created_at, updated_at, deadline)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
-            """, (job_id, self.scope, name, agent, instruction, template, revision,
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+            """, (job_id, self.scope, json.dumps(self.fields), name, agent, instruction, template, revision,
                   token, now, now, now + _QUEUE_TIMEOUT))
             db.execute("INSERT INTO snapshots (job_id, data) VALUES (?, ?)", (job_id, snapshot))
         return dict(ok=True, job_id=job_id, status="queued")
@@ -220,7 +239,7 @@ class SimulationStore:
         with self._write() as db:
             self._expire(db, global_queue=True)
             row = db.execute("""
-                SELECT job_id, scope, name, agent, instruction, base_revision AS revision, template
+                SELECT job_id, scope, fields, name, agent, instruction, base_revision AS revision, template
                 FROM jobs
                 WHERE deadline IS NOT NULL AND status='queued' AND token=? AND agent IN (?, ?)
                 ORDER BY created_at, rowid LIMIT 1
@@ -231,7 +250,8 @@ class SimulationStore:
             now = time.time()
             db.execute("UPDATE jobs SET status='running', updated_at=?, deadline=? WHERE job_id=?",
                        (now, now + _RUN_TIMEOUT, row["job_id"]))
-            return {**row, "snapshot": snapshot}
+            # The bank this job's revision belongs to, for SimulationStore(directory, fields).
+            return {**row, "fields": json.loads(row["fields"]), "snapshot": snapshot}
 
     def job(self, job_id):
         with self._write() as db:
@@ -269,7 +289,8 @@ class SimulationStore:
                 error = "Coding job expired"
             elif files is not None and error is None:
                 try:
-                    revision = self._save(db, row["name"], files, summary, revision)["revision"]
+                    # Published while the mailbox is locked, just before the reply that names it.
+                    revision = self._publish(row["name"], files, summary, revision)["revision"]
                 except ValueError as exc:
                     error = str(exc)
             db.execute("""

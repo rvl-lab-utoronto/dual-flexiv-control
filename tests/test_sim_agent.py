@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("cv2")
 
 from dfc_skill_server import sim_agent
+from dfc_skill_server.designs import DesignStore
 from dfc_skill_server.server import SkillServer
 
 from dual_flexiv_control.real2sim import layouts, tower_world
@@ -346,17 +347,14 @@ def test_a_simulated_rollout_can_take_its_skills_from_another_runtime(tmp_path):
         runtime = tmp_path / name
         (runtime / "calibrations").mkdir(parents=True)
         (runtime / "calibrations/rig.json").write_text(name)
-        (runtime / "agent/designs").mkdir(parents=True)
+        (runtime / "agent").mkdir(parents=True, mode=0o700)
         for prompt in ("system_prompt.txt", "reviewer_prompt.txt"):
             (runtime / "agent" / prompt).write_text(name)
-        for store in ("designs.sqlite3", "simulations.sqlite3"):
-            with sqlite3.connect(runtime / "agent/designs" / store) as db:
-                db.execute("CREATE TABLE origin (name TEXT)")
-                db.execute("INSERT INTO origin VALUES (?)", (name,))
+        DesignStore(runtime / "agent/designs", {"profile": "tower"}, set()).save("origin", source=name)
 
     def origin(runtime):
-        with sqlite3.connect(runtime / "agent/designs/designs.sqlite3") as db:
-            return db.execute("SELECT name FROM origin").fetchone()[0]
+        return DesignStore(runtime / "agent/designs", {"profile": "tower"}, set(), read_only=True).get(
+            "origin")["source"]
 
     private = sim_tower.prepare(tmp_path / "root", tmp_path / "live")
     assert origin(private) == "live"

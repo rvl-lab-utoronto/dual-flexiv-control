@@ -85,7 +85,7 @@ class ReviewWorkspace:
         self.transcript = TranscriptEvidence(Path(data["transcript"]))
         self.attempts = data["attempts"]
         self.store = store
-        self.projects = SimulationStore(store.path.parent, store.scope)
+        self.projects = SimulationStore(store.directory, store.fields)
         self.streams = streams
         self.freeze = freeze
         self.refs = {"report"}

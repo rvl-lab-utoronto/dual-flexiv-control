@@ -60,6 +60,17 @@
 .cap-sidebar .q-field { margin: 0 0.3rem 0.5rem; font-size: 0.96rem; }
 .cap-sidebar .q-field__control { border-radius: 0.45rem; background: #0e131c; }
 .cap-sidebar .q-field__prepend { color: var(--muted); font-size: 1.27rem; }
+.cap-agent-profile { display: flex; align-items: center; gap: 0.1rem; }
+.cap-agent-profile .q-field { flex: 1; min-width: 0; }
+.cap-agent-profile .q-btn { margin: 0 0.2rem 0.5rem 0; color: var(--muted); }
+.cap-sidebar .cap-agent-profile-note { display: block; margin: 0 0.5rem 0.7rem; font-size: 0.84rem; line-height: 1.35; }
+.q-dialog .q-card.cap-agent-profiles { width: 46rem; max-height: 88dvh; }
+.cap-agent-profiles-list { display: flex; flex-direction: column; gap: 0.35rem; width: 100%; }
+.cap-agent-profiles-row { display: flex; align-items: center; gap: 0.5rem; width: 100%; }
+.cap-agent-profiles-row .q-field { flex: 1; min-width: 0; width: auto; }
+.cap-agent-profiles-row .q-btn, .cap-agent-profiles-row .cap-badge { flex: none; }
+.cap-agent-profiles-held { font-size: 0.84rem; margin-bottom: 0.6rem; }
+.cap-agent-profiles .q-btn.disabled { filter: grayscale(1) brightness(0.6); cursor: not-allowed; }
 .cap-nav { overflow: auto; flex: 1; }
 .cap-nav .cap-kicker { margin: 1.15rem 0.6rem 0.48rem; }
 .cap-nav > .cap-muted, .cap-detail > .cap-muted, .cap-history > .cap-muted { padding: 1.3rem; }

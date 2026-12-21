@@ -30,7 +30,7 @@ def available_coders(directory):
 
 class SimulationService:
     def __init__(self, designs, image):
-        self.store = SimulationStore(designs.path.parent, designs.scope)
+        self.store = SimulationStore(designs.directory, designs.fields)
         self.image = image
 
     def offer(self, default_jenga):

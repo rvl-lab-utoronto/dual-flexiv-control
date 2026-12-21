@@ -16,7 +16,7 @@ import yaml
 from nicegui import run, ui
 
 from ..review_status import private_directory
-from . import cap_bank, skill_panel, stx, tasks
+from . import cap_bank, cap_profiles, skill_panel, stx, tasks
 from .session import _runtime_dir
 
 Selection = str | tuple[str, str]  # Catalog name or (profile, saved skill).
@@ -145,6 +145,8 @@ class LibraryView:
         self._local = False
         self.prompt_dialog = ui.dialog().props("persistent")
         with stx.el("aside", "cap-card cap-sidebar"):
+            # Which agent's cluster of saved skills the tasks below show, and future runs use.
+            self.agent_profiles = cap_profiles.ProfileBar(base, lambda: list(self.profiles))
             self.search = ui.input(placeholder="Search the library", on_change=self._list)
             self.search.props("outlined dense clearable aria-label='Search the library'")
             with self.search.add_slot("prepend"):
@@ -184,6 +186,7 @@ class LibraryView:
         if self.bank.panel.visible and self.selection in self.profiles:
             await self.bank.update(status, self.selection)
         local = local_runtime(self.base, status)
+        self.agent_profiles.update(status, local)
         if self._local != local:
             self._local = local
             self._focus = True

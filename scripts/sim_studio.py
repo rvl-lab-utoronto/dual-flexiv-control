@@ -37,6 +37,7 @@ def saved_skills(runtime, profile):
         if path not in sys.path:
             sys.path.insert(0, path)
     from dfc_skill_server.designs import DesignStore
+    from dual_flexiv_control import agent_profiles
 
     reports = sorted((runtime / "skill_runs").glob("*/report.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for path in reports:
@@ -45,7 +46,10 @@ def saved_skills(runtime, profile):
         except ValueError:
             continue
         if report.get("profile") == profile and report.get("memory_scope"):
-            return list(DesignStore(runtime / "agent/designs", report["memory_scope"], set(), read_only=True).list())
+            # The task as that launch ran it, in the cluster of the agent profile this runtime uses now.
+            cluster = (agent_profiles.active(runtime) or {}).get("id")
+            scope = agent_profiles.scoped(report["memory_scope"], cluster)
+            return list(DesignStore(runtime / "agent/designs", scope, set(), read_only=True).list())
     return []
 
 
@@ -53,7 +57,7 @@ def rollouts(args, root, live, folder):
     """One rollout per saved skill: from the live library, then from the one simulated episodes refined."""
     stores = [("live library", live)]
     refined = args.refined.resolve() / "runtime"
-    if (refined / "agent/designs/designs.sqlite3").exists():
+    if (refined / "agent/designs/bank.git").exists():
         stores.append(("refined in sim", refined))
     offer = []
     for title, runtime in stores:

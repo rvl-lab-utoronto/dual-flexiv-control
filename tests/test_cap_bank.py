@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("nicegui")
 
 from dfc_skill_server.designs import DesignStore
-from dual_flexiv_control import skill_snapshots
+from dual_flexiv_control import skill_bank
 from dual_flexiv_control.dashboard import cap_bank, cap_library, skill_panel
 
 BASE = "http://127.0.0.1:28100"
@@ -42,7 +42,7 @@ def test_the_tab_saves_empties_and_restores_through_the_server_scope(rig):
     shown = cap_bank.view(BASE, "tower")
     assert shown["saved"]["id"] == saved["id"] and [item["id"] for item in shown["snapshots"]] == [saved["id"]]
     state["status"]["current"] = {"profile": "tower"}
-    with pytest.raises(skill_snapshots.Refused, match="running"):
+    with pytest.raises(skill_bank.Refused, match="running"):
         cap_bank.act(BASE, "tower", "fresh", label="loop A", note="")
     assert store.list()
     state["status"]["current"] = {"profile": "another"}
@@ -55,18 +55,17 @@ def test_the_tab_saves_empties_and_restores_through_the_server_scope(rig):
 def test_nothing_changes_for_another_runtime_or_an_older_server(rig):
     store, state = rig
     state["status"]["runtime_dir"] = "/somewhere/else"
-    with pytest.raises(skill_snapshots.Refused, match="Cannot verify"):
+    with pytest.raises(skill_bank.Refused, match="Cannot verify"):
         cap_bank.act(BASE, "tower", "fresh", label="loop A", note="")
-    with pytest.raises(skill_snapshots.Refused, match="older than this page"):
+    with pytest.raises(skill_bank.Refused, match="older than this page"):
         cap_bank.view(BASE, "reset")
     assert store.list()
 
 
 def test_a_bank_reads_as_one_line_with_mean_scores():
-    item = {"skills": {"assemble": {"revision": 208, "revisions": 208}, "prepare": {"revision": 1, "revisions": 1}},
+    item = {"skills": {"assemble": {"revision": 208}, "prepare": {"revision": 1}},
             "notes": 1, "simulations": {"table": 2},
             "runs": [{"scores": {"correctness": 5, "robustness": 1}}, {"scores": {"correctness": 2, "robustness": None}},
                      {"scores": None}]}
-    assert cap_bank.holds(item) == ("assemble r208 (208 revisions), prepare r1 · 1 note · 3 reviewed runs · "
-                                    "1 simulation project")
+    assert cap_bank.holds(item) == "assemble r208, prepare r1 · 1 note · 3 reviewed runs · 1 simulation project"
     assert cap_bank.scores(item) == "correctness 3.5 · robustness 1.0"

@@ -193,10 +193,11 @@ always requires its configured environment variable.
 
 The local evaluation process reads `runtime/agent/auto-attach.yaml` once per
 continuous rollout. In the private directory containing `agent.sock`, configure
-the agent for future runs. This rig uses the following settings.
+the agent for future runs. On this rig the active
+[agent profile](#skill-banks-in-git) names the agent, so the file has no `agent`
+line; a runtime without profiles names it here, as `agent: astra63`.
 
 ```yaml
-agent: astra63
 login_shell: true
 send_images: true
 design_reviewer: ../../scripts/dfc-reflect
@@ -221,7 +222,8 @@ attachment leaves the hold available for manual attachment. Check the session
 log for agent errors. There is no automatic fallback or restart. Rename or
 remove the settings file to disable automatic attachment for future runs.
 
-Use `agent: opus` to switch back to Claude for future runs. For a manual
+Switch the active agent profile to change the agent for future runs (without
+profiles, edit the `agent` line). For a manual
 GPT-6.3 Astra attachment, use `dfc-agent attach --agent astra63`. Enable
 `send_images: true` or `--send-images` only when the provider may receive
 checkpoint images, tool previews and replay frames.
@@ -272,9 +274,10 @@ and the latest attempt and includes `results_truncated` in the next prompt.
 
 Reconnecting starts a fresh conversation. The isolated Python workspace survives
 reconnection to the same rollout until Stop, a terminal fault or a workspace reset.
-Saved skills survive new runs and service restarts. The server stores revisions in
-`runtime/agent/designs/designs.sqlite3`, scoped to rig, profile, task, arms and
-cameras. The reviewed Git library stays read-only.
+Saved skills survive new runs and service restarts. The server stores every
+revision as a commit in the git repository `runtime/agent/designs/bank.git`, on
+a branch per agent profile, rig, launch profile, task, arms and cameras (see
+[Skill banks](#skill-banks-in-git)). The reviewed Git library stays read-only.
 
 Build with `docker build -f deploy/sandbox/Dockerfile -t dfc-policy:agent .`.
 Build the native joint controller with `native/flexiv_rt_controller/build.sh`
@@ -1139,45 +1142,107 @@ To select that order directly, use `offer.respond(["scan", "place"])`.
 The older `python`, source-based `check` and `run_program` interface remains
 available to compatible clients. Opus and Astra see the tools advertised for this worker.
 
-## Save a task's skill bank and start over
+<a id="skill-banks-in-git"></a>
 
-A task's skill bank is what the loop has learned for one rig and launch profile:
-the saved skills with every revision, the agent's notes, the reviewed runs and
-the simulation projects. It is this profile's rows in
-`runtime/agent/designs/designs.sqlite3` and `simulations.sqlite3`, beside the
-rows of other tasks.
+## Skill banks in git: agent profiles, snapshots and starting over
 
-In the Agent Manager's **Skill library** tab, select the task under Tasks and
-open **Skill bank** (a saved skill's page has the same button). It shows the
-task's live bank and its snapshots:
+Everything the loop learns is in one bare git repository,
+`runtime/agent/designs/bank.git`. A **bank** is what one agent profile has
+learned for one task on one rig configuration, and it is a branch:
+`<agent profile>/<task profile>`, such as `astra/jenga_reset`. Its tree is plain files:
 
-- **Save a copy** writes a snapshot under a label.
-- **Save and start fresh** saves, then removes the task's rows. The next run of
-  the task starts with no saved skill, note or review. Other tasks are not touched.
-- **Restore** puts a snapshot back as the live bank, after saving what is live.
+```text
+bank.json                  the scope: rig, task, arms, cameras, agent profile
+skills.json                per skill: revision, summary, digest, steps or declaration
+skills/<name>.py           the latest source of each program skill
+notes.json                 the agent's and the reviewer's notes
+reviews/<launch>.json      each reviewed run: scores, skills used, the review
+receipts.json              which reviews have been applied
+simulations.json           per simulation project: revision, summary, digest
+simulations/<name>/...     its files
+```
 
-Rows leave the live store only when a snapshot holds exactly those rows. A change
-is refused while the task is running or one of its runs is still being reviewed,
-since that review's notes would land in the new bank.
+Each saved revision is one commit with a `Skill: <name> r<N>` (or
+`Simulation:`) trailer; an earlier revision is read from the commit that saved
+it. A review's skill edit, notes and receipt are a single commit. Another arm or
+camera set of the same task is its own branch, `<agent>/<task>.<digest>`. The
+coding worker's mailbox stays in `simulations.sqlite3`; it holds jobs, not
+anything learned.
 
-A snapshot is a folder `runtime/agent/snapshots/<id>`. Its `snapshot.json` is the
-index entry: label, note, task, what it holds, the review scores of each run, the
-platform commit and the digests of the operator prompts in force. Beside it are
-the two store files with only this task's rows (a `DesignStore` opens the folder),
-the newest revision of each skill under `skills/`, and copies of the prompts.
+It is ordinary git, so the usual commands answer the usual questions:
+
+```bash
+G="git --git-dir runtime/agent/designs/bank.git"
+$G branch                                             # every bank
+$G log --stat astra/jenga_reset                       # how a bank grew
+$G show astra/jenga_reset:skills/sweep.py             # a skill's source now
+$G diff astra/jenga_reset claude/jenga_reset          # two agents on one task
+$G diff <snapshot tag> astra/jenga_tower_bimanual     # what a loop changed
+git clone runtime/agent/designs/bank.git ~/skill-bank # plain files to browse
+```
+
+Read with git as you like. Write only through the skill server, the Agent
+Manager or `skill_bank`: they hold the store's lock and keep `skills.json` in
+step with the files.
+
+### Agent profiles
+
+An agent profile is a name, an agent and that agent's banks. One profile is
+active: runs attach its agent and read and grow only its branches. In the Agent
+Manager's **Skill library** tab, the selector above the task list switches the
+active profile, and the button beside it creates, renames and deletes profiles
+and changes a profile's agent. Switching is refused while a run is in progress;
+a run keeps the profile it started with. A profile is deleted only once it holds
+nothing.
+
+Profiles are `runtime/agent/profiles.json`. When it exists, it is the one place
+that names the agent: an `agent` line in `auto-attach.yaml` is then refused. An
+agent attached by hand still writes into the active profile's banks, so attach
+the profile's own agent. A runtime without the file has no profiles: its banks
+are the branches `unnamed/<task>`, and `auto-attach.yaml` names the agent.
+
+```bash
+python -m dual_flexiv_control.agent_profiles list
+python -m dual_flexiv_control.agent_profiles create "Astra" --agent astra63
+python -m dual_flexiv_control.agent_profiles activate astra
+```
+
+### Save a bank, start a task over, restore
+
+Select the task under Tasks and open **Skill bank** (a saved skill's page has
+the same button). It shows the active profile's bank of that task and the
+task's snapshots from every profile:
+
+- **Save a copy** tags the bank as a snapshot under a label.
+- **Save and start fresh** tags it, then points the branch at a new, empty
+  history. The next run of the task starts with no saved skill, note or review.
+  Other tasks and other profiles are not touched.
+- **Restore** points the branch at a snapshot, after tagging what is live. A
+  snapshot of another profile's bank of the same task can be restored too; its
+  history comes with it, so one agent can start from what another learned.
+
+Nothing is deleted from the repository: the old history stays under its tag. A
+change is refused while the task is running or one of its runs is still being
+reviewed, since that review's notes would land in the new bank.
+
+A snapshot is an annotated tag, `<agent>/<task>/<time>-<label>`. Its message
+holds the label, the note, the platform commit and the commit of the `prompts`
+branch that holds the operator prompts in force when it was saved.
 
 The same from a shell, where `--from` copies a bank out of another runtime, such
 as the one simulated episodes refined skills in:
 
 ```bash
-python -m dual_flexiv_control.skill_snapshots list
-python -m dual_flexiv_control.skill_snapshots save jenga_tower_bimanual --label "loop A"
-python -m dual_flexiv_control.skill_snapshots save jenga_tower_bimanual --label "sim" --from outputs/sim-tower/runtime
-python -m dual_flexiv_control.skill_snapshots fresh jenga_tower_bimanual --label "loop A"
-python -m dual_flexiv_control.skill_snapshots restore <id>
+python -m dual_flexiv_control.skill_bank list
+python -m dual_flexiv_control.skill_bank save jenga_tower_bimanual --label "loop A"
+python -m dual_flexiv_control.skill_bank save jenga_tower_bimanual --label "sim" --from outputs/sim-tower/runtime
+python -m dual_flexiv_control.skill_bank fresh jenga_tower_bimanual --label "loop A"
+python -m dual_flexiv_control.skill_bank restore <tag>
 ```
 
 The skill server names the scope of a profile at `/profiles/<profile>/scope`.
+`scripts/import_skill_store.py` is the one-off that turned the earlier SQLite
+store and snapshot folders into this repository.
 
 ## Add a checkpoint to a reviewed skill
 

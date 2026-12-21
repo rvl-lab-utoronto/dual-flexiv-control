@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from nicegui import run, ui
 
-from .. import skill_snapshots
+from .. import agent_profiles, skill_bank
 from . import skill_panel, stx
 from .session import _runtime_dir
 from .stx import esc
@@ -38,8 +38,7 @@ def _plural(count: int, word: str) -> str:
 def holds(item: dict) -> str:
     """``assemble r208 (208 revisions) · 3 notes · 12 reviewed runs`` for a bank or a snapshot."""
     skills = ", ".join(
-        f"{name} r{skill['revision']}" + (f" ({skill['revisions']} revisions)" if skill["revisions"] > 1 else "")
-        for name, skill in item["skills"].items())
+        f"{name} r{skill['revision']}" for name, skill in item["skills"].items())
     skills = f"{_plural(len(item['skills']), 'skill')}: {skills}" if len(item["skills"]) > 3 else skills or "no skills"
     parts = [skills, _plural(item["notes"], "note"), _plural(len(item["runs"]), "reviewed run")]
     if item["simulations"]:
@@ -57,24 +56,29 @@ def scores(item: dict) -> str:
     return " · ".join(f"{axis} {sum(values) / len(values):.1f}" for axis, values in totals.items())
 
 
-def _scope(base: str, profile: str) -> tuple[dict, bytes]:
+def _scope(base: str, profile: str) -> dict:
     code, body = skill_panel.get(base, "/profiles/" + quote(profile, safe="") + "/scope")
     if code == 404 and "no such path" in str((body or {}).get("error")):
-        raise skill_snapshots.Refused("The skill server is older than this page. Restart it to manage skill banks.")
+        raise skill_bank.Refused("The skill server is older than this page. Restart it to manage skill banks.")
     if code != 200 or not isinstance(body, dict) or body.get("profile") != profile:
-        raise skill_snapshots.Refused(str((body or {}).get("error") or "The skill server did not name this task's bank."))
-    return body["scope"], bytes.fromhex(body["scope_sha256"])
+        raise skill_bank.Refused(str((body or {}).get("error") or "The skill server did not name this task's bank."))
+    return body["scope"]
 
 
 def view(base: str, profile: str) -> dict:
     """What the tab shows for one task: the live bank, where it is saved, the snapshots and what blocks a change."""
     runtime = Path(_runtime_dir())
-    fields, scope = _scope(base, profile)
-    live = skill_snapshots.contents(runtime / "agent/designs", scope)
-    saved = skill_snapshots.saved_as(runtime, scope, live["digest"])
-    snapshots = [item for item in skill_snapshots.listing(runtime) if item.get("profile") == profile]
-    return {"profile": profile, "scope": scope.hex(), "live": live, "saved": saved, "snapshots": snapshots,
-            "reviewing": skill_snapshots.reviewing(runtime, profile)}
+    fields = _scope(base, profile)
+    bank = skill_bank.Bank(runtime / "agent/designs", fields)
+    live = skill_bank.contents(runtime / "agent/designs", fields)
+    saved = skill_bank.saved_as(runtime, live["commit"]) if live["digest"] else None
+    snapshots = [item for item in skill_bank.listing(runtime) if skill_bank.same_task(item.get("scope"), fields)]
+    # Which agent profile's cluster this bank is, and the names of the profiles the snapshots came from.
+    names = {ident: entry["name"] for ident, entry in agent_profiles.read(runtime)["profiles"].items()}
+    return {"profile": profile, "branch": bank.head()[0].removeprefix("refs/heads/"), "repo": str(bank.repo.path),
+            "live": live, "saved": saved, "snapshots": snapshots,
+            "reviewing": skill_bank.reviewing(runtime, profile),
+            "agent_profile": fields.get(agent_profiles.KEY), "agent_profiles": names}
 
 
 def act(base: str, profile: str, action: str, **arguments) -> dict:
@@ -82,15 +86,15 @@ def act(base: str, profile: str, action: str, **arguments) -> dict:
     runtime = Path(_runtime_dir())
     code, status = skill_panel.get(base, "/status")
     if code != 200 or not isinstance(status, dict) or not local_runtime(base, status):
-        raise skill_snapshots.Refused("Cannot verify the local skill server. Try again when it reconnects.")
-    fields, scope = _scope(base, profile)
+        raise skill_bank.Refused("Cannot verify the local skill server. Try again when it reconnects.")
+    fields = _scope(base, profile)
     if action == "save":
-        return skill_snapshots.save(runtime, fields, scope, **arguments)
+        return skill_bank.save(runtime, fields, **arguments)
     if (status.get("current") or {}).get("profile") == profile:
-        raise skill_snapshots.Refused("This task is running. Stop the run first.")
+        raise skill_bank.Refused("This task is running. Stop the run first.")
     if action == "fresh":
-        return skill_snapshots.start_fresh(runtime, fields, scope, **arguments)
-    return skill_snapshots.restore(runtime, arguments["ident"], fields, scope)
+        return skill_bank.start_fresh(runtime, fields, **arguments)
+    return skill_bank.restore(runtime, arguments["ident"], fields)
 
 
 class BankView:
@@ -109,9 +113,7 @@ class BankView:
     def _build(self) -> None:
         self.note = ui.label().classes("cap-sim-note")
         with stx.el("div", "cap-bank-body") as self.body:
-            stx.raw("<h3>Live bank</h3><p>Everything the loop has learned for this task: the saved skills with "
-                    "every revision, the agent's notes, the reviewed runs and the simulation projects.</p>",
-                    "cap-review-content")
+            self.heading = stx.raw("", "cap-review-content")
             self.live = stx.raw("", "cap-review-content cap-bank-live")
             with stx.el("div", "cap-bank-form"):
                 self.label = ui.input(label="Label", on_change=self._typed).props(
@@ -160,7 +162,7 @@ class BankView:
         selected = profile
         try:
             shown = await run.io_bound(view, self.base, selected)
-        except skill_snapshots.Refused as exc:
+        except skill_bank.Refused as exc:
             self.body.set_visibility(False)
             self.note.set_text(str(exc))
             self.signature = None
@@ -175,7 +177,8 @@ class BankView:
                             f"A review of run {shown['reviewing'][0][:8]} is still under way. Its notes would land "
                             "in the new bank, so wait for it to finish." if shown["reviewing"] else "")
         signature = hashlib.sha256(json.dumps(
-            [selected, shown["scope"], shown["live"]["digest"], shown["saved"] and shown["saved"]["id"],
+            [selected, shown["branch"], shown["agent_profiles"],
+             shown["live"]["commit"], shown["saved"] and shown["saved"]["id"],
              [item["id"] for item in shown["snapshots"]], shown["blocked"]]).encode()).hexdigest()
         self.note.set_text("")
         self.body.set_visibility(True)
@@ -187,6 +190,14 @@ class BankView:
     def _render(self) -> None:
         shown = self.shown
         live, saved = shown["live"], shown["saved"]
+        names = shown["agent_profiles"]
+        cluster = names.get(shown["agent_profile"], shown["agent_profile"])
+        self.heading.set_content(
+            f"<h3>Live bank{' · ' + esc(cluster) if cluster else ''}</h3><p>Everything "
+            + (f"the agent profile <b>{esc(cluster)}</b>" if cluster else "the loop")
+            + " has learned for this task: the saved skills with every revision, the agent's notes, the reviewed "
+            f"runs and the simulation projects. It is the git branch <code>{esc(shown['branch'])}</code> of "
+            f"<code>{esc(shown['repo'])}</code>; a snapshot is a tag.</p>")
         if live["digest"] is None:
             html = "<p><b>Empty.</b> The next run of this task starts with no saved skill, note or review.</p>"
         else:
@@ -203,14 +214,17 @@ class BankView:
             if not shown["snapshots"]:
                 stx.raw("<p>None yet for this task.</p>")
             for item in shown["snapshots"]:
-                is_live = bool(saved) and item["digest"] == live["digest"]
+                is_live = item["commit"] == live["commit"]
                 prompts = item.get("prompts") or {}
+                source = item.get(agent_profiles.KEY)
                 origin = " · ".join(filter(None, [
+                    source and f"from profile {names.get(source, source)}",
                     item.get("reason"),
                     prompts.get("system_prompt.txt") and f"agent prompt {prompts['system_prompt.txt'][:8]}",
                     prompts.get("reviewer_prompt.txt") and f"reviewer prompt {prompts['reviewer_prompt.txt'][:8]}",
                     item.get("platform_commit") and f"platform {item['platform_commit'][:8]}",
-                    item.get("source_runtime") and f"copied from {item['source_runtime']}"]))
+                    item.get("source_runtime") and f"copied from {item['source_runtime']}",
+                    f"commit {item['commit'][:8]}"]))
                 mean = scores(item)
                 with stx.el("article", "cap-bank-item"):
                     stx.raw(
@@ -220,7 +234,7 @@ class BankView:
                         + (f"<p>Mean review scores: {esc(mean)}</p>" if mean else "")
                         + (f"<p>{esc(item['note'])}</p>" if item.get("note") else "")
                         + f'<p class="cap-bank-origin">{esc(origin)}</p>'
-                        f'<p class="cap-bank-origin"><code>{esc(item["folder"])}</code></p>')
+                        f'<p class="cap-bank-origin">tag <code>{esc(item["id"])}</code></p>')
                     button = ui.button("Restore", icon="settings_backup_restore",
                                        on_click=lambda _, item=item: self._ask_restore(item)).props("outline no-caps")
                     button.set_enabled(not is_live and not shown["blocked"])
@@ -231,7 +245,7 @@ class BankView:
             control.disable()
         try:
             result = await run.io_bound(act, self.base, profile, action, **arguments)
-        except skill_snapshots.Refused as exc:
+        except skill_bank.Refused as exc:
             ui.notify(str(exc), type="negative")
         except (OSError, ValueError, KeyError):
             ui.notify("Could not change the skill bank.", type="negative")

@@ -318,11 +318,26 @@ class SkillServer:
                     "runtime_dir": self.runtime_dir, "current": copy.deepcopy(self.current),
                     "last_run": copy.deepcopy(self.last_run)}
 
-    def status(self) -> dict:
-        status = self._status_snapshot()
+    def _agent_profile(self) -> dict | None:
+        """The active agent profile of this runtime; None when the runtime has none."""
+        from dual_flexiv_control import agent_profiles
+
+        try:
+            return agent_profiles.active(Path(self.runtime_dir))
+        except ValueError as exc:
+            raise Refused(f"Agent profiles: {exc}") from None
+
+    def _saved_state(self, status: dict) -> dict:
         if self.agent_image:
+            try:
+                status["agent_profile"] = self._agent_profile()
+            except Refused as exc:
+                status["agent_profile"], status["agent_profile_error"] = None, str(exc)
             status["saved_skills"] = self._design_summary()
         return status
+
+    def status(self) -> dict:
+        return self._saved_state(self._status_snapshot())
 
     def inspection(self) -> dict:
         """Include the decisions for these launches without bloating routine status polls."""
@@ -340,20 +355,23 @@ class SkillServer:
                 current.update(agent_model=None, agent_attached=False, decisions=[])
         if status["last_run"] is not None:
             status["last_run"]["decisions"] = previous
-        if self.agent_image:
-            status["saved_skills"] = self._design_summary()
-        return status
+        return self._saved_state(status)
 
     def _design_scope(self, rig_name, resolution):
-        entry = resolution.entry
-        return {"rig": rig_name, "profile": entry.name, "task": entry.task,
-                "sides": list(self._sides(entry, resolution.parameters)),
-                "cameras": sorted(entry.cameras)}
+        """What keys a task's saved skills: the task as this rig runs it, in the active agent profile's cluster."""
+        from dual_flexiv_control import agent_profiles
 
-    def _design_store(self, rig_name, resolution, *, read_only=False):
+        entry = resolution.entry
+        scope = {"rig": rig_name, "profile": entry.name, "task": entry.task,
+                 "sides": list(self._sides(entry, resolution.parameters)),
+                 "cameras": sorted(entry.cameras)}
+        profile = self._agent_profile()
+        return agent_profiles.scoped(scope, profile["id"]) if profile else scope
+
+    def _design_store(self, rig_name, resolution, *, read_only=False, scope=None):
         from .designs import DesignStore
 
-        scope = self._design_scope(rig_name, resolution)
+        scope = scope or self._design_scope(rig_name, resolution)
         return DesignStore(Path(self.runtime_dir) / "agent" / "designs", scope,
                            set(resolution.options), read_only=read_only)
 
@@ -365,8 +383,9 @@ class SkillServer:
         rig_name = rig_name or self._rig_name()
         resolution = self._resources(profile, snapshot, rig_name)
         resolution.options = compatible_skills(resolution, snapshot[2], self._sides)
-        store = self._design_store(rig_name, resolution, read_only=True)
-        return (store, self._design_scope(rig_name, resolution)) if fields else store
+        scope = self._design_scope(rig_name, resolution)
+        store = self._design_store(rig_name, resolution, read_only=True, scope=scope)
+        return (store, scope) if fields else store
 
     def _design_summary(self):
         """Reload saved names after restart without reading source on every UI poll."""
@@ -376,18 +395,24 @@ class SkillServer:
             state, _, catalog = snapshot
         except Refused:
             return {}
+        from dual_flexiv_control import skill_bank
+
         try:
-            # Whoever replaces or empties a profile's rows writes this file, and the list must follow.
-            info = (Path(self.runtime_dir) / "agent" / "designs" / "designs.sqlite3").stat()
-            written = (info.st_ino, info.st_size, info.st_mtime_ns)
+            # Whoever saves a skill, starts a task fresh or restores a snapshot moves a branch,
+            # and the list must follow.
+            written = skill_bank.Repo(Path(self.runtime_dir) / "agent" / "designs").state()
         except OSError:
             written = None
-        scope = (rig_name, state.commit, written)
+        try:
+            cluster = (self._agent_profile() or {}).get("id")
+        except Refused:
+            return {}
+        scope = (rig_name, state.commit, written, cluster)
         with self._lock:
             if scope == self._loaded_scopes:
                 return copy.deepcopy(self._saved_skills)
         saved = {}
-        if (Path(self.runtime_dir) / "agent" / "designs" / "designs.sqlite3").is_file():
+        if written:
             for name in catalog.launches:
                 try:
                     entries = self._profile_store(name, snapshot=snapshot, rig_name=rig_name).list()
@@ -727,7 +752,9 @@ class SkillServer:
                 from .isolated import program_rig
 
                 programs = (program_rig(rig, self.agent_image, resolution.calibration), rig_name, entry)
-                designs = self._design_store(rig_name, resolution)
+                # Fixed here for the whole launch: the active profile can change while it runs.
+                memory_scope, agent_profile = self._design_scope(rig_name, resolution), self._agent_profile()
+                designs = self._design_store(rig_name, resolution, scope=memory_scope)
             report = run_episode(episode, rig, policy_streams=policy_streams,
                                  on_first=lambda observation: self._first_frames(
                                      launch_id, hello, entry, resolution, episode, observation, started),
@@ -759,7 +786,7 @@ class SkillServer:
         report["agent_model"] = decisions.model if decisions else None
         if designs is not None and not hello.get("dry_run"):
             # The independent reviewer may run after the profile or rig has changed.
-            report["memory_scope"] = self._design_scope(rig_name, resolution)
+            report["memory_scope"], report["agent_profile"] = memory_scope, agent_profile
             try:
                 designs.remember_failure(report)
             except Exception:  # noqa: BLE001 - the original run report must survive a failed memory write

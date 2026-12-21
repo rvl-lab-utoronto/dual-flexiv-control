@@ -3,6 +3,7 @@
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import multiprocessing
 import sqlite3
 import stat
@@ -11,6 +12,7 @@ import threading
 import pytest
 
 from dfc_skill_server import designs
+from dual_flexiv_control import skill_bank
 from dfc_skill_server.designs import DesignStore
 
 SCOPE = {"rig": "demo", "profile": "sorting"}
@@ -40,16 +42,11 @@ def test_read_only_store_does_not_initialize_a_fresh_or_old_catalogue(tmp_path):
     assert not view.memories() and not view.path.exists()
     writer = DesignStore(folder, SCOPE, NATIVE)
     first = writer.save("scan", source="source")
-    with closing(sqlite3.connect(writer.path)) as db:
-        db.execute("DROP TABLE memories")
-        db.execute("DROP TABLE reflection_receipts")
-        db.commit()
-    before = writer.path.read_bytes()
+    # A bank that has only ever saved a skill holds no notes or receipts file.
+    before = writer.bank.repo.state()
     assert view.list() == writer.list() and view.get("scan") == first
     assert view.memories() == [] and view.reflection_receipt("first") is None
-    assert writer.path.read_bytes() == before
-    with closing(view._connect()) as db, pytest.raises(sqlite3.OperationalError, match="readonly"):
-        db.execute("DROP TABLE designs")
+    assert writer.bank.repo.state() == before
     assert not DesignStore(folder, SCOPE, NATIVE).memories()
     folder.chmod(0o755)
     with pytest.raises(ValueError, match="private directory"):
@@ -61,8 +58,14 @@ def test_get_refuses_tampered_skill_content(store, field, replacement):
     store.save("scan", source="original")
     store.save("pair", steps=["look"])
     name = "scan" if field == "source" else "pair"
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute(f"UPDATE designs SET {field}=? WHERE name=?", (replacement, name))
+    with store.bank.write() as draft:  # A commit made outside the store that leaves the digest behind.
+        if field == "source":
+            draft.write("skills/scan.py", replacement)
+        else:
+            skills = draft.json("skills.json", {})
+            skills[name]["steps"] = json.loads(replacement)
+            draft.put("skills.json", skills)
+        draft.commit("tamper")
     with pytest.raises(ValueError, match="digest mismatch"):
         store.get(name)
 
@@ -225,11 +228,13 @@ def test_reflection_obeys_shared_agent_quota_without_displacing_any_note(store, 
     assert {r["key"] for r in store.memories()} == {"scan", "next", "system.last_failure"}
 
 
-def test_reflection_cannot_commit_notes_without_receipt(store):
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("""CREATE TRIGGER broken BEFORE INSERT ON reflection_receipts
-                      BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END""")
-    with pytest.raises(sqlite3.IntegrityError, match="receipt unavailable"):
+def test_reflection_cannot_commit_notes_without_receipt(store, monkeypatch):
+    def refuse(self, ref, new, old):
+        raise OSError("branch unavailable")
+
+    # Notes, review and receipt are one commit: if the branch cannot move, none of them is saved.
+    monkeypatch.setattr(skill_bank.Repo, "update", refuse)
+    with pytest.raises(OSError, match="branch unavailable"):
         store.apply_reflection([{"key": "scan", "text": "new"}], launch_id="run", previous=[], started=1)
     assert store.memories() == [] and store.reflection_receipt("run") is None
 
