@@ -53,6 +53,9 @@ def main(argv=None) -> int:
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"),
                         help="physics engine: cpu runs a table per core; cuda is the Sim tab's engine, "
                              "where tables at once are together no faster than one")
+    parser.add_argument("--sam3-url", default="http://127.0.0.1:28091", help="the rig's SAM3 server, for robot.tools.sam3")
+    parser.add_argument("--stereo-url", default="http://127.0.0.1:28092")
+    parser.add_argument("--stereo-fast-url", default="http://127.0.0.1:28093")
     parser.add_argument("--minutes", type=float, default=sim_trials.ROWS / 6000,
                         help="simulated minutes one program may run")
     args = parser.parse_args(argv)
@@ -69,6 +72,8 @@ def main(argv=None) -> int:
                              skills_dir=args.skills_dir, definitions=definitions)
     setup.rows = int(round(args.minutes * 60 * setup.job["rate_hz"]))
     setup.device = args.device
+    setup.tools = {"sam3_url": args.sam3_url, "foundationstereo_url": args.stereo_url,
+                   "foundationstereo_fast_url": args.stereo_fast_url}
     say(f"{args.skill}:", " -> ".join(f"{p['name']} r{p['revision']}" for p in setup.programs),
         f"| rig {setup.identity['rig']} interface {setup.identity['interface'][:12]}")
     layouts = sim_trials.piles(setup.job["parameters"], seeds, args.piles, jobs=args.jobs, device=args.device, say=say)

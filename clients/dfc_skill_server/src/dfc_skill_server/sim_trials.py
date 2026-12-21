@@ -41,6 +41,8 @@ import numpy as np
 ROWS = 60_000
 #: Seconds the table is left alone before the blocks are scored.
 HOLD_S = 20.0
+#: Seconds a tool call waits for a perception server that is answering another trial.
+TOOL_WAIT_S = 300.0
 
 
 @dataclass
@@ -60,6 +62,7 @@ class Setup:
     identity: dict = field(default_factory=dict)
     cancel: str | None = None  # a file whose appearance ends every trial of this set early
     picture: str | None = None  # the camera stream drawn when a trial ends, for a trial given somewhere to save it
+    tools: dict = field(default_factory=dict)  # perception servers a program may call: ``sam3_url`` and the like
 
 
 class Cancelled(RuntimeError):
@@ -192,6 +195,30 @@ def launch(view, rig_name: str, entry, runtime, calibration_path, *, image: str,
                         identity=identity, **options))
 
 
+def _tool(setup: Setup, library: list, message: dict) -> dict:
+    """A program's call of a perception tool, answered by the rig's own server for it."""
+    from types import SimpleNamespace
+
+    from dual_flexiv_control.tools import GPU_CLIENTS, build_tools, transport
+
+    name = message.get("name")
+    if name not in ("sam3", "foundationstereo", "foundationstereo_fast", *GPU_CLIENTS):
+        return {"tool_error": "unknown perception tool"}
+    if not library:
+        urls = {key: setup.tools.get(key, "") for key in ("sam3_url", "foundationstereo_url",
+                                                           "foundationstereo_fast_url", "molmo_url", "curobo_url",
+                                                           "cutamp_url")}
+        library.append(build_tools(SimpleNamespace(timeout_s=float(setup.tools.get("timeout_s", 120.)), **urls)))
+        for tool in library[0].names:  # many trials share one server: wait a turn instead of failing
+            getattr(library[0], tool)._endpoint.busy_wait_s = TOOL_WAIT_S
+    try:
+        arrays, kw = transport.decode(message["data"])
+        kw.pop("version", None)
+        return {"data": transport.encode(getattr(library[0], name)._endpoint.infer(arrays, **kw), {})}
+    except Exception as exc:  # noqa: BLE001 - the program is told, as on the rig
+        return {"tool_error": f"{type(exc).__name__}: {exc}"[:2000]}
+
+
 def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
     """One program in the sandbox worker against ``backend``. Returns the worker's report."""
     from dual_flexiv_control import sandbox
@@ -213,6 +240,7 @@ def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
     deadline = time.monotonic() + setup.wall_timeout_s + 120
     worker = sandbox.Worker(setup.image, files, "check", timeout_s=120)
     messages = 0
+    tools: list = []
     try:
         while True:
             message = worker.receive(deadline - time.monotonic())
@@ -228,6 +256,8 @@ def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
                 except (ValueError, KeyError, RuntimeError) as exc:
                     reply = {"backend_error": f"{type(exc).__name__}: {exc}"[:2000]}
                 sandbox.send(worker.sock, reply)
+            elif kind == "tool":
+                sandbox.send(worker.sock, _tool(setup, tools, message))
             else:
                 return message
     finally:

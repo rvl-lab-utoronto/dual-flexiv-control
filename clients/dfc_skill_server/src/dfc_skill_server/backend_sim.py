@@ -40,6 +40,8 @@ from .execute import RowRefused
 # One row normally returns in a few milliseconds. A camera read renders on the host.
 TIMEOUT_S = 120.0
 MAX_REPLY = 96 << 20
+# A perception tool shared by many trials answers each in turn.
+TOOL_TIMEOUT_S = 600.0
 
 
 class Link:
@@ -167,6 +169,21 @@ def run(rig, obs: dict, program, options: dict, depth: dict, sock, lock) -> dict
     """
     from .execute import preflight
 
+    from functools import partial
+
+    from dual_flexiv_control.tools import transport
+
+    def infer(name, arrays, **kw):
+        # A perception tool is the host's to reach, as in a run on the rig. It takes no simulated time.
+        with lock:
+            send(sock, {"type": "tool", "name": name, "data": transport.encode(arrays, kw)})
+            reply = receive(sock, timeout=TOOL_TIMEOUT_S, max_frame=MAX_REPLY)
+        if "tool_error" in reply:
+            raise transport.ToolError(reply["tool_error"])
+        return transport.decode(reply["data"])[0]
+
+    for name in rig.tools.names:
+        getattr(rig.tools, name)._endpoint.infer = partial(infer, name)
     simulation = BackendSimulation(rig, Link(sock, lock), obs)
     options = {**options, "policy_streams": _Views(simulation.sensors.streams, depth) if depth else None}
     report = preflight(rig, program.read_text(), "program.py", obs, simulation=simulation,
