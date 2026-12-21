@@ -29,6 +29,11 @@ WOOD = ((.74, .65, .48), (.78, .69, .51), (.71, .62, .45))
 TABLE = (.215, .215, .225)
 GRIP_FORCE = 25.  # N, each jaw
 CONTROL_HZ = 250.
+# Physics steps per control step, by the engine the device gives. On a GPU the solver is MuJoCo Warp and
+# 500 Hz is enough. On a CPU it is MuJoCo's C library, where at 500 Hz a block leaning on another never
+# stops trembling and creeps about a millimetre a second: of 48 dropped piles 16 came to rest, against 44
+# at 3 kHz and 21 of 24 on the GPU (measured 2026-12-21, speeds over the last half of 8 s).
+SUBSTEPS = {"cuda": 2, "cpu": 12}
 FINGER_KP = 2000.
 SIDES = rss_robot.SIDES
 
@@ -54,8 +59,12 @@ class World:
 
     def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto") -> None:
         import robosimstudio as rss
+        import warp as wp
         from robosimstudio.robots.registry import register_gripper
         from robosimstudio.specs import CellSpec, GripperSpec, StaticSpec
+
+        on_cpu = device == "cpu" or (device == "auto" and not wp.is_cuda_available())
+        self.substeps = SUBSTEPS["cpu" if on_cpu else "cuda"]
 
         parameters = spec["parameters"]
         self.parameters = parameters
@@ -102,7 +111,7 @@ class World:
             physics = dataclasses.replace(
                 rss.MUJOCO_500HZ.with_backend("*", rss.backend(
                     "mujoco", nconmax=512, njmax=512, enable_multiccd=True, ls_iterations=50)),
-                control_hz=CONTROL_HZ, substeps=2)
+                control_hz=CONTROL_HZ, substeps=self.substeps)
             scene = rss.Scene(cell=cell, name="dfc_table", physics=physics)
             self._refs = []
             for i, pose in enumerate(spec["blocks"]):
@@ -138,6 +147,7 @@ class World:
         self._block_qd = np.array([int(qd_start[j]) for j in joints], dtype=int)
         labels = [str(label).rsplit("/", 1)[-1] for label in model.joint_label]
         self._joint_q = {label: int(q_start[i]) for i, label in enumerate(labels)}
+        self._joint_qd = {label: int(qd_start[i]) for i, label in enumerate(labels)}
         self._action = np.array(sim.idle_action(), dtype=float)
         if len(self._action) != 8 * len(SIDES):
             raise RuntimeError("unexpected action layout: expected seven joints and a grip value per arm")
@@ -177,6 +187,15 @@ class World:
     def joints(self, side: str) -> np.ndarray:
         q = self.sim.state.joint_q.numpy()
         return np.array([q[self._joint_q[f"{side}_{joint}"]] for joint in rss_robot.JOINTS])
+
+    def joint_speeds(self, side: str) -> np.ndarray:
+        qd = self.sim.state.joint_qd.numpy()
+        return np.array([qd[self._joint_qd[f"{side}_{joint}"]] for joint in rss_robot.JOINTS])
+
+    def bodies(self) -> np.ndarray:
+        """Where every body is now: what :meth:`render` needs to draw this moment later."""
+        self.sim.sync()
+        return self.sim.state.body_q.numpy().copy()
 
     @property
     def width(self) -> float:
@@ -253,9 +272,23 @@ class World:
 
     # Pictures ------------------------------------------------------------
 
-    def render(self, noise: bool = True) -> dict:
-        """``left`` and ``right`` colour frames and ``depth`` of the left one, metres along the view axis."""
-        frames = self._renderer.render(self.sim.state)
+    def render(self, noise: bool = True, bodies=None) -> dict:
+        """``left`` and ``right`` colour frames and ``depth`` of the left one, metres along the view axis.
+
+        With ``bodies`` (from :meth:`bodies`) the picture is of that earlier moment. The physics
+        keeps its own state elsewhere, so drawing the past does not change what happens next.
+        """
+        state = self.sim.state
+        if bodies is None:
+            frames = self._renderer.render(state)
+        else:
+            self.sim.sync()
+            now = state.body_q.numpy().copy()
+            state.body_q.assign(bodies)
+            try:
+                frames = self._renderer.render(state)
+            finally:
+                state.body_q.assign(now)
         out = {}
         for view in self.views:
             rgb = np.asarray(frames[f"static_{view}"]["rgb"])

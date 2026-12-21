@@ -129,16 +129,17 @@ def world_spec(parameters, blocks, arms=None, **extra):
             "assets": str(ASSETS), **extra}
 
 
-def drop(parameters, layouts, *, picture=False, timeout_s=600.):
+def drop(parameters, layouts, *, picture=False, timeout_s=600., device=None):
     """Let each layout fall and come to rest in the simulator, with no page and no session.
 
     One entry per layout: the resting ``blocks`` and a ``report``, with ``picture`` also
     the left camera's view as ``jpeg`` bytes, or ``error`` when it cannot come to rest.
+    ``device`` is where the physics runs (``"cpu"`` gives the same result every time).
     """
     with tempfile.TemporaryDirectory(prefix="dfc-sim-") as folder:
         request, reply = Path(folder) / "request.json", Path(folder) / "reply.json"
         request.write_text(json.dumps({"spec": world_spec(parameters, layouts[0]), "layouts": layouts,
-                                       "picture": bool(picture)}))
+                                       "picture": bool(picture), **({"device": device} if device else {})}))
         done = subprocess.run([str(sim_python()), "-m", "dfc_sim_world.sample", str(request), str(reply)],
                               env=sim_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=timeout_s)
@@ -184,7 +185,7 @@ def tower(parameters, center, yaw=0., layers=3):
     return blocks
 
 
-def pile(parameters, seed, center=None):
+def pile(parameters, seed, center=None, device=None):
     """A knocked-over tower near the site, settled. Returns xyz + wxyz per block."""
     rng = np.random.default_rng(seed)
     center = site(parameters) if center is None else np.asarray(center, dtype=float)
@@ -203,7 +204,7 @@ def pile(parameters, seed, center=None):
             layout.append([*(start + reach * np.array([np.cos(angle), np.sin(angle)])),
                            2 * height + .06 * (i + 1), *(quat / np.linalg.norm(quat))])
         candidates.append(layout)
-    for row in drop(parameters, candidates):
+    for row in drop(parameters, candidates, device=device):
         if "error" in row:
             continue
         final = np.array(row["blocks"])

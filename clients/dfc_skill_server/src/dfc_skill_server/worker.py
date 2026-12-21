@@ -100,9 +100,18 @@ def check(skills, sock=None):
                "held": held, "home": home, "max_seconds": job["rows"] / rig.rate_hz if held is not None else 120.0}
     program = ROOT / "program.py"
     project = "files" in job.get("simulation", {})
+    lock = threading.Lock()
     if sock is not None and not project:
-        options["model_query"] = model_rpc.worker_query(sock, threading.Lock())
-    if project:
+        options["model_query"] = model_rpc.worker_query(sock, lock)
+    if "backend" in job.get("simulation", {}):
+        # The rig is a backend on the host, on its own clock. Nothing frozen is read.
+        from . import backend_sim
+
+        if sock is None or held is None:
+            raise ValueError("a backend check needs the host channel and a held command")
+        options["wall_timeout_s"] = float(job["simulation"]["backend"]["wall_timeout_s"])
+        report = backend_sim.run(rig, obs, program, options, job.get("depth") or {}, sock, lock)
+    elif project:
         from .simulation_project import run
 
         report = run(rig, obs, job["simulation"], program, options)

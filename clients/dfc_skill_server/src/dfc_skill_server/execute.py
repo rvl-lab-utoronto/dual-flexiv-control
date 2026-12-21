@@ -68,6 +68,12 @@ def first_target_error(rig, held, robot, row):
     return None
 
 
+class RowRefused(RuntimeError):
+    """A simulation's stand-in for the control service refused a row, as its workspace gate would."""
+
+    stage = "workspace_gate"
+
+
 def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: dict | None = None,
               max_seconds: float = 120.0, wall_timeout_s: float = 600.0,
               stop_after_rows: int | None = None, policy_streams=None, held: dict | None = None,
@@ -176,7 +182,11 @@ def preflight(rig: Rig, source: str, filename: str, observation: dict, *, home: 
                 report["first_target"] = {side: jsonable(command[rig.layout.field(side)])
                                           for side, command in commands.items()}
             if simulation is not None:
-                simulation.advance(commands, robot, observation)
+                try:
+                    simulation.advance(commands, robot, observation)
+                except RowRefused as exc:
+                    # The arm holds the last accepted target, as on the rig.
+                    return fail(exc.stage, f"{where}: {exc}")
             else:
                 observation["observation.state"] = rig.pack_q(previous)
             if stop_after_rows is not None and report["rows"] >= stop_after_rows:

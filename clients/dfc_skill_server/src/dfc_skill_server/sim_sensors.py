@@ -67,6 +67,27 @@ class _Reader:
         pass
 
 
+class _OnDemand:
+    """Ring reader for a stream made only when it is read, such as a rendered camera.
+
+    ``fetch(k, payload)`` returns the newest ``k`` samples as ``(data, t_ns, seq)``,
+    oldest first; without ``payload`` the data may be empty.
+    """
+
+    def __init__(self, clock, fetch):
+        self._clock, self._fetch = clock, fetch
+
+    def timestamps(self, k):
+        return self._fetch(k, False)[1]
+
+    def last(self, k):
+        data, stamps, seq = self._fetch(k, True)
+        return _SimSamples(data, stamps, seq, _clock=self._clock)
+
+    def close(self):
+        pass
+
+
 class SimSensors:
     """Publish one aligned tick via append(). Give only .streams to the skill.
 
@@ -75,11 +96,11 @@ class SimSensors:
     never import measured arm or force samples.
     """
 
-    def __init__(self, rate_hz, frozen=None):
+    def __init__(self, rate_hz, frozen=None, origin_ns=0):
         self._rate = float(rate_hz)
         if not math.isfinite(self._rate) or not 0 < self._rate <= 1e9:
             raise ValueError("invalid simulation sensor rate")
-        self._origin = int(frozen.snapshot_ns) if frozen is not None else 0
+        self._origin = int(frozen.snapshot_ns) if frozen is not None else int(origin_ns)
         self._clock = _Clock(self._origin)
         self._stamps = np.zeros(_CAPACITY, dtype=np.int64)
         self._buffers = {}
@@ -94,6 +115,14 @@ class SimSensors:
                     sample = frozen.latest(name)
                     reader = _Reader(self._clock, sample.data, sample.t_ns, sample.seq)
                     self.streams.rings[name] = info, reader
+
+    def on_demand(self, info: StreamInfo, fetch) -> None:
+        """Add a stream whose samples ``fetch(k, payload)`` produces when a skill reads it."""
+        if info.name in self.streams.rings or info.name in self._buffers:
+            raise ValueError(f"sensor {info.name!r} already exists")
+        if len(self.streams.rings) >= _MAX_RINGS:
+            raise ValueError("invalid number of simulated signals")
+        self.streams.rings[info.name] = info, _OnDemand(self._clock, fetch)
 
     def append(self, values: dict[str, np.ndarray]) -> None:
         """The first complete tick defines a fixed set of finite arm vectors."""

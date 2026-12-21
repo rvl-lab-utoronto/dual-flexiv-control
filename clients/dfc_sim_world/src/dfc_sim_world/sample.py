@@ -30,7 +30,8 @@ def main(argv=None) -> int:
             world = worlds.get(len(layout))
             if world is None:
                 # The scene is compiled for a fixed number of objects.
-                world = worlds[len(layout)] = World({**spec, "blocks": layout}, cameras=bool(request.get("picture")))
+                world = worlds[len(layout)] = World({**spec, "blocks": layout}, cameras=bool(request.get("picture")),
+                                                    device=request.get("device", "auto"))
             try:
                 blocks, report = world.settle(layout)
             except ValueError as exc:

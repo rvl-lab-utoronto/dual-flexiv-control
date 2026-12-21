@@ -892,6 +892,72 @@ does not hold the simulated arm back in what the skill reads. The jaw closes
 with a fixed 25 N whatever force the skill commands. The offline skill-design
 checks in [real2sim.md](real2sim.md) still use the fitted MuJoCo contact model.
 
+#### Trials on simulated time
+
+`scripts/sim_trials.py` tries a saved skill on many simulated tables at once,
+with no session at all: no daemon, gateway, camera or arm node, dashboard or
+agent, and no clock.
+
+```bash
+scripts/sim_trials.py --skill build --seeds 100
+```
+
+Each trial is three processes in step with each other:
+
+- **The skill** runs in the sandbox worker, as a check of it does. For every
+  row it has validated (joint limits, joint speed) it asks its host for the next
+  moment (`dfc_skill_server.backend_sim`).
+- **The backend** (`real2sim.table_backend`) answers as the rig would one period
+  later. It passes the row through the control service's workspace gate, has
+  the table advance, and returns the arm streams of that moment under the
+  names and shapes the rig interface declares
+  (`python -m dual_flexiv_control.rig_interface <rig> --runtime runtime`). A stream it
+  would publish differently from the interface stops it from starting. The
+  declared streams it cannot make (the wrist cameras, joint temperature and a
+  few more) are listed in `missing` and are absent for the skill, never made up.
+- **The table** (`python -m dfc_sim_world.table`, the simulator's interpreter)
+  advances only when told the time to step to. A camera's frame is remembered
+  when it is due and drawn only if the skill reads it.
+
+Time passes only when a row is sent, so a trial takes as long as the computing
+does and the same skill on the same layout gives the same result every time.
+What a skill computes between two rows takes no simulated time, where on the
+rig the arm would hold meanwhile.
+
+A seed is one knocked-over tower, settled once and kept under
+`outputs/sim-trials/piles`, so the set is the same on every run. A seed whose
+blocks do not come to rest near the site is left out for good. A trial passes
+when the task's tower stands 20 s after the last program returned. A program
+that fails or is refused ends its trial. `--from <folder>` reads the skills from
+files (`<name>.py`, or `<name>.json` for a list of steps) instead of the task's
+saved ones, which is how a candidate is tried before it is saved. Results go to
+`summary.json` in the output folder, with the rig interface's digest and each
+program's revision.
+
+The worker needs an image that has the backend check, built from this
+checkout: `docker build -f deploy/sandbox/Dockerfile -t dfc-policy:sim-backend .`
+
+| Engine | One table | Many tables |
+| --- | --- | --- |
+| `--device cpu` (default): MuJoCo's C library, physics at 3 kHz | about 1.8 times real time | one core each, so they add up: 40 at once on the rig's 24-core machine ran 26 times real time in all, each at about 0.8 |
+| `--device cuda`: MuJoCo Warp, physics at 500 Hz, the engine of the Sim tab | about 1.4 times real time | they share the card's time: together no faster than one |
+
+Measured 2026-12-21 with the saved `build` sequence: 97 layouts, 3,732 s of
+simulated time, in 142 s with 40 trials at once and 169 s with 24. Both runs
+ended with the same block poses to the last digit on every layout: how busy
+the machine is changes how long a trial takes, never its result.
+
+The two engines are not the same code. At 500 Hz the C library leaves a block
+that leans on another trembling and creeping about a millimetre a second, which
+is why it runs at 3 kHz here. Run on the same nine layouts with the same skill,
+the two ended with the same blocks in each layer on seven.
+
+Limits: the wrench streams hold the arm's own dynamics only, with no contact
+force. The jaw closes with a fixed 25 N. The controller's joint limits are the
+robot model's. `robot.scene_depth()` answers that it has no shot, and
+`robot.image` has no per-row camera copies: a skill reads cameras through
+`robot.sensors` or `robot.stream`.
+
 #### Bimanual Jenga assembly
 
 Select `jenga_layer_bimanual` on the bimanual rig. Start with three loose wooden

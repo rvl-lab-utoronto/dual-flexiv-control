@@ -1,0 +1,319 @@
+"""Run a saved skill on simulated tables: many at once, each on its own simulated time.
+
+One trial is one table (:mod:`dual_flexiv_control.real2sim.table_backend`),
+one layout of blocks on it, and the skill's programs run one after another in
+the sandbox worker, as a check runs them: the worker sends a row, the table
+answers with the streams of the next moment. No session runs: no daemon, no
+gateway, no dashboard and no clock, so a trial takes as long as the computing
+does. What the skill sees is what the rig interface declares, and nothing else
+is shared with a run on the rig.
+
+    scripts/sim_trials.py --skill build --seeds 100
+
+The skill and the task come from where a launch takes them (the skill library's
+profile, the rig's calibration file, the task's saved skills); ``--from`` takes
+the skills from a folder instead, so a candidate can be tried before it is saved.
+
+A trial passes when the blocks stand as the task's tower once the last program
+has returned and the table has been left alone for a while. A program that
+fails ends its trial: a sequence does not go on past a failed step.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import time
+from contextlib import contextmanager
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+#: Rows one program may send before its trial is called unfinished (ten minutes at 100 Hz).
+ROWS = 60_000
+#: Seconds the table is left alone before the blocks are scored.
+HOLD_S = 20.0
+
+
+@dataclass
+class Setup:
+    """Everything the trials of one skill share. Plain data: each trial runs in its own process."""
+
+    image: str
+    job: dict                 # what every program's check.json holds
+    files: dict               # the worker's inputs: the skill library and the rig calibration
+    interface: dict
+    workspace_file: str | None
+    programs: list            # name, revision, digest, source, in order
+    rows: int = ROWS
+    hold_s: float = HOLD_S
+    wall_timeout_s: float = 3600.0
+    device: str = "cpu"
+    identity: dict = field(default_factory=dict)
+
+
+@contextmanager
+def _one_thread_each():
+    """Processes started inside get one maths thread each instead of one per core (see ``table_backend``)."""
+    from dual_flexiv_control.real2sim.table_backend import ONE_THREAD
+
+    before = {name: os.environ.get(name) for name in ONE_THREAD}
+    os.environ.update(ONE_THREAD)
+    try:
+        yield
+    finally:
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def folder_definitions(folder) -> dict:
+    """Skills as files: ``<name>.py`` holds a program, ``<name>.json`` a list of steps.
+
+    A revision in the name (``edges.r48.py``) is kept; of several the highest counts.
+    """
+    found: dict = {}
+    for path in sorted(Path(folder).iterdir()):
+        match = re.fullmatch(r"([A-Za-z_]\w*?)(?:\.r(\d+))?\.(py|json)", path.name)
+        if not match:
+            continue
+        name, revision, kind = match[1], int(match[2] or 0), match[3]
+        if name in found and found[name]["revision"] > revision:
+            continue
+        text = path.read_text()
+        record = {"name": name, "revision": revision, "digest": hashlib.sha256(text.encode()).hexdigest()}
+        if kind == "json":
+            record["steps"] = json.loads(text)
+        else:
+            record["source"] = text
+        found[name] = record
+    return found
+
+
+def plan(choice: str, definition) -> list:
+    """The programs a skill runs, in order, as a rollout expands it (at most eight)."""
+    queue: list = []
+
+    def expand(name, depth):
+        if len(queue) >= 8 or depth > 8:
+            raise ValueError("a sequence may expand to at most eight skills")
+        record = definition(name)
+        if "steps" in record:
+            for child in record["steps"]:
+                expand(child, depth + 1)
+            return
+        queue.append({key: record[key] for key in ("name", "revision", "digest", "source")})
+
+    expand(choice, 0)
+    if not queue:
+        raise ValueError("empty sequence")
+    return queue
+
+
+def setup(runtime, profile: str, skill: str, *, image: str, rig: str | None = None, skills_dir=None,
+          definitions: dict | None = None, **options) -> Setup:
+    """Resolve the launch as the skill server would, and the skill's programs.
+
+    ``definitions`` (see :func:`folder_definitions`) replaces the task's saved skills.
+    """
+    from dual_flexiv_control import rig_interface
+
+    from .execute import jsonable
+    from .isolated import program_rig
+    from .server import SkillServer
+
+    server = SkillServer(runtime, skills_dir=skills_dir, rig=rig, agent_image=image)
+    resolution = server.resolve(profile, {})
+    entry, rig_name = resolution.entry, server._rig_name()
+    tools = {"rate_hz": server.rate_hz, "max_joint_vel": server.max_joint_vel, **server.tools}
+    launch_rig = server._rig_factory(rig_name, server._sides(entry, resolution.parameters), task=entry.task,
+                                     cameras=entry.images, depth=list(entry.stream_names.values()),
+                                     parameters=resolution.parameters, skills=resolution.skills, tools=tools)
+    view = program_rig(launch_rig, server.agent_image, resolution.calibration)
+    if definitions is None:
+        store = server._profile_store(profile)
+        saved = store.list()
+
+        def definition(name):
+            if name not in saved:
+                raise ValueError(f"{name!r} is not a saved skill of {profile} (saved: {sorted(saved)})")
+            return store.get(name, revision=saved[name]["revision"])
+    else:
+        def definition(name):
+            if name not in definitions:
+                raise ValueError(f"no skill {name!r} in the folder (it has: {sorted(definitions)})")
+            return definitions[name]
+
+    programs = plan(skill, definition)
+    job = {"rig": rig_name, "sides": list(view.sides), "task": entry.task, "actions": view.layout.action_names,
+           "digest": view.skills.digest(), "rate_hz": view.rate_hz, "max_joint_vel": view.max_joint_vel,
+           "cameras": list(view.cameras), "depth": entry.stream_names, "parameters": jsonable(view.parameters)}
+    interface = rig_interface.load(rig_name, runtime)
+    identity = {"profile": profile, "skill": skill, "rig": rig_name, "interface": interface["digest"],
+                "contract": interface["contract"], "image": server.agent_image,
+                "programs": [{key: program[key] for key in ("name", "revision", "digest")} for program in programs]}
+    return Setup(server.agent_image, job, view.skills.inputs(), interface, resolution.calibration_path,
+                 programs, identity=identity, **options)
+
+
+def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
+    """One program in the sandbox worker against ``backend``. Returns the worker's report."""
+    from dual_flexiv_control import sandbox
+    from dual_flexiv_control.interfaces.flexiv.models import validate_request
+
+    job = {**setup.job, "home": home, "seed": backend.held(), "rows": setup.rows,
+           "simulation": {"backend": {"wall_timeout_s": setup.wall_timeout_s}}}
+    files = dict(setup.files)
+    files["check.json"] = json.dumps(job, allow_nan=False).encode()
+    files["program.py"] = program["source"].encode()
+    observation = io.BytesIO()
+    np.savez(observation, task=np.array(job["task"] or ""))
+    files["observation.npz"] = observation.getvalue()
+
+    def model(side, request):
+        validate_request(request)
+        return backend.model(side, request)
+
+    deadline = time.monotonic() + setup.wall_timeout_s + 120
+    worker = sandbox.Worker(setup.image, files, "check", timeout_s=120)
+    try:
+        while True:
+            message = worker.receive(deadline - time.monotonic())
+            kind = message.get("type")
+            if kind == "model":
+                sandbox.respond_model(worker, model, message)
+            elif kind == "backend":
+                try:
+                    reply = {"backend": backend.serve(message)}
+                except (ValueError, KeyError, RuntimeError) as exc:
+                    reply = {"backend_error": f"{type(exc).__name__}: {exc}"[:2000]}
+                sandbox.send(worker.sock, reply)
+            else:
+                return message
+    finally:
+        worker.close()
+
+
+def trial(setup: Setup, seed, blocks, log=None) -> dict:
+    """One layout, the skill's programs in order, then the score of what stands."""
+    from dual_flexiv_control.real2sim import tower_world
+    from dual_flexiv_control.real2sim.table_backend import TableBackend
+
+    started = time.monotonic()
+    parameters = setup.job["parameters"]
+    result = {"seed": seed, "passed": False, "programs": [], "ended": None}
+    stream = open(log, "wb") if log else None
+    backend = None
+    try:
+        backend = TableBackend(setup.interface, parameters, blocks, sides=setup.job["sides"],
+                               rate_hz=setup.job["rate_hz"], workspace_file=setup.workspace_file,
+                               device=setup.device, log=stream)
+        result["ready_s"] = round(time.monotonic() - started, 2)
+        result["physics"] = backend.physics
+        home = backend.held()["q"]
+        for program in setup.programs:
+            entry = {key: program[key] for key in ("name", "revision")}
+            before, began = backend.rows, time.monotonic()
+            try:
+                report = _run_program(setup, backend, program, home)
+            except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
+                report = {"ok": False, "stage": "worker", "error": f"{type(exc).__name__}: {exc}"[:2000]}
+            rows = backend.rows - before
+            entry.update(ok=bool(report.get("ok")), stage=report.get("stage"), error=report.get("error"),
+                         seconds=round(rows / backend.rate_hz, 2), wall_s=round(time.monotonic() - began, 2),
+                         results=report.get("results") or {})
+            if entry["ok"] and rows >= setup.rows:
+                entry.update(ok=False, stage="timeout",
+                             error=f"still commanding after {rows / backend.rate_hz:g} s of motion")
+            result["programs"].append(entry)
+            if not entry["ok"]:
+                result["ended"] = f"{entry['name']}: {entry['stage']}: {entry['error']}"
+                break
+        backend.hold(setup.hold_s)
+        result["blocks"] = backend.blocks
+        result["score"] = tower_world.score(parameters, backend.blocks)
+        result["passed"] = bool(result["score"]["tower"])
+        result["seconds"] = round(backend.rows / backend.rate_hz, 2)
+    except Exception as exc:  # noqa: BLE001 - one trial's fault is that trial's result
+        result["ended"] = f"trial: {type(exc).__name__}: {exc}"[:2000]
+    finally:
+        if backend is not None:
+            backend.close()
+        if stream is not None:
+            stream.close()
+    result["wall_s"] = round(time.monotonic() - started, 2)
+    return result
+
+
+def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu", say=lambda *_: None) -> dict:
+    """The settled starting layout of each seed, made once and kept in ``folder``.
+
+    A seed whose blocks do not come to rest near the site has no layout (``None``):
+    it stays out of the set for good, so the set is the same every time.
+    """
+    from dual_flexiv_control.real2sim import tower_world
+
+    tower_world.link()
+    from dfc_sim_world import world
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    # A layout belongs to the physics it settled in: another engine or step is another set.
+    physics = [device, world.CONTROL_HZ, world.SUBSTEPS.get(device)]
+    key = hashlib.sha256(json.dumps([parameters, physics], sort_keys=True).encode()).hexdigest()[:16]
+
+    def one(seed):
+        path = folder / f"pile-{key}-{int(seed):04d}.json"
+        if path.is_file():
+            return seed, json.loads(path.read_text())["blocks"]
+        try:
+            blocks = tower_world.pile(parameters, int(seed), device=device)
+        except RuntimeError as exc:
+            if "no settled pile" not in str(exc):
+                raise
+            blocks = None
+        part = path.with_suffix(f".{time.monotonic_ns()}.part")
+        part.write_text(json.dumps({"seed": int(seed), "device": device, "blocks": blocks}))
+        part.replace(path)
+        say(f"seed {seed}: " + ("settled" if blocks is not None else "no settled pile, left out"))
+        return seed, blocks
+
+    with _one_thread_each(), ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        return dict(pool.map(one, seeds))
+
+
+def run(setup: Setup, layouts: dict, *, jobs: int, logs=None, on_result=lambda result: None) -> dict:
+    """Every layout's trial, ``jobs`` at a time. Returns the results by seed and the totals."""
+    started = time.monotonic()
+    results = {}
+    if logs is not None:
+        Path(logs).mkdir(parents=True, exist_ok=True)
+    with _one_thread_each(), ProcessPoolExecutor(max_workers=max(1, jobs), mp_context=get_context("spawn")) as pool:
+        futures = {pool.submit(trial, setup, seed, blocks, None if logs is None else str(Path(logs) / f"table-{seed}.log")): seed
+                   for seed, blocks in layouts.items()}
+        for future in as_completed(futures):
+            seed = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001 - a lost process is that trial's result
+                result = {"seed": seed, "passed": False, "programs": [], "ended": f"trial: {type(exc).__name__}: {exc}"}
+            results[seed] = result
+            on_result(result)
+    wall = time.monotonic() - started
+    simulated = sum(result.get("seconds", 0.) for result in results.values())
+    passed = sorted(seed for seed, result in results.items() if result["passed"])
+    return {"identity": setup.identity, "trials": len(results), "passed": len(passed), "passed_seeds": passed,
+            "failed_seeds": sorted(set(results) - set(passed)), "jobs": jobs,
+            "simulated_s": round(simulated, 1), "wall_s": round(wall, 1),
+            "times_real_time": round(simulated / wall, 1) if wall else None,
+            "per_table_times_real_time": round(float(np.median(
+                [r["seconds"] / r["wall_s"] for r in results.values() if r.get("seconds") and r.get("wall_s")] or [0.])), 2),
+            "results": {str(seed): results[seed] for seed in sorted(results)}}

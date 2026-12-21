@@ -1,0 +1,178 @@
+"""A table that moves only when asked: the simulator's side of a headless run.
+
+    ~/dfc-sim/.venv/bin/python -m dfc_sim_world.table <world.json> [--device cpu] [--rates 30,2]
+
+The real-time server (:mod:`dfc_sim_world.server`) steps at the pace of a
+clock on the wall. This one has no clock of its own: time passes only when a
+``step`` request names the moment to advance to, so a run takes as long as the
+computing does and gives the same result every time.
+
+One request at a time on stdin, one reply on stdout (:mod:`dfc_sim_world.wire`):
+
+- ``step``: ``t`` seconds, ``q`` joint targets per side, ``grip`` 0 open to 1
+  closed or null. Steps the physics until its time reaches ``t`` and replies
+  with the state: joints and their speeds per side, the jaw, the blocks.
+- ``frames``: the ``count`` newest pictures of the cameras at ``rate`` Hz, as
+  arrays ``left``, ``right`` and ``depth``, with the time each was taken
+  (``draw: false`` for the times alone). A camera's moment is remembered when
+  it passes and drawn only if asked for.
+- ``settle``: drop ``blocks`` and wait for them to rest; replies with the
+  resting poses and a report. ``close`` ends the program.
+
+A reply with ``error`` means the request was refused and nothing changed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import deque
+
+import numpy as np
+
+KEEP = 8  # moments remembered per camera rate
+
+
+class Table:
+    def __init__(self, spec: dict, device: str, rates) -> None:
+        from .world import World
+
+        self.world = World(spec, cameras=True, device=device)
+        self.steps = 0
+        self.grip = None
+        # Per camera rate: the newest moments as (index, seconds, bodies), and their pictures once drawn.
+        self.moments = {float(rate): deque(maxlen=KEEP) for rate in rates}
+        self.pictures: dict = {}
+        self._width = self.world.width
+        self._moving = False
+        self._remember()
+
+    @property
+    def t(self) -> float:
+        return self.steps * self.world.dt
+
+    def _remember(self) -> None:
+        bodies = None
+        for rate, kept in self.moments.items():
+            index = int(np.floor(self.t * rate + 1e-9))
+            if kept and kept[-1][0] >= index:
+                continue
+            if bodies is None:
+                bodies = self.world.bodies()
+            if len(kept) == kept.maxlen:
+                self.pictures.pop((rate, kept[0][0]), None)
+            kept.append((index, self.t, bodies))
+
+    def state(self) -> dict:
+        world = self.world
+        blocks = world.blocks
+        return {
+            "t": self.t, "steps": self.steps, "dt": world.dt, "substeps": world.substeps,
+            "q": {side: world.joints(side).tolist() for side in world.start_q},
+            "dq": {side: world.joint_speeds(side).tolist() for side in world.start_q},
+            "width": world.width, "force": world.grip_force, "moving": self._moving,
+            "blocks": blocks.tolist(), "block_speed": world.block_speed,
+            "finite": bool(np.isfinite(blocks).all()),
+        }
+
+    def step(self, t: float, q, grip) -> dict:
+        world = self.world
+        if grip is not None:
+            self.grip = float(grip)
+        while (self.steps + 1) * world.dt <= t + 1e-9:
+            world.step(q, self.grip)
+            self.steps += 1
+            width = world.width
+            # The same test the real-time server reports to the arm: 0.5 mm in 20 ms.
+            self._moving = abs(width - self._width) > .0005 * world.dt / .02
+            self._width = width
+            self._remember()
+        return self.state()
+
+    def frames(self, rate: float, count: int, draw: bool = True) -> tuple[dict, dict]:
+        kept = self.moments.get(float(rate))
+        if kept is None:
+            raise ValueError(f"no camera runs at {rate:g} Hz here (rates: {sorted(self.moments)})")
+        chosen = list(kept)[-max(1, int(count)):]
+        head = {"t": [t for _, t, _ in chosen], "index": [index for index, _, _ in chosen]}
+        if not draw:
+            return head, {}
+        drawn = []
+        for index, _, bodies in chosen:
+            key = (float(rate), index)
+            if key not in self.pictures:
+                self.pictures[key] = self.world.render(bodies=bodies)
+            drawn.append(self.pictures[key])
+        return head, {name: np.stack([picture[name] for picture in drawn]) for name in ("left", "right", "depth")}
+
+    def settle(self, blocks, seconds: float) -> dict:
+        before = self.world.step
+        counted = [0]
+
+        def step(*args, **kwargs):
+            counted[0] += 1
+            return before(*args, **kwargs)
+
+        self.world.step = step
+        try:
+            resting, report = self.world.settle(blocks, seconds)
+        finally:
+            self.world.step = before
+        self.steps += counted[0]
+        self._remember()
+        return {"blocks": resting, "report": report}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("world", help="world.json, as the rig side writes it")
+    parser.add_argument("--device", default="cpu", help="where the physics runs (cpu repeats exactly and scales by core)")
+    parser.add_argument("--rates", default="30,2", help="camera rates in Hz whose moments are remembered")
+    args = parser.parse_args(argv)
+
+    from . import wire
+
+    # The simulator prints to stdout as it loads. Keep the channel for messages only.
+    out = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    source = sys.stdin.buffer
+    try:
+        with open(args.world) as handle:
+            table = Table(json.load(handle), args.device, [float(rate) for rate in args.rates.split(",")])
+    except Exception as exc:  # the other side reads why the table never came up
+        wire.write(out, {"error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    world = table.world
+    wire.write(out, {"ready": True, "sides": list(world.start_q), "jaws": list(world.jaws), "views": list(world.views),
+                     "opening": world.opening, "rates": sorted(table.moments), **table.state()})
+    try:
+        while True:
+            try:
+                request, _ = wire.read(source)
+            except EOFError:
+                return 0
+            op = request.get("op")
+            try:
+                if op == "step":
+                    wire.write(out, table.step(float(request["t"]), request.get("q"), request.get("grip")))
+                elif op == "frames":
+                    wire.write(out, *table.frames(request["rate"], request.get("count", 1),
+                                                  bool(request.get("draw", True))))
+                elif op == "settle":
+                    wire.write(out, {**table.settle(request["blocks"], float(request.get("seconds", 6.))),
+                                     **table.state()})
+                elif op == "close":
+                    wire.write(out, {"closed": True})
+                    return 0
+                else:
+                    raise ValueError(f"unknown request {op!r}")
+            except (ValueError, KeyError, TypeError) as exc:
+                wire.write(out, {"error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        world.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
