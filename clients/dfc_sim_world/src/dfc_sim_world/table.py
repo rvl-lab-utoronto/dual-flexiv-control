@@ -36,10 +36,10 @@ KEEP = 8  # moments remembered per camera rate
 
 
 class Table:
-    def __init__(self, spec: dict, device: str, rates) -> None:
+    def __init__(self, spec: dict, device: str, rates, control_hz: float | None = None) -> None:
         from .world import World
 
-        self.world = World(spec, cameras=True, device=device)
+        self.world = World(spec, cameras=True, device=device, control_hz=control_hz)
         self.steps = 0
         self.grip = None
         # Per camera rate: the newest moments as (index, seconds, bodies), and their pictures once drawn.
@@ -91,7 +91,12 @@ class Table:
             self._remember()
         return self.state()
 
-    def frames(self, rate: float, count: int, draw: bool = True) -> tuple[dict, dict]:
+    def frames(self, rate: float, count: int, draw: bool = True, views=None) -> tuple[dict, dict]:
+        """The newest moments of one camera rate, and with ``draw`` their pictures.
+
+        ``views`` names the cameras to draw (``left`` brings ``depth`` with it); a camera
+        nobody reads is not drawn, and one drawn for a moment is kept for whoever asks next.
+        """
         kept = self.moments.get(float(rate))
         if kept is None:
             raise ValueError(f"no camera runs at {rate:g} Hz here (rates: {sorted(self.moments)})")
@@ -99,13 +104,16 @@ class Table:
         head = {"t": [t for _, t, _ in chosen], "index": [index for index, _, _ in chosen]}
         if not draw:
             return head, {}
+        views = tuple(view for view in self.world.views if views is None or view in views)
         drawn = []
         for index, _, bodies in chosen:
-            key = (float(rate), index)
-            if key not in self.pictures:
-                self.pictures[key] = self.world.render(bodies=bodies)
-            drawn.append(self.pictures[key])
-        return head, {name: np.stack([picture[name] for picture in drawn]) for name in ("left", "right", "depth")}
+            picture = self.pictures.setdefault((float(rate), index), {})
+            missing = tuple(view for view in views if view not in picture)
+            if missing:
+                picture.update(self.world.render(bodies=bodies, views=missing))
+            drawn.append(picture)
+        names = [name for name in ("left", "right", "depth") if name in views or (name == "depth" and "left" in views)]
+        return head, {name: np.stack([picture[name] for picture in drawn]) for name in names}
 
     def settle(self, blocks, seconds: float) -> dict:
         before = self.world.step
@@ -130,6 +138,9 @@ def main(argv=None) -> int:
     parser.add_argument("world", help="world.json, as the rig side writes it")
     parser.add_argument("--device", default="cpu", help="where the physics runs (cpu repeats exactly and scales by core)")
     parser.add_argument("--rates", default="30,2", help="camera rates in Hz whose moments are remembered")
+    parser.add_argument("--control-hz", type=float, default=None,
+                        help="how often the arms take a new target (default: the world's own rate). Give the rate "
+                             "the targets arrive at: the physics rate stays and each target costs one step call")
     args = parser.parse_args(argv)
 
     from . import wire
@@ -140,7 +151,8 @@ def main(argv=None) -> int:
     source = sys.stdin.buffer
     try:
         with open(args.world) as handle:
-            table = Table(json.load(handle), args.device, [float(rate) for rate in args.rates.split(",")])
+            table = Table(json.load(handle), args.device, [float(rate) for rate in args.rates.split(",")],
+                          control_hz=args.control_hz)
     except Exception as exc:  # the other side reads why the table never came up
         wire.write(out, {"error": f"{type(exc).__name__}: {exc}"})
         return 1
@@ -159,7 +171,7 @@ def main(argv=None) -> int:
                     wire.write(out, table.step(float(request["t"]), request.get("q"), request.get("grip")))
                 elif op == "frames":
                     wire.write(out, *table.frames(request["rate"], request.get("count", 1),
-                                                  bool(request.get("draw", True))))
+                                                  bool(request.get("draw", True)), request.get("views")))
                 elif op == "settle":
                     wire.write(out, {**table.settle(request["blocks"], float(request.get("seconds", 6.))),
                                      **table.state()})

@@ -76,6 +76,7 @@ class TableBackend:
         self.sides, self.rate_hz = list(sides), float(rate_hz)
         self.rows = 0
         self.refused = None
+        self._held: dict = {}  # the targets the gate last passed
         declared = interface["streams"]
         camera = "static"
         width, height = (int(v) for v in parameters["image_size"])
@@ -100,7 +101,7 @@ class TableBackend:
         rates = sorted({rate for _, rate in self._on_demand.values()}) or [30.]
         self._proc = subprocess.Popen(
             [str(tower_world.sim_python()), "-m", "dfc_sim_world.table", str(path), "--device", device,
-             "--rates", ",".join(f"{rate:g}" for rate in rates)],
+             "--rates", ",".join(f"{rate:g}" for rate in rates), "--control-hz", f"{self.rate_hz:g}"],
             env={**tower_world.sim_env(), **ONE_THREAD}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=log if log is not None else subprocess.DEVNULL)
         try:
@@ -192,12 +193,17 @@ class TableBackend:
 
     def step(self, q: dict, gripper: dict, gripper_force: dict) -> dict:
         targets = {side: np.asarray(q[side], dtype=float) for side in self.sides if side in q}
-        if self.gate is not None:
+        # A row that repeats the targets the gate last passed (an arm waiting, a jaw closing) is the same
+        # question with the same answer, as long as every arm of the rig is commanded.
+        repeat = (set(targets) == set(self.sides) == set(getattr(self.gate, "rig_sides", ())) == set(self._held)
+                  and all(np.array_equal(targets[side], self._held[side]) for side in targets))
+        if self.gate is not None and not repeat:
             reason = self.gate.check(targets, {side: self._target[side] for side in targets})
             if reason:
                 # The control service ends a run here: the arm holds the last accepted target.
                 self.refused = str(reason)
                 return {"refused": self.refused}
+        self._held = {side: target.copy() for side, target in targets.items()}
         grip = next((float(gripper[side]) for side in self._jaws if side in gripper), None)
         self.rows += 1
         state, _ = self._call({"op": "step", "t": self.rows / self.rate_hz, "grip": grip,
@@ -222,15 +228,23 @@ class TableBackend:
         head, _ = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": False})
         reply = {"t_ns": [round(t * 1e9) for t in head["t"]], "seq": head["index"]}
         if payload:
-            # The views of one camera are drawn together and fetched once, whichever is read first.
+            # A camera is drawn when one of its streams is read, and then kept for the moment: the
+            # left one for its picture and the exact depth, both for depth worked out from the pair.
+            wanted = ["left", "right"] if view == "depth" and self._stereo is not None else \
+                ["left"] if view == "depth" else [view]
             kept = self._frames.get(rate)
             if kept is None or kept[0] != head["index"]:
-                drawn, arrays = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": True})
+                kept = self._frames[rate] = (head["index"], {})
+            if view not in kept[1]:
+                drawn, arrays = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": True,
+                                            "views": wanted})
                 if drawn["index"] != head["index"]:
                     raise RuntimeError("the simulated table moved between two reads of one frame")
-                if self._stereo is not None:
+                if view == "depth" and self._stereo is not None:
                     arrays = stereo_depth(arrays, self._stereo)
-                kept = self._frames[rate] = (head["index"], arrays)
+                elif self._stereo is not None:
+                    arrays.pop("depth", None)  # the exact depth is not what this rig's depth stream carries
+                kept[1].update(arrays)
             data = kept[1][view]
             if view == "depth":
                 low, high = self._depth_range

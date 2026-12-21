@@ -87,7 +87,7 @@ def test_rows_move_the_arm_on_the_tables_own_time_and_streams_are_the_declared_o
         # What the rig declares and this table cannot make is named, never made up.
         assert "cam/wrist_right/depth" in backend.missing and "right/temperature" in backend.missing
         assert not set(backend.missing) & set(backend.supplied)
-        assert backend.physics == {"device": "cpu", "control_hz": 250, "physics_hz": 3000}
+        assert backend.physics == {"device": "cpu", "control_hz": 100, "physics_hz": 3000}
 
         q0 = np.array(start["streams"]["right/q"])
         target, reply = rows(backend, 60)
@@ -138,10 +138,16 @@ def test_a_row_the_gate_refuses_moves_nothing_and_the_same_rows_give_the_same_ta
         backend = table(interface)
         try:
             backend.gate = gate = Gate()
+            gate.rig_sides = list(backend.sides)
             target, reply = rows(backend, 25)
             # The gate sees each target with the last accepted one, as the control service's does.
             assert len(gate.asked) == 25 and gate.asked[-1][0]["right"][3] == pytest.approx(target["right"][3])
             assert gate.asked[-1][1]["right"][3] == pytest.approx(target["right"][3] + .002)
+            # A row that repeats the targets just passed is not asked again, and still moves the clock.
+            same = {"op": "step", "q": {side: q.tolist() for side, q in target.items()},
+                    "gripper": {}, "gripper_force": {}}
+            assert "streams" in backend.serve(same) and len(gate.asked) == 25 and backend.rows == 26
+            backend.rows -= 1  # leave the count as the checks below expect it
             gate.refuse = True
             refused = backend.serve({"op": "step", "q": {"right": (target["right"] - .01).tolist(),
                                                          "left": target["left"].tolist()},

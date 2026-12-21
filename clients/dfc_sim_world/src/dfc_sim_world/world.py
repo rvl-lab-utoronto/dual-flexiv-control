@@ -34,6 +34,8 @@ CONTROL_HZ = 250.
 # stops trembling and creeps about a millimetre a second: of 48 dropped piles 16 came to rest, against 44
 # at 3 kHz and 21 of 24 on the GPU (measured 2026-12-21, speeds over the last half of 8 s).
 SUBSTEPS = {"cuda": 2, "cpu": 12}
+# The same physics rates, for a world asked to take its targets at another rate than CONTROL_HZ.
+PHYSICS_HZ = {engine: CONTROL_HZ * steps for engine, steps in SUBSTEPS.items()}
 FINGER_KP = 2000.
 SIDES = rss_robot.SIDES
 
@@ -57,14 +59,23 @@ def _block(pose) -> tuple[tuple[float, float, float], tuple[float, float, float,
 class World:
     """One table with ``len(spec["blocks"])`` loose blocks. Step it with joint targets."""
 
-    def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto") -> None:
+    def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto", control_hz: float | None = None,
+                 views=("left", "right")) -> None:
         import robosimstudio as rss
         import warp as wp
         from robosimstudio.robots.registry import register_gripper
         from robosimstudio.specs import CellSpec, GripperSpec, StaticSpec
 
         on_cpu = device == "cpu" or (device == "auto" and not wp.is_cuda_available())
-        self.substeps = SUBSTEPS["cpu" if on_cpu else "cuda"]
+        engine = "cpu" if on_cpu else "cuda"
+        # Whoever sends targets less often than CONTROL_HZ (a trial sends 100 a second) can have the
+        # world take them at that rate: the physics rate stays, and the simulator's bookkeeping around
+        # each control step, which on a CPU costs more than the physics inside it, is paid once a target.
+        self.control_hz = float(control_hz or CONTROL_HZ)
+        self.substeps = round(PHYSICS_HZ[engine] / self.control_hz)
+        if abs(self.substeps * self.control_hz - PHYSICS_HZ[engine]) > 1e-6:
+            raise ValueError(f"{PHYSICS_HZ[engine]:g} Hz of physics is not a whole number of steps at "
+                             f"{self.control_hz:g} Hz of control")
 
         parameters = spec["parameters"]
         self.parameters = parameters
@@ -111,7 +122,7 @@ class World:
             physics = dataclasses.replace(
                 rss.MUJOCO_500HZ.with_backend("*", rss.backend(
                     "mujoco", nconmax=512, njmax=512, enable_multiccd=True, ls_iterations=50)),
-                control_hz=CONTROL_HZ, substeps=self.substeps)
+                control_hz=self.control_hz, substeps=self.substeps)
             scene = rss.Scene(cell=cell, name="dfc_table", physics=physics)
             self._refs = []
             for i, pose in enumerate(spec["blocks"]):
@@ -121,18 +132,21 @@ class World:
                     mass=BLOCK_MASS, friction=WOOD_FRICTION, color=WOOD[i % 3])))
             scene.add(rss.robot(robot, arms_at={side: _xyzw(spec["bases"][side]) for side in SIDES}))
             self.views = ()
+            self._cameras = {}
             if cameras:
                 K = np.array(parameters["K"], dtype=float)
                 width, height = (int(v) for v in parameters["image_size"])
                 camera = np.array(spec["camera_pose"], dtype=float)
-                for view, shift in (("left", 0.), ("right", float(parameters["baseline_m"]))):
+                shifts = {"left": 0., "right": float(parameters["baseline_m"])}
+                for view, shift in ((view, shifts[view]) for view in views):
                     pose = camera.copy()
                     pose[:3, 3] += shift * camera[:3, 0]
-                    scene.add(rss.CameraSpec(
+                    self._cameras[view] = rss.CameraSpec(
                         name=f"static_{view}", width=width, height=height, fx=K[0, 0], fy=K[1, 1],
                         cx=K[0, 2], cy=K[1, 2], near=.05, far=20., xform=_xyzw(pose, TABLE_TOP),
-                        channels=("rgb", "depth")))
-                self.views = ("left", "right")
+                        channels=("rgb", "depth"))
+                    scene.add(self._cameras[view])
+                self.views = tuple(views)
             self.sim = scene.build(control_mode="joint_position", device=device)
 
         sim = self.sim
@@ -154,14 +168,16 @@ class World:
         self._slot = {side: 8 * i for i, side in enumerate(SIDES)}
         self.goal = self.width
         self._renderer = None
+        self._renderers = {}
         if self.views:
             from robosimstudio.core.render.spec import RenderSpec
 
             # One light straight down that casts shadows, and one along the camera's view that fills the faces
             # the first leaves dark. This renderer has no brightness per light, only directions.
             view = tuple(float(v) for v in np.array(spec["camera_pose"], dtype=float)[:3, 2])
-            self._renderer = sim.make_renderer("tiled", channels=("rgb", "depth"), render=RenderSpec(
-                shadows=True, light_direction=(0., 0., -1.), fill_lights=((view, 1.),)))
+            self._lights = RenderSpec(shadows=True, light_direction=(0., 0., -1.), fill_lights=((view, 1.),))
+            self._renderer = self._renderers[self.views] = sim.make_renderer(
+                "tiled", channels=("rgb", "depth"), render=self._lights)
         self._rng = np.random.default_rng(0)
 
     # State ---------------------------------------------------------------
@@ -272,34 +288,42 @@ class World:
 
     # Pictures ------------------------------------------------------------
 
-    def render(self, noise: bool = True, bodies=None) -> dict:
+    def render(self, noise: bool = True, bodies=None, views=None) -> dict:
         """``left`` and ``right`` colour frames and ``depth`` of the left one, metres along the view axis.
 
         With ``bodies`` (from :meth:`bodies`) the picture is of that earlier moment. The physics
         keeps its own state elsewhere, so drawing the past does not change what happens next.
+        ``views`` draws only some of the cameras: each one costs its own share of the time.
         """
+        views = self.views if views is None else tuple(view for view in self.views if view in views)
+        if views not in self._renderers:
+            self._renderers[views] = self.sim.make_renderer(
+                "tiled", channels=("rgb", "depth"), render=self._lights,
+                cameras=[self._cameras[view] for view in views])
+        renderer = self._renderers[views]
         state = self.sim.state
         if bodies is None:
-            frames = self._renderer.render(state)
+            frames = renderer.render(state)
         else:
             self.sim.sync()
             now = state.body_q.numpy().copy()
             state.body_q.assign(bodies)
             try:
-                frames = self._renderer.render(state)
+                frames = renderer.render(state)
             finally:
                 state.body_q.assign(now)
         out = {}
-        for view in self.views:
+        for view in views:
             rgb = np.asarray(frames[f"static_{view}"]["rgb"])
             if noise:
                 # A little sensor noise keeps flat faces from being perfectly uniform.
                 rgb = np.clip(rgb.astype(np.int16) + self._rng.integers(-3, 4, size=rgb.shape, dtype=np.int16), 0, 255)
             out[view] = np.ascontiguousarray(rgb, dtype=np.uint8)
-        out["depth"] = np.ascontiguousarray(frames["static_left"]["depth"], dtype=np.float32)
+        if "left" in views:
+            out["depth"] = np.ascontiguousarray(frames["static_left"]["depth"], dtype=np.float32)
         return out
 
     def close(self) -> None:
-        if self._renderer is not None:
-            self._renderer.close()
+        for renderer in self._renderers.values():
+            renderer.close()
         self.sim.close()
