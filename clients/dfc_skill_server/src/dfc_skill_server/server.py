@@ -357,7 +357,7 @@ class SkillServer:
         return DesignStore(Path(self.runtime_dir) / "agent" / "designs", scope,
                            set(resolution.options), read_only=read_only)
 
-    def _profile_store(self, profile, *, snapshot=None, rig_name=None):
+    def _profile_store(self, profile, *, snapshot=None, rig_name=None, fields=False):
         """Read the same scope as a rollout without asking for its operator arguments."""
         if not self.agent_image:
             raise Refused("This server does not support saved skills or memories")
@@ -365,7 +365,8 @@ class SkillServer:
         rig_name = rig_name or self._rig_name()
         resolution = self._resources(profile, snapshot, rig_name)
         resolution.options = compatible_skills(resolution, snapshot[2], self._sides)
-        return self._design_store(rig_name, resolution, read_only=True)
+        store = self._design_store(rig_name, resolution, read_only=True)
+        return (store, self._design_scope(rig_name, resolution)) if fields else store
 
     def _design_summary(self):
         """Reload saved names after restart without reading source on every UI poll."""
@@ -375,7 +376,13 @@ class SkillServer:
             state, _, catalog = snapshot
         except Refused:
             return {}
-        scope = (rig_name, state.commit)
+        try:
+            # Whoever replaces or empties a profile's rows writes this file, and the list must follow.
+            info = (Path(self.runtime_dir) / "agent" / "designs" / "designs.sqlite3").stat()
+            written = (info.st_ino, info.st_size, info.st_mtime_ns)
+        except OSError:
+            written = None
+        scope = (rig_name, state.commit, written)
         with self._lock:
             if scope == self._loaded_scopes:
                 return copy.deepcopy(self._saved_skills)
@@ -417,6 +424,16 @@ class SkillServer:
         except (ValueError, OSError, sqlite3.Error):
             raise Refused("Profile memories unavailable") from None
         return {"profile": profile, "commit": snapshot[0].commit, "memories": memories}
+
+    def profile_scope(self, profile: str) -> dict:
+        """What keys this profile's saved skills, notes and reviews in the store."""
+        snapshot = self._snapshot()
+        try:
+            store, fields = self._profile_store(profile, snapshot=snapshot, fields=True)
+        except (ValueError, OSError, sqlite3.Error):
+            raise Refused("Profile scope unavailable") from None
+        return {"profile": profile, "commit": snapshot[0].commit, "scope": fields,
+                "scope_sha256": store.scope.hex()}
 
     def design_source(self, profile: str, name: str, revision: int) -> dict:
         """Only a named, available skill in this profile, at the selected revision."""
@@ -862,6 +879,8 @@ class SkillServer:
                     return 200, self.profile_source(unquote(parts[1]))
                 if parts[2] == "memories":
                     return 200, self.profile_memories(unquote(parts[1]))
+                if parts[2] == "scope":
+                    return 200, self.profile_scope(unquote(parts[1]))
             if (len(parts) == 5 and parts[0] == "profiles" and parts[2] == "designs"
                     and parts[4] == "source"):
                 revisions = parse_qs(url.query, keep_blank_values=True).get("revision", [])
@@ -880,7 +899,7 @@ class SkillServer:
         return 404, {"error": f"no such path {url.path!r}; try /catalog, /status, /inspection, "
                               "/files/<name>, /skills/<name>/source, /profiles/<profile>/source, "
                               "/profiles/<profile>/designs/<name>/source?revision=N, "
-                              "/profiles/<profile>/memories or /runs?skill=<name>"}
+                              "/profiles/<profile>/memories, /profiles/<profile>/scope or /runs?skill=<name>"}
 
     def process_request(self, connection, request):
         """websockets hook: answer plain HTTP GETs, let websocket upgrades through."""

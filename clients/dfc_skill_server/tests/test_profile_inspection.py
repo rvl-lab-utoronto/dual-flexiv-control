@@ -170,3 +170,20 @@ def test_skill_bank_indexes_saved_revisions_across_tasks_on_one_rig(library):
         db.execute("UPDATE designs SET source='corrupt' WHERE scope=? AND name='align'", (foreign.scope,))
     with pytest.raises(ValueError, match="unavailable"):
         bank(profile="layer", skill="align")
+
+
+def test_scope_names_the_bank_and_the_saved_list_follows_the_store_file(library):
+    store = library._design_store("test_rig", library.resolve("tower", {"layers": 1}))
+    code, body = library.http("/profiles/tower/scope")
+    assert code == 200 and body["scope_sha256"] == store.scope.hex() and body["commit"] == library.state.commit
+    assert {key: body["scope"][key] for key in ("rig", "profile", "task")} == {
+        "rig": "test_rig", "profile": "tower", "task": "demo_task"}
+    assert sorted(body["scope"]) == ["cameras", "profile", "rig", "sides", "task"]
+    assert library.http("/profiles/other/scope")[1]["scope_sha256"] != store.scope.hex()
+    assert library.http("/profiles/unknown/scope")[0] == 404
+    store.save("scan", source="def run(robot): pass", summary="First")
+    assert library.http("/status")[1]["saved_skills"]["tower"]["scan"]["revision"] == 1
+    # Another process empties the profile's rows, as starting a task fresh does.
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("DELETE FROM designs WHERE scope=?", (store.scope,))
+    assert "tower" not in library.http("/status")[1]["saved_skills"]

@@ -514,3 +514,15 @@
   display: block; width: 100%; height: min(72vh, 760px); min-height: 420px;
   border: 1px solid var(--line); border-radius: 0.4rem; background: #fff;
 }
+
+/* Skill bank: the live bank of one task and its saved snapshots. */
+.cap-bank-body { max-width: 60rem; }
+.cap-bank-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; margin: 1rem 0 0.4rem; }
+.cap-bank-form .q-field { width: 15rem; }
+.cap-bank-form .cap-bank-note { flex: 1 1 18rem; }
+.cap-bank-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: start; }
+.cap-bank-item header span { color: var(--muted); }
+.cap-bank-origin { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
+.q-dialog .q-card.cap-bank-confirm { max-width: 38rem; line-height: 1.55; }
+/* Layered !important rules fix a disabled button's colour and opacity, so grey it with a filter. */
+.cap-bank .q-btn.disabled { filter: grayscale(1) brightness(0.6); cursor: not-allowed; }

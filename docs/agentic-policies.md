@@ -1138,6 +1138,45 @@ To select that order directly, use `offer.respond(["scan", "place"])`.
 The older `python`, source-based `check` and `run_program` interface remains
 available to compatible clients. Opus and Astra see the tools advertised for this worker.
 
+## Save a task's skill bank and start over
+
+A task's skill bank is what the loop has learned for one rig and launch profile:
+the saved skills with every revision, the agent's notes, the reviewed runs and
+the simulation projects. It is this profile's rows in
+`runtime/agent/designs/designs.sqlite3` and `simulations.sqlite3`, beside the
+rows of other tasks.
+
+The Agent Manager's **Skill bank** tab shows the live bank of the chosen task and
+its snapshots:
+
+- **Save a copy** writes a snapshot under a label.
+- **Save and start fresh** saves, then removes the task's rows. The next run of
+  the task starts with no saved skill, note or review. Other tasks are not touched.
+- **Restore** puts a snapshot back as the live bank, after saving what is live.
+
+Rows leave the live store only when a snapshot holds exactly those rows. A change
+is refused while the task is running or one of its runs is still being reviewed,
+since that review's notes would land in the new bank.
+
+A snapshot is a folder `runtime/agent/snapshots/<id>`. Its `snapshot.json` is the
+index entry: label, note, task, what it holds, the review scores of each run, the
+platform commit and the digests of the operator prompts in force. Beside it are
+the two store files with only this task's rows (a `DesignStore` opens the folder),
+the newest revision of each skill under `skills/`, and copies of the prompts.
+
+The same from a shell, where `--from` copies a bank out of another runtime, such
+as the one simulated episodes refined skills in:
+
+```bash
+python -m dual_flexiv_control.skill_snapshots list
+python -m dual_flexiv_control.skill_snapshots save jenga_tower_bimanual --label "loop A"
+python -m dual_flexiv_control.skill_snapshots save jenga_tower_bimanual --label "sim" --from outputs/sim-tower/runtime
+python -m dual_flexiv_control.skill_snapshots fresh jenga_tower_bimanual --label "loop A"
+python -m dual_flexiv_control.skill_snapshots restore <id>
+```
+
+The skill server names the scope of a profile at `/profiles/<profile>/scope`.
+
 ## Add a checkpoint to a reviewed skill
 
 ```python
