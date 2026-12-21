@@ -661,12 +661,10 @@ Open **Agent Manager → Skill library** and choose a saved skill to read its
 Python source or ordered steps. **Latest** follows edits. Choose a specific
 revision to keep it on screen. Under **Policies**, a profile such as
 `jenga_reset` shows its committed definition, including fixed arguments.
-When the server is local, the task YAML, decision loop and skill runner
-are also available from the dashboard's checkout. Those files can differ
-from the code loaded by an already running process.
+When the server is local, the task YAML is also available from the
+dashboard's checkout.
 
 **Agent Manager → Agent → System prompt** edits `runtime/agent/system_prompt.txt`.
-**Prompt source** in the local policy viewer shows the same saved file.
 All decision agents read this file once per attachment, including Opus, Astra,
 Fable, custom aliases and Stirrup. With an explicit socket path, the file lives
 beside the socket. The direct program runner reads the file under its runtime

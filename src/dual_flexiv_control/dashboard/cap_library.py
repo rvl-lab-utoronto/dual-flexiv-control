@@ -20,22 +20,14 @@ from . import cap_bank, skill_panel, stx, tasks
 from .session import _runtime_dir
 
 Selection = str | tuple[str, str]  # Catalog name or (profile, saved skill).
-_ROOT = Path(__file__).resolve().parents[3]
-_AGENT_SOURCE = _ROOT / "clients/dfc_agent/src/dfc_agent/persistent.py"
 
 
 def _policy_files(base: str, entry: dict) -> dict[str, Path]:
-    """Only known source files in this checkout. No server-supplied directories."""
+    """The task's own file in this checkout. No server-supplied directories."""
     if urlsplit(base).hostname not in {"localhost", "127.0.0.1", "::1"}:
         return {}
-    paths = {}
     path = tasks.task_path(entry.get("task") or "")
-    if path:
-        paths["Task YAML"] = path
-    paths["Agent decisions"] = _AGENT_SOURCE
-    paths["Skill runner"] = _ROOT / "clients/dfc_skill_server/src/dfc_skill_server/rollout.py"
-    return {label: path for label, path in paths.items()
-            if path.is_file() and path.resolve() == path}
+    return {"Task YAML": path} if path and path.is_file() and path.resolve() == path else {}
 
 
 def local_runtime(base: str, status: dict) -> bool:
@@ -421,8 +413,6 @@ class LibraryView:
     async def _policy(self, name: str) -> None:
         entry = self.profiles[name]
         files = _policy_files(self.base, entry)
-        if self._local:
-            files["Prompt source"] = Path(_runtime_dir()) / "agent/system_prompt.txt"
         parts = ("Profile", *files, *([cap_bank.PART] if self._local else []))
         if self.part not in parts:
             self.part = "Profile"
@@ -451,28 +441,14 @@ class LibraryView:
             self.loaded = None
             self._message("Loading source…")
             try:
-                if self.part == "Prompt source":
-                    source = await run.io_bound(read_system_prompt)
-                else:
-                    source = await run.io_bound(path.read_text, encoding="utf-8")
+                source = await run.io_bound(path.read_text, encoding="utf-8")
             except (OSError, ValueError):
                 if request == self._request:
                     self._message("Local source unavailable.")
                 return
             if request != self._request:
                 return
-            if self.part == "Prompt source":
-                if source:
-                    self._show(f"Local runtime · {path.name}", source)
-                else:
-                    self._message("Set the agent system prompt in Agent Manager → Agent.")
-                return
-            filename = f"Local checkout · {path.name}"
-            anchor = {"Agent decisions": "    def respond(",
-                      "Skill runner": "    def _select("}.get(self.part)
-            line = next((i for i, text in enumerate(source.splitlines(), 1)
-                         if anchor and text.startswith(anchor)), 1)
-            self._show(filename, source, line=line, highlight=line > 1)
+            self._show(f"Local checkout · {path.name}", source)
         elif self.catalog.get("profile_inspection"):
             data = await self._fetch(f"/profiles/{quote(name, safe='')}/source")
             if data is None:

@@ -185,15 +185,14 @@ def test_profile_opens_committed_declaration_and_shared_code(client, monkeypatch
     asyncio.run(view.update(status))
     assert view.selection == "jenga_reset" and view.editor.value == source
     assert view.editor.language == "JSON" and not view.editor.enabled
-    for label, language, expected in (("Prompt source", "Markdown", prompt.read_text()),
-                                      ("Agent decisions", "Python", "def respond(self, request)"),
-                                      ("Skill runner", "Python", "def _select(self)"),
-                                      ("Task YAML", "YAML", "language_instruction")):
+    asyncio.run(view.select("jenga_reset", part="Task YAML"))
+    assert view.editor.language == "YAML" and "language_instruction" in view.editor.value
+    assert "Local checkout" in view.filename.text
+    # The platform's own source and the agent prompt are not parts of a task's page.
+    for label in ("Prompt source", "Agent decisions", "Skill runner"):
         asyncio.run(view.select("jenga_reset", part=label))
-        assert view.editor.language == language and expected in view.editor.value
-        assert ("Local runtime" if label == "Prompt source" else "Local checkout") in view.filename.text
-        if language == "Python":
-            assert expected in view.editor.value.splitlines()[view.editor.decorations[0]["line"] - 1]
+        assert view.part == "Profile" and view.editor.value == source
+    assert list(cap_library._policy_files(view.base, catalog["profiles"][0])) == ["Task YAML"]
     assert not cap_library._policy_files(BASE, catalog["profiles"][0])
     assert "Task YAML" not in cap_library._policy_files(view.base, {"task": "../private"})
 
