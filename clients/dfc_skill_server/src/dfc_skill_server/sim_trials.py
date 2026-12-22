@@ -68,6 +68,7 @@ class Setup:
     # Which kind of test this is, one of ``TESTS``. There is no default: whoever starts a set says which.
     test: str | None = None
     table: str | None = None   # the socket of shared tables (``table_backend.shared_tables``), for a set run in one simulator
+    layers: int = 3            # the layers of the task's tower: the profile's ``layers`` argument, where it has one
 
 
 #: The rig's own model servers.
@@ -182,6 +183,8 @@ def setup(runtime, profile: str, skill: str, *, image: str, rig: str | None = No
                 raise ValueError(f"no skill {name!r} in the folder (it has: {sorted(definitions)})")
             return definitions[name]
 
+    if "layers" in (resolution.call or {}):
+        options.setdefault("layers", int(resolution.call["layers"]))
     return launch(view, rig_name, entry, runtime, resolution.calibration_path, image=server.agent_image,
                   profile=profile, **options).of(skill, plan(skill, definition))
 
@@ -383,7 +386,7 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
                 break
         backend.hold(setup.hold_s)
         result["blocks"] = backend.blocks
-        result["score"] = tower_world.score(parameters, backend.blocks)
+        result["score"] = tower_world.score(parameters, backend.blocks, layers=setup.layers)
         result["passed"] = bool(result["score"]["tower"])
         result["seconds"] = round(backend.rows / backend.rate_hz, 2)
         if picture and setup.picture:
@@ -407,7 +410,8 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
     return result
 
 
-def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu", say=lambda *_: None) -> dict:
+def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu", layers: int = 3,
+          say=lambda *_: None) -> dict:
     """The settled starting layout of each seed, made once and kept in ``folder``.
 
     A seed whose blocks do not come to rest near the site has no layout (``None``):
@@ -422,6 +426,8 @@ def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu"
     folder.mkdir(parents=True, exist_ok=True)
     # A layout belongs to the physics it settled in: another engine or step is another set.
     physics = [device, world.CONTROL_HZ, world.SUBSTEPS.get(device), world.BLOCK_EDGE]
+    if layers != 3:
+        physics.append({"layers": layers})   # the three-layer set keeps the key it was settled under
     key = hashlib.sha256(json.dumps([parameters, physics], sort_keys=True).encode()).hexdigest()[:16]
 
     def one(seed):
@@ -429,7 +435,7 @@ def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu"
         if path.is_file():
             return seed, json.loads(path.read_text())["blocks"]
         try:
-            blocks = tower_world.pile(parameters, int(seed), device=device)
+            blocks = tower_world.pile(parameters, int(seed), device=device, layers=layers)
         except RuntimeError as exc:
             if "no settled pile" not in str(exc):
                 raise

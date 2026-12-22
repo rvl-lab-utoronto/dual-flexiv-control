@@ -185,8 +185,8 @@ def tower(parameters, center, yaw=0., layers=3):
     return blocks
 
 
-def pile(parameters, seed, center=None, device=None):
-    """A knocked-over tower near the site, settled. Returns xyz + wxyz per block."""
+def pile(parameters, seed, center=None, device=None, layers=3):
+    """A knocked-over tower of ``layers`` layers near the site, settled. Returns xyz + wxyz per block."""
     rng = np.random.default_rng(seed)
     center = site(parameters) if center is None else np.asarray(center, dtype=float)
     height = parameters["block_size_m"][2]
@@ -197,9 +197,13 @@ def pile(parameters, seed, center=None, device=None):
         layout = [[*block[:3], *_yaw_quat(block[3])]
                   for block in tower(parameters, start, yaw=rng.uniform(0, np.pi), layers=1)]
         push = rng.uniform(0, 2 * np.pi)
-        for i in range(6):
+        for i in range(3 * (layers - 1)):
+            # Six blocks fall on one side of the bottom layer, as a three-layer tower's do. The blocks of a
+            # taller tower fall six at a time on other sides: all in one column they burst apart on landing
+            # and none of twelve tries came to rest within reach.
+            wave, i = divmod(i, 6)
             reach = rng.uniform(.03, .12) * (1.4 if i >= 3 else 1.)
-            angle = push + rng.normal(0, .5)
+            angle = push + wave * 2.2 + rng.normal(0, .5)
             quat = rng.normal(size=4)
             layout.append([*(start + reach * np.array([np.cos(angle), np.sin(angle)])),
                            2 * height + .06 * (i + 1), *(quat / np.linalg.norm(quat))])
@@ -209,7 +213,7 @@ def pile(parameters, seed, center=None, device=None):
             continue
         final = np.array(row["blocks"])
         spread = np.linalg.norm(final[:, :2] - center, axis=1).max()
-        if row["report"]["came_to_rest"] and not row["report"]["off_table"] and spread < .25:
+        if row["report"]["came_to_rest"] and not row["report"]["off_table"] and spread < (.25 if layers <= 3 else .28):
             return final.round(6).tolist()
     raise RuntimeError("no settled pile near the site")
 
@@ -252,8 +256,8 @@ def block_masks(parameters, blocks, depth, margin_m=.002):
     return (outside < margin_m) & seen & (owner == np.arange(len(blocks))[:, None, None])
 
 
-def score(parameters, blocks, center=None):
-    """How close ground-truth block poses are to the three-layer tower of the task."""
+def score(parameters, blocks, center=None, layers=3):
+    """How close ground-truth block poses are to the task's tower of ``layers`` layers of three."""
     blocks = np.asarray(blocks, dtype=float)
     length, width, height = parameters["block_size_m"]
     center = site(parameters) if center is None else np.asarray(center, dtype=float)
@@ -264,11 +268,11 @@ def score(parameters, blocks, center=None):
     layer = np.rint(blocks[:, 2] / height - .5).astype(int)
     flat = (tilt < 5) & (np.abs(blocks[:, 2] - height * (layer + .5)) < .006)
     report = {"blocks": len(blocks), "flat": int(flat.sum()),
-              "per_layer": [int(((layer == n) & flat).sum()) for n in range(3)],
+              "per_layer": [int(((layer == n) & flat).sum()) for n in range(layers)],
               "max_tilt_deg": round(float(tilt.max()), 1)}
-    ok = report["per_layer"] == [3, 3, 3]
+    ok = report["per_layer"] == [3] * layers
     axes, offsets = [], []
-    for n in range(3):
+    for n in range(layers):
         members = blocks[(layer == n) & flat]
         if len(members) != 3:
             continue
@@ -287,8 +291,8 @@ def score(parameters, blocks, center=None):
                                "end_stagger_mm": round(float(1000 * stagger), 1),
                                "center_offset_mm": (1000 * offsets[-1]).round(1).tolist()}
         ok &= spread < 6 and (np.abs(gaps - width) < .008).all() and stagger < .012
-    if len(axes) == 3:
-        turns = [float(np.degrees(abs((axes[n + 1] - axes[n] + np.pi / 2) % np.pi - np.pi / 2))) for n in range(2)]
+    if len(axes) == layers:
+        turns = [float(np.degrees(abs((axes[n + 1] - axes[n] + np.pi / 2) % np.pi - np.pi / 2))) for n in range(layers - 1)]
         report["turn_from_right_angle_deg"] = [round(90 - t, 1) for t in turns]
         ok &= all(t > 80 for t in turns) and max(np.linalg.norm(o) for o in offsets) < .03
     report["tower"] = bool(ok)
