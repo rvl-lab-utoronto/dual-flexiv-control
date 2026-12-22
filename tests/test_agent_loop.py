@@ -43,7 +43,8 @@ def test_an_operator_selects_one_offered_skill_and_stays_until_it_returns():
                 decisions.wait_for_skill({**offer, "context": {"reason": "waved twice"}}, lambda: False)
 
             def operator():
-                result.append(agent_loop.run_skill(channel.path, "a" * 32, "wave", started=started.set))
+                result.append(agent_loop.run_skill(channel.path, "a" * 32, "wave",
+                                                   started=lambda session: started.set()))
 
             threads = [threading.Thread(target=rollout, daemon=True), threading.Thread(target=operator, daemon=True)]
             for thread in threads:
@@ -79,3 +80,53 @@ def test_run_skill_is_allowed_only_while_holding_with_the_agent_out():
     done = {**job, "state": "done", "message": "wave: waved twice"}
     allowed, note = controls(holding, False, done, "wave")
     assert allowed and note.startswith("wave: waved twice")
+
+
+def test_stop_reaches_the_rollout_once_and_never_the_next_skill():
+    pytest.importorskip("dfc_skill_server")
+    from dfc_skill_server.decisions import AgentChannel
+
+    with tempfile.TemporaryDirectory() as private:
+        channel = AgentChannel(f"{private}/agent.sock", "continuous", None)
+        channel.start()
+        try:
+            decisions = channel.begin("a" * 32, threading.Event())
+            offer = {"question": "What next?", "choices": ["hold", "wave"], "context": {"reason": "stopped"},
+                     "images": {}, "timeout_s": 60.0}
+            seen = []
+
+            def rollout():  # a skill is running: poll for the stop as each step does, then hold and offer
+                import time
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not decisions.take_interrupt():
+                    time.sleep(0.01)
+                seen.append(time.monotonic() < deadline)
+                decisions.wait_for_skill(offer, lambda: len(seen) > 1)
+
+            thread = threading.Thread(target=rollout, daemon=True)
+            thread.start()
+            agent_loop.stop_skill(channel.path, "a" * 32)   # nobody attached: attach, stop, read the hold's offer
+            assert seen == [True]
+            assert decisions.take_interrupt() is False       # taken once
+            seen.append("done")
+            thread.join(5)
+            decisions.end("done")
+        finally:
+            channel.close()
+
+
+def test_stop_skill_is_offered_for_our_own_skill_or_an_unattached_one():
+    pytest.importorskip("nicegui")
+    from dual_flexiv_control.dashboard.cap_manual import can_stop
+
+    running = {"agent": {"attached": False},
+               "current": {"launch_id": "a", "rollout": {"state": "running", "skill": "wave"}}}
+    assert can_stop(running, False, None) is True
+    assert can_stop(running, True, None) is False                     # the agent drives: switch it off first
+    attached = {**running, "agent": {"attached": True, "model": "operator"}}
+    assert can_stop(attached, False, None) is False
+    ours = {"skill": "wave", "launch_id": "a", "state": "running", "session": object()}
+    assert can_stop(attached, False, ours) is True
+    assert can_stop(attached, False, {**ours, "launch_id": "b"}) is False
+    holding = {**running, "current": {"launch_id": "a", "rollout": {"state": "holding"}}}
+    assert can_stop(holding, False, ours) is False

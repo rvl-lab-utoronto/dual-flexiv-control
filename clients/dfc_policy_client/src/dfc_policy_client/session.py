@@ -508,6 +508,17 @@ class Session:
         self._respond(data["id"], name, model)
         return self.observe()
 
+    def interrupt(self) -> None:
+        """Ask a continuous rollout to stop the skill it is running and hold where it is.
+
+        May be called from another thread while ``run`` waits for the skill to return.
+        The rollout stays active and makes a new offer once it holds.
+        """
+        try:
+            self._ws.send(json.dumps({"type": "interrupt"}))
+        except ConnectionClosed as exc:
+            raise ConnectionError("skill session disconnected before reply") from exc
+
     def _send(self, reply: dict, *, shadow: bool = False) -> None:
         raw = json.dumps(reply, allow_nan=False)
         limit = reply_limit(reply)

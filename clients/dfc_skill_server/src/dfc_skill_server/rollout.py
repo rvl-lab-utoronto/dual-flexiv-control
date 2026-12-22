@@ -625,6 +625,7 @@ class Rollout:
             self.source, self.filename = skill.entry.program()
             rig = copy.copy(self.rig)
             rig.parameters = {**rig.parameters, "_launch_arguments": copy.deepcopy(skill.call)}
+        self._take_interrupt()  # a stop sent while nothing ran does not reach this skill
         self._state("running", "")
         self.robot = rig.robot(self.home, policy_streams=self.streams,
                                native_streams=None if self.remote else self.episode.streams)
@@ -675,6 +676,26 @@ class Rollout:
         self._finish("error", detail)
         self._state("holding", detail)
 
+    def _take_interrupt(self):
+        take = getattr(self.decisions, "take_interrupt", None)
+        return bool(take and take())
+
+    def stop_skill(self, window, detail="Stopped by the operator"):
+        """A person's Stop: end this skill and its sequence, and hold the confirmed command."""
+        from dual_flexiv_control.policy.code import SkillError
+
+        if window is not None:
+            try:
+                window.drain()
+            except SkillError as exc:
+                self.interrupt_skill(str(exc))
+                return
+            if self.stopped():
+                return
+        self.remaining.clear()
+        self._finish("interrupted", detail)
+        self._state("holding", detail)
+
     def step(self, observe, *, window=None):
         """Return a row for the host, or keep its complete command unchanged."""
         from dual_flexiv_control.policy.code import SkillError
@@ -682,6 +703,9 @@ class Rollout:
         if self.policy is None or self.policy.handoff:
             self._select()
         if self.stopped() or self.policy is None:
+            return None
+        if self._take_interrupt():
+            self.stop_skill(window)
             return None
         if window is not None:
             try:

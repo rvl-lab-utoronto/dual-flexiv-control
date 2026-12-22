@@ -131,3 +131,28 @@ def test_native_recovery_does_not_mask_missing_joints_or_stale_pairs(joint_loss)
     run.policy = SimpleNamespace(handoff=None, infer=lambda _: pytest.fail("stale input accepted"))
     with pytest.raises(StaleObservation, match="joint telemetry" if joint_loss else "camera .* is stale"):
         run.step(lambda: r.observation(ep))
+
+
+def test_an_operator_stop_ends_the_skill_and_its_sequence_and_holds():
+    ep, r = StereoEpisode(), rig()
+    skill = Skill(Entry("pick", "test.py", ""), {}, {})
+    asked = [True]
+    decisions = SimpleNamespace(channel=SimpleNamespace(decision_timeout_s=10),
+                                take_interrupt=lambda: bool(asked and asked.pop()))
+    held = {"q": {s: np.zeros(7) for s in r.sides}, "gripper": {"right": .7}}
+    report = {"rows": 420, "results": {}}
+    run = Rollout({"pick": skill}, decisions, r, ep, {}, None, None, held, lambda: False, report, None)
+    run.skill, run.remaining, run.remote = skill, [skill], False
+    run.robot = SimpleNamespace(results={})
+    report["attempts"].append({})
+    calls = []
+    run.policy = SimpleNamespace(infer=lambda _: pytest.fail("a stopped skill was asked for another row"),
+                                 close=lambda: calls.append("close"), handoff=None)
+    window = SimpleNamespace(wait_for_room=lambda: None, drain=lambda: calls.append("drain"))
+    assert run.step(lambda: pytest.fail("no observation is needed to stop"), window=window) is None
+    assert calls == ["drain", "close"]                     # motion already sent finishes, then the hold
+    assert run.policy is None and not run.remaining
+    assert report["rollout"]["state"] == "holding" and "operator" in report["rollout"]["reason"]
+    attempt = report["attempts"][0]
+    assert attempt["outcome"] == "interrupted" and attempt["success"] is None
+    assert held["gripper"] == {"right": .7} and report["rows"] == 420

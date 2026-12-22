@@ -4,6 +4,8 @@ The switch is ``agent_loop``'s file in this machine's runtime folder; the
 control service follows it while a rollout runs. With the agent out, **Run
 skill** selects one offered skill on the rollout's decision channel. The skill
 runs as its own program under the control service's gates, with no agent.
+**Stop skill** ends the running skill at its next step and leaves the rollout
+holding; the dashboard's Stop still ends the rollout.
 """
 
 from __future__ import annotations
@@ -26,13 +28,43 @@ def _work(job: dict, socket: Path) -> None:
     skill = job["skill"]
     try:
         message = f"{skill}: " + agent_loop.run_skill(
-            socket, job["launch_id"], skill, started=lambda: job.update(state="running"))
+            socket, job["launch_id"], skill,
+            started=lambda session: job.update(state="running", session=session))
     except ConnectionError:
         message = (f"Could not run {skill}: the rollout ended or another agent holds its "
                    "decision channel")
     except Exception as exc:  # noqa: BLE001 - one line for the operator
         message = f"Could not run {skill}: {exc}"
-    job.update(state="done", message=message[:400])
+    job.update(state="done", message=message[:400], session=None)
+
+
+def can_stop(status: dict, agent_on: bool | None, job: dict | None) -> bool:
+    """Stop skill reaches the rollout: a skill runs, and it is ours or nobody is attached to it."""
+    current = status.get("current") or {}
+    if (current.get("rollout") or {}).get("state") != "running":
+        return False
+    if job and job.get("session") is not None and job["launch_id"] == current.get("launch_id"):
+        return True
+    return agent_on is False and not (status.get("agent") or {}).get("attached")
+
+
+def stop(base: str, runtime_dir: str, launch_id: str) -> None:
+    """Stop the running skill; the rollout holds. Through our own session when we started the skill."""
+    job = _jobs.get(base) or {}
+    session = job.get("session")
+    if session is not None and job.get("launch_id") == launch_id:
+        session.interrupt()
+        return
+    socket = Path(runtime_dir) / "agent" / "agent.sock"
+    threading.Thread(target=_stop_unattached, args=(socket, launch_id),
+                     name="dfc-operator-stop", daemon=True).start()
+
+
+def _stop_unattached(socket: Path, launch_id: str) -> None:
+    try:
+        agent_loop.stop_skill(socket, launch_id)
+    except Exception:  # noqa: BLE001 - the page shows whether the skill is still running
+        pass
 
 
 def start(base: str, runtime_dir: str, launch_id: str, skill: str) -> bool:
@@ -56,7 +88,8 @@ def controls(status: dict, agent_on: bool | None, job: dict | None, choice: str 
         busy = False  # The rollout it belonged to is over; its thread is finishing.
     if busy:
         verb = "Starting" if job["state"] == "starting" else "Running"
-        return False, f"{verb} {job['skill']} with no agent. Stop on the dashboard ends the rollout."
+        return False, (f"{verb} {job['skill']} with no agent. Stop skill holds the arms here; "
+                       "Stop on the dashboard ends the rollout.")
     done = job["message"] + " · " if job and job["state"] == "done" and job["message"] else ""
     if agent_on is None:
         return False, "The agent switch file is unreadable. Set the switch again."
@@ -92,6 +125,8 @@ class ManualView:
                 .props("dense outlined options-dense").classes("cap-manual-skill")
             self.button = ui.button("Run skill", icon="play_arrow", on_click=self._run) \
                 .props("unelevated no-caps")
+            self.stop = ui.button("Stop skill", icon="stop", on_click=self._stop, color="negative") \
+                .props("unelevated no-caps")
             self.note = ui.label().classes("cap-muted cap-manual-note")
         self.card.set_visibility(False)
 
@@ -118,6 +153,17 @@ class ManualView:
         if not start(self.base, status["runtime_dir"], status["current"]["launch_id"], skill):
             ui.notify("A skill is already running", type="warning")
         self._refresh()
+
+    def _stop(self) -> None:
+        status = self.status
+        if not local_runtime(self.base, status) or not can_stop(status, self._agent_on(), _jobs.get(self.base)):
+            return
+        try:
+            stop(self.base, status["runtime_dir"], status["current"]["launch_id"])
+        except (OSError, ConnectionError) as exc:
+            ui.notify(f"Could not stop the skill: {exc}", type="negative")
+        else:
+            ui.notify("Stop sent. The skill ends at its next step and the rollout holds.")
 
     def update(self, status: dict, *, shown: bool = True) -> None:
         self.status = status
@@ -147,4 +193,5 @@ class ManualView:
         self.switch.set_enabled(not busy)
         self.select.set_enabled(bool(offered) and not busy)
         self.button.set_enabled(allowed)
+        self.stop.set_enabled(can_stop(status, on, job))
         self.note.set_text(note)

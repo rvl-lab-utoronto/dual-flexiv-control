@@ -46,13 +46,7 @@ def switch(runtime, agent: bool) -> None:
     write_json(path(runtime), {"agent": agent})
 
 
-def run_skill(socket, launch_id: str, skill: str, started=None) -> str:
-    """Select ``skill`` on the rollout ``launch_id`` and wait until it returns; how it ended.
-
-    Stays attached while the skill runs, so no agent can take the rollout in
-    the middle of it. Raises ConnectionError when another peer holds the
-    channel and ValueError when the rollout does not offer the skill.
-    """
+def _session():
     try:
         from dfc_policy_client.session import Session
     except ModuleNotFoundError:  # a service started with only this package on its path
@@ -60,15 +54,38 @@ def run_skill(socket, launch_id: str, skill: str, started=None) -> str:
 
         sys.path.append(str(Path(__file__).resolve().parents[2] / "clients/dfc_policy_client/src"))
         from dfc_policy_client.session import Session
+    return Session
 
-    with Session.attach(socket, model=OPERATOR, launch_id=launch_id) as session:
+
+def stop_skill(socket, launch_id: str) -> None:
+    """Stop the skill a rollout is running when nobody is attached to it: the rollout then holds.
+
+    Raises ConnectionError when another peer holds the channel (an agent, or a
+    skill started with :func:`run_skill`, which is stopped through its own session).
+    """
+    with _session().attach(socket, model=OPERATOR, launch_id=launch_id) as session:
+        session.interrupt()
+        session.observe()  # the hold's offer, or the end: the stop was read
+
+
+def run_skill(socket, launch_id: str, skill: str, started=None) -> str:
+    """Select ``skill`` on the rollout ``launch_id`` and wait until it returns; how it ended.
+
+    ``started`` is called with the session once the skill is chosen; its
+    ``interrupt()`` stops the skill from another thread.
+
+    Stays attached while the skill runs, so no agent can take the rollout in
+    the middle of it. Raises ConnectionError when another peer holds the
+    channel and ValueError when the rollout does not offer the skill.
+    """
+    with _session().attach(socket, model=OPERATOR, launch_id=launch_id) as session:
         offer = session.observe()
         if offer["type"] == "end":
             return "The rollout ended before the skill started"
         if skill not in offer["choices"] or skill in ("hold", "resume", "exit"):
             raise ValueError(f"The rollout does not offer {skill!r} now")
         if started:
-            started()
+            started(session)
         reply = session.run(skill, model=OPERATOR)
         if reply["type"] == "end":
             return f"The rollout ended: {reply.get('reason') or 'done'}"[:300]

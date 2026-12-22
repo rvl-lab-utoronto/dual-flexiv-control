@@ -273,6 +273,7 @@ class Decisions:
         self.indexed_memories = False
         self.replay_enabled = False
         self.selected_peer = None
+        self.interrupted = False
         if channel.peer is not None:
             self.attach(channel.peer)
 
@@ -340,7 +341,17 @@ class Decisions:
         finally:
             ws.close()
 
+    def take_interrupt(self):
+        """True once for each stop the attached peer asked for since the last call."""
+        with self.channel.lock:
+            asked, self.interrupted = self.interrupted, False
+            return asked
+
     def receive(self, reply):
+        if reply.get("type") == "interrupt":
+            # A person's Stop for the running skill. It can only end motion: the rollout holds.
+            self.interrupted = self.mode == "continuous"
+            return
         if reply.get("type") == "cancel" and self.mode not in ("shadow", "continuous"):
             self.cancel.set()
             return

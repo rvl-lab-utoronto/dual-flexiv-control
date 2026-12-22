@@ -201,7 +201,8 @@ that agent and the rollout keeps holding; choose any offered skill beside the
 switch and press **Run skill**. The Agent Manager then selects that skill on the
 decision channel as the peer `operator` and stays attached until the skill
 returns. The skill runs as its own Python program under the same gates, with no
-agent. An agent that exits by itself is not started again until the switch goes
+agent. **Stop skill** beside it ends the running skill at its next step and
+leaves the rollout holding (the dashboard's Stop ends the rollout). An agent that exits by itself is not started again until the switch goes
 off and on.
 
 ### Automatic attachment
