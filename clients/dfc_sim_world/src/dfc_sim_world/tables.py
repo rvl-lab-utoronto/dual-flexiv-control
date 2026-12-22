@@ -35,6 +35,7 @@ import numpy as np
 import warp as wp
 
 from .table import KEEP
+from .world import reported_width
 
 GATHER_S = .002  # how long a step waits for the trials that were just answered to send their next row
 
@@ -161,13 +162,13 @@ class Tables:
         blocks[:, 3] = q[:, 6]
         blocks[:, 4:] = q[:, 3:6]
         width = float(self._width[world])
+        force = float(np.clip(self._kp * (width - self.goal[world]) / 2, 0., self._force))
         return {
             "t": float(self.steps[world] * self.dt), "steps": int(self.steps[world]), "dt": self.dt,
             "substeps": self.world.substeps,
             "q": {side: self._jq[world, self._q[side]].tolist() for side in self.sides},
             "dq": {side: self._jqd[world, self._qd[side]].tolist() for side in self.sides},
-            "width": width, "moving": bool(self.moving[world]),
-            "force": float(np.clip(self._kp * (width - self.goal[world]) / 2, 0., self._force)),
+            "width": reported_width(width, force), "moving": bool(self.moving[world]), "force": force,
             "blocks": blocks.tolist(),
             "block_speed": float(np.abs(self._bqd[world, self._blocks]).max()) if len(self._blocks) else 0.,
             "finite": bool(np.isfinite(blocks).all()),

@@ -45,6 +45,9 @@ def main(argv=None) -> int:
     parser.add_argument("--folder", default=str(REPO / "outputs/sim-trials"),
                         help="where the layouts, the results and their history are kept")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    parser.add_argument("--test", required=True, choices=("preliminary", "final"),
+                        help="preliminary: exact depth and masks from the simulator, quick, says nothing about "
+                             "the real rig; final: the rig's stereo depth and segmenter on the drawn pictures")
     parser.add_argument("--minutes", type=float, default=60., help="how long the session may last")
     parser.add_argument("--no-agent", action="store_true", help="start no agent; wait for one to attach")
     args = parser.parse_args(argv)
@@ -57,7 +60,7 @@ def main(argv=None) -> int:
         signal.signal(number, lambda *_: stop.set())
     report = design_session.serve(args.runtime, args.profile, image=args.image, folder=args.folder,
                                   seeds=args.seeds, jobs=args.jobs, rig=args.rig, skills_dir=args.skills_dir,
-                                  device=args.device, minutes=args.minutes, agent=not args.no_agent, stop=stop,
+                                  device=args.device, test=args.test, minutes=args.minutes, agent=not args.no_agent, stop=stop,
                                   say=say)
     before, after = report["saved_before"], report["saved"]
     changed = sorted(name for name, meta in after.items()

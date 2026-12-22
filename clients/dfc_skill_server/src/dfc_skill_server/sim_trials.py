@@ -64,9 +64,27 @@ class Setup:
     picture: str | None = None  # the camera stream drawn when a trial ends, for a trial given somewhere to save it
     # Perception servers a program may call: ``sam3_url`` and the like. With ``sam3`` set to ``exact``, sam3 is
     # answered from the simulator's own block poses instead (development only: no segmenter is that good).
-    # ``depth``: ``exact`` (default), the simulator's own depth, or ``stereo``, the rig's stereo model on the drawn pair.
-    tools: dict = field(default_factory=dict)
+    tools: dict = field(default_factory=lambda: dict(TOOLS))
+    # Which kind of test this is, one of ``TESTS``. There is no default: whoever starts a set says which.
+    test: str | None = None
     table: str | None = None   # the socket of shared tables (``table_backend.shared_tables``), for a set run in one simulator
+
+
+#: The rig's own model servers.
+TOOLS = {"sam3_url": "http://127.0.0.1:28091", "foundationstereo_url": "http://127.0.0.1:28092",
+         "foundationstereo_fast_url": "http://127.0.0.1:28093"}
+#: The two kinds of test and what a program's perception is in each. ``final`` is the rig's: depth from the
+#: rig's stereo model on the drawn pair, masks from the rig's segmenter. ``preliminary`` is quick and exact,
+#: depth and masks straight from the simulator: a result with it says nothing about the real rig (a skill
+#: tuned that way saw four of nine real blocks, 2026-12-21).
+TESTS = {"preliminary": {"sam3": "exact", "depth": "exact"}, "final": {"sam3": "server", "depth": "stereo"}}
+
+
+def perception(setup) -> dict:
+    """What ``setup.test`` makes of a program's depth and masks. Refuses a set nobody gave a kind."""
+    if setup.test not in TESTS:
+        raise ValueError(f"say which test this is: one of {sorted(TESTS)} (got {setup.test!r})")
+    return TESTS[setup.test]
 
 
 class Cancelled(RuntimeError):
@@ -202,7 +220,7 @@ def launch(view, rig_name: str, entry, runtime, calibration_path, *, image: str,
 def _stereo(setup: Setup, parameters: dict):
     """The static camera's depth as the rig makes it (``Setup.tools["depth"] == "stereo"``): the rig's stereo
     model on the drawn pair, with the camera's own focal length and baseline. None for the simulator's exact depth."""
-    if setup.tools.get("depth", "exact") != "stereo":
+    if perception(setup)["depth"] != "stereo":
         return None
     from dual_flexiv_control.tools.perception import FastFoundationStereo, FoundationStereo
 
@@ -253,7 +271,7 @@ def _tool(setup: Setup, library: list, message: dict, backend=None) -> dict:
     name = message.get("name")
     if name not in ("sam3", "foundationstereo", "foundationstereo_fast", *GPU_CLIENTS):
         return {"tool_error": "unknown perception tool"}
-    if name == "sam3" and setup.tools.get("sam3") == "exact":
+    if name == "sam3" and perception(setup)["sam3"] == "exact":
         try:
             arrays, kw = transport.decode(message["data"])
             kw.pop("version", None)
@@ -403,7 +421,7 @@ def piles(parameters: dict, seeds, folder, *, jobs: int = 8, device: str = "cpu"
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     # A layout belongs to the physics it settled in: another engine or step is another set.
-    physics = [device, world.CONTROL_HZ, world.SUBSTEPS.get(device)]
+    physics = [device, world.CONTROL_HZ, world.SUBSTEPS.get(device), world.BLOCK_EDGE]
     key = hashlib.sha256(json.dumps([parameters, physics], sort_keys=True).encode()).hexdigest()[:16]
 
     def one(seed):
@@ -433,6 +451,7 @@ def run(setup: Setup, layouts: dict, *, jobs: int, logs=None, pictures=None, on_
     When ``stopped()`` turns true the set is called off: trials end where they are and
     the summary says ``cancelled``, with only the trials that had finished.
     """
+    perception(setup)
     started = time.monotonic()
     results = {}
     for folder in (logs, pictures):
@@ -475,7 +494,7 @@ def run(setup: Setup, layouts: dict, *, jobs: int, logs=None, pictures=None, on_
     wall = time.monotonic() - started
     simulated = sum(result.get("seconds", 0.) for result in results.values())
     passed = sorted(seed for seed, result in results.items() if result["passed"])
-    return {"identity": setup.identity, "cancelled": cancelled, "of": len(layouts),
+    return {"identity": setup.identity, "test": setup.test, "cancelled": cancelled, "of": len(layouts),
             "trials": len(results), "passed": len(passed), "passed_seeds": passed,
             "failed_seeds": sorted(set(results) - set(passed)), "jobs": jobs,
             "simulated_s": round(simulated, 1), "wall_s": round(wall, 1),

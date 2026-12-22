@@ -113,7 +113,7 @@ def stand_in(monkeypatch, *, gate=None):
 
 def test_each_change_is_set_beside_the_one_before(tmp_path, launch, monkeypatch):
     runs = stand_in(monkeypatch)
-    trials = DesignTrials(tmp_path, launch, seeds=6, jobs=2, scope="agent-a")
+    trials = DesignTrials(tmp_path, launch, seeds=6, jobs=2, test="preliminary", scope="agent-a")
     assert sorted(trials.ready()) == [0, 1, 2, 4, 5]  # seed 3 never settles and is left out for good
 
     trials.start([("build", [program("edges", "#2#")])])
@@ -143,7 +143,7 @@ def test_each_change_is_set_beside_the_one_before(tmp_path, launch, monkeypatch)
     assert again["before"]["passed"] == 1 and again["best"]["passed"] == 4
 
     # Another agent's skill of the same name has no history here.
-    other = DesignTrials(tmp_path, launch, seeds=6, jobs=2, scope="agent-b")
+    other = DesignTrials(tmp_path, launch, seeds=6, jobs=2, test="preliminary", scope="agent-b")
     other.start([("build", [program("edges", "#5#", revision=9)])])
     other.wait(time.monotonic() + 10)
     assert "before" not in other.report()[0] and len(runs) == 3  # the result itself is shared: same programs
@@ -153,7 +153,7 @@ def test_each_change_is_set_beside_the_one_before(tmp_path, launch, monkeypatch)
 def test_a_newer_change_calls_off_the_set_still_running(tmp_path, launch, monkeypatch):
     gate = threading.Event()
     runs = stand_in(monkeypatch, gate=gate)
-    trials = DesignTrials(tmp_path, launch, seeds=4, jobs=2)
+    trials = DesignTrials(tmp_path, launch, seeds=4, jobs=2, test="preliminary")
     [old] = trials.start([("build", [program("edges", "#1#")])])
     deadline = time.monotonic() + 10
     while old.state != "running" and time.monotonic() < deadline:
@@ -184,7 +184,7 @@ def test_a_check_is_one_layout_and_ends_at_the_rows_asked_for(tmp_path, launch, 
                               "results": {"found": 9}}]}
 
     monkeypatch.setattr(sim_trials, "trial", trial)
-    trials = DesignTrials(tmp_path, launch, seeds=6, jobs=2)
+    trials = DesignTrials(tmp_path, launch, seeds=6, jobs=2, test="preliminary")
     report = trials.check("edges", [program("edges")], 300)
     assert seen == {"seed": 0, "rows": 300, "hold_s": design_trials.CHECK_HOLD_S}
     assert report["ok"] and report["rows"] == 300 and report["layout"] == 0

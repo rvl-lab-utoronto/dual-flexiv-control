@@ -327,7 +327,7 @@ def _attach(agent_directory, launch_id: str, socket):
 
 
 def serve(runtime, profile: str, *, image: str, folder, seeds: int, jobs: int, rig: str | None = None,
-          skills_dir=None, device: str = "cpu", minutes: float = 60., agent: bool = True, stop=None,
+          skills_dir=None, device: str = "cpu", test: str, minutes: float = 60., agent: bool = True, stop=None,
           say=print) -> dict:
     """One design session on ``runtime``'s skills of ``profile``. Returns when it is stopped or out of time.
 
@@ -386,7 +386,7 @@ def serve(runtime, profile: str, *, image: str, folder, seeds: int, jobs: int, r
                                image=server.agent_image, profile=profile)
     declared = launch.setup.interface["streams"]
     stream = next((name for name in view.cameras if (declared.get(name, {}).get("shape") or [0])[-1] == 3), None)
-    trials = DesignTrials(folder, launch, seeds=seeds, jobs=jobs, device=device, picture=stream,
+    trials = DesignTrials(folder, launch, seeds=seeds, jobs=jobs, test=test, device=device, picture=stream,
                           scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()[:16])
     stop = stop or threading.Event()
     deadline = time.monotonic() + minutes * 60

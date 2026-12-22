@@ -21,6 +21,11 @@ SIDES = ("left", "right")
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
 #: Half of a fingertip pad, metres: thickness along the closing direction, width, length along the tool.
 PAD_HALF = (.0045, .00725, .0175)
+#: How far short of the drawing's place the pads end on the rig, metres. By the linkage alone they would end
+#: 8 mm beyond the tool centre point when they hold a 50 mm block. On the rig (2026-12-21) a hand closed with
+#: its tool centre point 1 mm below the top of a block lying flat met only the block's eased edge (it read
+#: 41.5 mm on 49), and the grasps that held all had it 9 mm below the top: the pads end at the tool centre point.
+PAD_SHORT = .008
 #: Contact faces a pad is divided into, across its width and along the tool.
 PAD_GRID = (2, 3)
 
@@ -32,7 +37,8 @@ def pad_reach(half_gap):
     the hand closes: shut, their ends are about 9 mm beyond the nominal tool centre point, and wide open they
     stop short of it.
     """
-    return .142 + np.sqrt(.058 ** 2 - (np.asarray(half_gap, dtype=float) - .009) ** 2) - .190 - PAD_HALF[2]
+    return (.142 + np.sqrt(.058 ** 2 - (np.asarray(half_gap, dtype=float) - .009) ** 2) - .190 - PAD_HALF[2]
+            - PAD_SHORT)
 
 
 def _reach_polynomial(opening: float) -> np.ndarray:

@@ -1,6 +1,7 @@
 """Exact block masks from the simulator's own poses: the development stand-in for the segmenter."""
 from types import SimpleNamespace
 
+import pytest
 import numpy as np
 
 from dual_flexiv_control.real2sim import tower_world
@@ -76,7 +77,7 @@ def test_the_switch_answers_sam3_from_the_table_without_a_server():
     blocks = [(-0.06, 0.0, 0.0), (0.06, 0.03, 1.2)]
     left = np.random.default_rng(0).integers(0, 255, (240, 320, 3), dtype=np.uint8)
     table = _Table([_pose(*b) for b in blocks], left, _depth(blocks).astype(np.float32))
-    setup = SimpleNamespace(job={"parameters": _parameters()}, tools={"sam3": "exact"})
+    setup = SimpleNamespace(job={"parameters": _parameters()}, tools={}, test="preliminary")
     arrays, _ = transport.decode(_ask(setup, table, left)["data"])
     assert arrays["masks"].shape == (2, 240, 320) and arrays["scores"].tolist() == [1., 1.]
     for mask, box in zip(arrays["masks"], arrays["boxes"]):
@@ -87,7 +88,7 @@ def test_the_switch_answers_sam3_from_the_table_without_a_server():
 def test_the_switch_refuses_a_picture_that_is_not_the_cameras_newest():
     left = np.zeros((240, 320, 3), np.uint8)
     table = _Table([_pose(0., 0., 0.)], left, _depth([(0., 0., 0.)]).astype(np.float32))
-    setup = SimpleNamespace(job={"parameters": _parameters()}, tools={"sam3": "exact"})
+    setup = SimpleNamespace(job={"parameters": _parameters()}, tools={}, test="preliminary")
     assert "newest left picture" in _ask(setup, table, left + 1)["tool_error"]
     assert "text prompt only" in _ask(setup, table, left, op="point")["tool_error"]
 
@@ -109,10 +110,13 @@ def test_stereo_depth_replaces_the_exact_depth_of_every_frame_fetched():
         raise AssertionError("a depth of the wrong size was accepted")
 
 
-def test_exact_depth_is_the_default_and_needs_no_stereo_model():
-    setup = SimpleNamespace(tools={}, interface={"depth": {"static": {"model": "foundationstereo_fast"}}})
+def test_a_set_says_which_test_it_is_and_only_the_final_one_needs_the_stereo_model():
+    setup = SimpleNamespace(tools={}, test=None, interface={"depth": {"static": {"model": "foundationstereo_fast"}}})
+    with pytest.raises(ValueError, match="say which test"):   # no default: nobody chose
+        sim_trials._stereo(setup, _parameters())
+    setup.test = "preliminary"
     assert sim_trials._stereo(setup, _parameters()) is None
-    setup.tools = {"depth": "stereo", "foundationstereo_fast_url": "http://127.0.0.1:9"}
+    setup.test, setup.tools = "final", {"foundationstereo_fast_url": "http://127.0.0.1:9"}
     stereo = sim_trials._stereo(setup, {**_parameters(), "baseline_m": 0.12})
     # Through the real client, with its server stood in for: 8 px of disparity at 400 px and 0.12 m is 6 m.
     asked = []

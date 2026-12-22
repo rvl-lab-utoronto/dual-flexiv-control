@@ -181,8 +181,11 @@ class DesignTrials:
     skills of one name are never compared with each other.
     """
 
-    def __init__(self, folder, launch, *, seeds: int, jobs: int, scope: str = "", device: str = "cpu",
+    def __init__(self, folder, launch, *, seeds: int, jobs: int, test: str, scope: str = "", device: str = "cpu",
                  picture: str | None = None) -> None:
+        if test not in sim_trials.TESTS:
+            raise ValueError(f"say which test this is: one of {sorted(sim_trials.TESTS)} (got {test!r})")
+        self.test = test
         from dual_flexiv_control.real2sim.table_backend import ONE_THREAD
 
         # Every process started from here gets one maths thread, not one per core.
@@ -278,7 +281,7 @@ class DesignTrials:
 
     def _setup(self, item: Trials, **changes):
         return replace(self.launch.of(item.skill, item.programs), device=self.device, picture=self.picture,
-                       **changes)
+                       test=self.test, **changes)
 
     def _work(self, batch, cancel) -> None:
         for item in batch:
@@ -289,7 +292,7 @@ class DesignTrials:
                 layouts = self.ready(cancel.is_set)
                 setup = self._setup(item)
                 item.key = hashlib.sha256(json.dumps(
-                    [self.set, [program["digest"] for program in item.programs], setup.identity["interface"],
+                    [self.set, self.test, [program["digest"] for program in item.programs], setup.identity["interface"],
                      setup.identity["image"], setup.rows, setup.hold_s]).encode()).hexdigest()[:20]
                 kept = self.folder / "results" / item.key
                 if (kept / "summary.json").is_file():

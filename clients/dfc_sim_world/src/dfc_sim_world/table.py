@@ -32,6 +32,8 @@ from collections import deque
 
 import numpy as np
 
+from .world import reported_width
+
 KEEP = 8  # moments remembered per camera rate
 
 
@@ -72,7 +74,7 @@ class Table:
             "t": self.t, "steps": self.steps, "dt": world.dt, "substeps": world.substeps,
             "q": {side: world.joints(side).tolist() for side in world.start_q},
             "dq": {side: world.joint_speeds(side).tolist() for side in world.start_q},
-            "width": world.width, "force": world.grip_force, "moving": self._moving,
+            "width": reported_width(world.width, world.grip_force), "force": world.grip_force, "moving": self._moving,
             "blocks": blocks.tolist(), "block_speed": world.block_speed,
             "finite": bool(np.isfinite(blocks).all()),
         }

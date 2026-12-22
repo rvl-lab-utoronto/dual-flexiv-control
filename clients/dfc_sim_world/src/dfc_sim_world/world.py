@@ -37,6 +37,12 @@ SUBSTEPS = {"cuda": 2, "cpu": 12}
 # The same physics rates, for a world asked to take its targets at another rate than CONTROL_HZ.
 PHYSICS_HZ = {engine: CONTROL_HZ * steps for engine, steps in SUBSTEPS.items()}
 FINGER_KP = 2000.
+# How the rig's own blocks and gripper differ from a plain box and an exact ruler (measured on the rig
+# 2026-12-21). The blocks' edges are eased: a hand that closes within a few millimetres of a block's top
+# lands on the eased edge, not on the face, and stops about 40 mm apart on a 49 mm block. And a firm hold
+# on the face reads 45 to 46 mm: the reported width runs about 4 mm under the gap at full force.
+BLOCK_EDGE = .003
+WIDTH_GIVE = .004
 SIDES = rss_robot.SIDES
 _REGISTERED: set = set()
 
@@ -46,6 +52,28 @@ def _xyzw(matrix, lift: float = 0.) -> tuple[float, ...]:
     m = np.asarray(matrix, dtype=float)
     w, x, y, z = rss_robot._quat(m[:3, :3])
     return (float(m[0, 3]), float(m[1, 3]), float(m[2, 3] + lift), float(x), float(y), float(z), float(w))
+
+
+def eased_block(size, edge: float) -> str:
+    """A block with every edge cut back by ``edge``, as the text of a Wavefront file."""
+    from scipy.spatial import ConvexHull
+
+    h = np.asarray(size, dtype=float) / 2
+    points = np.array([[sx * (h[0] - edge * (axis != 0)), sy * (h[1] - edge * (axis != 1)), sz * (h[2] - edge * (axis != 2))]
+                       for axis in range(3) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+    hull = ConvexHull(points)
+    lines = [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in points]
+    for face, plane in zip(hull.simplices, hull.equations):
+        a, b, c = points[face]
+        if np.dot(np.cross(b - a, c - a), plane[:3]) < 0:   # wound so the face looks outward
+            face = face[::-1]
+        lines.append("f " + " ".join(str(i + 1) for i in face))
+    return "\n".join(lines) + "\n"
+
+
+def reported_width(gap: float, force: float) -> float:
+    """What the gripper reports for a gap between the pads it presses with ``force`` newtons a jaw."""
+    return max(0., gap - WIDTH_GIVE * min(1., max(0., force) / GRIP_FORCE))
 
 
 def _block(pose) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
@@ -132,11 +160,17 @@ class World:
                 control_hz=self.control_hz, substeps=self.substeps)
             scene = rss.Scene(cell=cell, name="dfc_table", physics=physics)
             self._refs = []
+            edge = float(spec.get("block_edge_m", BLOCK_EDGE))
+            if edge > 0:
+                shape = Path(folder) / "block.obj"
+                shape.write_text(eased_block(self.size, edge))
             for i, pose in enumerate(spec["blocks"]):
                 at, quat = _block(pose)
-                self._refs.append(scene.add(rss.box(
-                    name=f"block{i}", half=tuple(self.size / 2), at=(at[0], at[1], at[2] - TABLE_TOP), quat=quat,
-                    mass=BLOCK_MASS, friction=WOOD_FRICTION, color=WOOD[i % 3])))
+                common = dict(name=f"block{i}", at=(at[0], at[1], at[2] - TABLE_TOP), quat=quat,
+                              mass=BLOCK_MASS, friction=WOOD_FRICTION, color=WOOD[i % 3])
+                self._refs.append(scene.add(
+                    rss.body(asset=rss.AssetSpec(path=str(shape), approximate="convex_hull"), **common) if edge > 0
+                    else rss.box(half=tuple(self.size / 2), **common)))
             scene.add(rss.robot(robot, arms_at={side: _xyzw(spec["bases"][side]) for side in SIDES}))
             self.views = ()
             self._cameras = {}
