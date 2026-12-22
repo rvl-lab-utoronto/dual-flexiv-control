@@ -293,12 +293,13 @@ def _tool(setup: Setup, library: list, message: dict, backend=None) -> dict:
         return {"tool_error": f"{type(exc).__name__}: {exc}"[:2000]}
 
 
-def _run_program(setup: Setup, backend, program: dict, home: dict) -> dict:
+def _run_program(setup: Setup, backend, program: dict, home: dict, believed=None) -> dict:
     """One program in the sandbox worker against ``backend``. Returns the worker's report."""
     from dual_flexiv_control import sandbox
     from dual_flexiv_control.interfaces.flexiv.models import validate_request
 
-    job = {**setup.job, "home": home, "seed": backend.held(), "rows": setup.rows,
+    job = {**setup.job, **({"parameters": believed} if believed else {}), "home": home, "seed": backend.held(),
+           "rows": setup.rows,
            "simulation": {"backend": {"wall_timeout_s": setup.wall_timeout_s}}}
     files = dict(setup.files)
     files["check.json"] = json.dumps(job, allow_nan=False).encode()
@@ -365,7 +366,8 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
             entry = {key: program[key] for key in ("name", "revision")}
             before, began = backend.rows, time.monotonic()
             try:
-                report = _run_program(setup, backend, program, home)
+                # The program gets the rig's calibration as the rig has it: a little wrong (tower_world.miscalibrated).
+                report = _run_program(setup, backend, program, home, believed=tower_world.miscalibrated(parameters, seed))
             except Cancelled:
                 raise
             except (RuntimeError, TimeoutError, ValueError, OSError) as exc:

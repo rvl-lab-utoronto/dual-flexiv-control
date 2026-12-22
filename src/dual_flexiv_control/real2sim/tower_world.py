@@ -129,6 +129,30 @@ def world_spec(parameters, blocks, arms=None, **extra):
             "assets": str(ASSETS), **extra}
 
 
+#: How far the rig's calibration of its static camera is from the truth: up to this many metres and
+#: degrees. On the rig (2026-12-21) a first layer set down by the arm lay about 1 cm from where the camera's
+#: calibration put it, and the block set on its near edge fell off; with an exact calibration that never happens.
+CAMERA_ERROR = (.006, .6)
+
+
+def miscalibrated(parameters, seed):
+    """``parameters`` as a rig believes them, its static camera's place a little wrong, differently for each ``seed``.
+
+    The world is built from the true parameters and a program is handed these, so what the program sees
+    and where its arm goes disagree by about a centimetre at the table, as they do on the rig.
+    """
+    rng = np.random.default_rng([int(seed), 7411])
+    axis = rng.normal(size=3)
+    axis /= np.linalg.norm(axis)
+    angle = np.radians(CAMERA_ERROR[1]) * rng.uniform(-1., 1.)
+    skew = np.array([[0., -axis[2], axis[1]], [axis[2], 0., -axis[0]], [-axis[1], axis[0], 0.]])
+    error = np.eye(4)
+    error[:3, :3] = np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * skew @ skew
+    error[:3, 3] = CAMERA_ERROR[0] * rng.uniform(-1., 1., size=3)
+    believed = np.array(parameters["T_base_camera"], dtype=float) @ error
+    return {**parameters, "T_base_camera": believed.tolist()}
+
+
 def drop(parameters, layouts, *, picture=False, timeout_s=600., device=None):
     """Let each layout fall and come to rest in the simulator, with no page and no session.
 
