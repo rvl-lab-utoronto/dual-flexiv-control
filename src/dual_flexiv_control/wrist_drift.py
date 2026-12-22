@@ -14,23 +14,35 @@ import numpy as np
 AMPLITUDE_N = 2.03584786112571
 TIME_CONSTANT_S = 3361.810962014766
 TEMP_SLOPE_N_PER_C = -0.14260851302040062
-J7_SLOPE_N_PER_C = -0.13053243170342282
 J7_TIME_CONSTANT_S = 600.0
+# Filtered J7 temperatures at which each arm's drift curve is given.
+J7_KNOTS_C = (23.0, 26.0, 30.0, 36.0, 42.0)
 
 
 @dataclass(frozen=True)
 class J7Profile:
     serial: str
     mass_kg: float
-    slope_n_per_c: float
+    # Local Fz bias at J7_KNOTS_C relative to 42 C, in N.
+    curve_n: tuple[float, ...]
+
+    def bias_n(self, filtered_c: float) -> float:
+        """Piecewise-linear bias. Beyond the knots the end slopes continue."""
+        knots = J7_KNOTS_C
+        i = min(max(int(np.searchsorted(knots, filtered_c)), 1), len(knots) - 1)
+        slope = (self.curve_n[i] - self.curve_n[i - 1]) / (knots[i] - knots[i - 1])
+        return self.curve_n[i - 1] + slope * (filtered_c - knots[i - 1])
 
 
-# Applied GN01 masses from the December 12 calibration. The left slope uses
-# the first eight December 15 starts. The right fit uses stationary pairs
-# matched by pose and jaw width through episode 11 of the same warm-up.
+# Applied GN01 masses from the December 12 calibration. The curves pool the
+# cold starts of December 15, 16, 17, 18 and 21: still episode starts with
+# the tool weight removed, and the publisher's once-a-minute log, with one
+# offset per day and per mechanical step. On held-out days the drift from a
+# cold zero to the warm plateau is predicted to about 0.2 N rms. Only cold
+# starts between 23 and 42 C were fitted. Warm restarts are untested.
 J7_PROFILES = {
-    "left": J7Profile("Rizon4s-062841", 1.231185436, J7_SLOPE_N_PER_C),
-    "right": J7Profile("Rizon4s-062837", 1.223860383, -0.09616108869896792),
+    "left": J7Profile("Rizon4s-062841", 1.231185436, (1.824, 1.292, 0.866, 0.475, 0.0)),
+    "right": J7Profile("Rizon4s-062837", 1.223860383, (2.402, 1.427, 0.906, 0.292, 0.0)),
 }
 
 
@@ -74,7 +86,8 @@ class J7Drift:
     def shift_n(self) -> float:
         if self.reference_c is None:
             raise ValueError("missing force-zero reference")
-        return self.profile.slope_n_per_c * (self.filtered_c - self.reference_c)
+        bias = self.profile.bias_n
+        return bias(self.filtered_c) - bias(self.reference_c)
 
     def corrected(self, wrench_tcp) -> np.ndarray:
         """Return a new local TCP wrench with only Z adjusted since the zero."""

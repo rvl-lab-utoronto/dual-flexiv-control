@@ -12,6 +12,8 @@ import pytest
 from dual_flexiv_control.wrist_drift import (
     AMPLITUDE_N,
     TIME_CONSTANT_S,
+    J7_KNOTS_C,
+    J7_PROFILES,
     J7Drift,
     J7Load,
     corrected_tcp_wrench,
@@ -45,7 +47,8 @@ def test_causal_filter_and_tare_preserve_history_and_all_other_components():
     assert model.filtered_c == pytest.approx(expected)
     corrected = model.corrected(wrench)
     manual = wrench.copy()
-    manual[2] += 0.13053243170342282 * (expected - 26)
+    # Left curve: 26 C to about 32.3 C crosses the 30 C knot.
+    manual[2] -= (0.866 - 1.292) + (0.475 - 0.866) / 6 * (expected - 30)
     np.testing.assert_allclose(corrected, manual)
     model.mark_zero()
     np.testing.assert_array_equal(model.corrected(wrench), wrench)
@@ -57,7 +60,7 @@ def test_causal_filter_and_tare_preserve_history_and_all_other_components():
         model.update(1211, np.nan)
 
 
-def test_wrist_profiles_use_different_slopes_and_independent_references():
+def test_wrist_profiles_use_different_curves_and_independent_references():
     left, right = J7Drift("left"), J7Drift("right")
     with pytest.raises(ValueError, match="unknown"):
         J7Drift("middle")
@@ -66,13 +69,41 @@ def test_wrist_profiles_use_different_slopes_and_independent_references():
         model.mark_zero()
         model.update(1, 35.0)
         model.update(601, 35.0)
-    delta = 10 * (1 - np.exp(-1.0))
-    assert left.shift_n == pytest.approx(-0.13053243170342282 * delta)
-    assert right.shift_n == pytest.approx(-0.09616108869896792 * delta)
+    now = 25 + 10 * (1 - np.exp(-1.0))
+    assert 30 < now < 36
+    # From 25 C on the first segment to between the 30 C and 36 C knots.
+    assert left.shift_n == pytest.approx(
+        0.866 + (0.475 - 0.866) / 6 * (now - 30) - (1.824 + (1.292 - 1.824) / 3 * 2)
+    )
+    assert right.shift_n == pytest.approx(
+        0.906 + (0.292 - 0.906) / 6 * (now - 30) - (2.402 + (1.427 - 2.402) / 3 * 2)
+    )
     right.mark_zero()
     assert right.shift_n == 0 and left.shift_n != 0
     assert left.profile.serial == "Rizon4s-062841"
     assert right.profile.serial == "Rizon4s-062837"
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_drift_curve_meets_its_knots_and_continues_past_both_ends(side):
+    profile = J7_PROFILES[side]
+    assert len(profile.curve_n) == len(J7_KNOTS_C) and profile.curve_n[-1] == 0
+    for knot, value in zip(J7_KNOTS_C, profile.curve_n):
+        assert profile.bias_n(knot) == pytest.approx(value)
+    # A warmer wrist always reads lower, inside and outside the fitted range.
+    readings = [profile.bias_n(c) for c in np.arange(15.0, 50.5, 0.5)]
+    assert np.all(np.diff(readings) < 0)
+    cold = (profile.curve_n[1] - profile.curve_n[0]) / 3
+    warm = (profile.curve_n[-1] - profile.curve_n[-2]) / 6
+    assert profile.bias_n(20.0) == pytest.approx(profile.curve_n[0] - 3 * cold)
+    assert profile.bias_n(45.0) == pytest.approx(3 * warm)
+    # A zero at boot leaves about -1.8 N (left) and -2.4 N (right) once warm.
+    model = J7Drift(side)
+    model.update(0, 23.0)
+    model.mark_zero()
+    model.update(1, 42.0)
+    model.update(1e6, 42.0)
+    assert model.shift_n == pytest.approx(-profile.curve_n[0], abs=1e-6)
 
 
 def confirmed(side="left"):

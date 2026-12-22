@@ -600,18 +600,27 @@ reading cannot establish that the gripper is empty or free of contact.
 The [publisher](../scripts/publish_wrist_drift.py) reads aligned telemetry
 between launches as well as during runs. It keeps a separate 600-second
 exponential average of joint 7 temperature for each wrist. After a successful
-force zero it subtracts the arm's slope times the change in that average from
-local Fz. Zeroing updates the reference and preserves temperature history.
+force zero it subtracts the change in the arm's drift curve between that
+average at the zero and now from local Fz. Zeroing updates the reference and
+preserves temperature history.
 
-| Arm | GN01 robot | Tool mass (kg) | Local Z slope (N/°C) |
-| --- | --- | ---: | ---: |
-| Left | Rizon4s-062841 | 1.231185436 | −0.130532 |
-| Right | Rizon4s-062837 | 1.223860383 | −0.096161 |
+The curve is piecewise linear in the averaged temperature and continues
+with its end slopes outside the knots. Values are the local Z bias in N
+relative to 42 °C.
 
-The right coefficient is provisional. Four comparisons of stationary
-readings at matching poses and gripper widths informed the fit, mostly at
-one pose. Temperature drift and changes in load can overlap. Both fits
-depend on a known unloaded reference and cannot detect contact at zeroing.
+| Arm | GN01 robot | Tool mass (kg) | 23 °C | 26 °C | 30 °C | 36 °C | 42 °C |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Left | Rizon4s-062841 | 1.231185436 | 1.824 | 1.292 | 0.866 | 0.475 | 0 |
+| Right | Rizon4s-062837 | 1.223860383 | 2.402 | 1.427 | 0.906 | 0.292 | 0 |
+
+Both curves pool the cold starts of December 15, 16, 17, 18 and 21. With
+each day held out in turn, the drift from a cold zero to the warm plateau
+was predicted to about 0.2 N rms (0.5 to 0.6 N for the earlier straight
+lines). Only cold starts from 23 °C were fitted, so a restart of a warm arm
+is untested. The right wrist also reads about 0.3 N apart between its two
+usual start poses, which this model does not correct. Temperature drift and
+changes in load can overlap. Both fits depend on a known unloaded reference
+and cannot detect contact at zeroing.
 
 The helper returns a copy and raises if the sample is missing, invalid or
 older than 250 ms. The original `<side>/wrench_tcp`, world-frame

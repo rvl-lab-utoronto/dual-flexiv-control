@@ -94,7 +94,7 @@ class Monitor:
     def __init__(self, side="left"):
         self.side = side
         self.reset()
-        self.model_id = f"bimanual/{side}/{self.model.profile.serial}/Flexiv-GN01/j7-v1"
+        self.model_id = f"bimanual/{side}/{self.model.profile.serial}/Flexiv-GN01/j7-v2"
 
     def reset(self):
         self.model = J7Drift(self.side)
