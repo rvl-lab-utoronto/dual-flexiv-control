@@ -277,6 +277,7 @@ class _Trial:
         self.world = None
         self.until = None       # the moment a pending ``step`` asked for
         self.answered = 0.      # when the last reply went out
+        self.ended = None       # why this trial's table is over, once it is
 
 
 def serve(tables: Tables, listener, say=lambda *_: None) -> None:
@@ -319,8 +320,9 @@ def serve(tables: Tables, listener, say=lambda *_: None) -> None:
             say(f"table {trial.world}: {exc}")
             trials.discard(trial)
             trial.until = None
+            trial.ended = f"the simulated table's state is not finite ({exc})"
             try:
-                wire.write(trial.outbound, {"error": f"the simulated table's state is not finite ({exc})"})
+                wire.write(trial.outbound, {"error": trial.ended})
             except (OSError, ValueError):
                 pass
         trial.answered = time.monotonic()
@@ -341,6 +343,12 @@ def serve(tables: Tables, listener, say=lambda *_: None) -> None:
                 trial.connection.close()
             except OSError:
                 pass
+            return
+        if trial.ended:
+            # Its table is over, and it is no longer among the trials that are stepped. Every later request
+            # gets the reason at once: a step left unanswered kept its trial waiting for good (the hold
+            # after the program, in two trials that then sat for over half an hour each).
+            reply(trial, {"error": trial.ended})
             return
         try:
             if op == "attach":
