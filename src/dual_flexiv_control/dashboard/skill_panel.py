@@ -216,6 +216,8 @@ class SkillPanel:
         #: Code as policy: no skill is a valid choice (a program you start drives the run).
         self.optional = False
         self._timer = None
+        #: The empty Task row was filled once from the server's last rollout; clearing it afterwards sticks.
+        self._task_defaulted = False
 
     # -- polling ---------------------------------------------------------------
 
@@ -254,8 +256,27 @@ class SkillPanel:
                 self.catalog = catalog
         else:
             self.status = None
+        if reachable and self._default_task():
+            return
         if changed:
             self.page.update()
+
+    def _default_task(self) -> bool:
+        """With no profile dropdown, an empty Task row would leave ▶ Run with nothing to start.
+
+        Fill it once with the task of the server's last rollout, when that task still has
+        exactly one rollout profile. True when the Task row was set (the page then redraws).
+        """
+        if self._task_defaulted or not self.continuous or self.catalog is None:
+            return False
+        self._task_defaulted = True
+        task = ((self.status or {}).get("last_run") or {}).get("task")
+        if self.page.task_name or not task \
+                or task not in {t.name for t in getattr(self.page, "_tasks", [])} \
+                or sum(e.get("task") == task for e in self._entries()) != 1:
+            return False
+        self.page._set_task(task)
+        return True
 
     # -- what the Run row asks -------------------------------------------------
 
@@ -385,7 +406,9 @@ class SkillPanel:
                 # Agent Manager decides who drives it and which skill runs.
                 stx.caption(
                     f"▶ Run starts the `{_t(selected)}` rollout holding at the current position."
-                    if selected else ":gray[▶ Run waits for a program you start yourself.]"
+                    if selected else ":orange[Select a task in the Task row above. ▶ Run starts its rollout.]"
+                    if not self.page.task_name
+                    else ":gray[▶ Run waits for a program you start yourself.]"
                     if self.optional else f":red[{_t(self.problem() or 'no rollout profile')}]",
                     help="The rollout streams a hold target until a skill is chosen. In Agent "
                          "Manager, switch the agent in or out of the loop and run any offered "

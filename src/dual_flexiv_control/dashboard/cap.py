@@ -134,6 +134,7 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             source.set_visibility(False)
         notice = ui.label().classes("cap-notice")
         notice.set_visibility(False)
+        manual = ManualView(base)  # heads the Skill library tab: who drives the rollout, and Run skill
         body = stx.el("div", "cap-body")
         body.set_visibility(False)
         with body:
@@ -142,7 +143,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             with stx.el("section", "cap-memories") as memories_panel:
                 memories = MemoriesView(base, skill)
             with stx.el("section", "cap-run") as run_panel:
-                manual = ManualView(base)
                 run_cost = stx.raw("", "cap-card cap-decision-cost q-mb-md", title=(
                     "Standard token prices across all decision sessions. Partial estimates have "
                     "missing usage, pricing or cache counts."))
@@ -199,6 +199,7 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
                 notice.set_text(f"Cannot reach a CaP skill server at {base}. Retrying…")
                 notice.set_visibility(True)
                 body.set_visibility(False)
+                manual.card.set_visibility(False)
                 return
             current = status.get("current")
             local = local_runtime(base, status)
@@ -219,6 +220,7 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             notice.set_text(message)
             notice.set_visibility(bool(message))
             body.set_visibility(True)
+            manual.update(status, shown=tab == "library")
             if tab == "agent":
                 source.set_visibility(False)
                 await conversation.update(status)
@@ -249,7 +251,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
                             f'<span>{coverage}</span><span>Excludes separate Codex account usage.</span>')
                 run_cost.set_content(cost_html)
                 run_cost.set_visibility(bool(cost_html))
-                manual.update(status)
                 active.update(status)
                 source_skill = _source_target(status)
                 source.set_visibility(bool(source_skill))
@@ -267,6 +268,7 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             # before revealing it, including when the previous poll is finishing.
             body.set_visibility(False)
             source.set_visibility(False)
+            manual.card.set_visibility(False)
             await poll()
 
         tabs.on_value_change(switch)

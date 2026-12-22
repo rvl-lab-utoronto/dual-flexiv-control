@@ -333,3 +333,16 @@ def test_design_enabled_panel_shows_sequences_and_failed_preflight():
     status["current"]["rollout"] = {"state": "holding", "check_error": "bad target <unsafe>"}
     text = skill_panel.continuous_text(status, "reset")
     assert "Check failed" in text and "bad target" in text and "<unsafe>" not in text
+
+
+def test_an_empty_task_row_is_filled_once_from_the_last_rollout(panel):
+    panel.page.task_name = None
+    panel.visible = panel.reachable = True
+    panel.status = {"agent": {"mode": "continuous"}, "last_run": {"task": "other"}}
+    panel.catalog = {"skills": [], "profiles": [{"name": "wave", "task": "demo_task"},
+                                                {"name": "inspect", "task": "other"}]}
+    assert panel.problem() == "choose a task"
+    assert panel._default_task() is True and panel.page.task_name == "other"
+    assert panel.launch() == {"skill": "inspect", "arguments": {}, "continuous": True}
+    panel.page.task_name = None  # the operator cleared it: it stays cleared
+    assert panel._default_task() is False and panel.page.task_name is None

@@ -1055,5 +1055,9 @@ def test_agent_manager_switch_and_operator_run(client, monkeypatch, tmp_path):
     assert view.button.enabled
     view._run()
     assert started == [("http://127.0.0.1:1", str(tmp_path), "a" * 32, "stack")]
-    view.update({**status, "current": None})
+    view.update({**status, "current": None, "saved_skills": {"reset": {"stack": {}, "sort": {}}}})
     assert not view.button.enabled and "Press ▶ Run" in view.note.text
+    # Before a rollout the saved skills can already be chosen; the choice survives into the rollout.
+    assert view.select.options == ["sort", "stack"] and view.select.enabled and view.select.value == "stack"
+    view.update(status, shown=False)
+    assert not view.card.visible and view.select.value == "stack"

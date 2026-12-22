@@ -193,7 +193,7 @@ always requires its configured environment variable.
 
 The dashboard's Skill server row has no choice to make: ▶ Run starts the Task
 row's own rollout profile holding at the current position. Who selects skills
-after that is the **Agent in the loop** switch on the Agent Manager's Active run
+after that is the **Agent in the loop** switch at the top of the Agent Manager's Skill library
 tab (`runtime/agent/loop.json`, `{"agent": true}`; a runtime without the file
 has the agent in). The evaluation process follows the switch for the whole
 rollout. On, it attaches the configured agent at the next hold. Off, it ends

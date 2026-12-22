@@ -554,7 +554,7 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 /* Who drives the rollout: the agent switch and the operator's own skill run. */
 .cap-manual {
   flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1.25rem;
-  padding: 0.65rem 1.25rem; overflow: visible;
+  padding: 0.65rem 1.25rem; overflow: visible; margin-bottom: 1rem;
 }
 .cap-manual-skill { min-width: 16rem; }
 .cap-manual-note { flex: 1 1 18rem; }

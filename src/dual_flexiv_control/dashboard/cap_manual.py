@@ -1,4 +1,4 @@
-"""Who drives the rollout, on the Active run tab: the agent switch and the operator's skill runs.
+"""Who drives the rollout, at the top of the Agent Manager's Skill library tab: the agent switch and the operator's skill runs.
 
 The switch is ``agent_loop``'s file in this machine's runtime folder; the
 control service follows it while a rollout runs. With the agent out, **Run
@@ -80,7 +80,7 @@ class ManualView:
         self.base = base
         self.status: dict = {}
         self._setting = False
-        with stx.el("div", "cap-card cap-manual q-mb-md") as self.card:
+        with stx.el("div", "cap-card cap-manual") as self.card:
             self.switch = ui.switch("Agent in the loop", on_change=self._switch).props("dense")
             self.select = ui.select([], label="Skill", with_input=True,
                                     on_change=lambda _e: self._refresh()) \
@@ -114,9 +114,9 @@ class ManualView:
             ui.notify("A skill is already running", type="warning")
         self._refresh()
 
-    def update(self, status: dict) -> None:
+    def update(self, status: dict, *, shown: bool = True) -> None:
         self.status = status
-        self.card.set_visibility(local_runtime(self.base, status))
+        self.card.set_visibility(shown and local_runtime(self.base, status))
         self._refresh()
 
     def _refresh(self) -> None:
@@ -124,7 +124,12 @@ class ManualView:
         if not local_runtime(self.base, status):
             return
         on, job = self._agent_on(), _jobs.get(self.base)
-        offered = list((((status.get("current") or {}).get("rollout") or {}).get("skills")) or [])
+        current = status.get("current")
+        if current:
+            offered = list((current.get("rollout") or {}).get("skills") or [])
+        else:
+            # Nothing runs yet: the active agent profile's saved skills, so one can be chosen ahead of ▶ Run.
+            offered = sorted({name for skills in (status.get("saved_skills") or {}).values() for name in skills})
         if self.select.options != offered:
             self.select.set_options(offered, value=self.select.value if self.select.value in offered else None)
         allowed, note = controls(status, on, job, self.select.value)
