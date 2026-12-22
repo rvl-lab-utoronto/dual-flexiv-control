@@ -62,12 +62,61 @@ def stereo_depth(arrays: dict, stereo) -> dict:
     return {**arrays, "depth": np.stack(made)}
 
 
+class shared_tables:
+    """One simulator holding ``count`` tables for the trials of a set, stepped together on a GPU.
+
+    ``with shared_tables(parameters, blocks, count) as address:`` and give each trial's
+    :class:`TableBackend` ``table=address``. ``blocks`` is any one layout: every trial brings its own.
+    """
+
+    def __init__(self, parameters: dict, blocks, count: int, *, rates=(30., 2.), device: str = "cuda", log=None):
+        self._wire = _wire()
+        self._folder = tempfile.TemporaryDirectory(prefix="dfc-tables-")
+        path = Path(self._folder.name) / "world.json"
+        path.write_text(json.dumps(tower_world.world_spec(parameters, blocks)))
+        self.address = str(Path(self._folder.name) / "tables.sock")
+        self._proc = subprocess.Popen(
+            [str(tower_world.sim_python()), "-m", "dfc_sim_world.tables", str(path), "--worlds", str(int(count)),
+             "--socket", self.address, "--device", device, "--rates", ",".join(f"{rate:g}" for rate in rates)],
+            env={**tower_world.sim_env(), **ONE_THREAD}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=log if log is not None else subprocess.DEVNULL)
+        try:
+            ready, _ = self._wire.read(self._proc.stdout)
+        except EOFError:
+            ready = {"error": f"it ended at once (exit {self._proc.wait()})"}
+        if "error" in ready:
+            self.close()
+            raise RuntimeError(f"the simulated tables did not start: {ready['error']}")
+        self.physics = {"device": device, "control_hz": round(1. / ready["dt"]),
+                        "physics_hz": round(ready["substeps"] / ready["dt"]), "tables": ready["worlds"]}
+
+    def __enter__(self) -> str:
+        return self.address
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc.poll() is None:
+            try:
+                proc.stdin.close()      # its sign that the set is over
+                proc.wait(timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+        self._folder.cleanup()
+
+
 class TableBackend:
     def __init__(self, interface: dict, parameters: dict, blocks, *, sides, rate_hz: float,
-                 workspace_file=None, device: str = "cpu", log=None, stereo=None) -> None:
+                 workspace_file=None, device: str = "cpu", log=None, stereo=None, table=None) -> None:
         """``stereo``: a function of (left, right) pictures giving metric depth. With it the static
         camera's depth is computed from the drawn pair, as on the rig; without it the depth is the
-        simulator's own, exact to the surface."""
+        simulator's own, exact to the surface.
+
+        ``table``: the socket of tables already running (:func:`shared_tables`). This backend then takes
+        one of those instead of starting a simulator of its own."""
         from ..tools.kinematics import ArmKinematics
         from .dynamics import ArmDynamics, controller_world_from_base
 
@@ -99,16 +148,26 @@ class TableBackend:
         path = Path(self._folder.name) / "world.json"
         path.write_text(json.dumps(spec))
         rates = sorted({rate for _, rate in self._on_demand.values()}) or [30.]
-        self._proc = subprocess.Popen(
-            [str(tower_world.sim_python()), "-m", "dfc_sim_world.table", str(path), "--device", device,
-             "--rates", ",".join(f"{rate:g}" for rate in rates),
-             # On a CPU the table takes targets at the row rate: its cost is per control step there. On a
-             # GPU the engine's 500 Hz is not a whole even number of steps per row, so it keeps its own rate.
-             *(["--control-hz", f"{self.rate_hz:g}"] if device == "cpu" else [])],
-            env={**tower_world.sim_env(), **ONE_THREAD}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=log if log is not None else subprocess.DEVNULL)
+        self._proc = self._socket = None
+        if table:
+            import socket
+
+            self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._socket.connect(str(table))
+            self._to, self._from = self._socket.makefile("wb"), self._socket.makefile("rb")
+            self._wire.write(self._to, {"op": "attach", "blocks": spec["blocks"]})
+        else:
+            self._proc = subprocess.Popen(
+                [str(tower_world.sim_python()), "-m", "dfc_sim_world.table", str(path), "--device", device,
+                 "--rates", ",".join(f"{rate:g}" for rate in rates),
+                 # On a CPU the table takes targets at the row rate: its cost is per control step there. On a
+                 # GPU the engine's 500 Hz is not a whole even number of steps per row, so it keeps its own rate.
+                 *(["--control-hz", f"{self.rate_hz:g}"] if device == "cpu" else [])],
+                env={**tower_world.sim_env(), **ONE_THREAD}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log if log is not None else subprocess.DEVNULL)
+            self._to, self._from = self._proc.stdin, self._proc.stdout
         try:
-            ready, _ = self._wire.read(self._proc.stdout)
+            ready, _ = self._wire.read(self._from)
             if "error" in ready:
                 raise RuntimeError(f"the simulated table did not start: {ready['error']}")
             self._jaws = [side for side in ready["jaws"] if side in self.sides]
@@ -152,10 +211,11 @@ class TableBackend:
 
     def _call(self, request: dict) -> tuple[dict, dict]:
         try:
-            self._wire.write(self._proc.stdin, request)
-            head, arrays = self._wire.read(self._proc.stdout)
+            self._wire.write(self._to, request)
+            head, arrays = self._wire.read(self._from)
         except (EOFError, OSError) as exc:
-            raise RuntimeError(f"the simulated table stopped (exit {self._proc.poll()}): {exc}") from None
+            code = self._proc.poll() if self._proc is not None else "shared"
+            raise RuntimeError(f"the simulated table stopped (exit {code}): {exc}") from None
         if "error" in head:
             raise RuntimeError(f"the simulated table refused: {head['error']}")
         return head, arrays
@@ -301,6 +361,13 @@ class TableBackend:
                     stream.close()
                 except OSError:
                     pass
+        if getattr(self, "_socket", None) is not None:
+            try:
+                self._wire.write(self._to, {"op": "close"})
+                self._wire.read(self._from)
+            except (EOFError, OSError, ValueError):
+                pass
+            self._socket.close()
         self._folder.cleanup()
         if getattr(self, "gate", None) is not None:
             self.gate.close()

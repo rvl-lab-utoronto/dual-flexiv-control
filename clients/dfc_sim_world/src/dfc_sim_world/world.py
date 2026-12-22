@@ -38,6 +38,7 @@ SUBSTEPS = {"cuda": 2, "cpu": 12}
 PHYSICS_HZ = {engine: CONTROL_HZ * steps for engine, steps in SUBSTEPS.items()}
 FINGER_KP = 2000.
 SIDES = rss_robot.SIDES
+_REGISTERED: set = set()
 
 
 def _xyzw(matrix, lift: float = 0.) -> tuple[float, ...]:
@@ -60,7 +61,10 @@ class World:
     """One table with ``len(spec["blocks"])`` loose blocks. Step it with joint targets."""
 
     def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto", control_hz: float | None = None,
-                 views=("left", "right")) -> None:
+                 views=("left", "right"), num_worlds: int = 1) -> None:
+        """``num_worlds`` above 1 builds that many copies of the scene in one model (a GPU steps them
+        together). This class's own readers and writers then speak of the first copy;
+        :mod:`dfc_sim_world.tables` addresses the others."""
         import robosimstudio as rss
         import warp as wp
         from robosimstudio.robots.registry import register_gripper
@@ -95,6 +99,9 @@ class World:
                 statics=(StaticSpec(name="table", half_extents=(half[0], half[1], TABLE_TOP / 2),
                                     xform=(0., 0., TABLE_TOP / 2, 0., 0., 0., 1.), color=TABLE),)))
         for side in self.jaws:
+            if f"dfc_gn01_{side}" in _REGISTERED:
+                continue  # a second world of this process: the gripper is the same
+            _REGISTERED.add(f"dfc_gn01_{side}")
             register_gripper(GripperSpec(
                 name=f"dfc_gn01_{side}", finger_names=(f"{side}_finger_a", f"{side}_finger_b"),
                 finger_open_q=(self.opening / 2,) * 2, finger_closed_q=(0., 0.), open_width=self.opening / 2,
@@ -147,7 +154,7 @@ class World:
                         channels=("rgb", "depth"))
                     scene.add(self._cameras[view])
                 self.views = tuple(views)
-            self.sim = scene.build(control_mode="joint_position", device=device)
+            self.sim = scene.build(control_mode="joint_position", device=device, num_worlds=int(num_worlds))
 
         sim = self.sim
         self.dt = 1. / float(sim.request.physics.control_hz)
@@ -160,8 +167,9 @@ class World:
         self._block_q = np.array([int(q_start[j]) for j in joints], dtype=int)
         self._block_qd = np.array([int(qd_start[j]) for j in joints], dtype=int)
         labels = [str(label).rsplit("/", 1)[-1] for label in model.joint_label]
-        self._joint_q = {label: int(q_start[i]) for i, label in enumerate(labels)}
-        self._joint_qd = {label: int(qd_start[i]) for i, label in enumerate(labels)}
+        # The first of each label: with several worlds in the model every label repeats once a world.
+        self._joint_q = {label: int(q_start[i]) for i, label in reversed(list(enumerate(labels)))}
+        self._joint_qd = {label: int(qd_start[i]) for i, label in reversed(list(enumerate(labels)))}
         self._action = np.array(sim.idle_action(), dtype=float)
         if len(self._action) != 8 * len(SIDES):
             raise RuntimeError("unexpected action layout: expected seven joints and a grip value per arm")

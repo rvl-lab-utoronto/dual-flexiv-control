@@ -66,6 +66,7 @@ class Setup:
     # answered from the simulator's own block poses instead (development only: no segmenter is that good).
     # ``depth``: ``exact`` (default), the simulator's own depth, or ``stereo``, the rig's stereo model on the drawn pair.
     tools: dict = field(default_factory=dict)
+    table: str | None = None   # the socket of shared tables (``table_backend.shared_tables``), for a set run in one simulator
 
 
 class Cancelled(RuntimeError):
@@ -337,7 +338,8 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
     try:
         backend = TableBackend(setup.interface, parameters, blocks, sides=setup.job["sides"],
                                rate_hz=setup.job["rate_hz"], workspace_file=setup.workspace_file,
-                               device=setup.device, log=stream, stereo=_stereo(setup, parameters))
+                               device=setup.device, log=stream, stereo=_stereo(setup, parameters),
+                               table=setup.table)
         result["ready_s"] = round(time.monotonic() - started, 2)
         result["physics"] = backend.physics
         home = backend.held()["q"]
