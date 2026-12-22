@@ -47,7 +47,7 @@ class Table:
         # Per camera rate: the newest moments as (index, seconds, bodies), and their pictures once drawn.
         self.moments = {float(rate): deque(maxlen=KEEP) for rate in rates}
         self.pictures: dict = {}
-        self._width = self.world.width
+        self._width = np.array([self.world.gap(side) for side in self.world.jaws])
         self._moving = False
         self._remember()
 
@@ -75,6 +75,8 @@ class Table:
             "q": {side: world.joints(side).tolist() for side in world.start_q},
             "dq": {side: world.joint_speeds(side).tolist() for side in world.start_q},
             "width": reported_width(world.width, world.grip_force), "force": world.grip_force, "moving": self._moving,
+            "jaws": {side: {"width": reported_width(world.gap(side), world.press(side)), "force": world.press(side),
+                            "moving": self._moving} for side in world.jaws},
             "blocks": blocks.tolist(), "block_speed": world.block_speed,
             "finite": bool(np.isfinite(blocks).all()),
         }
@@ -82,13 +84,13 @@ class Table:
     def step(self, t: float, q, grip) -> dict:
         world = self.world
         if grip is not None:
-            self.grip = float(grip)
+            self.grip = {**(self.grip if isinstance(self.grip, dict) else {}), **grip} if isinstance(grip, dict) else float(grip)
         while (self.steps + 1) * world.dt <= t + 1e-9:
             world.step(q, self.grip)
             self.steps += 1
-            width = world.width
-            # The same test the real-time server reports to the arm: 0.5 mm in 20 ms.
-            self._moving = abs(width - self._width) > .0005 * world.dt / .02
+            width = np.array([world.gap(side) for side in world.jaws])
+            # The same test the real-time server reports to the arm: 0.5 mm in 20 ms. Any jaw moving counts.
+            self._moving = bool((np.abs(width - self._width) > .0005 * world.dt / .02).any())
             self._width = width
             self._remember()
         return self.state()
@@ -104,9 +106,11 @@ class Table:
             raise ValueError(f"no camera runs at {rate:g} Hz here (rates: {sorted(self.moments)})")
         chosen = list(kept)[-max(1, int(count)):]
         head = {"t": [t for _, t, _ in chosen], "index": [index for index, _, _ in chosen]}
+        views = tuple(view for view in self.world.views if views is None or view in views)
+        head["poses"] = {view: [self.world.camera_pose(view, bodies).tolist() for _, _, bodies in chosen]
+                         for view in views}
         if not draw:
             return head, {}
-        views = tuple(view for view in self.world.views if views is None or view in views)
         drawn = []
         for index, _, bodies in chosen:
             picture = self.pictures.setdefault((float(rate), index), {})
@@ -114,7 +118,8 @@ class Table:
             if missing:
                 picture.update(self.world.render(bodies=bodies, views=missing))
             drawn.append(picture)
-        names = [name for name in ("left", "right", "depth") if name in views or (name == "depth" and "left" in views)]
+        names = [name for view in views
+                 for name in {"left": ("left", "depth"), "right": ("right",)}.get(view, (view, f"{view}_depth"))]
         return head, {name: np.stack([picture[name] for picture in drawn]) for name in names}
 
     def settle(self, blocks, seconds: float) -> dict:

@@ -89,10 +89,14 @@ class World:
     """One table with ``len(spec["blocks"])`` loose blocks. Step it with joint targets."""
 
     def __init__(self, spec: dict, *, cameras: bool = True, device: str = "auto", control_hz: float | None = None,
-                 views=("left", "right"), num_worlds: int = 1) -> None:
+                 views=None, num_worlds: int = 1) -> None:
         """``num_worlds`` above 1 builds that many copies of the scene in one model (a GPU steps them
         together). This class's own readers and writers then speak of the first copy;
-        :mod:`dfc_sim_world.tables` addresses the others."""
+        :mod:`dfc_sim_world.tables` addresses the others.
+
+        ``views`` names the cameras to build: ``left`` and ``right`` of the static pair and every wrist
+        camera of ``spec["wrist_cameras"]`` (a name to its arm, flange-to-camera pose, ``K`` and picture
+        size). None builds all the spec has."""
         import robosimstudio as rss
         import warp as wp
         from robosimstudio.robots.registry import register_gripper
@@ -179,13 +183,26 @@ class World:
                 width, height = (int(v) for v in parameters["image_size"])
                 camera = np.array(spec["camera_pose"], dtype=float)
                 shifts = {"left": 0., "right": float(parameters["baseline_m"])}
-                for view, shift in ((view, shifts[view]) for view in views):
+                wrists = spec.get("wrist_cameras") or {}
+                if views is None:
+                    views = (*shifts, *wrists)
+                for view, shift in ((view, shifts[view]) for view in views if view in shifts):
                     pose = camera.copy()
                     pose[:3, 3] += shift * camera[:3, 0]
                     self._cameras[view] = rss.CameraSpec(
                         name=f"static_{view}", width=width, height=height, fx=K[0, 0], fy=K[1, 1],
                         cx=K[0, 2], cy=K[1, 2], near=.05, far=20., xform=_xyzw(pose, TABLE_TOP),
                         channels=("rgb", "depth"))
+                    scene.add(self._cameras[view])
+                for view in (view for view in views if view not in shifts):
+                    # A wrist camera rides on its arm's flange, where the rig's calibration places it.
+                    wrist = wrists[view]
+                    K = np.array(wrist["K"], dtype=float)
+                    self._cameras[view] = rss.CameraSpec(
+                        name=view, width=int(wrist["size"][0]), height=int(wrist["size"][1]), fx=K[0, 0],
+                        fy=K[1, 1], cx=K[0, 2], cy=K[1, 2], near=.02, far=20.,
+                        xform=_xyzw(np.array(wrist["T_flange_camera"], dtype=float)),
+                        parent_frame=f"{wrist['side']}_flange", channels=("rgb", "depth"))
                     scene.add(self._cameras[view])
                 self.views = tuple(views)
             self.sim = scene.build(control_mode="joint_position", device=device, num_worlds=int(num_worlds))
@@ -208,7 +225,9 @@ class World:
         if len(self._action) != 8 * len(SIDES):
             raise RuntimeError("unexpected action layout: expected seven joints and a grip value per arm")
         self._slot = {side: 8 * i for i, side in enumerate(SIDES)}
-        self.goal = self.width
+        self.goals = {side: self.gap(side) for side in self.jaws}
+        # Each camera as the simulator bound it: a wrist camera with the body it rides on.
+        self._bound = {camera.name: camera for camera in sim._resolve_cameras()} if self._cameras else {}
         self._renderer = None
         self._renderers = {}
         if self.views:
@@ -255,19 +274,42 @@ class World:
         self.sim.sync()
         return self.sim.state.body_q.numpy().copy()
 
+    def gap(self, side: str) -> float:
+        """The gap between the pads of one arm's jaw, metres."""
+        q = self.sim.state.joint_q.numpy()
+        return float(q[self._joint_q[f"{side}_finger_a"]] + q[self._joint_q[f"{side}_finger_b"]])
+
+    def press(self, side: str) -> float:
+        """What each pad of one arm's jaw presses with once it has stopped short of where it was sent."""
+        return float(np.clip(FINGER_KP * (self.gap(side) - self.goals[side]) / 2, 0., GRIP_FORCE))
+
     @property
     def width(self) -> float:
         """The gap between the pads of the first jaw, metres."""
-        if not self.jaws:
-            return 0.
-        q = self.sim.state.joint_q.numpy()
-        side = self.jaws[0]
-        return float(q[self._joint_q[f"{side}_finger_a"]] + q[self._joint_q[f"{side}_finger_b"]])
+        return self.gap(self.jaws[0]) if self.jaws else 0.
+
+    @property
+    def goal(self) -> float:
+        return self.goals[self.jaws[0]] if self.jaws else 0.
 
     @property
     def grip_force(self) -> float:
-        """What each jaw presses with once it has stopped short of where it was sent."""
-        return float(np.clip(FINGER_KP * (self.width - self.goal) / 2, 0., GRIP_FORCE))
+        """What each pad of the first jaw presses with once it has stopped short of where it was sent."""
+        return self.press(self.jaws[0]) if self.jaws else 0.
+
+    def camera_pose(self, view: str, bodies=None) -> np.ndarray:
+        """Where one camera is on the tabletop, as a 4x4 pose (looking along its z). ``bodies`` as :meth:`render` takes."""
+        from robosimstudio.core.math import transform_matrix
+
+        camera = self._bound[self._cameras[view].name]
+        local = transform_matrix(np.array(camera.xform, dtype=float))
+        if camera.parent_body >= 0:
+            if bodies is None:
+                bodies = self.bodies()
+            local = transform_matrix(np.asarray(bodies, dtype=float)[camera.parent_body]) @ local
+        pose = np.array(local, dtype=float)
+        pose[2, 3] -= TABLE_TOP
+        return pose
 
     def set_blocks(self, poses) -> None:
         """Put every block somewhere, at rest."""
@@ -287,15 +329,19 @@ class World:
     # Stepping ------------------------------------------------------------
 
     def step(self, q=None, grip=None) -> None:
-        """One control period. ``q`` maps a side to seven joint targets, ``grip`` is 0 open to 1 closed."""
+        """One control period. ``q`` maps a side to seven joint targets. ``grip`` is 0 open to 1 closed:
+        one number for every jaw, or a side to its number."""
         for side, target in (q or {}).items():
             slot = self._slot[side]
             self._action[slot:slot + 7] = target
-        if grip is not None and self.jaws:
-            grip = float(np.clip(grip, 0., 1.))
-            self.goal = (1 - grip) * self.opening
+        if grip is not None:
             for side in self.jaws:
-                self._action[self._slot[side] + 7] = grip
+                value = grip.get(side) if isinstance(grip, dict) else grip
+                if value is None:
+                    continue
+                value = float(np.clip(value, 0., 1.))
+                self.goals[side] = (1 - value) * self.opening
+                self._action[self._slot[side] + 7] = value
         self.sim.apply_action(self._action, "joint_position")
         self.sim.step_teleop()
 
@@ -341,7 +387,7 @@ class World:
         if views not in self._renderers:
             self._renderers[views] = self.sim.make_renderer(
                 "tiled", channels=("rgb", "depth"), render=self._lights,
-                cameras=[self._cameras[view] for view in views])
+                cameras=[self._bound[self._cameras[view].name] for view in views])
         renderer = self._renderers[views]
         state = self.sim.state
         if bodies is None:
@@ -356,13 +402,16 @@ class World:
                 state.body_q.assign(now)
         out = {}
         for view in views:
-            rgb = np.asarray(frames[f"static_{view}"]["rgb"])
+            name = self._cameras[view].name
+            rgb = np.asarray(frames[name]["rgb"])
             if noise:
                 # A little sensor noise keeps flat faces from being perfectly uniform.
                 rgb = np.clip(rgb.astype(np.int16) + self._rng.integers(-3, 4, size=rgb.shape, dtype=np.int16), 0, 255)
             out[view] = np.ascontiguousarray(rgb, dtype=np.uint8)
-        if "left" in views:
-            out["depth"] = np.ascontiguousarray(frames["static_left"]["depth"], dtype=np.float32)
+            if view == "left":
+                out["depth"] = np.ascontiguousarray(frames[name]["depth"], dtype=np.float32)
+            elif view != "right":  # a wrist camera: its own depth beside its picture
+                out[f"{view}_depth"] = np.ascontiguousarray(frames[name]["depth"], dtype=np.float32)
         return out
 
     def close(self) -> None:

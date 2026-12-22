@@ -69,11 +69,13 @@ class shared_tables:
     :class:`TableBackend` ``table=address``. ``blocks`` is any one layout: every trial brings its own.
     """
 
-    def __init__(self, parameters: dict, blocks, count: int, *, rates=(30., 2.), device: str = "cuda", log=None):
+    def __init__(self, parameters: dict, blocks, count: int, *, rates=(30., 2.), device: str = "cuda", log=None,
+                 **world):
+        """``world``: what :func:`world_options` gives for the set (which hands open, which wrist cameras)."""
         self._wire = _wire()
         self._folder = tempfile.TemporaryDirectory(prefix="dfc-tables-")
         path = Path(self._folder.name) / "world.json"
-        path.write_text(json.dumps(tower_world.world_spec(parameters, blocks)))
+        path.write_text(json.dumps(tower_world.world_spec(parameters, blocks, **world)))
         self.address = str(Path(self._folder.name) / "tables.sock")
         self._proc = subprocess.Popen(
             [str(tower_world.sim_python()), "-m", "dfc_sim_world.tables", str(path), "--worlds", str(int(count)),
@@ -108,15 +110,47 @@ class shared_tables:
         self._folder.cleanup()
 
 
+def world_options(interface: dict, cameras=(), jaws=None) -> dict:
+    """What a set's table is built with beyond the rig's stuck-shut default: ``jaws``, the arms whose
+    hand opens (None: the task's own arm only), and the wrist cameras among ``cameras`` (stream names
+    as a launch lists them, ``cam/wrist_right/depth``), each on its arm at the rig's picture size."""
+    wrists = {}
+    for name in sorted({str(camera).split("/")[-2] for camera in cameras}):
+        camera = interface["cameras"].get(name)
+        if camera is None or not str(camera["placement"]).startswith("wrist_"):
+            continue
+        wrists[name] = {"side": str(camera["placement"])[len("wrist_"):], "size": [camera["width"], camera["height"]]}
+    return {"jaws": None if jaws is None else list(jaws), "wrists": wrists}
+
+
+#: The table's arm position control (``dfc_sim_world.world``: stiffness and damping of every arm joint).
+ARM_KP, ARM_KD = 4000., 300.
+
+#: Per engine, what the contact estimate takes off the arm's damping (see ``TableBackend._contact``).
+CONTACT_LAG = {"cuda": 2.7}
+
+#: A wrist camera's streams, and which of the table's arrays each is made from.
+WRIST_VIEWS = {"color": ("{}", [3], "uint8"), "ir_left": ("{}", [], "uint8"), "depth": ("{}_depth", [], "float32")}
+
+
 class TableBackend:
     def __init__(self, interface: dict, parameters: dict, blocks, *, sides, rate_hz: float,
-                 workspace_file=None, device: str = "cpu", log=None, stereo=None, table=None) -> None:
+                 workspace_file=None, device: str = "cpu", log=None, stereo=None, table=None, contact=False,
+                 **world) -> None:
         """``stereo``: a function of (left, right) pictures giving metric depth. With it the static
         camera's depth is computed from the drawn pair, as on the rig; without it the depth is the
         simulator's own, exact to the surface.
 
         ``table``: the socket of tables already running (:func:`shared_tables`). This backend then takes
-        one of those instead of starting a simulator of its own."""
+        one of those instead of starting a simulator of its own.
+
+        ``world``: what :func:`world_options` gives (which hands open, which wrist cameras). A wrist
+        camera's depth is the simulator's own: with ``stereo`` it is left out, since the rig makes it
+        from the camera's two imagers and the table draws one.
+
+        ``contact``: the wrench streams carry what the hand touches, estimated from how far the arm's
+        position control is pushed off its target (see :meth:`_contact`). Without it they hold the
+        arm's own dynamics only."""
         from ..tools.kinematics import ArmKinematics
         from .dynamics import ArmDynamics, controller_world_from_base
 
@@ -141,10 +175,24 @@ class TableBackend:
             self._on_demand[name] = (view, float(declared[name]["rate_hz"]))
         self._depth_range = ((interface["depth"].get(camera) or {}).get("min_depth_m", 0.),
                              (interface["depth"].get(camera) or {}).get("max_depth_m", 0.))
+        self._wrists = dict(world.get("wrists") or {})
+        for wrist, placed in self._wrists.items():
+            width, height = (int(v) for v in placed["size"])
+            for view, (_, channels, dtype) in WRIST_VIEWS.items():
+                name = f"cam/{wrist}/{view}"
+                if name not in declared or (view == "depth" and stereo is not None):
+                    continue
+                if declared[name]["shape"] != [height, width, *channels] or declared[name]["dtype"] != dtype:
+                    raise InterfaceMismatch(f"{name}: the rig declares {declared[name]['dtype']} "
+                                            f"{declared[name]['shape']}, the table draws {dtype} "
+                                            f"{[height, width, *channels]}")
+                self._on_demand[name] = (f"{wrist}/{view}", float(declared[name]["rate_hz"]))
+        self._contact_on = bool(contact)
+        self.poses: dict = {}  # camera name to its 4x4 pose on the tabletop in the frame last read
 
         self._wire = _wire()
         self._folder = tempfile.TemporaryDirectory(prefix="dfc-table-")
-        spec = tower_world.world_spec(parameters, blocks)
+        spec = tower_world.world_spec(parameters, blocks, **world)
         path = Path(self._folder.name) / "world.json"
         path.write_text(json.dumps(spec))
         rates = sorted({rate for _, rate in self._on_demand.values()}) or [30.]
@@ -185,7 +233,10 @@ class TableBackend:
                                            wrench_frame=interface["arms"][side]["wrench_frame"],
                                            world_from_base=controller_world_from_base(side))
                          for side in self.sides}
-            self._dq = {}
+            self._dq, self._q, self._t = {}, {}, 0.
+            if self._contact_on and device not in CONTACT_LAG:
+                raise ValueError(f"the contact estimate has not been measured on the {device} engine")
+            self._lag = CONTACT_LAG.get(device, 0.)
             self._target = {side: np.array(ready["q"][side], dtype=float) for side in self.sides}
             self._gripper, self._force = {}, {}
             self._streams = self._arm_streams(ready)
@@ -229,14 +280,45 @@ class TableBackend:
         for side in self.sides:
             q, dq = (np.array(state[key][side], dtype=float) for key in ("q", "dq"))
             ddq = (dq - self._dq[side]) * self.rate_hz if side in self._dq else np.zeros_like(dq)
+            if self._contact_on and side in self._dq and state["t"] > self._t:
+                # The table's own clock: a GPU table takes two or three of its steps a row, and the
+                # contact estimate is the small difference of two torques that both follow the acceleration.
+                ddq = (dq - self._dq[side]) / (state["t"] - self._t)
             self._dq[side] = dq
-            sample = self.arms[side].sample(q, dq, ddq, self._kin.fk(q), np.zeros(6))
-            jaw = side in self._jaws
-            sample["gripper"] = np.array([state["width"], state["force"], float(state["moving"])] if jaw
+            flange = self._kin.fk(q)
+            contact = self._contact(side, q, dq, ddq, flange, state["t"]) if self._contact_on else np.zeros(6)
+            self._q[side] = q
+            sample = self.arms[side].sample(q, dq, ddq, flange, contact)
+            jaw = (state.get("jaws") or {}).get(side) if side in self._jaws else None
+            if jaw is None and side in self._jaws:  # a table that reports its one jaw alone
+                jaw = state
+            sample["gripper"] = np.array([jaw["width"], jaw["force"], float(jaw["moving"])] if jaw
                                          else [0., 0., 0.])
             streams.update({f"{side}/{name}": np.asarray(value, dtype=float).ravel().tolist()
                             for name, value in sample.items()})
+        self._t = state["t"]
         return streams
+
+    def _contact(self, side: str, q, dq, ddq, flange, t: float) -> np.ndarray:
+        """What the hand touches, as the load at the grasp point in the table's frame.
+
+        The table's arms are position controlled with gravity compensated, so the torque their control
+        applies at each joint is known from how far the joint is off its target. What that torque does
+        not spend on moving the arm, something outside the arm takes. The rig's own wrench is an
+        estimate of the same kind (joint torques against a model), not a reading of the contact.
+
+        The torque is the mean over the row, since the acceleration it is set against is: the target
+        moves in steps, a row at a time, so the torque at the end of a row is the low point of a
+        sawtooth (at 0.5 rad/s the two differ by about 10 N m, which read as 15 to 40 N of contact on
+        an arm touching nothing). ``CONTACT_LAG`` is what a free arm still showed after that, per unit
+        of joint speed, the same on every joint (measured 2026-12-22, GPU engine: 2.6 to 2.9 N m s/rad;
+        with it a free arm at full speed reads under 0.75 N m on any joint, and a held block its weight)."""
+        before, span = self._q.get(side), t - self._t
+        if before is None or not 0 < span < 2.5 / self.rate_hz:   # the first row, or after a long hold
+            motor = ARM_KP * (self._target[side] - q) - ARM_KD * dq
+        else:
+            motor = ARM_KP * (self._target[side] - (before + q) / 2) - (ARM_KD - self._lag) * (q - before) / span
+        return self.arms[side].contact(q, dq, ddq, flange, motor)
 
     @property
     def t_ns(self) -> int:
@@ -267,7 +349,7 @@ class TableBackend:
                 self.refused = str(reason)
                 return {"refused": self.refused}
         self._held = {side: target.copy() for side, target in targets.items()}
-        grip = next((float(gripper[side]) for side in self._jaws if side in gripper), None)
+        grip = {side: float(gripper[side]) for side in self._jaws if side in gripper} or None
         self.rows += 1
         state, _ = self._call({"op": "step", "t": self.rows / self.rate_hz, "grip": grip,
                                "q": {side: target.tolist() for side, target in targets.items()}})
@@ -290,7 +372,28 @@ class TableBackend:
         view, rate = self._on_demand[name]
         head, _ = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": False})
         reply = {"t_ns": [round(t * 1e9) for t in head["t"]], "seq": head["index"]}
-        if payload:
+        wrist = view.split("/")[0] if "/" in view else None
+        for camera, poses in (head.get("poses") or {}).items():
+            self.poses[(camera, rate)] = np.array(poses[-1], dtype=float)
+        if payload and wrist is not None:
+            # A wrist camera: one drawing gives its picture and the exact depth of that same moment.
+            kept = self._frames.get(rate)
+            if kept is None or kept[0] != head["index"]:
+                kept = self._frames[rate] = (head["index"], {})
+            array = WRIST_VIEWS[view.split("/")[1]][0].format(wrist)
+            if array not in kept[1]:
+                drawn, arrays = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": True,
+                                            "views": [wrist]})
+                if drawn["index"] != head["index"]:
+                    raise RuntimeError("the simulated table moved between two reads of one frame")
+                kept[1].update(arrays)
+            data = kept[1][array]
+            if view.endswith("/ir_left"):   # the imager the depth belongs to: the picture, without colour
+                data = np.ascontiguousarray(np.rint(data.mean(axis=-1)), dtype=np.uint8)
+            elif view.endswith("/depth"):   # a ray that meets nothing is 0 in the drawing, no reading on the rig
+                data = np.where(data > 0, data, np.float32(np.nan)).astype(np.float32)
+            reply["data"] = data.tobytes()
+        elif payload:
             # A camera is drawn when one of its streams is read, and then kept for the moment: the
             # left one for its picture and the exact depth, both for depth worked out from the pair.
             wanted = ["left", "right"] if view == "depth" and self._stereo is not None else \
@@ -317,6 +420,27 @@ class TableBackend:
                     data = np.where(outside, np.float32(np.nan), data).astype(np.float32)
             reply["data"] = data.tobytes()
         return reply
+
+    def camera_pose(self, name: str) -> np.ndarray:
+        """Where the camera of stream ``name`` was, on the tabletop, in that stream's frame last read."""
+        view, rate = self._on_demand[name]
+        return self.poses[(view.split("/")[0] if "/" in view else "left", rate)]
+
+    @property
+    def wrists(self) -> list:
+        """The wrist cameras this table draws."""
+        return [wrist for wrist in self._wrists if f"cam/{wrist}/color" in self._on_demand]
+
+    def wrist_shot(self, wrist: str) -> tuple[np.ndarray, np.ndarray]:
+        """The exact depth and the camera's tabletop pose of the wrist colour picture last read."""
+        _, rate = self._on_demand[f"cam/{wrist}/color"]
+        depth = self._frames[rate][1][f"{wrist}_depth"]
+        depth = depth[-1] if depth.ndim == 3 else depth
+        return np.where(depth > 0, depth, np.nan), self.poses[(wrist, rate)]
+
+    def wrist_K(self, wrist: str) -> np.ndarray:
+        placed = self._wrists[wrist]
+        return np.array(tower_world.wrist_camera(self.parameters, wrist, placed["side"], placed["size"])["K"])
 
     def picture(self, name: str) -> np.ndarray:
         """The newest frame of one camera stream, shaped as the interface declares it."""

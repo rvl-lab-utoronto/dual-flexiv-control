@@ -40,6 +40,10 @@ from .world import reported_width
 GATHER_S = .0003  # how long a step waits for a trial that was just answered to send its next row (longer only idles the GPU: 8 trials ran at 5 ms a step with 2 ms here)
 
 
+#: What drawing one view gives: the static pair's left picture brings the depth, a wrist camera its own.
+VIEW_ARRAYS = {"left": ("left", "depth"), "right": ("right",)}
+
+
 class Tables:
     """``count`` copies of one world, each with a clock of its own."""
 
@@ -79,9 +83,9 @@ class Tables:
         self.targets = sim.control.joint_target_q.numpy().reshape(self.count, self.nq).copy()
         self._sent = None
         self.steps = np.zeros(self.count, dtype=np.int64)
-        self.grip = [None] * self.count
-        self.goal = np.full(self.count, self.world.width)
-        self.moving = np.zeros(self.count, dtype=bool)
+        # Per jaw, a row a table: what it was last sent, the gap that asks for, and whether it is moving.
+        self.goal = np.array([[self.world.gap(side)] * self.count for side in self.jaws]).reshape(len(self.jaws), -1)
+        self.moving = np.zeros((len(self.jaws), self.count), dtype=bool)
         self.moments = [{float(rate): deque(maxlen=KEEP) for rate in rates} for _ in range(self.count)]
         self.pictures = [{} for _ in range(self.count)]
         self._rng = [np.random.default_rng(0) for _ in range(self.count)]
@@ -109,9 +113,9 @@ class Tables:
         self._bqd = state.body_qd.numpy().reshape(self.count, self.nb, 6)
 
     def _widths(self) -> np.ndarray:
-        if not self.jaws:
-            return np.zeros(self.count)
-        return self._jq[:, self._fingers[self.jaws[0]]].sum(axis=1).astype(float)
+        """The gap of every jaw on every table: a row a jaw."""
+        return np.array([self._jq[:, self._fingers[side]].sum(axis=1) for side in self.jaws],
+                        dtype=float).reshape(len(self.jaws), self.count)
 
     def _remember(self, world: int) -> None:
         t, bodies = self.steps[world] * self.dt, None
@@ -147,12 +151,15 @@ class Tables:
     def command(self, world: int, q, grip) -> None:
         for side, target in (q or {}).items():
             self.targets[world, self._q[side]] = target
-        if grip is not None and self.jaws:
-            grip = float(np.clip(grip, 0., 1.))
-            self.grip[world] = grip
-            self.goal[world] = (1 - grip) * self.opening
-            for side in self.jaws:  # the fingers' targets, as the single table's gripper writes them
-                self.targets[world, self._fingers[side]] = (1 - grip) * self.opening / 2
+        if grip is not None:
+            for jaw, side in enumerate(self.jaws):  # one number for every jaw, or a side to its number
+                value = grip.get(side) if isinstance(grip, dict) else grip
+                if value is None:
+                    continue
+                value = float(np.clip(value, 0., 1.))
+                self.goal[jaw, world] = (1 - value) * self.opening
+                # The fingers' targets, as the single table's gripper writes them.
+                self.targets[world, self._fingers[side]] = (1 - value) * self.opening / 2
 
     def state(self, world: int) -> dict:
         blocks = np.empty((len(self._blocks), 7))
@@ -161,14 +168,19 @@ class Tables:
         blocks[:, 2] -= _table_top()
         blocks[:, 3] = q[:, 6]
         blocks[:, 4:] = q[:, 3:6]
-        width = float(self._width[world])
-        force = float(np.clip(self._kp * (width - self.goal[world]) / 2, 0., self._force))
+        jaws = {}
+        for jaw, side in enumerate(self.jaws):
+            gap = float(self._width[jaw, world])
+            press = float(np.clip(self._kp * (gap - self.goal[jaw, world]) / 2, 0., self._force))
+            jaws[side] = {"width": reported_width(gap, press), "force": press,
+                          "moving": bool(self.moving[jaw, world])}
+        first = jaws[self.jaws[0]] if self.jaws else {"width": 0., "force": 0., "moving": False}
         return {
             "t": float(self.steps[world] * self.dt), "steps": int(self.steps[world]), "dt": self.dt,
             "substeps": self.world.substeps,
             "q": {side: self._jq[world, self._q[side]].tolist() for side in self.sides},
             "dq": {side: self._jqd[world, self._qd[side]].tolist() for side in self.sides},
-            "width": reported_width(width, force), "moving": bool(self.moving[world]), "force": force,
+            "width": first["width"], "moving": first["moving"], "force": first["force"], "jaws": jaws,
             "blocks": blocks.tolist(),
             "block_speed": float(np.abs(self._bqd[world, self._blocks]).max()) if len(self._blocks) else 0.,
             "finite": bool(np.isfinite(blocks).all()),
@@ -180,10 +192,13 @@ class Tables:
             raise ValueError(f"no camera runs at {rate:g} Hz here (rates: {sorted(self.moments[world])})")
         chosen = list(kept)[-max(1, int(count)):]
         head = {"t": [t for _, t, _ in chosen], "index": [index for index, _, _ in chosen]}
-        if not draw:
-            return head, {}
         painter = self.painter
         views = tuple(view for view in painter.views if views is None or view in views)
+        # Where each camera was at each of those moments, on the tabletop: a wrist camera moves with its arm.
+        head["poses"] = {view: [painter.camera_pose(view, bodies).tolist() for _, _, bodies in chosen]
+                         for view in views}
+        if not draw:
+            return head, {}
         drawn = []
         for index, _, bodies in chosen:
             picture = self.pictures[world].setdefault((float(rate), index), {})
@@ -192,7 +207,7 @@ class Tables:
                 painter._rng = self._rng[world]  # each table's camera noise is its own sequence
                 picture.update(painter.render(bodies=bodies, views=missing))
             drawn.append(picture)
-        names = [name for name in ("left", "right", "depth") if name in views or (name == "depth" and "left" in views)]
+        names = [name for view in views for name in VIEW_ARRAYS.get(view, (view, f"{view}_depth"))]
         return head, {name: np.stack([picture[name] for picture in drawn]) for name in names}
 
     # All of them --------------------------------------------------------------
@@ -224,7 +239,7 @@ class Tables:
         for world in moving:
             self.steps[world] += 1
             # The same test the real-time server reports to the arm: 0.5 mm in 20 ms.
-            self.moving[world] = abs(width[world] - self._width[world]) > .0005 * self.dt / .02
+            self.moving[:, world] = np.abs(width[:, world] - self._width[:, world]) > .0005 * self.dt / .02
             self._remember(world)
         self._width = width
 

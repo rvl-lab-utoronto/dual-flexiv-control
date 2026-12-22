@@ -69,6 +69,18 @@ class Setup:
     test: str | None = None
     table: str | None = None   # the socket of shared tables (``table_backend.shared_tables``), for a set run in one simulator
     layers: int = 3            # the layers of the task's tower: the profile's ``layers`` argument, where it has one
+    # How the simulated rig differs from the real one as it stands, from the profile's ``sim_rig`` argument
+    # where it has one: ``jaws`` (the arms whose hand opens; without it only the task's own arm, as on the
+    # rig while its other gripper is stuck shut), ``wrist_cameras`` (true: the wrist cameras the profile
+    # lists are built and read) and ``contact_wrench`` (true: the wrench streams carry what the hand touches).
+    sim_rig: dict = field(default_factory=dict)
+
+    def world(self) -> dict:
+        """What this set's table is built with (see ``table_backend.world_options``)."""
+        from dual_flexiv_control.real2sim.table_backend import world_options
+
+        cameras = [*self.job["cameras"], *self.job["depth"].values()] if self.sim_rig.get("wrist_cameras") else ()
+        return world_options(self.interface, cameras, self.sim_rig.get("jaws"))
 
 
 #: The rig's own model servers.
@@ -185,6 +197,11 @@ def setup(runtime, profile: str, skill: str, *, image: str, rig: str | None = No
 
     if "layers" in (resolution.call or {}):
         options.setdefault("layers", int(resolution.call["layers"]))
+    if "sim_rig" in (resolution.call or {}):
+        unknown = sorted(set(resolution.call["sim_rig"]) - {"jaws", "wrist_cameras", "contact_wrench"})
+        if unknown:
+            raise ValueError(f"{profile}: sim_rig has unknown keys {unknown}")
+        options.setdefault("sim_rig", dict(resolution.call["sim_rig"]))
     return launch(view, rig_name, entry, runtime, resolution.calibration_path, image=server.agent_image,
                   profile=profile, **options).of(skill, plan(skill, definition))
 
@@ -242,9 +259,10 @@ EXACT_MASK_PIXELS = 50  # a block showing fewer pixels than this is not reported
 def _exact_masks(setup: Setup, backend, arrays: dict, options: dict) -> dict:
     """``sam3`` answered from the simulator's own block poses (``Setup.tools["sam3"] == "exact"``).
 
-    For developing a skill without the segmenter's server. Only the static camera's
-    newest picture, and only a text prompt: every block in view comes back as one
-    mask with score 1, whatever the prompt says.
+    For developing a skill without the segmenter's server. Only a camera's newest
+    picture (the static camera's left one, or a wrist camera's colour one), and only
+    a text prompt: every block in view comes back as one mask with score 1, whatever
+    the prompt says.
     """
     import numpy as np
 
@@ -254,9 +272,19 @@ def _exact_masks(setup: Setup, backend, arrays: dict, options: dict) -> dict:
         raise ValueError("exact masks answer a text prompt only")
     image = np.asarray(arrays["image"])
     current = np.asarray(backend.picture("cam/static/left"))
-    if image.size != current.size or not np.array_equal(image, current.reshape(image.shape)):
-        raise ValueError("exact masks are made for the static camera's newest left picture only")
-    masks = tower_world.block_masks(setup.job["parameters"], backend.blocks, backend.picture("cam/static/depth"))
+    if image.size == current.size and np.array_equal(image, current.reshape(image.shape)):
+        masks = tower_world.block_masks(setup.job["parameters"], backend.blocks, backend.picture("cam/static/depth"))
+    else:
+        for wrist in getattr(backend, "wrists", ()):
+            current = np.asarray(backend.picture(f"cam/{wrist}/color"))
+            if image.size == current.size and np.array_equal(image, current.reshape(image.shape)):
+                depth, pose = backend.wrist_shot(wrist)   # the depth and camera pose of that same picture
+                masks = tower_world.block_masks(setup.job["parameters"], backend.blocks, depth,
+                                                K=backend.wrist_K(wrist), camera=pose)
+                break
+        else:
+            raise ValueError("exact masks are made for the static camera's newest left picture or a wrist "
+                             "camera's newest colour picture only")
     masks = masks[masks.reshape(len(masks), -1).sum(1) >= EXACT_MASK_PIXELS]
     boxes = np.zeros((len(masks), 4), np.float32)
     for index, mask in enumerate(masks):
@@ -360,7 +388,8 @@ def trial(setup: Setup, seed, blocks, log=None, picture=None) -> dict:
         backend = TableBackend(setup.interface, parameters, blocks, sides=setup.job["sides"],
                                rate_hz=setup.job["rate_hz"], workspace_file=setup.workspace_file,
                                device=setup.device, log=stream, stereo=_stereo(setup, parameters),
-                               table=setup.table)
+                               table=setup.table, contact=bool(setup.sim_rig.get("contact_wrench")),
+                               **setup.world())
         result["ready_s"] = round(time.monotonic() - started, 2)
         result["physics"] = backend.physics
         home = backend.held()["q"]

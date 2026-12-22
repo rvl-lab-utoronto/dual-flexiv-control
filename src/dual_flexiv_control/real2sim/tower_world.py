@@ -118,15 +118,35 @@ def rig_arms(rig="bimanual"):
     return {str(conf.arms[side].serial): {"side": side, "q": START_Q[side], "jaw": side == "right"} for side in START_Q}
 
 
-def world_spec(parameters, blocks, arms=None, **extra):
-    """Everything the world server builds a table from. ``arms`` maps a serial to side, start joints and jaw."""
+def wrist_camera(parameters, name, side, size):
+    """One wrist camera as the world builds it: the rig's calibrated pose on the flange and its intrinsics."""
+    calibrated = parameters["wrist_cameras"][name]
+    width, height = (int(v) for v in size)
+    focal = (width / 2) / np.tan(np.radians(float(calibrated["hfov_deg"])) / 2)
+    cx, cy = (float(v) for v in calibrated["principal_point"])
+    return {"side": side, "size": [width, height], "T_flange_camera": calibrated["T_flange_camera"],
+            "K": [[focal, 0., cx], [0., focal, cy], [0., 0., 1.]]}
+
+
+def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
+    """Everything the world server builds a table from. ``arms`` maps a serial to side, start joints and jaw.
+
+    ``jaws`` names the arms whose hand opens and closes (None: the task's own arm only, as on the rig
+    while its other gripper is stuck shut). ``wrists`` maps a wrist camera's name to its arm and picture
+    size, for the world to build it too.
+    """
     if arms is None:
-        arms = {side: {"side": side, "q": START_Q[side], "jaw": side == parameters["side"]} for side in START_Q}
+        jaws = [parameters["side"]] if jaws is None else list(jaws)
+        arms = {side: {"side": side, "q": START_Q[side], "jaw": side in jaws} for side in START_Q}
     frames = bases(parameters)
     camera = frames[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float)
-    return {"camera": "static", "parameters": parameters, "width": 0., "arms": arms, "blocks": blocks,
+    spec = {"camera": "static", "parameters": parameters, "width": 0., "arms": arms, "blocks": blocks,
             "bases": {side: pose.tolist() for side, pose in frames.items()}, "camera_pose": camera.tolist(),
             "assets": str(ASSETS), **extra}
+    if wrists:
+        spec["wrist_cameras"] = {name: wrist_camera(parameters, name, wrist["side"], wrist["size"])
+                                 for name, wrist in wrists.items()}
+    return spec
 
 
 def drop(parameters, layouts, *, picture=False, timeout_s=600., device=None):
@@ -222,20 +242,23 @@ def _yaw_quat(yaw):
     return [float(np.cos(yaw / 2)), 0., 0., float(np.sin(yaw / 2))]
 
 
-def block_masks(parameters, blocks, depth, margin_m=.002):
-    """One mask per block the static camera sees, from the simulator's own block poses.
+def block_masks(parameters, blocks, depth, margin_m=.002, K=None, camera=None):
+    """One mask per block a camera sees, from the simulator's own block poses.
 
-    ``blocks`` are ground-truth poses on the tabletop and ``depth`` is the static
-    camera's depth image. A pixel belongs to the block whose box its point lies
+    ``blocks`` are ground-truth poses on the tabletop and ``depth`` is the camera's
+    depth image: the static camera's, or with ``K`` and ``camera`` (its pose on the
+    tabletop) any other's. A pixel belongs to the block whose box its point lies
     in, and to one block only. A stand-in for a segmenter while a skill is being developed: it knows what
     no camera does, so it never merges two blocks or misses one, and a result
     with it says nothing about the segmenter the rig runs.
     """
     depth = np.asarray(depth, dtype=float)
-    K = np.array(parameters["K"], dtype=float)
-    table = np.array(parameters["table"]["pose"], dtype=float)
-    table[:3, 3] += table[:3, 2] * (parameters["table"]["size"][2] / 2)
-    camera = np.linalg.inv(table) @ np.array(parameters["T_base_camera"], dtype=float)
+    if camera is None:
+        K = np.array(parameters["K"], dtype=float)
+        table = np.array(parameters["table"]["pose"], dtype=float)
+        table[:3, 3] += table[:3, 2] * (parameters["table"]["size"][2] / 2)
+        camera = np.linalg.inv(table) @ np.array(parameters["T_base_camera"], dtype=float)
+    K, camera = np.array(K, dtype=float), np.array(camera, dtype=float)
     v, u = np.indices(depth.shape)
     rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(depth.shape)], -1)
     seen = np.isfinite(depth)

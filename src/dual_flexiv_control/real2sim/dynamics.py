@@ -113,7 +113,25 @@ class ArmDynamics:
         self.report.update(backend="rizon_urdf", fallback_reason="; ".join(errors) or "no Flexiv model endpoint")
         return self.query(request)
 
+    def contact(self, q, dq, ddq, flange, motor):
+        """The table-frame load at the grasp point that explains joint torques ``motor`` moving the arm
+        this way with gravity compensated: what :meth:`sample` takes as ``contact``, worked backwards."""
+        model = self._evaluate(q, dq, flange)
+        load = np.linalg.lstsq(model["J"].T, model["M"] @ ddq + model["c"] - motor, rcond=1e-3)[0]
+        world_from_table = self.world_from_base[:3, :3] @ self.base_from_table
+        rot = (self.world_from_base @ flange)[:3, :3]
+        moment = load[3:] - np.cross(rot @ self.grasp[:3, 3], load[:3])
+        return np.concatenate((world_from_table.T @ load[:3], world_from_table.T @ moment))
+
     def _evaluate(self, q, dq, flange):
+        key = (q.tobytes(), dq.tobytes())
+        if getattr(self, "_evaluated", (None,))[0] == key:  # asked again for the same moment
+            return self._evaluated[1]
+        arrays = self._evaluate_now(q, dq, flange)
+        self._evaluated = (key, arrays)
+        return arrays
+
+    def _evaluate_now(self, q, dq, flange):
         request = dict(op="evaluate", q=q.tolist(), dq=dq.tolist(), link="flange", fields=list(_FIELDS))
         result = self._select(request, flange) if self._tau is None else self.query(request)
         arrays = {}
