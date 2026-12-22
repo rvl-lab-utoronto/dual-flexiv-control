@@ -68,6 +68,18 @@ def stop_skill(socket, launch_id: str) -> None:
         session.observe()  # the hold's offer, or the end: the stop was read
 
 
+def refresh_skills(socket, launch_id: str) -> list:
+    """Have a holding rollout read its saved skills again; the names it now offers.
+
+    A rollout makes a new offer for whoever attaches, from the skill bank as it
+    is then, so a skill saved after the rollout began is offered at its new
+    revision. Raises ConnectionError when another peer holds the channel.
+    """
+    with _session().attach(socket, model=OPERATOR, launch_id=launch_id) as session:
+        offer = session.observe()
+        return list(offer.get("choices") or [])
+
+
 def run_skill(socket, launch_id: str, skill: str, started=None) -> str:
     """Select ``skill`` on the rollout ``launch_id`` and wait until it returns; how it ended.
 

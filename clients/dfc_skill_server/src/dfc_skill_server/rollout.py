@@ -233,6 +233,7 @@ class Rollout:
         # Reconnecting or timing out also creates a new offer.
         self.checked = None
         self._drop_disconnected_steps()
+        self._reload()
         choices = ["hold", *self.skills, *self.saved]
         if self.policy is not None:
             choices.append("resume")
@@ -264,6 +265,26 @@ class Rollout:
         images = self.rig.frames(self.episode.streams)
         timeout = self.decisions.channel.decision_timeout_s
         return request_for(Decision("What next?", choices, context, images, timeout, "hold"))
+
+    def _reload(self):
+        """Take the bank as it is now: a skill saved since the launch began is offered at its new revision.
+
+        Only between skills, when an offer is made. A sequence already planned keeps the revisions it froze.
+        """
+        if self.designs is None:
+            return
+        try:
+            saved = self.designs.list()
+        except Exception:  # noqa: BLE001 - a bank that cannot be read leaves the launch what it had
+            return
+        if saved == self.saved:
+            return
+        self.saved = saved
+        self.report["designs"] = saved.copy()
+        if isinstance(self.report.get("rollout"), dict):
+            self.report["rollout"]["skills"] = [*self.skills, *saved]
+        if self.progress:
+            self.progress(self.report)
 
     def _definition(self, name):
         """Read the exact revision advertised to this peer."""

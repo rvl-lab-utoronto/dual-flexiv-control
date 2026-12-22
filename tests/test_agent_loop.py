@@ -130,3 +130,49 @@ def test_stop_skill_is_offered_for_our_own_skill_or_an_unattached_one():
     assert can_stop(attached, False, {**ours, "launch_id": "b"}) is False
     holding = {**running, "current": {"launch_id": "a", "rollout": {"state": "holding"}}}
     assert can_stop(holding, False, ours) is False
+
+
+def test_a_refresh_gets_a_fresh_offer_and_chooses_nothing():
+    pytest.importorskip("dfc_skill_server")
+    from dfc_skill_server.decisions import AgentChannel
+
+    with tempfile.TemporaryDirectory() as private:
+        channel = AgentChannel(f"{private}/agent.sock", "continuous", None)
+        channel.start()
+        try:
+            decisions = channel.begin("a" * 32, threading.Event())
+            built, chosen = [], []
+
+            def offer():   # as the rollout builds one: anew for each peer that attaches
+                built.append(1)
+                return {"question": "What next?", "choices": ["hold", "wave", f"saved-r{len(built)}"],
+                        "context": {"reason": ""}, "images": {}, "timeout_s": 60.0}
+
+            thread = threading.Thread(target=lambda: chosen.append(decisions.wait_for_skill(offer, lambda: bool(chosen))),
+                                      daemon=True)
+            thread.start()
+            assert agent_loop.refresh_skills(channel.path, "a" * 32) == ["hold", "wave", "saved-r1"]
+            assert agent_loop.refresh_skills(channel.path, "a" * 32) == ["hold", "wave", "saved-r2"]
+            assert chosen == [] and thread.is_alive()        # nothing was selected: the rollout still holds
+            decisions.end("done")
+        finally:
+            channel.close()
+
+
+def test_refresh_is_offered_while_the_rollout_holds_with_nobody_on_its_channel():
+    pytest.importorskip("nicegui")
+    from dual_flexiv_control.dashboard.cap_manual import can_refresh, revisions
+
+    holding = {"agent": {"attached": False},
+               "current": {"launch_id": "a", "rollout": {"state": "holding"},
+                           "designs": {"build": {"revision": 2}, "aside": {"revision": 1}}}}
+    assert can_refresh(holding, False, None) is True
+    assert can_refresh(holding, True, None) is False                       # the agent drives
+    assert can_refresh({**holding, "agent": {"attached": True}}, False, None) is False
+    assert can_refresh(holding, False, {"state": "running", "launch_id": "a"}) is False
+    assert can_refresh(holding, False, {"state": "refreshing", "launch_id": "a"}) is False
+    assert can_refresh(holding, False, {"state": "done", "launch_id": "a"}) is True
+    running = {**holding, "current": {**holding["current"], "rollout": {"state": "running"}}}
+    assert can_refresh(running, False, None) is False
+    assert can_refresh({"agent": {}, "current": None}, False, None) is False
+    assert revisions(holding) == "aside r1, build r2" and revisions({"current": None}) == ""

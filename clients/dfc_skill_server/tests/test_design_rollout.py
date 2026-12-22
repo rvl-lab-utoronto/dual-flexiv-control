@@ -578,3 +578,32 @@ def run(robot):
     result = execute(program, {"observation.state": np.zeros(7)}, skills=skills, image=IMAGE)
     assert result["ok"], result
     np.testing.assert_allclose(result["results"]["gravity"], expected)
+
+
+def test_an_offer_takes_the_bank_as_it_is_now():
+    from types import SimpleNamespace
+
+    from dfc_skill_server.rollout import Rollout
+
+    bank = {"build": {"revision": 1, "digest": "a"}}
+    told = []
+    rollout = SimpleNamespace(designs=SimpleNamespace(list=lambda: {k: dict(v) for k, v in bank.items()}),
+                              saved={"build": {"revision": 1, "digest": "a"}}, skills={"wave": None},
+                              report={"rollout": {"skills": ["wave", "build"]}},
+                              progress=lambda report: told.append(report["designs"]["build"]["revision"]))
+    Rollout._reload(rollout)
+    assert told == []                                         # nothing was saved since: nothing to say
+    bank["build"] = {"revision": 2, "digest": "b"}             # somebody saved the skill while the rollout held
+    bank["aside"] = {"revision": 1, "digest": "c"}
+    Rollout._reload(rollout)
+    assert rollout.saved["build"]["revision"] == 2 and told == [2]
+    assert rollout.report["rollout"]["skills"] == ["wave", "build", "aside"]
+
+    def broken():
+        raise OSError("bank unreadable")
+
+    rollout.designs.list = broken
+    Rollout._reload(rollout)                                  # keeps what it had
+    assert rollout.saved["build"]["revision"] == 2
+    rollout.designs = None
+    Rollout._reload(rollout)

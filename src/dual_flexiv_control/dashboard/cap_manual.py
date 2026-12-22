@@ -5,7 +5,9 @@ control service follows it while a rollout runs. With the agent out, **Run
 skill** selects one offered skill on the rollout's decision channel. The skill
 runs as its own program under the control service's gates, with no agent.
 **Stop skill** ends the running skill at its next step and leaves the rollout
-holding; the dashboard's Stop still ends the rollout.
+holding; the dashboard's Stop still ends the rollout. **Refresh skills** has a
+holding rollout read the skill bank again, so a skill saved after the rollout
+began runs at its new revision.
 """
 
 from __future__ import annotations
@@ -36,6 +38,44 @@ def _work(job: dict, socket: Path) -> None:
     except Exception as exc:  # noqa: BLE001 - one line for the operator
         message = f"Could not run {skill}: {exc}"
     job.update(state="done", message=message[:400], session=None)
+
+
+def can_refresh(status: dict, agent_on: bool | None, job: dict | None) -> bool:
+    """Refresh skills reaches the rollout: it holds, and nobody (agent or our own run) is on its channel."""
+    current = status.get("current") or {}
+    if (current.get("rollout") or {}).get("state") != "holding":
+        return False
+    if (job or {}).get("state") in ("starting", "running", "refreshing"):
+        return False
+    return agent_on is False and not (status.get("agent") or {}).get("attached")
+
+
+def revisions(status: dict) -> str:
+    """The saved skills the current rollout holds and at which revision: ``build r2, sweep r1``."""
+    designs = (status.get("current") or {}).get("designs") or {}
+    return ", ".join(f"{name} r{info.get('revision')}" for name, info in sorted(designs.items()))
+
+
+def _reread(job: dict, socket: Path) -> None:
+    try:
+        agent_loop.refresh_skills(socket, job["launch_id"])
+        message = "Skills read again from the bank."
+    except ConnectionError:
+        message = "Could not refresh: the rollout ended or another agent holds its decision channel"
+    except Exception as exc:  # noqa: BLE001 - one line for the operator
+        message = f"Could not refresh: {exc}"
+    job.update(state="done", message=message[:400])
+
+
+def refresh(base: str, runtime_dir: str, launch_id: str) -> bool:
+    """Begin one re-read for this server; False while a run or another re-read is going."""
+    with _lock:
+        if (_jobs.get(base) or {}).get("state") in ("starting", "running", "refreshing"):
+            return False
+        job = _jobs[base] = {"skill": None, "launch_id": launch_id, "state": "refreshing", "message": ""}
+    threading.Thread(target=_reread, args=(job, Path(runtime_dir) / "agent" / "agent.sock"),
+                     name="dfc-operator-refresh", daemon=True).start()
+    return True
 
 
 def can_stop(status: dict, agent_on: bool | None, job: dict | None) -> bool:
@@ -70,7 +110,7 @@ def _stop_unattached(socket: Path, launch_id: str) -> None:
 def start(base: str, runtime_dir: str, launch_id: str, skill: str) -> bool:
     """Begin one operator run for this server; False when one is already going."""
     with _lock:
-        if (_jobs.get(base) or {}).get("state") in ("starting", "running"):
+        if (_jobs.get(base) or {}).get("state") in ("starting", "running", "refreshing"):
             return False
         job = _jobs[base] = {"skill": skill, "launch_id": launch_id, "state": "starting", "message": ""}
     threading.Thread(target=_work, args=(job, Path(runtime_dir) / "agent" / "agent.sock"),
@@ -127,6 +167,9 @@ class ManualView:
                 .props("unelevated no-caps")
             self.stop = ui.button("Stop skill", icon="stop", on_click=self._stop, color="negative") \
                 .props("unelevated no-caps")
+            self.reread = ui.button("Refresh skills", icon="sync", on_click=self._reread) \
+                .props("outline no-caps").tooltip(
+                    "Read the skill bank again, so a skill saved after this rollout began runs at its new revision")
             self.note = ui.label().classes("cap-muted cap-manual-note")
         self.card.set_visibility(False)
 
@@ -151,6 +194,14 @@ class ManualView:
         if not allowed or not local_runtime(self.base, status):
             return
         if not start(self.base, status["runtime_dir"], status["current"]["launch_id"], skill):
+            ui.notify("A skill is already running", type="warning")
+        self._refresh()
+
+    def _reread(self) -> None:
+        status = self.status
+        if not local_runtime(self.base, status) or not can_refresh(status, self._agent_on(), _jobs.get(self.base)):
+            return
+        if not refresh(self.base, status["runtime_dir"], status["current"]["launch_id"]):
             ui.notify("A skill is already running", type="warning")
         self._refresh()
 
@@ -194,4 +245,6 @@ class ManualView:
         self.select.set_enabled(bool(offered) and not busy)
         self.button.set_enabled(allowed)
         self.stop.set_enabled(can_stop(status, on, job))
-        self.note.set_text(note)
+        self.reread.set_enabled(can_refresh(status, on, job))
+        held = revisions(status)
+        self.note.set_text(note + (f" Saved skills here: {held}." if held else ""))
