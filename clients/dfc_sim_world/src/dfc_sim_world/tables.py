@@ -37,7 +37,7 @@ import warp as wp
 from .table import KEEP
 from .world import reported_width
 
-GATHER_S = .002  # how long a step waits for the trials that were just answered to send their next row
+GATHER_S = .0003  # how long a step waits for a trial that was just answered to send its next row (longer only idles the GPU: 8 trials ran at 5 ms a step with 2 ms here)
 
 
 class Tables:

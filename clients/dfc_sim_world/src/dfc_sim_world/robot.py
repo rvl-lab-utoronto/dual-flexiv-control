@@ -209,8 +209,13 @@ def mjcf(assets, tool, opening: float, jaws=("right",)) -> str:
                   contype="0", conaffinity="0", group="2", mass="0")
     ET.SubElement(ET.SubElement(default, "default", {"class": "collision"}), "geom",
                   group="3", mass="0", rgba=".5 .5 .5 .3")
+    # A rubber pad touches a block over an area, which resists the block turning against it. The pad's boxes
+    # touch at points, and the pads end at the tool centre point, so they hold a block lying flat by a band
+    # above its middle: with sliding friction alone the block rolls between them and is thrown out as soon
+    # as the hand changes speed (every carried block in a trial was, 2026-12-21; the rig's gripper held all
+    # of them). Twisting and rolling friction give the points what the area has.
     ET.SubElement(ET.SubElement(default, "default", {"class": "pad"}), "geom",
-                  group="3", mass="0", friction=".6 .001 .0001", rgba=".12 .12 .13 1",
+                  group="3", mass="0", friction=".6 .01 .005", condim="6", rgba=".12 .12 .13 1",
                   priority="1", solref=".005 1", solimp=".999 .999 .001")
     asset = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
