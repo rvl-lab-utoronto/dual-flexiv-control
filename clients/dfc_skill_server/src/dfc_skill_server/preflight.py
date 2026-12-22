@@ -11,10 +11,10 @@ import numpy as np
 from dual_flexiv_control import sandbox
 
 from . import model_rpc
+from .designs import MAX_SOURCE_BYTES  # one bound for what the bank stores and what a rollout checks
 from .execute import jsonable
 from .frozen_sensors import save_sensors
 
-MAX_SOURCE_BYTES = 48 << 10
 MAX_REPORT_BYTES = 16 << 10
 MAX_ROWS = 10_000
 TIMEOUT_S = 30.0
@@ -61,7 +61,7 @@ def prepare_inputs(rig, episode, home, isolated, held, stopped, source, rows, si
         raise ValueError("program checks require an isolated worker")
     if not preview and (not isinstance(source, str) or not source.strip()
                         or len(source.encode()) > MAX_SOURCE_BYTES):
-        raise ValueError("source must be a nonempty program of at most 48 KiB")
+        raise ValueError(f"source must be a nonempty program of at most {MAX_SOURCE_BYTES >> 10} KiB")
     if type(rows) is not int or not 1 <= rows <= MAX_ROWS:
         raise ValueError(f"rows must be an integer in 1..{MAX_ROWS}")
     if stopped():

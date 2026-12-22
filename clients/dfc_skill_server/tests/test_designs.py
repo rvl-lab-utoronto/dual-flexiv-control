@@ -298,7 +298,7 @@ def test_invalid_names(store, name):
 
 @pytest.mark.parametrize("kwargs", [
     {}, {"steps": [], "source": "pass"}, {"source": " "}, {"source": 1},
-    {"source": "é" * (24 * 1024 + 1)}, {"steps": ["look"], "summary": "é" * 257},
+    {"source": "é" * (64 * 1024 + 1)}, {"steps": ["look"], "summary": "é" * 257},
     {"steps": []}, {"steps": ["look"] * 9}, {"steps": ("stack",)}, {"steps": ["resume"]},
     {"steps": ["hold"]}, {"steps": ["unknown"]}, {"steps": [42]}, {"steps": ["look", "new"]},
     {"source": "pass", "revision": -1}, {"source": "pass", "revision": False},
@@ -311,7 +311,7 @@ def test_invalid_definitions_never_commit(store, kwargs):
 
 
 def test_no_blind_or_stale_overwrite(store):
-    store.save("new", source="é" * (24 * 1024), summary="é" * 256)
+    store.save("new", source="é" * (64 * 1024), summary="é" * 256)
     latest = store.save("new", source="draft", revision=1)
     for revision in (None, 0, 1, 3, True, "2", 2.0):
         with pytest.raises(ValueError, match="revision"):

@@ -201,7 +201,7 @@ def test_diagnostics_and_handoff_are_not_motion(launch, monkeypatch, body):
 
 def test_request_bounds_and_cancellation_skip_worker(launch, monkeypatch):
     monkeypatch.setattr(preflight.sandbox, "Worker", lambda *a, **kw: pytest.fail("started worker"))
-    for source, rows in [(" ", 1), ("é" * (25 << 10), 1), ("pass", True), ("pass", 10_001), ("pass", 0)]:
+    for source, rows in [(" ", 1), ("é" * ((64 << 10) + 1), 1), ("pass", True), ("pass", 10_001), ("pass", 0)]:
         assert not preflight.check_program(*launch, lambda: False, source, rows)["ok"]
     result = preflight.check_program(*launch, lambda: True, "pass", 1)
     assert not result["ok"] and "cancelled" in result["error"]

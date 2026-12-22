@@ -56,23 +56,58 @@ def revisions(status: dict) -> str:
     return ", ".join(f"{name} r{info.get('revision')}" for name, info in sorted(designs.items()))
 
 
+def held(status: dict) -> dict:
+    """``{name: revision}`` of the saved skills the current rollout holds."""
+    designs = (status.get("current") or {}).get("designs") or {}
+    return {name: info.get("revision") for name, info in designs.items()}
+
+
+def reread_note(before: dict, after: dict) -> str:
+    """What a re-read of the bank found, so a press that changes nothing still answers."""
+    def names(skills):
+        return ", ".join(f"{name} r{skills[name]}" for name in sorted(skills))
+
+    changed = [f"{name} r{before[name]} → r{after[name]}" for name in sorted(after)
+               if name in before and before[name] != after[name]]
+    new = {name: after[name] for name in after if name not in before}
+    gone = sorted(name for name in before if name not in after)
+    if not (changed or new or gone):
+        return ("Bank read again: nothing new since " + names(after) + "." if after
+                else "Bank read again: it holds no saved skill for this task.")
+    parts = changed + ([f"new {names(new)}"] if new else []) + ([f"gone {', '.join(gone)}"] if gone else [])
+    return "Bank read again: " + "; ".join(parts) + "."
+
+
+def idle_note(status: dict) -> str:
+    """The answer to Refresh skills while no rollout runs: what the bank holds, task by task."""
+    saved = "; ".join(f"{task}: " + ", ".join(f"{name} r{info.get('revision')}" for name, info in sorted(skills.items()))
+                      for task, skills in sorted((status.get("saved_skills") or {}).items()))
+    return ("No rollout is holding. The list here already follows the bank"
+            + (f", which holds {saved}." if saved else ", which holds no saved skill."))
+
+
 def _reread(job: dict, socket: Path) -> None:
     try:
-        agent_loop.refresh_skills(socket, job["launch_id"])
-        message = "Skills read again from the bank."
+        message = reread_note(job["held"], agent_loop.refresh_skills(socket, job["launch_id"]))
     except ConnectionError:
         message = "Could not refresh: the rollout ended or another agent holds its decision channel"
+    except TimeoutError:
+        message = "Could not refresh: the rollout made no offer in time"
     except Exception as exc:  # noqa: BLE001 - one line for the operator
         message = f"Could not refresh: {exc}"
     job.update(state="done", message=message[:400])
 
 
-def refresh(base: str, runtime_dir: str, launch_id: str) -> bool:
-    """Begin one re-read for this server; False while a run or another re-read is going."""
+def refresh(base: str, runtime_dir: str, launch_id: str, before: dict) -> bool:
+    """Begin one re-read for this server; False while a run or another re-read is going.
+
+    ``before`` is what the rollout held when the button was pressed (:func:`held`).
+    """
     with _lock:
         if (_jobs.get(base) or {}).get("state") in ("starting", "running", "refreshing"):
             return False
-        job = _jobs[base] = {"skill": None, "launch_id": launch_id, "state": "refreshing", "message": ""}
+        job = _jobs[base] = {"skill": None, "launch_id": launch_id, "state": "refreshing", "message": "",
+                             "held": dict(before)}
     threading.Thread(target=_reread, args=(job, Path(runtime_dir) / "agent" / "agent.sock"),
                      name="dfc-operator-refresh", daemon=True).start()
     return True
@@ -199,9 +234,15 @@ class ManualView:
 
     def _reread(self) -> None:
         status = self.status
-        if not local_runtime(self.base, status) or not can_refresh(status, self._agent_on(), _jobs.get(self.base)):
+        if not local_runtime(self.base, status):
             return
-        if not refresh(self.base, status["runtime_dir"], status["current"]["launch_id"]):
+        if not status.get("current"):
+            # Nothing runs: the list above is the bank as the server reads it at every poll.
+            ui.notify(idle_note(status))
+            return
+        if not can_refresh(status, self._agent_on(), _jobs.get(self.base)):
+            return
+        if not refresh(self.base, status["runtime_dir"], status["current"]["launch_id"], held(status)):
             ui.notify("A skill is already running", type="warning")
         self._refresh()
 
@@ -245,6 +286,6 @@ class ManualView:
         self.select.set_enabled(bool(offered) and not busy)
         self.button.set_enabled(allowed)
         self.stop.set_enabled(can_stop(status, on, job))
-        self.reread.set_enabled(can_refresh(status, on, job))
+        self.reread.set_enabled(can_refresh(status, on, job) or not current)
         held = revisions(status)
         self.note.set_text(note + (f" Saved skills here: {held}." if held else ""))

@@ -16,7 +16,9 @@ from dfc_policy_client.declarations import normalize
 from dual_flexiv_control import skill_bank
 from dfc_policy_client.session import CONTROL_CHOICES, validate_experiments, validate_memory, validate_recall
 
-_MAX_SOURCE = 48 << 10
+#: The largest skill program the bank stores and a rollout checks and runs. A person's
+#: hand-written skill can pass the 48 KiB an agent may send in one reply (``decisions.py``).
+MAX_SOURCE_BYTES = 128 << 10
 _MAX_SUMMARY = 512
 _MAX_DESIGNS = 64
 _MAX_REVISIONS = 256
@@ -444,8 +446,8 @@ class DesignStore:
         if summary is not None and (not isinstance(summary, str) or len(summary.encode()) > _MAX_SUMMARY):
             raise ValueError(f"summary must be text of at most {_MAX_SUMMARY} UTF-8 bytes")
         if source is not None:
-            if not isinstance(source, str) or not source.strip() or len(source.encode()) > _MAX_SOURCE:
-                raise ValueError("source must be nonempty text of at most 48 KiB")
+            if not isinstance(source, str) or not source.strip() or len(source.encode()) > MAX_SOURCE_BYTES:
+                raise ValueError(f"source must be nonempty text of at most {MAX_SOURCE_BYTES >> 10} KiB")
             encoded_steps = None
         else:
             if not isinstance(steps, list) or not 1 <= len(steps) <= _MAX_STEPS:

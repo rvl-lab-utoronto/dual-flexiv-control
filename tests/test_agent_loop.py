@@ -145,14 +145,16 @@ def test_a_refresh_gets_a_fresh_offer_and_chooses_nothing():
 
             def offer():   # as the rollout builds one: anew for each peer that attaches
                 built.append(1)
-                return {"question": "What next?", "choices": ["hold", "wave", f"saved-r{len(built)}"],
-                        "context": {"reason": ""}, "images": {}, "timeout_s": 60.0}
+                options = {"wave": {"summary": "", "arguments": {}},
+                           "build": {"revision": len(built), "designed": True, "arguments": {}}}
+                return {"question": "What next?", "choices": ["hold", "wave", "build"],
+                        "context": {"reason": "", "options": options}, "images": {}, "timeout_s": 60.0}
 
             thread = threading.Thread(target=lambda: chosen.append(decisions.wait_for_skill(offer, lambda: bool(chosen))),
                                       daemon=True)
             thread.start()
-            assert agent_loop.refresh_skills(channel.path, "a" * 32) == ["hold", "wave", "saved-r1"]
-            assert agent_loop.refresh_skills(channel.path, "a" * 32) == ["hold", "wave", "saved-r2"]
+            assert agent_loop.refresh_skills(channel.path, "a" * 32) == {"build": 1}   # saved skills only
+            assert agent_loop.refresh_skills(channel.path, "a" * 32) == {"build": 2}
             assert chosen == [] and thread.is_alive()        # nothing was selected: the rollout still holds
             decisions.end("done")
         finally:
@@ -176,3 +178,34 @@ def test_refresh_is_offered_while_the_rollout_holds_with_nobody_on_its_channel()
     assert can_refresh(running, False, None) is False
     assert can_refresh({"agent": {}, "current": None}, False, None) is False
     assert revisions(holding) == "aside r1, build r2" and revisions({"current": None}) == ""
+
+
+def test_a_refresh_gives_up_when_the_rollout_makes_no_offer():
+    pytest.importorskip("dfc_skill_server")
+    from dfc_skill_server.decisions import AgentChannel
+
+    with tempfile.TemporaryDirectory() as private:
+        channel = AgentChannel(f"{private}/agent.sock", "continuous", None)
+        channel.start()
+        try:
+            decisions = channel.begin("a" * 32, threading.Event())   # a rollout that offers nothing
+            with pytest.raises(TimeoutError):
+                agent_loop.refresh_skills(channel.path, "a" * 32, timeout_s=0.3)
+            decisions.end("done")
+        finally:
+            channel.close()
+
+
+def test_a_refresh_says_what_it_found_even_when_nothing_changed():
+    pytest.importorskip("nicegui")
+    from dual_flexiv_control.dashboard.cap_manual import held, idle_note, reread_note
+
+    status = {"current": {"designs": {"build": {"revision": 2}}},
+              "saved_skills": {"tower": {"build": {"revision": 2}}}}
+    assert held(status) == {"build": 2} and held({"current": None}) == {}
+    assert reread_note({"build": 2}, {"build": 2}) == "Bank read again: nothing new since build r2."
+    assert reread_note({}, {}) == "Bank read again: it holds no saved skill for this task."
+    assert reread_note({"build": 2, "old": 1}, {"build": 3, "sweep": 1}) == \
+        "Bank read again: build r2 → r3; new sweep r1; gone old."
+    assert idle_note(status).endswith("which holds tower: build r2.")
+    assert idle_note({"saved_skills": {}}).endswith("which holds no saved skill.")
