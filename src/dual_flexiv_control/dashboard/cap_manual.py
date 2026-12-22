@@ -70,6 +70,11 @@ def controls(status: dict, agent_on: bool | None, job: dict | None, choice: str 
         return False, done + f"{agent.get('model') or 'An agent'} is still attached."
     if rollout.get("state") != "holding":
         return False, done + "Waiting for the rollout to hold."
+    if not rollout.get("skills"):
+        who = (status.get("agent_profile") or {}).get("name")
+        return False, done + (
+            f"Holding, but this rollout offers no skills: {'profile ' + who if who else 'this runtime'} has none "
+            f"saved for {current.get('profile')}. Stop it, make the profile that has them active, and Run again.")
     if not choice:
         return False, done + "Holding. Choose a skill to run."
     return True, done + "Holding. Run starts the chosen skill with no agent."
