@@ -313,6 +313,16 @@ def serve(tables: Tables, listener, say=lambda *_: None) -> None:
             wire.write(trial.outbound, header, arrays)
         except OSError:
             pass
+        except ValueError as exc:
+            # One table's physics has blown up (its state is not finite). That trial ends with the reason;
+            # the other tables go on.
+            say(f"table {trial.world}: {exc}")
+            trials.discard(trial)
+            trial.until = None
+            try:
+                wire.write(trial.outbound, {"error": f"the simulated table's state is not finite ({exc})"})
+            except (OSError, ValueError):
+                pass
         trial.answered = time.monotonic()
 
     def handle(trial, request):
