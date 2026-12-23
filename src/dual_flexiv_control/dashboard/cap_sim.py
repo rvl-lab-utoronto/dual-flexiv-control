@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 import os
 import socket
 from datetime import datetime
@@ -29,6 +30,10 @@ STUDIO_PORT_ENV = "DFC_SIM_STUDIO_PORT"
 STUDIO_PORT = 8506
 
 MEDIA = "/_dfc/sim/replay"
+# Which open page has the simulated table for its player, when it last asked and last moved; a
+# holder silent for HOLD_S has let go, and one still for STILL_S can be taken over from.
+_HOLDER = {"view": None, "asked": 0., "moved": 0.}
+HOLD_S, STILL_S = 3., 1.
 _STATUS = {"completed": "Analyzed", "analyzing": "Analyzing…", "failed": "Failed",
            "no_prompt": "Waiting for a sim agent prompt"}
 _HOLDS = {"nothing": "nothing", "thickness": "a block by its thickness", "width": "a block by its width"}
@@ -207,6 +212,7 @@ class SimView:
         self.replays: list = []
         self.launch: str | None = None
         self._link = None
+        self._asked = None
         with stx.el("div", "cap-review-picker") as self.actions:
             self.picker = ui.select({}, label="Task").props('outlined dense aria-label="Task"')
             self.picker.on_value_change(self._forget)
@@ -263,9 +269,30 @@ class SimView:
         path = fidelity_reports.bodies(runtime, launch)
         if path is None:
             return
+        if not self._holds((launch, float(t))):
+            return
         if self._link is None:
             self._link = tower_world.link().Replay(tower_world.replay_folder(runtime), create=True)
         self._link.ask(path, float(t))
+
+    def _holds(self, moment: tuple) -> bool:
+        """Whether this page has the simulated table for ``moment``.
+
+        There is one table and any number of open pages. A page keeps the table while it asks (a
+        paused player still asks once a second); another page takes it only by moving its own
+        player while the holder's is still, or once the holder has gone quiet. Without this a second
+        open page flashes its own moment into the first one's view.
+        """
+        now, moved = time.monotonic(), moment != self._asked
+        self._asked = moment
+        holder = _HOLDER["view"]
+        if holder is not self and holder is not None and now - _HOLDER["asked"] < HOLD_S:
+            if not moved or now - _HOLDER["moved"] < STILL_S:
+                return False
+        if holder is not self or moved:
+            _HOLDER["moved"] = now
+        _HOLDER.update(view=self, asked=now)
+        return True
 
     def _neighbour(self, by: int) -> None:
         launches = [report["launch"] for report in self.replays]

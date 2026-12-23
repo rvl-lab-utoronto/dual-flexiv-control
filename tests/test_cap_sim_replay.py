@@ -165,6 +165,26 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             assert view._link.read() == (serial, 22.)
             assert view._link.read(max_age_s=-1.) is None                # a page that stopped asking gives the table back
 
+            # A second open page: while this one has the table, the other's asks are left out, paused
+            # or moving; once this one has been still for a while, a move on the other takes the table,
+            # and this one's once-a-second asks no longer reach it.
+            other = cap_sim.SimView(base)
+            asyncio.run(other.update(status))
+            assert other.launch == B
+            other._ask(SimpleNamespace(args={"launch": B, "t": 5.}))
+            other._ask(SimpleNamespace(args={"launch": B, "t": 6.}))
+            assert view._link.read() == (serial, 22.)
+            cap_sim._HOLDER["moved"] -= cap_sim.STILL_S + .1
+            other._ask(SimpleNamespace(args={"launch": B, "t": 6.}))      # asking the same again is not a move
+            assert view._link.read() == (serial, 22.)
+            other._ask(SimpleNamespace(args={"launch": B, "t": 7.}))
+            assert view._link.read() == (serial, 7.)
+            view._ask(SimpleNamespace(args={"launch": B, "t": 22.}))
+            assert view._link.read() == (serial, 7.)
+            cap_sim._HOLDER["asked"] -= cap_sim.HOLD_S + .1               # the other page has gone
+            view._ask(SimpleNamespace(args={"launch": B, "t": 22.}))
+            assert view._link.read() == (serial, 22.)
+
             view._neighbour(1)
             shown = data()
             assert view.launch == view.rollout.value == A and not view.older.enabled and view.newer.enabled
