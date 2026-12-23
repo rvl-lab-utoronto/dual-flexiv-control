@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Measure the simulated table against recorded real rollouts, with no agent.
 
-    scripts/sim_fidelity.py --launch <id> [<id> ...]      one report per launch under --out
-    scripts/sim_fidelity.py --task jenga_tower_bimanual   every recorded real launch of a task
-    scripts/sim_fidelity.py --check <id>                  is the measurement itself sound?
+    scripts/sim_fidelity.py --blocks 9 --launch <id> [<id> ...]      one report per launch under --out
+    scripts/sim_fidelity.py --blocks 9 --task jenga_tower_bimanual   every recorded real launch of a task
+    scripts/sim_fidelity.py --blocks 9 --check <id>                  is the measurement itself sound?
+    scripts/sim_fidelity.py --blocks 9 --check-start 8               is the start reconstruction?
 
-Each launch's commands are played to a simulated table that starts from the blocks of the
-recording's first depth picture, and the result is compared with the recording span by span
-(``dfc_skill_server.fidelity``). ``--check`` uses a launch's commands only: a simulated rollout
-measured against the same simulation must come out the same in every span, and against a
-simulation with the wrong friction it must not.
+Each launch's commands are played to a simulated table that starts from the blocks made out in
+the recording's last picture before an arm moves, and the result is compared with the recording
+span by span (``dfc_skill_server.fidelity``). ``--blocks`` is how many blocks the task has: one
+the start picture does not show waits until a later look does. ``--check`` uses a launch's
+commands only: a simulated rollout measured against the same simulation must come out the same in
+every span, and against a simulation with the wrong friction it must not. ``--check-start`` has
+the simulator make heaps, where every block's pose is known, and counts the blocks the
+reconstruction places where they are.
 
 Run it while no rollout is in progress: each launch takes one core for about as long as the
 rollout lasted, and ``--jobs`` of them run at once.
@@ -49,7 +53,8 @@ def one(job: dict) -> dict:
     from dfc_skill_server import fidelity
 
     try:
-        report = fidelity.measure(job["launch"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"],
+        report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
+                                  datasets=job["datasets"], out=job["out"],
                                   rig=job["rig"], seconds=job["seconds"], sync=job["sync"],
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
         return {"launch": job["launch"], "lines": fidelity.lines(report)}
@@ -72,15 +77,15 @@ def check(args) -> int:
     spans = core.segments(real)
     times = core.look_times(real, spans)
     looks, _ = fidelity.real_looks(streams, parameters, start_ns, times[:1])
-    blocks, start = core.find_blocks(parameters, looks[0].heights)
+    # The stand-in recording: the simulation as it is, left alone, from the blocks the launch started with.
+    # Then the same commands again, measured against it as a real recording would be (its depth
+    # pictures read the same way), in the same world and in worlds that are wrong on purpose.
+    truth = core.replay(real, interface, parameters, count=args.blocks, start=looks[0], times=times, pictures=True)
     print(f"commands of {args.check[:8]}: {real.n / real.rate_hz:.0f} s, "
-          f"{sum(span['kind'] == 'grasp' for span in spans)} grasps, {start['blocks']} blocks", flush=True)
-    # The stand-in recording: the simulation as it is, left alone. Then the same commands again, measured
-    # against it as a real recording would be, in the same world and in worlds that are wrong on purpose.
-    truth = _replay((real, interface, parameters, blocks, times, None, ()))
+          f"{sum(span['kind'] == 'grasp' for span in spans)} grasps, {truth.start['blocks']} blocks", flush=True)
     worlds = [("as it is", None), *((f"with {name} = {value:g}", {name: value}) for name, value in args.wrong)]
     with ProcessPoolExecutor(max_workers=len(worlds)) as pool:
-        traces = list(pool.map(_replay, [(real, interface, parameters, blocks, times, physics, truth.looks)
+        traces = list(pool.map(_replay, [(real, interface, parameters, truth.blocks, times, physics, truth.looks)
                                          for _, physics in worlds]))
     ok = True
     for (name, physics), trace in zip(worlds, traces):
@@ -100,6 +105,62 @@ def check(args) -> int:
             print("  FAILED: a different world measured as identical")
     print("the measurement tells the same world from a different one" if ok else "the measurement is not sound")
     return 0 if ok else 1
+
+
+def check_start(args) -> int:
+    """The start reconstruction on heaps the simulator made, so that every block's pose is known."""
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    from dual_flexiv_control import rig_interface
+    from dual_flexiv_control.real2sim import blocks_from_depth, tower_world
+    from dual_flexiv_control.real2sim import fidelity as core
+    from dual_flexiv_control.real2sim.table_backend import TableBackend
+
+    parameters = tower_world.rig_parameters(args.runtime)
+    interface = rig_interface.load(args.rig, args.runtime)
+    heaps = {}
+    for seed in range(1, args.check_start + 1):
+        try:
+            heaps[seed] = tower_world.pile(parameters, seed, device="cpu", layers=-(-args.blocks // 3))[:args.blocks]
+        except RuntimeError as exc:
+            print(f"heap {seed}: {exc}", flush=True)
+    if not heaps:
+        return 1
+    arms = {side: {"side": side, "q": list(tower_world.START_Q[side]), "jaw": False} for side in ("left", "right")}
+    backend = TableBackend(interface, parameters, next(iter(heaps.values())), sides=list(arms), rate_hz=100.,
+                           device="cpu", arms=arms, wrists={})
+    right = total = 0
+    try:
+        backend.serve({"op": "start"})
+        for seed, truth in heaps.items():
+            backend.place(truth)
+            depth, _ = backend.static_depth()
+            masks = tower_world.block_masks(parameters, truth, depth, margin_m=.004)
+            above = core.points(parameters, np.where(np.isfinite(depth), depth, 1.))[..., 2] > .004
+            arm = np.isfinite(depth) & above & ~masks.any(axis=0)
+            found, report = blocks_from_depth.reconstruct(parameters, depth, ignore=arm, count=len(truth))
+            apart = np.array([[np.linalg.norm(np.subtract(a[:3], b[:3])) for b in found] for a in truth]).reshape(len(truth), -1)
+            pairs = list(zip(*linear_sum_assignment(apart))) if len(found) else []
+            off = {int(a): (1000 * apart[a, b], np.degrees(blocks_from_depth.turned(truth[a], found[b]))) for a, b in pairs}
+            good = [a for a, (mm, turn) in off.items() if mm <= 1000 * core.OFF_M and turn <= np.degrees(core.TURN_RAD)]
+            right, total = right + len(good), total + len(truth)
+            wrong = ", ".join(f"block {a} {mm:.0f} mm {turn:.0f} deg" for a, (mm, turn) in off.items() if a not in good)
+            # The heap rested where the simulator left it. Does it rest where the reconstruction puts it?
+            backend.place(found + [core.parking(parameters, index) for index in range(len(found), len(truth))])
+            for _ in range(300):
+                backend.step({side: arm["q"] for side, arm in arms.items()}, {}, {})
+            slid = np.linalg.norm(np.array(backend.blocks)[:len(found), :3] - np.array(found)[:, :3], axis=1) if found else np.zeros(1)
+            print(f"heap {seed}: {len(found)} of {len(truth)} placed, {len(good)} where they are"
+                  + (f"; off: {wrong}" if wrong else "")
+                  + f"; left alone for 3 s, {int((slid > core.OFF_M).sum())} moved (the furthest {1000 * slid.max():.0f} mm)",
+                  flush=True)
+    finally:
+        backend.close()
+    print(f"{right} of {total} blocks placed where they are (within {1000 * core.OFF_M:.0f} mm and "
+          f"{np.degrees(core.TURN_RAD):.0f} degrees). The simulator's picture has no seam lines, so blocks lying "
+          f"flush in one slab can come out running the other way")
+    return 0
 
 
 def _replay(job):
@@ -122,6 +183,10 @@ def main(argv=None) -> int:
     parser.add_argument("--wrong", type=_wrong, action="append", metavar="NAME=VALUE",
                         help="with --check: a physics value of the world to get wrong (repeatable; "
                              "default pad_friction=0.02, too little to hold a block, and wood_friction=0.02)")
+    parser.add_argument("--check-start", type=int, metavar="HEAPS",
+                        help="check the start reconstruction on this many heaps the simulator makes, "
+                             "where every block's pose is known")
+    parser.add_argument("--blocks", type=int, help="how many blocks the task has (it is not in any recording)")
     parser.add_argument("--seconds", type=float, help="only the first part of each rollout")
     parser.add_argument("--no-sync", action="store_true",
                         help="leave the simulated blocks where the simulation takes them from the first look on, "
@@ -132,6 +197,10 @@ def main(argv=None) -> int:
     parser.add_argument("--rig", default="bimanual")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.blocks is None:
+        parser.error("give --blocks: how many blocks the task has")
+    if args.check_start:
+        return check_start(args)
     if args.check:
         args.wrong = args.wrong or [("pad_friction", .02), ("wood_friction", .02)]
         return check(args)
@@ -139,8 +208,8 @@ def main(argv=None) -> int:
     if args.task:
         chosen += launches(args.runtime, args.datasets, args.task)
     if not chosen:
-        parser.error("give --launch, --task or --check")
-    jobs = [{"launch": launch, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
+        parser.error("give --launch, --task, --check or --check-start")
+    jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
              "seconds": args.seconds, "sync": not args.no_sync, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
     failed = 0
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:

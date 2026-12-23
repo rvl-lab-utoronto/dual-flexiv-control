@@ -20,13 +20,16 @@ again, and the moves are what lies between. What is compared in each:
   its end, real against simulated, as the area where the two disagree by more
   than half a block's thickness, counted in blocks.
 
-The simulated table starts from the blocks found in the recording's first look
-(:func:`find_blocks`). So that one span's difference does not spoil the next,
-at every look after that (where each span starts and ends, and halfway through
-each move) the blocks the recording shows at rest are put back where it shows
-them (:func:`put_right`), and how far each had drifted since the last look is
-part of the span's report. A block the camera could not make out then (under
-an arm, leaning, in a heap) stays where the simulation has it.
+The simulated table starts from the blocks made out in the recording's first
+look, the last picture before an arm moves (``blocks_from_depth.reconstruct``:
+blocks lying apart, flush against each other, or leaning in a heap). A block
+that picture does not show (wholly behind others) waits at a far corner of the
+table (:func:`parking`) until a later look shows it. So that one span's
+difference does not spoil the next, at every look after that (where each span
+starts and ends, and halfway through each move) the blocks are put where the
+recording shows them (:func:`put_right`), and how far each had drifted since
+the last look is part of the span's report. A block the camera could not make
+out then (under an arm, behind others) stays where the simulation has it.
 
 Nothing here knows where a trace came from. ``dfc_skill_server.fidelity``
 reads one from a recording, and a replay's own trace can stand in for a
@@ -46,10 +49,20 @@ REST_M = .0005
 # What stands above the table and is not a block is an arm. The real arm is where the simulated
 # one is to within its tracking error, so the comparison leaves out this much around it.
 ARM_MARGIN_M = .012
-# :func:`find_blocks` places a block to about two millimetres. A simulated block nearer than this to
+# ``blocks_from_depth.reconstruct`` places a block it sees well to about two millimetres. A simulated block nearer than this to
 # where the recording shows it, and turned less than TURN_RAD from it, is where it should be.
 OFF_M = .005
 TURN_RAD = np.radians(3.)
+
+
+class Kept:
+    """A depth picture held in memory, read the way a recording's is."""
+
+    def __init__(self, depth):
+        self.depth = depth
+
+    def __call__(self):
+        return self.depth, None
 
 
 @dataclass
@@ -62,6 +75,8 @@ class Look:
     blocks: list | None = None          # a simulated look: where every block was
     put_right: dict | None = None       # a simulated look: what :func:`put_right` found and did here
     after: "Look | None" = None         # a simulated look: the table once blocks were put right, if any were
+    picture: object = None              # a call giving the camera's own depth picture (metres, nan) and colour picture or None
+    arm_pixels: np.ndarray | None = None  # a simulated look: the picture's pixels that show an arm
 
 
 @dataclass
@@ -139,99 +154,49 @@ def table_level(top: np.ndarray) -> float:
     return float(np.median(near)) if len(near) else 0.
 
 
-def _quat(yaw: float, pose: str) -> list:
-    """A block lying flat, on its long narrow side, or standing on its end, turned by ``yaw``."""
-    half = yaw / 2
-    turn = np.array([np.cos(half), 0., 0., np.sin(half)])
-    tip = {"flat": [1., 0., 0., 0.], "side": [np.sqrt(.5), np.sqrt(.5), 0., 0.],
-           "end": [np.sqrt(.5), 0., np.sqrt(.5), 0.]}[pose]
-    w1, x1, y1, z1 = turn
-    w2, x2, y2, z2 = tip
-    return [float(v) for v in (w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-                               w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2)]
-
-
-def _hidden(known: np.ndarray, at, along) -> float:
-    """How much of a small patch around cell ``at`` (across the direction ``along``) is not ``known``."""
-    across = np.array([-along[1], along[0]])
-    probes = np.rint([at + i * along + j * across for i in range(-2, 3) for j in range(-6, 7)]).astype(int)
-    inside = ((probes >= 0) & (probes < known.shape)).all(axis=1)
-    return 1. - float(known[probes[inside, 0], probes[inside, 1]].sum()) / len(probes)
-
-
-def find_blocks(parameters: dict, top: np.ndarray, layers: int = 6) -> tuple[list, dict]:
-    """The blocks at rest on the table in a height map, as ``x y z`` and ``w x y z`` each.
-
-    A block shows as a level patch the size of one of its faces at the height that face would be:
-    lying flat on the table or on other flat blocks, on its long side, or on end. Patches that touch
-    are told apart by shaving their rims until they part. Where the camera saw nothing (past the edge
-    of its picture, behind something taller) or something lies on top, a patch may be cut short: one
-    that is a face's width and ends there is taken to go on underneath. Wood that fits none of these
-    (a leaning block, a heap, blocks side by side with no gap) is left out, and the report says how
-    much of it there was, in blocks.
-    """
-    import cv2
-
+def parking(parameters: dict, index: int) -> list:
+    """Where block ``index`` waits while no look has shown where it is: flat at a far corner of
+    the table, past the sides of the static camera's picture and out of both arms' reach."""
     length, width, thick = (float(v) for v in parameters["block_size_m"])
     half = np.array(parameters["table"]["size"][:2], dtype=float) / 2
-    level = table_level(top)
-    above = np.where(np.isfinite(top), top - level, -1.)
-    wood = above > thick / 2
-    poses = [("flat", thick * (layer + 1), (length, width), thick * (layer + .5)) for layer in range(layers)]
-    poses += [("side", width, (length, thick), width / 2), ("end", length, (width, thick), length / 2)]
-    found, taken = [], np.zeros(top.shape, dtype=bool)
-    for pose, height, face, centre in poses:
-        patch = (wood & (np.abs(above - height) < thick / 5)).astype(np.uint8)
-        # What would show a patch's rim if it ended there: the table or wood seen lower than this level.
-        known = np.isfinite(top) & (above < height + thick / 5)
-        for shave in range(0, 6):
-            # Each pass takes one more cell off every rim: two blocks that touch part, and the one
-            # that fits a face is taken out before the next pass.
-            core = cv2.erode(patch, np.ones((3, 3), np.uint8), iterations=shave) if shave else patch
-            core = core & ~taken.astype(np.uint8)
-            count, labels = cv2.connectedComponents(core, connectivity=4)
-            for label in range(1, count):
-                cells = np.argwhere(labels == label)
-                if len(cells) < 20 or taken[cells[:, 0], cells[:, 1]].mean() > .5:
-                    continue        # too small to tell, or the other end of a block found in this pass
-                (cx, cy), (a, b), angle = cv2.minAreaRect(cells.astype(np.float32))
-                # How much of the patch's rectangle is this level patch. A cell that is hidden or has
-                # something on top does not count against it.
-                box = np.zeros(top.shape, dtype=np.uint8)
-                corners = cv2.boxPoints(((cx, cy), (a + 1, b + 1), angle))
-                cv2.fillPoly(box, [np.rint(corners[:, ::-1]).astype(np.int32)], 1)
-                if (box.astype(bool) & known & (labels != label)).sum() > .2 * max(1., box.sum()):
-                    continue
-                first = np.radians(angle)
-                sides = [((a + 1 + 2 * shave) * CELL_M, (b + 1 + 2 * shave) * CELL_M, first),
-                         ((b + 1 + 2 * shave) * CELL_M, (a + 1 + 2 * shave) * CELL_M, first + np.pi / 2)]
-                fits = []
-                for long, short, yaw in sides:
-                    if abs(short - face[1]) > .25 * face[1] or long > 1.12 * face[0]:
-                        continue
-                    along = np.array([np.cos(yaw), np.sin(yaw)])
-                    if long >= .88 * face[0]:
-                        fits.append((yaw, np.zeros(2)))
-                    elif long >= .25 * face[0]:
-                        # Cut short: it goes on at the one end that runs into what hides it.
-                        ends = [_hidden(known, np.array([cx, cy]) + sign * along * (long / (2 * CELL_M) + 4), along)
-                                for sign in (-1, 1)]
-                        if (ends[0] > .5) != (ends[1] > .5):
-                            fits.append((yaw, (1 if ends[1] > .5 else -1) * along * (face[0] - long) / (2 * CELL_M)))
-                if len(fits) != 1:
-                    continue
-                yaw, shift = fits[0]
-                cx, cy = np.array([cx, cy]) + shift
-                x, y = (np.array([cx, cy]) + .5) * CELL_M - half
-                found.append([float(x), float(y), float(centre), *_quat(float(yaw), pose)])
-                whole = np.zeros(top.shape, dtype=np.uint8)
-                corners = cv2.boxPoints(((cx, cy), (face[0] / CELL_M + 4, face[1] / CELL_M + 4), np.degrees(yaw)))
-                cv2.fillPoly(whole, [np.rint(corners[:, ::-1]).astype(np.int32)], 1)
-                taken |= whole.astype(bool) & (above < height + thick / 5)   # not what lies on top of it
-    left = wood & ~taken
-    report = {"table_level_mm": round(1000 * level, 1), "blocks": len(found),
-              "wood_not_placed_blocks": round(float(left.sum() * CELL_M ** 2 / (length * width)), 2)}
-    return found, report
+    column, row = divmod(int(index), 5)
+    side = -1. if column % 2 == 0 else 1.
+    x = side * (half[0] - length / 2 - .025 - (column // 2) * (length + .02))
+    y = half[1] - width / 2 - .03 - row * (width + .012)
+    return [float(x), float(y), thick / 2, 1., 0., 0., 0.]
+
+
+def _waits(parameters: dict, block, index: int) -> bool:
+    return bool(np.linalg.norm(np.array(block[:2], dtype=float) - parking(parameters, index)[:2]) < .02)
+
+
+def _around(parameters: dict, pixels, depth) -> np.ndarray:
+    """The pixels within ARM_MARGIN_M of some marked ones, at the depth those are seen at."""
+    import cv2
+
+    if pixels is None or not pixels.any():
+        return np.zeros(np.shape(depth), dtype=bool)
+    nearest = float(np.nanmin(np.where(pixels, depth, np.nan)))
+    reach = int(np.ceil(ARM_MARGIN_M * float(parameters["K"][0][0]) / max(.2, nearest)))
+    return cv2.dilate(pixels.astype(np.uint8), np.ones((2 * reach + 1,) * 2, np.uint8)).astype(bool)
+
+
+def start_blocks(parameters: dict, real: Look, sim: Look, count: int) -> tuple[list, dict]:
+    """Every block's place at the start: where the recording's first look shows it, or waiting.
+
+    ``sim`` is the simulated table at that moment with the arms alone, which says where in the
+    picture an arm is. The report is the reconstruction's, with how many of ``count`` it placed.
+    """
+    from .blocks_from_depth import reconstruct
+
+    depth, colour = real.picture()
+    found, report = reconstruct(parameters, depth, ignore=_around(parameters, sim.arm_pixels, depth),
+                                colour=colour, count=count)
+    blocks = found + [parking(parameters, index) for index in range(len(found), count)]
+    return blocks, {"blocks": len(found), "of": int(count),
+                    **{key: report[key] for key in ("table_level_mm", "wood_accounted_for",
+                                                    "wood_not_placed_blocks", "each")},
+                    "poses": [[round(float(v), 5) for v in block] for block in found]}
 
 
 def out_of_place(parameters: dict, real: Look, sim: Look) -> dict:
@@ -254,41 +219,62 @@ def out_of_place(parameters: dict, real: Look, sim: Look) -> dict:
             "compared_m2": round(float(both.sum() * CELL_M ** 2), 3), "cells": apart}
 
 
-def _long_axis(block) -> np.ndarray:
-    w, x, y, z = block[3:7]
-    return np.array([1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)])
-
-
 def put_right(parameters: dict, real: Look, sim: Look) -> tuple[list, dict]:
     """The simulated look's blocks with those the real look shows somewhere else moved there.
 
-    Each block made out in the real look is paired with a simulated one (the pairing with the least
-    total distance: the blocks are alike). A pair further apart than the finder's own error is a
-    block that drifted: it takes the real pose, unless an arm stands over either place in the
-    simulation, where the real camera's view is no better and the next look will tell.
+    The real picture is read knowing where the simulation has each block: one the picture still
+    shows there is that block, moved only as far as the picture says. What else the picture shows
+    is paired with the simulated blocks it does not show where they are (the pairing with the
+    least total distance: the blocks are alike), and with blocks still waiting to be seen. A pair
+    further apart than the picture places a block is a block that drifted: it takes the real pose,
+    unless an arm stands over either place in the simulation, where the real camera's view is no
+    better and the next look will tell. A simulated block behind something stays where it is.
     """
     from scipy.optimize import linear_sum_assignment
 
-    found, _ = find_blocks(parameters, real.heights)
+    from .blocks_from_depth import reconstruct, turned
+
     blocks = [list(block) for block in sim.blocks or []]
-    report = {"made_out": len(found), "of": len(blocks), "moved": 0, "off_mm": [], "under_arm": 0}
-    if not found or not blocks:
+    report = {"made_out": 0, "of": len(blocks), "moved": 0, "off_mm": [], "under_arm": 0, "came_to_light": 0}
+    if not blocks or real.picture is None:
         return blocks, report
-    there, here = np.array(found, dtype=float), np.array(blocks, dtype=float)
-    apart = np.linalg.norm(there[:, None, :3] - here[None, :, :3], axis=2)
+    depth, colour = real.picture()
+    waiting = {index for index, block in enumerate(blocks) if _waits(parameters, block, index)}
+    known = [index for index in range(len(blocks)) if index not in waiting]
+    found, seen = reconstruct(parameters, depth, ignore=_around(parameters, sim.arm_pixels, depth), colour=colour,
+                              count=len(blocks), expected=[blocks[index] for index in known])
+    report.update(made_out=len(found), wood_accounted_for=seen["wood_accounted_for"])
+    there, fresh = {}, []               # where the picture shows a simulated block; what it shows besides
+    for index, row in enumerate(seen["each"]):
+        if row["was"] is None:
+            fresh.append(index)
+        else:
+            there[known[row["was"]]] = found[index]
+    behind = {known[index] for index in seen["expected_hidden"]}
+    loose = [index for index in range(len(blocks)) if index not in there and index not in behind]
+    if fresh and loose:
+        # A waiting block is taken only when no block on the table is unaccounted for.
+        apart = np.array([[np.linalg.norm(np.subtract(found[f][:3], blocks[index][:3])) + (10. if index in waiting else 0.)
+                           for index in loose] for f in fresh])
+        for row, column in zip(*linear_sum_assignment(apart)):
+            there[loose[column]] = found[fresh[row]]
     half = np.array(parameters["table"]["size"][:2], dtype=float) / 2
     arm = (np.argwhere(sim.arm) + .5) * CELL_M - half if sim.arm is not None else np.zeros((0, 2))
     reach = float(parameters["block_size_m"][0]) / 2 + ARM_MARGIN_M
-    for row, column in zip(*linear_sum_assignment(apart)):
-        turned = np.arccos(min(1., abs(float(_long_axis(there[row]) @ _long_axis(here[column])))))
-        if apart[row, column] <= OFF_M and turned <= TURN_RAD:
+    for index, place in there.items():
+        apart = float(np.linalg.norm(np.subtract(place[:3], blocks[index][:3])))
+        if apart <= OFF_M and turned(place, blocks[index]) <= TURN_RAD:
             continue
-        if len(arm) and min(np.linalg.norm(arm - place[:2], axis=1).min() for place in (there[row], here[column])) < reach:
+        places = [place] if index in waiting else [place, blocks[index]]
+        if len(arm) and min(np.linalg.norm(arm - np.array(spot[:2]), axis=1).min() for spot in places) < reach:
             report["under_arm"] += 1
             continue
-        blocks[column] = [float(v) for v in there[row]]
-        report["moved"] += 1
-        report["off_mm"].append(round(1000 * float(apart[row, column]), 1))
+        blocks[index] = [float(v) for v in place]
+        if index in waiting:
+            report["came_to_light"] += 1
+        else:
+            report["moved"] += 1
+            report["off_mm"].append(round(1000 * apart, 1))
     return blocks, report
 
 
@@ -356,20 +342,30 @@ def segments(trace: Trace) -> list:
 
 
 def look_times(trace: Trace, spans: list) -> list:
-    """The moments the table is looked at: where each span starts and ends, and halfway through each move."""
-    samples = {0, *(span["start"] for span in spans), *(span["end"] for span in spans),
+    """The moments the table is looked at: just before an arm first moves (until then people may
+    still be setting the blocks out), where each span starts and ends after that, and halfway
+    through each move."""
+    moved = np.zeros(trace.n, dtype=bool)
+    for side in trace.sides:
+        moved |= np.abs(trace.q[side] - trace.q[side][0]).max(axis=1) > .01
+    first = max(0, int(np.argmax(moved)) - round(.2 * trace.rate_hz)) if moved.any() else 0
+    samples = {*(span["start"] for span in spans), *(span["end"] for span in spans),
                *((span["start"] + span["end"]) // 2 for span in spans if span["kind"] == "move")}
-    return [sample / trace.rate_hz for sample in sorted(samples)]
+    return [sample / trace.rate_hz for sample in sorted({first, *(sample for sample in samples if sample > first)})]
 
 
 # The simulated side ----------------------------------------------------------------------------
 
-def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(), looks=(), device: str = "cpu",
-           physics: dict | None = None, log=None, progress=None) -> Trace:
+def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, count: int | None = None,
+           start: Look | None = None, times=(), looks=(), device: str = "cpu", physics: dict | None = None,
+           log=None, progress=None, pictures: bool = False) -> Trace:
     """The simulated table under ``trace``'s commands: the same samples, and a look at each of ``times``.
 
-    With ``looks`` (a recording's, at those same times) the blocks are put right at each one
+    The table starts with ``blocks``, or without them with the ``count`` blocks a recording's
+    ``start`` look shows (:func:`start_blocks`; the result's ``start`` is its report). With
+    ``looks`` (a recording's, at those same times) the blocks are put right at each one
     (:func:`put_right`): the simulated look is taken first, as the span before it left the table.
+    ``pictures`` keeps each simulated look's depth picture, for the result to stand in for a recording.
 
     The arms start where the recording's did, with the jaws as wide. No workspace gate is asked:
     these are commands the rig already carried out. ``physics`` are values of the simulated world
@@ -385,7 +381,13 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(),
         world["width"] = float(trace.gripper[jaws[0]][0, 0])
     if physics:
         world["physics"] = dict(physics)
-    backend = TableBackend(interface, parameters, blocks, sides=sides, rate_hz=trace.rate_hz, device=device,
+    found = None
+    if blocks is None and (count is None or start is None):
+        raise ValueError("without blocks a replay needs how many there are and the look that shows them")
+    # The table is built with every block waiting and the blocks are then put in place, whichever
+    # way they are known: two replays of the same blocks are then the same to the last digit.
+    waiting = [parking(parameters, index) for index in range(len(blocks) if blocks is not None else int(count))]
+    backend = TableBackend(interface, parameters, waiting, sides=sides, rate_hz=trace.rate_hz, device=device,
                            log=log, **world)
     try:
         n = trace.n
@@ -400,7 +402,8 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(),
             arm = np.isfinite(depth) & (points(parameters, np.where(np.isfinite(depth), depth, 1.))[..., 2] > .004)
             if placed:
                 arm &= ~block_masks(parameters, placed, depth, margin_m=.004).any(axis=0)
-            return Look(t, heights(parameters, depth), heights(parameters, depth, mask=arm), placed)
+            return Look(t, heights(parameters, depth), heights(parameters, depth, mask=arm), placed, arm_pixels=arm,
+                        picture=Kept(depth) if pictures else None)
 
         def keep(index, streams):
             for side in sides:
@@ -416,7 +419,11 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(),
                         look.after = shot(look.t)
                 taken.append(look)
 
-        keep(0, backend.serve({"op": "start"})["streams"])
+        first = backend.serve({"op": "start"})["streams"]
+        if blocks is None:
+            blocks, found = start_blocks(parameters, start, shot(0.), int(count))
+        backend.place(blocks)
+        keep(0, first)
         for index in range(1, n):
             targets = {side: trace.q_cmd[side][index - 1].tolist() for side in sides}
             grip = {side: float(trace.grip_cmd[side][index - 1]) for side in jaws
@@ -429,6 +436,7 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(),
                 progress(index, n)
         result = Trace(trace.rate_hz, trace.q_cmd, trace.grip_cmd, q, gripper, taken)
         result.physics = backend.physics
+        result.start, result.blocks = found, [list(block) for block in blocks]
         return result
     finally:
         backend.close()
@@ -483,9 +491,12 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
     sim_looks = {round(look.t, 4): look for look in sim.looks}
     real_looks = {round(look.t, 4): look for look in real.looks}
 
+    opening = min(real_looks, default=0.)
+
     def table(sample, put_right=False):
-        """How far apart the two tables are at a look: as the simulation came to it, or once put right."""
-        key = round(sample / rate, 4)
+        """How far apart the two tables are at a look: as the simulation came to it, or once put right.
+        Before the first look, the first look: nothing moved until then."""
+        key = max(round(sample / rate, 4), opening)
         if key not in real_looks or key not in sim_looks:
             return None
         look = sim_looks[key]
@@ -531,8 +542,14 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
         values = [value for value in values if value is not None]
         return None if not values else round(float(np.median(values)), 2)
 
+    # The first look is before any arm moves: what the simulated blocks did until then they did on
+    # their own, from where the start picture put them.
+    settled = sim.looks[0].put_right if sim.looks and sim.looks[0].put_right else None
     summary = {
         "spans": len(rows), "grasps": len(grasps),
+        "start_at_rest": None if settled is None else {
+            "blocks_moved": len(settled["off_mm"]), "furthest_mm": max(settled["off_mm"], default=0.),
+            "after_s": round(sim.looks[0].t, 1)},
         "grasps_same_outcome": sum(row["same_outcome"] for row in grasps),
         "grasps_that_held": len(held),   # in the recording: the jaw numbers below are of these
         "jaw": {key: {name: middle(row["jaw"][name][key] for row in held) for name in ("real", "sim")}

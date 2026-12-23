@@ -5,24 +5,29 @@ How closely the simulated table (`clients/dfc_sim_world`, behind
 rollouts. No agent takes part in the measurement.
 
 ```bash
-scripts/sim_fidelity.py --launch <launch id>            # one rollout
-scripts/sim_fidelity.py --task jenga_tower_bimanual     # every recorded real rollout of a task
-scripts/sim_fidelity.py --check <launch id>             # is the measurement itself sound?
+scripts/sim_fidelity.py --blocks 9 --launch <launch id>            # one rollout
+scripts/sim_fidelity.py --blocks 9 --task jenga_tower_bimanual     # every recorded real rollout of a task
+scripts/sim_fidelity.py --blocks 9 --check <launch id>             # is the measurement itself sound?
+scripts/sim_fidelity.py --blocks 9 --check-start 8                 # is the start reconstruction?
 ```
 
+`--blocks` is how many blocks the task has. No recording says, so it has no
+default.
+
 Each launch gets a folder under `outputs/sim-fidelity/<launch>/`: `report.json`,
-`looks/NN.png` (the table from above at each look: real, simulated, and in red
-where they differ; `NN_put_right.png` after the simulated blocks were put
-right), `sim.npz` (the simulated arms and jaws, sample for sample) and
-`table.log`. Run it while no rollout is in progress: a launch takes one core
-for about half as long as the rollout lasted.
+`start.png` (the start picture with the blocks made out in it drawn on, and in
+red the wood no block accounts for), `looks/NN.png` (the table from above at
+each look: real, simulated, and in red where they differ; `NN_put_right.png`
+after the simulated blocks were put right), `sim.npz` (the simulated arms and
+jaws, sample for sample) and `table.log`. Run it while no rollout is in
+progress: a launch takes one core for about as long as the rollout lasted.
 
 ## What is measured
 
 The recording's commands (`command/<side>/q_d`, `cmd/<side>/gripper`) are read
 at 100 Hz and played to a simulated table whose arms start at the recorded
-joints and whose blocks are the ones found in the recording's first depth
-picture. The rollout is cut into **spans** where the recording itself marks
+joints and whose blocks are the ones made out in the recording's start picture
+(below). The rollout is cut into **spans** where the recording itself marks
 them: a **grasp** runs from the command that starts a jaw closing to the jaw
 at rest after the command that opens it again, and a **move** is what lies
 between two grasps. A jaw that never moves (a hand stuck shut) makes no
@@ -35,25 +40,49 @@ grasps. For each span the report has:
 | `same_outcome` (grasps) | `gripped` and `kept` are the same in both |
 | `table` | the area where the two tables' heights seen from above differ by more than half a block's thickness, in blocks: once the simulated blocks were put right at the span's start (`apart_before_blocks`) and as the simulation left them at its end (`apart_after_blocks`); and the blocks that had to be put right after it (`drifted`: how many, the furthest in mm, and how many could not be judged because an arm stood over them) |
 
+## The start, and putting right
+
+**The start** is the last picture before an arm first moves (until then people
+may still be setting blocks out). `real2sim/blocks_from_depth.py` makes the
+blocks out in it whatever way up they lie: it cuts the depth picture into flat
+faces, lets every face propose the boxes it could be a face of, and takes
+boxes one at a time, each the one that accounts for the most of the picture
+not yet accounted for. A box may not stand where the camera saw something
+further away through it, nor inside the table or another box. Blocks lying
+flush against each other show the depth one face: the colour picture's thin
+dark lines between them (seams) tell them apart. The report's `start` says how
+many of `--blocks` were placed, how much of the wood in the picture they
+account for, and for each block how much of it was seen and how well it fits.
+A block the picture does not show (wholly behind others) waits flat at a far
+corner of the simulated table, past the camera's picture and the arms' reach,
+until a later look shows it (`came_to_light`).
+
 **Putting right.** So that one span's difference does not spoil the next, at
 every look (where each span starts and ends, and halfway through each move)
-the blocks the recording shows at rest are paired with the simulated ones, and
-a simulated block more than 5 mm or 3° from its pair is moved there. How far
-it had drifted since the last look is the span's `drifted`. `--no-sync`
-(`measure(sync=False)`) leaves the blocks to the simulation from the first
-look on.
+the real picture is read knowing where the simulation has each block. A block
+the picture still shows there stays; what else it shows is paired with the
+simulated blocks it does not show where they are. A simulated block more than
+5 mm or 3° from where the picture has it is moved there, and how far it had
+drifted since the last look is the span's `drifted`. A simulated block behind
+something, or with an arm over it, stays. `--no-sync` (`measure(sync=False)`)
+leaves the blocks to the simulation from the first look on.
+
+`summary.start_at_rest` is the first look's own drift: how many simulated
+blocks moved, and how far, in the seconds before any arm did.
 
 ## What it cannot see
 
-- **Blocks the camera does not make out**: leaning, in a heap, side by side
-  with no gap (a finished layer), or under an arm. Later in a rollout they
-  stay where the simulation has them. At the start they are missing from the
-  simulated table altogether: `start.wood_not_placed_blocks` says how much
-  wood the first look had that was not placed, and from half a block up the
-  grasp outcomes and table numbers of that rollout say little about the
-  simulator (the arm and jaw numbers still do). Of the 21 tower rollouts
-  recorded up to 2026-12-22, one starts from blocks lying apart and is placed
-  in full; the other 20 start from a heap.
+- **A reconstructed heap does not always rest.** Real blocks leaning on each
+  other stay put; placed in the simulation where the picture shows them, some
+  slide or tip within seconds, are put right at the next look, and slide
+  again. Raising the wood's friction does not stop it (tried at 0.6 and 1.0
+  against the simulator's 0.3 on four heaps), so it is the reconstruction: a
+  leaning block placed a millimetre or two off its support, or resting on a
+  block that was not seen. `start_at_rest` says how much, and in such a
+  rollout the spans' `drifted` counts that settling too.
+- **Blocks behind others** are not placed until a look shows them, and
+  **blocks flush in one slab** can be read running the other way where the
+  colour picture shows no seam (always so in the simulator's own pictures).
 - **Contact at the wrist.** On the CPU engine the simulated wrench holds the
   arm's own dynamics only, so forces are compared at the jaw alone.
 - **Pushes with a closed or stuck hand** have no command to mark them: they
@@ -63,6 +92,9 @@ look on.
   only differences of half a block's thickness.
 - **No spread yet.** One replay per rollout: the report does not say how much
   of a difference the uncertainty of the starting poses alone would make.
+- The table in the simulation is the parameters file's 1.6 m by 0.96 m. Where
+  the real table's edge is in the picture (it stood further back on
+  2026-12-18) the simulation has table and the recording has floor.
 - The task's parameters file is read as it is now; `sim.parameters_as_run`
   says whether it is still the file the launch ran with.
 
@@ -74,3 +106,11 @@ same world every number must be zero, and in a world that is wrong on purpose
 (`--wrong pad_friction=0.02`, the values of `dfc_sim_world.world.PHYSICS`) it
 must not be. `tests/test_sim_fidelity.py` holds the same check on a short
 pick-and-set-down.
+
+`--check-start N` has the simulator knock over N towers, so that every block's
+pose is known, reads each heap's depth picture and counts the blocks placed
+within 5 mm and 3° of where they are, then leaves the reconstructed heap alone
+for 3 s to see whether it rests. On 2026-12-23: 61 of 72 blocks on 8 heaps.
+The misses are blocks of a flush slab read running the other way (the
+simulator's picture has no seams) and blocks mostly behind others; the five
+heaps placed in full all rested (nothing moved more than 5 mm).

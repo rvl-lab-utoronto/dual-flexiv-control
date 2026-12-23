@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from dual_flexiv_control import rig_interface
-from dual_flexiv_control.real2sim import fidelity, tower_world
+from dual_flexiv_control.real2sim import blocks_from_depth, fidelity, tower_world
 from dual_flexiv_control.real2sim.fidelity import CELL_M, Look, Trace
 
 try:
@@ -45,6 +45,29 @@ def table_from_above(blocks, hidden=None):
     if hidden is not None:
         top[hidden(xy)] = np.nan
     return top
+
+
+def flat(x, y, yaw, layer=0):
+    """A block lying flat, as ``x y z`` and ``w x y z``."""
+    return [x, y, .03 * (layer + .5), float(np.cos(yaw / 2)), 0., 0., float(np.sin(yaw / 2))]
+
+
+def depth_picture(blocks):
+    """What the static camera's depth would be of a bare table with these blocks on it, exactly."""
+    view = blocks_from_depth.View(PARAMETERS, np.ones((720, 1280)), stride=1)
+    depth = np.where(view.rays[..., 2] < 0, -view.o[2] / view.rays[..., 2], np.nan)
+    on_table = np.abs(view.o[:2] + view.rays[..., :2] * depth[..., None]) < HALF
+    depth[~on_table.all(-1)] = np.nan
+    for block in blocks:
+        part, shown = view.cast(np.array(block[:3]), blocks_from_depth.rotation(block[3:7]))
+        depth[part] = np.fmin(depth[part], shown)
+    return depth
+
+
+def off(found, block):
+    """How far the nearest block found is from ``block``, in metres and radians."""
+    near = min(found, key=lambda other: np.linalg.norm(np.subtract(other[:3], block[:3])))
+    return float(np.linalg.norm(np.subtract(near[:3], block[:3]))), blocks_from_depth.turned(near, block)
 
 
 def trace(seconds=4., grip=()):
@@ -85,26 +108,44 @@ def test_a_jaw_that_never_moves_makes_no_grasp_and_a_grasp_cut_off_by_the_record
     assert cut[-1]["kind"] == "grasp" and cut[-1]["open_ended"] and cut[-1]["end"] == 299
 
 
-def test_blocks_are_found_flat_stacked_touching_and_cut_off_by_the_edge_of_the_picture():
-    placed = [(-.2, -.1, .3, 0), (.0, .0, -.6, 0), (.0, .0, -.6 + np.pi / 2, 1),   # one across another
-              (.2, -.2, 1.2, 0), (.2 + .051 * np.cos(1.2 + np.pi / 2), -.2 + .051 * np.sin(1.2 + np.pi / 2), 1.2, 0),
-              (.3, .1, .1, 0)]
-    # The camera's picture ends in a slanted line across the last block.
-    top = table_from_above(placed, hidden=lambda xy: xy[..., 0] + .3 * xy[..., 1] > .36)
-    found, report = fidelity.find_blocks(PARAMETERS, top)
-    assert report["table_level_mm"] == pytest.approx(2., abs=.1) and report["blocks"] == 6
-    for x, y, yaw, layer in placed:
-        near = min(found, key=lambda block: np.hypot(block[0] - x, block[1] - y) + abs(block[2] - .03 * (layer + .5)))
-        assert np.hypot(near[0] - x, near[1] - y) < .004 and near[2] == pytest.approx(.03 * (layer + .5))
-        axis = fidelity._long_axis(near)
-        assert abs(axis @ [np.cos(yaw), np.sin(yaw), 0.]) > np.cos(np.radians(2.))
+def test_blocks_are_made_out_flat_stacked_across_on_their_side_and_leaning():
+    lean = blocks_from_depth._twist([.25, 0., 0.]) @ blocks_from_depth.rotation(flat(0, 0, np.pi / 2)[3:])
+    placed = [flat(-.2, -.1, .3), flat(.0, -.05, -.6), flat(.0, -.05, -.6 + np.pi / 2, layer=1),   # one across another
+              [.2, -.2, .025, *blocks_from_depth.quaternion(blocks_from_depth._twist([np.pi / 2, 0, 0]))],  # on its side
+              [.25, .0, float((np.abs(lean[2]) * [.075, .025, .015]).sum()), *blocks_from_depth.quaternion(lean)]]
+    found, report = blocks_from_depth.reconstruct(PARAMETERS, depth_picture(placed), count=9)
+    assert report["blocks"] == len(placed) and report["wood_accounted_for"] > .99
+    for block in placed:
+        apart, turn = off(found, block)
+        assert apart < .003 and turn < np.radians(2.)
 
 
-def test_wood_that_is_no_block_at_rest_is_left_out_and_counted():
-    top = table_from_above([(-.2, .0, 0., 0)])
-    top[500:540, 100:140] = .02 + .002           # a lump 80 mm square and 20 mm high
-    found, report = fidelity.find_blocks(PARAMETERS, top)
-    assert len(found) == 1 and report["wood_not_placed_blocks"] == pytest.approx(.08 * .08 / (.15 * .05), abs=.1)
+def test_wood_that_is_no_block_is_left_out_and_counted_and_an_arm_is_not_looked_at():
+    depth = depth_picture([flat(-.2, .0, 0.)])
+    view = blocks_from_depth.View(PARAMETERS, depth, stride=1)
+    lump = (np.linalg.norm(view.points[..., :2] - [.1, -.1], axis=-1) < .05) & np.isfinite(depth)
+    depth[lump] -= .02 / np.abs(view.rays[..., 2][lump])            # a round lump 100 mm across, 20 mm high
+    found, report = blocks_from_depth.reconstruct(PARAMETERS, depth)
+    assert len(found) == 1 and report["wood_accounted_for"] < .7 and report["wood_not_placed_blocks"] > .5
+    found, report = blocks_from_depth.reconstruct(PARAMETERS, depth, ignore=lump)
+    assert len(found) == 1 and report["wood_accounted_for"] > .99
+
+
+def test_blocks_lying_flush_are_told_apart_by_the_seams_the_colour_picture_shows_or_by_where_they_were():
+    slab = [flat(.0, -.1 + .05 * row, 0.) for row in (-1, 0, 1)]     # three side by side: one face 150 mm square
+    depth = depth_picture(slab)
+    view = blocks_from_depth.View(PARAMETERS, depth, stride=1)
+    colour = np.full((*depth.shape, 3), 90, dtype=np.uint8)
+    colour[view.wood] = 200
+    on_top = view.wood & (np.abs(view.points[..., 2] - .03) < .001)
+    for seam in (-.125, -.075):
+        colour[on_top & (np.abs(view.points[..., 1] - seam) < .0008)] = 60
+    found, report = blocks_from_depth.reconstruct(PARAMETERS, depth, colour=colour, count=9)
+    assert report["blocks"] == 3 and all(off(found, block)[0] < .004 and off(found, block)[1] < np.radians(3.) for block in slab)
+    # The same slab with no colour picture, read knowing where the blocks were: they still are.
+    found, report = blocks_from_depth.reconstruct(PARAMETERS, depth, expected=slab + [flat(.3, .1, 0.)])
+    assert [row["was"] for row in report["each"]] == [0, 1, 2]
+    assert all(off(found, block)[0] < .004 and off(found, block)[1] < np.radians(3.) for block in slab)
 
 
 def test_a_block_somewhere_else_counts_as_one_block_out_of_place_and_an_arm_hides_what_is_under_it():
@@ -118,18 +159,23 @@ def test_a_block_somewhere_else_counts_as_one_block_out_of_place_and_an_arm_hide
     assert hidden["blocks"] == pytest.approx(.5, abs=.05)              # only the real one still shows
 
 
-def test_putting_right_moves_the_block_that_drifted_and_leaves_the_rest_and_what_is_under_an_arm():
-    real = Look(0., table_from_above([(-.2, .0, 0., 0), (.1, .1, .5, 0), (.3, -.2, 1., 0)]))
-    blocks = [[-.2, .001, .015, 1., 0., 0., 0.],                       # a millimetre off: where it should be
-              [.13, .1, .015, *fidelity._quat(.5, "flat")],            # 30 mm off
-              [.3, -.17, .015, *fidelity._quat(1., "flat")]]            # 30 mm off, under an arm
+def test_putting_right_moves_the_block_that_drifted_brings_one_to_light_and_leaves_what_is_under_an_arm():
+    shown = [flat(-.2, .0, 0.), flat(.1, .1, .5), flat(.2, -.1, 1.), flat(-.05, -.2, 2.)]
+    depth = depth_picture(shown)
+    real = Look(0., fidelity.heights(PARAMETERS, depth), picture=lambda: (depth, None))
+    blocks = [flat(-.2, .001, 0.),                       # a millimetre off: where it should be
+              flat(.13, .1, .5),                         # 30 mm off
+              flat(.2, -.13, 1.),                        # 30 mm off, under an arm
+              fidelity.parking(PARAMETERS, 3)]           # not seen until now
     arm = np.zeros(real.heights.shape, dtype=bool)
-    at = np.floor((np.array([.3, -.17]) + HALF) / CELL_M).astype(int)
+    at = np.floor((np.array([.2, -.13]) + HALF) / CELL_M).astype(int)
     arm[at[0] - 5:at[0] + 5, at[1] - 5:at[1] + 5] = True
     moved, report = fidelity.put_right(PARAMETERS, real, Look(0., real.heights, arm=arm, blocks=blocks))
-    assert report == {"made_out": 3, "of": 3, "moved": 1, "off_mm": [pytest.approx(30., abs=3.)], "under_arm": 1}
+    assert {key: report[key] for key in ("made_out", "of", "moved", "under_arm", "came_to_light")} == {
+        "made_out": 4, "of": 4, "moved": 1, "under_arm": 1, "came_to_light": 1}
+    assert report["off_mm"] == [pytest.approx(30., abs=3.)]
     assert moved[0] == blocks[0] and moved[2] == blocks[2]
-    assert moved[1][0] == pytest.approx(.1, abs=.003) and moved[1][1] == pytest.approx(.1, abs=.003)
+    assert off([moved[1]], shown[1])[0] < .003 and off([moved[3]], shown[3])[0] < .003
 
 
 def test_what_a_jaw_holds_is_read_from_the_width_it_stops_at():
@@ -177,7 +223,7 @@ def test_a_replay_measured_against_itself_is_the_same_and_against_slippery_pads_
     base = tower_world.bases(PARAMETERS)["right"]
     start = np.array(tower_world.START_Q["right"])
     hand = base @ kin.fk(start, tool=tool)
-    block = [float(hand[0, 3]), float(hand[1, 3]), .015, *fidelity._quat(float(np.arctan2(hand[1, 1], hand[0, 1])), "flat")]
+    block = flat(float(hand[0, 3]), float(hand[1, 3]), float(np.arctan2(hand[1, 1], hand[0, 1])))
 
     def at(height, seed):
         goal = hand.copy()
@@ -201,7 +247,7 @@ def test_a_replay_measured_against_itself_is_the_same_and_against_slippery_pads_
                   {"left": np.zeros((n, 3)), "right": np.stack([np.where(np.array(grip) > .5, .05, .1)] * 3, axis=1)})
     spans = fidelity.segments(asked)
     times = fidelity.look_times(asked, spans)
-    truth = fidelity.replay(asked, interface, PARAMETERS, [block], times=times)
+    truth = fidelity.replay(asked, interface, PARAMETERS, [block], times=times, pictures=True)
     assert fidelity._between(PARAMETERS, truth.gripper["right"][spans[1]["release"] - 1, 0]) == "width"
     spans = fidelity.segments(truth)
     again = fidelity.replay(asked, interface, PARAMETERS, [block], times=times, looks=truth.looks)
@@ -218,3 +264,24 @@ def test_a_replay_measured_against_itself_is_the_same_and_against_slippery_pads_
     assert not grasp["same_outcome"] and report["summary"]["grasps_same_outcome"] == 0
     with pytest.raises(RuntimeError, match="no physics value"):
         fidelity.replay(asked, interface, PARAMETERS, [block], physics={"gravity": 1.})
+
+
+@needs_simulator
+def test_a_block_put_somewhere_shows_there_at_once_in_the_picture_and_when_read_back(interface):
+    from dual_flexiv_control.real2sim.table_backend import TableBackend
+
+    arms = {side: {"side": side, "q": list(tower_world.START_Q[side]), "jaw": False} for side in ("left", "right")}
+    backend = TableBackend(interface, PARAMETERS, [fidelity.parking(PARAMETERS, 0)], sides=list(arms), rate_hz=RATE,
+                           device="cpu", arms=arms, wrists={})
+    try:
+        backend.serve({"op": "start"})
+        depth, _ = backend.static_depth()
+        assert not tower_world.block_masks(PARAMETERS, backend.blocks, depth).any()     # waiting: out of the picture
+        for block in (flat(-.1, -.1, .4), flat(.1, .0, 1.2)):
+            backend.place([block])
+            depth, _ = backend.static_depth()                  # no step in between
+            assert np.allclose(backend.blocks[0], block, atol=1e-5)
+            found, _ = blocks_from_depth.reconstruct(PARAMETERS, depth, count=1)
+            assert len(found) == 1 and off(found, block)[0] < .003
+    finally:
+        backend.close()

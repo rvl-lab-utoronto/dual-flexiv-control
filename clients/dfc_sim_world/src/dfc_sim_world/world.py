@@ -335,6 +335,15 @@ class World:
                 qd[self._block_qd[i]:self._block_qd[i] + 6] = 0.
             state.joint_q.assign(q)
             state.joint_qd.assign(qd)
+            # A block's body is its joint, and the body poses are what is drawn and read back
+            # (:attr:`blocks`): without this they stay where the last step left them until the next one.
+            body, speed = state.body_q.numpy(), state.body_qd.numpy()
+            for i, pose in enumerate(poses):
+                at, quat = _block(pose)
+                body[self._bodies[i]] = (*at, *quat)
+                speed[self._bodies[i]] = 0.
+            state.body_q.assign(body)
+            state.body_qd.assign(speed)
 
     # Stepping ------------------------------------------------------------
 

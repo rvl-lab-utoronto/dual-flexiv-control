@@ -1,13 +1,15 @@
 """Measure the simulated table against one recorded real rollout. No agent, no rig access.
 
-    scripts/sim_fidelity.py --launch <id>
+    scripts/sim_fidelity.py --launch <id> --blocks <how many>
 
 reads the launch's committed recording (what each arm and jaw was told at 200 Hz, what they did,
-the static camera's depth), places the blocks of its first depth picture on a simulated table,
-plays the recorded commands to it and writes, span by span, how the two differ
-(``dual_flexiv_control.real2sim.fidelity`` says what is compared and how). One folder per launch:
+the static camera's depth and colour), places the blocks its last picture before an arm moves
+shows on a simulated table, plays the recorded commands to it and writes, span by span, how the
+two differ (``dual_flexiv_control.real2sim.fidelity`` says what is compared and how). One folder
+per launch:
 
     <out>/<launch>/report.json     the comparison, and what it was made from
+    <out>/<launch>/start.png       the start picture with the blocks made out in it drawn on (red: wood no block accounts for)
     <out>/<launch>/looks/NN.png    each look at the table from above: real, simulated, where they differ
     <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
 
@@ -119,13 +121,20 @@ def real_looks(streams, parameters: dict, start_ns: int, times) -> tuple[list, f
     if not rows:
         raise ValueError("the recording has no depth picture of the table")
     stamps = np.array([row["timestamp_ns"] for row in rows], dtype=float)
+    colour = next((name for name in streams.catalog()["cameras"] if name.endswith("static_left")), None)
+
+    def picture(frame):
+        """The depth picture in metres (nan where there is none) and the colour picture of one frame."""
+        mm, _ = streams.depth_mm(DEPTH, frame)
+        return np.where(mm > 0, mm / 1000., np.nan), None if colour is None else streams.rgb(colour, frame)
+
     looks, worst = [], 0.
     for t in times:
         at = int(np.abs(stamps - (start_ns + t * 1e9)).argmin())
         worst = max(worst, abs(stamps[at] - (start_ns + t * 1e9)) / 1e9)
-        mm, _ = streams.depth_mm(DEPTH, rows[at]["frame_index"])
-        depth = np.where(mm > 0, mm / 1000., np.nan)
-        looks.append(fidelity.Look(float(t), fidelity.heights(parameters, depth)))
+        frame = rows[at]["frame_index"]
+        looks.append(fidelity.Look(float(t), fidelity.heights(parameters, picture(frame)[0]),
+                                   picture=lambda frame=frame: picture(frame)))
     return looks, worst
 
 
@@ -150,16 +159,17 @@ def picture(parameters: dict, real, sim) -> np.ndarray:
     return np.ascontiguousarray(strip.transpose(1, 0, 2)[::-1])
 
 
-def measure(launch: str, *, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
+def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
             physics: dict | None = None, seconds: float | None = None, sync: bool = True,
             say=lambda text: None) -> dict:
     """Measure one launch and write its folder. Returns the report.
 
-    ``sync`` false leaves the simulated blocks wherever the simulation takes them from the first
-    look on, instead of putting them right at every look."""
+    ``blocks`` is how many blocks the task has. ``sync`` false leaves the simulated blocks wherever
+    the simulation takes them from the first look on, instead of putting them right at every look."""
     import cv2
 
     from dual_flexiv_control import rig_interface
+    from dual_flexiv_control.real2sim import blocks_from_depth
 
     began = time.monotonic()
     where = find(datasets, runtime, launch)
@@ -173,16 +183,19 @@ def measure(launch: str, *, runtime, datasets, out, rig: str = "bimanual", devic
     spans = fidelity.segments(real)
     times = fidelity.look_times(real, spans)
     real.looks, off = real_looks(streams, parameters, start_ns, times)
-    blocks, start = fidelity.find_blocks(parameters, real.looks[0].heights)
-    say(f"{launch[:8]}: {real.n / RATE_HZ:.0f} s, {sum(span['kind'] == 'grasp' for span in spans)} grasps, "
-        f"{start['blocks']} blocks placed ({start['wood_not_placed_blocks']} more not made out)")
+    say(f"{launch[:8]}: {real.n / RATE_HZ:.0f} s, {sum(span['kind'] == 'grasp' for span in spans)} grasps")
     folder = Path(out) / launch
     (folder / "looks").mkdir(parents=True, exist_ok=True)
+    for stale in (folder / "looks").glob("*.png"):
+        stale.unlink()
     with open(folder / "table.log", "wb") as log:
-        sim = fidelity.replay(real, interface, parameters, blocks, times=times, looks=real.looks if sync else (),
-                              device=device, physics=physics,
+        sim = fidelity.replay(real, interface, parameters, count=int(blocks), start=real.looks[0], times=times,
+                              looks=real.looks if sync else (), device=device, physics=physics,
                               log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
                               if done % 20000 == 0 else None)
+    start = sim.start
+    cv2.imwrite(str(folder / "start.png"),
+                blocks_from_depth.picture(parameters, real.looks[0].picture()[0], start["poses"]))
     result = fidelity.compare(parameters, real, sim, spans)
     for index, (a, b) in enumerate(zip(real.looks, sim.looks)):
         cv2.imwrite(str(folder / "looks" / f"{index:02d}.png"), picture(parameters, a, b))
@@ -220,10 +233,15 @@ def lines(report: dict) -> list:
     s = report["summary"]
     out = [f"{report['launch'][:8]}  {report['recording']['seconds']:.0f} s  "
            f"grasps with the same outcome: {s['grasps_same_outcome']} of {s['grasps']}"]
-    if report["start"]["wood_not_placed_blocks"] >= .5:
-        out.append(f"  START NOT RECONSTRUCTED: {report['start']['blocks']} blocks placed, about "
-                   f"{report['start']['wood_not_placed_blocks']} more not made out (a heap, leaning blocks). The "
-                   f"simulated table lacks them, so grasp outcomes and the table numbers below say little here")
+    start = report["start"]
+    out.append(f"  start: {start['blocks']} of {start['of']} blocks placed, {100 * start['wood_accounted_for']:.0f}% of "
+               f"the wood in the picture accounted for"
+               + ("" if start["blocks"] == start["of"] else
+                  f" (the other {start['of'] - start['blocks']} wait until a look shows them)"))
+    rest = s.get("start_at_rest")
+    if rest and rest["blocks_moved"]:
+        out.append(f"  the start did not rest: in the {rest['after_s']:.0f} s before an arm moved, {rest['blocks_moved']} "
+                   f"simulated blocks moved on their own, the furthest {rest['furthest_mm']} mm")
     for side, arm in s["arm"].items():
         behind = arm["behind_targets_ms"]
         out.append(f"  {side} arm: tool point apart {arm['tool_apart_rms_mm']} mm (worst {arm['tool_apart_max_mm']}), "
