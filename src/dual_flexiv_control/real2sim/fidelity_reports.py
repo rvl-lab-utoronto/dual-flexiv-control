@@ -59,20 +59,24 @@ def bodies(runtime, launch: str) -> Path | None:
 
 
 def video(report: dict) -> dict | None:
-    """The recording's own video of a measured launch: its file, and the second in it that the
-    report's time zero falls on. None where the report names none, or the file is no longer there."""
+    """The recording's own video of a measured launch: its file, and ``offsets``, how far a second in
+    the file is ahead of the report's time (``[from this second in the file, by this much]``, in
+    order; more than one where the recorder stalled). None where the report names none, or the file
+    is no longer there."""
     recording = report.get("recording") or {}
     named = recording.get("video") or {}
     try:
         path, dataset = Path(named["path"]), Path(recording["dataset"])
-        at = float(named["at_trace_start_s"])
+        offsets = [[float(at), float(by)] for at, by in named.get("offsets") or [[0., named["at_trace_start_s"]]]]
     except (KeyError, TypeError, ValueError):
+        return None
+    if not offsets or any(later[0] <= earlier[0] for earlier, later in zip(offsets, offsets[1:])):
         return None
     # Only a video inside the dataset the report itself was measured from.
     if path.suffix != ".mp4" or not path.is_absolute() or ".." in path.parts \
             or not path.is_relative_to(dataset / "videos") or not path.is_file():
         return None
-    return {"path": path, "at_trace_start_s": at}
+    return {"path": path, "offsets": offsets}
 
 
 def _middle(values):

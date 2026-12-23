@@ -20,9 +20,23 @@
     return S.data && S.data.video && v && !v.error && v.readyState > 0 ? v : null;
   }
 
+  // The video's seconds are ahead of the rollout's by an offset that steps where the recorder stalled:
+  // `offsets` is [from this second of the video, by this much], in order.
+  function rolloutTime(videoTime) {
+    let by = S.data.video.offsets[0][1];
+    for (const [from, offset] of S.data.video.offsets) { if (videoTime >= from) by = offset; else break; }
+    return videoTime - by;
+  }
+
+  function videoTime(t) {
+    const offsets = S.data.video.offsets;
+    for (let i = offsets.length - 1; i > 0; i--) if (t + offsets[i][1] >= offsets[i][0]) return t + offsets[i][1];
+    return t + offsets[0][1];
+  }
+
   function now() {
     const v = video();
-    return v ? clamp(v.currentTime - S.data.video.at) : S.t;
+    return v ? clamp(rolloutTime(v.currentTime)) : S.t;
   }
 
   function spanAt(t) {
@@ -47,7 +61,7 @@
   function seek(t) {
     S.t = clamp(t);
     const v = video();
-    if (v) v.currentTime = S.t + S.data.video.at;
+    if (v) v.currentTime = videoTime(S.t);
     S.sentT = null;  // tell the simulator at once
   }
 

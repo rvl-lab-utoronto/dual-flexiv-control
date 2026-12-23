@@ -38,6 +38,8 @@ DEPTH = "cam/static/depth"
 # How often the replay keeps every simulated body's pose, for the simulator's viewer to show it beside
 # the recording's video (which is 15 frames a second).
 BODIES_HZ = 30.
+# A recording's video falls this far behind its own clock before the report notes the new offset.
+VIDEO_STEP_S = .02
 
 
 def find(datasets, runtime, launch: str) -> dict:
@@ -143,9 +145,14 @@ def real_looks(streams, parameters: dict, start_ns: int, times) -> tuple[list, f
 
 
 def video(streams, start_ns: int) -> dict | None:
-    """The static camera's colour video of the recording: its file, and the second in it that the
-    trace's first sample falls on. Frames are evenly spaced in the file; ``uneven_s`` is the furthest
-    any was recorded from where that puts it."""
+    """The static camera's colour video of the recording: its file, and how its seconds map to the trace's.
+
+    Frames are evenly spaced in the file but were not always recorded evenly: where the recorder
+    stalled, everything after is later than its place in the file says. ``offsets`` is
+    ``[second in the file, that second minus the trace's second]``, one entry from each point where
+    the difference has changed by more than ``VIDEO_STEP_S``; ``at_trace_start_s`` is the first.
+    ``uneven_s`` is the furthest any frame was recorded from an even spacing.
+    """
     from .reflection_streams import _asset
 
     camera = next((name for name in streams.catalog()["cameras"] if name.endswith("static_left")), None)
@@ -154,9 +161,15 @@ def video(streams, start_ns: int) -> dict | None:
     path = streams._file(_asset(streams.root, streams._info, streams._row, camera))
     begins = float(streams._row[f"videos/{camera}/from_timestamp"])
     ticks = np.array(streams._ticks, dtype=float)              # when each frame of the episode was recorded
+    in_file = begins + np.arange(len(ticks)) / streams.fps
+    ahead = in_file - (ticks - start_ns) / 1e9
+    offsets = [[round(begins, 3), round(float(ahead[0]), 3)]]
+    for at, offset in zip(in_file[1:], ahead[1:]):
+        if abs(offset - offsets[-1][1]) > VIDEO_STEP_S:
+            offsets.append([round(float(at), 3), round(float(offset), 3)])
     even = ticks[0] + np.arange(len(ticks)) * 1e9 / streams.fps
     return {"path": str(path), "camera": camera, "fps": streams.fps,
-            "at_trace_start_s": round(begins + (start_ns - ticks[0]) / 1e9, 3),
+            "at_trace_start_s": offsets[0][1], "offsets": offsets,
             "seconds": round(len(ticks) / streams.fps, 3), "begins_s": round(begins, 3),
             "uneven_s": round(float(np.abs(ticks - even).max()) / 1e9, 3)}
 

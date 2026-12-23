@@ -38,7 +38,8 @@ def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=Tru
     report = {
         "launch": launch, "profile": TASK, "measured_at": started + 5000., "blocks_put_right": "at every look",
         "recording": {"started": started, "seconds": t, "dataset": str(dataset),
-                      "video": {"path": str(clip), "at_trace_start_s": 12.5} if video else None},
+                      "video": {"path": str(clip), "at_trace_start_s": 12.5,
+                                "offsets": [[12., 12.5], [40., 12.28]]} if video else None},
         "start": {"blocks": 8, "of": 9, "wood_accounted_for": .97},
         "summary": {
             "spans": len(spans), "grasps": len(grasps), "grasps_same_outcome": sum(row["same_outcome"] for row in grasps),
@@ -70,8 +71,13 @@ def test_the_store_reads_only_whole_reports_and_only_a_video_of_the_dataset_meas
     assert fidelity_reports.read(tmp_path, A)["launch"] == A and fidelity_reports.read(tmp_path, B) is None
     assert fidelity_reports.bodies(tmp_path, A).name == "bodies.npz"
     assert fidelity_reports.bodies(tmp_path, B) is None and fidelity_reports.bodies(tmp_path, "../" + A) is None
-    assert fidelity_reports.video(report) == {"path": tmp_path / "datasets/tower/videos/static_left/aaaa.mp4",
-                                              "at_trace_start_s": 12.5}
+    clip = tmp_path / "datasets/tower/videos/static_left/aaaa.mp4"
+    assert fidelity_reports.video(report) == {"path": clip, "offsets": [[12., 12.5], [40., 12.28]]}
+    # A report from before the recorder's stalls were noted has the one offset; steps out of order are not played.
+    before = {"recording": {**report["recording"], "video": {"path": str(clip), "at_trace_start_s": 3.}}}
+    assert fidelity_reports.video(before) == {"path": clip, "offsets": [[0., 3.]]}
+    before["recording"]["video"]["offsets"] = [[40., 3.], [12., 2.8]]
+    assert fidelity_reports.video(before) is None
     (tmp_path / "secret.mp4").write_bytes(b"no")
     for path in (tmp_path / "secret.mp4", tmp_path / "datasets/tower/videos/../../../secret.mp4",
                  tmp_path / "datasets/tower/videos/static_left/gone.mp4", tmp_path / "datasets/tower/meta.json"):
@@ -143,7 +149,7 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             assert view.older.enabled and not view.newer.enabled and view.replay_note.text == ""
             shown = data()
             assert shown["launch"] == B and shown["seconds"] == 28. and shown["sim"] is True
-            assert shown["video"]["src"].startswith(f"{cap_sim.MEDIA}/{B}/real.mp4?v=") and shown["video"]["at"] == 12.5
+            assert shown["video"]["src"].startswith(f"{cap_sim.MEDIA}/{B}/real.mp4?v=") and shown["video"]["offsets"] == [[12., 12.5], [40., 12.28]]
             assert [span["kind"] for span in shown["spans"]] == ["is-move", "is-same"]
 
             # The player tells of the moment it shows; the viewer's side reads which recording and when.

@@ -57,7 +57,11 @@ The table's own buttons still work: **Randomize scene** or **Simulate
 rollout** takes the table back until the player is moved again, a running
 rollout is never interrupted, and the table goes back to its own scene 3 s
 after the tab is left. The video is read straight from the dataset (its path
-and time offset are in the report under `recording.video`); nothing is copied.
+is in the report under `recording.video`); nothing is copied. The same entry's
+`offsets` say how far the video's seconds are ahead of the rollout's: one
+number for most recordings, a second one from the point where the recorder
+stalled (three of the first 21 rollouts lose about 0.2 s that way), and the
+player follows them.
 
 A rollout measured before replays were recorded has no `bodies.npz`: its video
 and timeline play, the simulated table does not follow, and the page says so.

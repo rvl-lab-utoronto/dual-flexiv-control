@@ -117,7 +117,7 @@ def player_data(runtime: Path, report: dict) -> dict:
             "sim": fidelity_reports.bodies(runtime, report["launch"]) is not None,
             "video": None if video is None else {
                 "src": f"{MEDIA}/{report['launch']}/real.mp4?v={int(report['measured_at'])}",
-                "at": video["at_trace_start_s"]}}
+                "offsets": video["offsets"]}}
 
 
 def _replays(runtime: Path, cache: dict) -> list:

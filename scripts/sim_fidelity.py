@@ -229,12 +229,17 @@ def main(argv=None) -> int:
     reports = [report for report in (fidelity_reports.read(args.runtime, launch) for launch in measured) if report] \
         if args.out == fidelity_reports.folder(args.runtime) else []
     if len(reports) > 1:
-        totals = fidelity_reports.totals(reports)
-        held, grasps, blocks, rest = (totals[key] for key in ("grasps_that_held", "grasps", "start_blocks", "starts_at_rest"))
-        print(f"{totals['rollouts']} rollouts: {held['same']} of {held['of']} grasps of a block end the same in the "
-              f"simulator ({grasps['same']} of {grasps['of']} with the empty ones), {blocks['placed']} of {blocks['of']} "
-              f"blocks placed at the start, {rest['rested']} of {rest['of']} simulated starts stayed at rest", flush=True)
+        print(totals_line(reports), flush=True)
     return 1 if failed else 0
+
+
+def totals_line(reports: list) -> str:
+    """What a task's measured rollouts add up to, in one line."""
+    totals = fidelity_reports.totals(reports)
+    held, grasps, blocks, rest = (totals[key] for key in ("grasps_that_held", "grasps", "start_blocks", "starts_at_rest"))
+    return (f"{len(reports)} rollouts: {held['same']} of {held['of']} grasps of a block end the same in the "
+            f"simulator ({grasps['same']} of {grasps['of']} with the empty ones), {blocks['placed']} of {blocks['of']} "
+            f"blocks placed at the start, {rest['rested']} of {rest['of']} simulated starts stayed at rest")
 
 
 if __name__ == "__main__":
