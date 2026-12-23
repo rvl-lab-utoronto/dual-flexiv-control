@@ -260,6 +260,10 @@ def test_a_target_that_arrives_too_old_is_dropped_as_late_not_rejected(gw):
             if status.get("late") == 1 and status.get("rejected") == 1:
                 break
         assert (status["late"], status["rejected"], status["accepted"]) == (1, 1, 0)
+        assert status["max_late_ms"] > 0
+        event = status["late_events"][0]
+        assert event["where"] == "arrival" and event["age_ms"] > event["limit_ms"]
+        assert event["transit_ms"] > event["limit_ms"] and event["waited_ms"] < 5
     finally:
         ws.close()
 

@@ -125,7 +125,10 @@ class TargetWindow:
             if self._inactive() or not self._rows:
                 return None
             target = self._rows[0]
-            if self._refusal or self.gateway._drop_if_late(target.t_ns):
+            if self._refusal or self.gateway._drop_if_late(
+                    target.t_ns, "queue head", target.received_ns, queued=len(self._rows), checked=self._ready,
+                    max_check_ms=round(self._max_check_ms, 1), tick_ms=self._tick_ns / 1e6,
+                    overdue_ms=round((self.gateway._clock() - self._due_ns) / 1e6, 1) if self._due_ns else None):
                 self._discarded += len(self._rows)
                 self._rows.clear()
                 self._ready = 0

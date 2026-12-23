@@ -32,7 +32,8 @@ Service -> program
 ``status`` — periodically and whenever a target is rejected::
 
     {"type": "status", "t_ns": int, "accepted": int, "rejected": int,
-     "late": int, "last_reject": str | None, "controllers": {side: profile}}
+     "late": int, "max_late_ms": float, "last_reject": str | None, "controllers": {side: profile},
+     "late_events": [{"where": str, "age_ms": float, "transit_ms": float, "waited_ms": float, ...}]}
 
 ``end`` — the run is over (or the connection is refused); the socket closes::
 

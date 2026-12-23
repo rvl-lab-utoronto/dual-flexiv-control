@@ -56,6 +56,9 @@ from .workspace_gate import TargetRefusal
 
 log = logging.getLogger(__name__)
 
+#: How many late targets are described in full; the rest are only counted.
+_LATE_EVENTS = 8
+
 PROTOCOL_VERSION = 1
 
 HELLO = "hello"
@@ -263,6 +266,9 @@ class StreamGateway:
         self.rejected = 0
         self.late = 0
         self.max_late_ms = 0.0
+        #: The first late targets, each with where it was caught and how its age divides
+        #: between the way here and the wait in this process. Sent in every status.
+        self.late_events: list[dict] = []
         self.last_reject: str | None = None
 
     # -- lifecycle ----------------------------------------------------------------
@@ -368,7 +374,7 @@ class StreamGateway:
             if reason:
                 self._reject(reason)
                 return None
-        if self._drop_if_late(target.t_ns):
+        if self._drop_if_late(target.t_ns, "dispatch", target.received_ns):
             self._expired_seq = target.seq
             return None
         return target if not self.blocked else None
@@ -411,6 +417,9 @@ class StreamGateway:
             **({"controllers": self.controllers} if self.controllers else {}),
             "type": STATUS, "t_ns": int(self._clock()), "accepted": self.accepted,
             "rejected": self.rejected, "late": self.late, "last_reject": self.last_reject,
+            # How old the oldest dropped target was: 51 ms is jitter, half a second a stall.
+            "max_late_ms": round(self.max_late_ms, 1),
+            **({"late_events": list(self.late_events)} if self.late_events else {}),
         }
 
     def _send(self, ws, message: dict) -> None:
@@ -539,21 +548,31 @@ class StreamGateway:
         if report and client is not None:
             self._send(client, message)
 
-    def _drop_if_late(self, t_ns):
-        age_ms = (self._clock() - t_ns) / 1e6
+    def _drop_if_late(self, t_ns, where="arrival", received_ns=None, **detail):
+        now = self._clock()
+        age_ms = (now - t_ns) / 1e6
         if age_ms > self.max_age_ms:
             # Valid but too old to act on. Not the program's error to fix (it may
             # be this process that stalled), so it is counted apart from rejections.
+            event = {"where": where, "age_ms": round(age_ms, 1), "limit_ms": self.max_age_ms, "t_ns": int(t_ns)}
+            if received_ns is not None:
+                # The way here (sender, socket, this process reading it) against the wait in here.
+                event["transit_ms"] = round((received_ns - t_ns) / 1e6, 1)
+                event["waited_ms"] = round((now - received_ns) / 1e6, 1)
+            try:
+                event["load_1m"] = round(os.getloadavg()[0], 2)
+            except OSError:
+                pass
+            event.update(detail)
             with self._lock:
                 self.late += 1
                 self.max_late_ms = max(self.max_late_ms, age_ms)
-                first = self.late == 1
-            if first:
-                log.info(
-                    "dropped a policy target checked %.0f ms after it was sent "
-                    "(limit %.0f ms); further late targets are only counted",
-                    age_ms, self.max_age_ms,
-                )
+                kept = len(self.late_events) < _LATE_EVENTS
+                if kept:
+                    self.late_events.append(event)
+            if kept:
+                log.warning("dropped a late policy target: %s%s", event,
+                            "" if len(self.late_events) < _LATE_EVENTS else "; further late targets are only counted")
             return True
         return False
 
@@ -564,7 +583,7 @@ class StreamGateway:
             self._reject(parsed)
             return
         q, gripper, gripper_force, t_ns, controllers = parsed
-        if self._drop_if_late(t_ns):
+        if self._drop_if_late(t_ns, "arrival", now):
             return
         with self._lock:
             if self._ended:
@@ -573,7 +592,7 @@ class StreamGateway:
             previous = {side: self._reference[side][0] for side in q}
         if reason is None and self.workspace_gate is not None:
             reason = self._check_workspace(q, previous)
-            if reason is None and self._drop_if_late(t_ns):
+            if reason is None and self._drop_if_late(t_ns, "after the workspace check", now):
                 return
         with self._lock:
             if self._ended:
