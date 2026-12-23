@@ -17,6 +17,21 @@ def _cuboids(rows, prefix, maximum=64):
             for i, row in enumerate(check_boxes(rows, maximum))]
 
 
+def _placed(rows, world, shrink=0.):
+    """Box rows given in the arm's base frame, in the model's world frame, each side ``shrink`` smaller."""
+    from scipy.spatial.transform import Rotation
+
+    rows = np.array(rows, dtype=float)
+    if len(rows):
+        turn = Rotation.from_matrix(world[:3, :3])
+        rows[:, :3] = rows[:, :3] @ world[:3, :3].T + world[:3, 3]
+        rows[:, 3:7] = np.roll((turn * Rotation.from_quat(np.roll(rows[:, 3:7], -1, axis=1))).as_quat(), 1, axis=1)
+        rows[:, 7:] -= 2 * shrink
+        if np.any(rows[:, 7:] <= 0):
+            raise ToolError(f"a box thinner than {2e3 * shrink:.0f} mm cannot be planned with")
+    return rows
+
+
 def _numpy(tensor):
     return tensor.detach().cpu().numpy().copy()
 
@@ -35,6 +50,8 @@ class CuRoboBackend:
         from curobo.wrap.reacher.motion_gen import MotionGen, MotionGenConfig
 
         spec = json.loads(Path(model).read_text())
+        if "world_from_base" in spec:
+            raise ToolError("this model is rooted in the mount frame, for cuTAMP: cuRobo takes the base-frame one")
         self.side = spec["side"]
         config = MotionGenConfig.load_from_robot_config(
             {"robot_cfg": spec["robot_cfg"]}, WorldConfig(cuboid=[]),
@@ -155,11 +172,23 @@ class CuRoboBackend:
 
 
 class CuTAMPBackend:
+    #: cuTAMP covers each movable box with balls of this radius centred on its faces, so a box as it is
+    #: would reach that far past its own faces and count as colliding with whatever it rests on or
+    #: touches. Each movable box is handed over smaller by the radius and a little more, which makes
+    #: the balls' outside the box's own faces: blocks that lie on a table and against each other plan.
+    BALL = 0.005
+    REST = 0.0015
+
     def __init__(self, model):
         from cutamp.robots import robot_to_fns
         from cutamp import tamp_world
 
         self.spec = json.loads(Path(model).read_text())
+        if "world_from_base" not in self.spec:
+            # cuTAMP takes "up" to be its world's z axis: grasps come straight down it and things are
+            # set down level to it. An arm whose base is tilted needs a model rooted in a level frame.
+            raise ToolError("cuTAMP needs a model rooted in a level frame: scripts/build_rizon_curobo.py --level")
+        self.world = np.array(self.spec["world_from_base"], dtype=float)
         if not hasattr(tamp_world, "rizon_config"):
             raise ToolError("prepare the pinned cuTAMP checkout with scripts/enable_cutamp_rizon.py")
         robot_to_fns["rizon"] = {"container": self._container}
@@ -192,9 +221,9 @@ class CuTAMPBackend:
         if params["side"] != self.spec["side"] or type(params["motion"]) is not bool:
             raise ToolError("wrong arm or invalid motion flag")
         start = _finite(arrays["start"], (7,))
-        objects = _cuboids(arrays["objects"], "block", 6)
-        surfaces = _cuboids(arrays["surfaces"], "surface", 6)
-        static = surfaces + _cuboids(arrays["obstacles"], "obstacle", 32)
+        objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), self.world, self.BALL + self.REST), "block", 6)
+        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), self.world), "surface", 6)
+        static = surfaces + _cuboids(_placed(check_boxes(arrays["obstacles"], 32), self.world), "obstacle", 32)
         goals = arrays["goals"]
         if (goals.ndim != 2 or goals.shape[1] != 2 or not 1 <= len(goals) <= len(objects)
                 or goals.dtype.kind not in "iu" or len(set(goals[:, 0])) != len(goals)
@@ -204,7 +233,8 @@ class CuTAMPBackend:
         atoms.add(HandEmpty.ground())
         env = TAMPEnvironment("dfc", objects, static, {"Movable": objects, "Surface": surfaces},
                               frozenset(atoms))
-        cfg = TAMPConfiguration(robot="rizon", num_particles=_bounded(params["particles"], 512),
+        cfg = TAMPConfiguration(robot="rizon", coll_sphere_radius=self.BALL,
+                                num_particles=_bounded(params["particles"], 512),
                                 num_opt_steps=_bounded(params["steps"], 1000), num_initial_plans=3,
                                 enable_visualizer=False, enable_experiment_logging=False,
                                 warmup_ik=False, warmup_motion_gen=False, curobo_plan=params["motion"],

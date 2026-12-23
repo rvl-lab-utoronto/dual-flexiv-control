@@ -9,6 +9,7 @@ import numpy as np
 
 from dual_flexiv_control.tools.kinematics import DEFAULT_URDF, ArmKinematics
 from dual_flexiv_control.tools.mesh_collision import Tool, load_library, tool_parts
+from dual_flexiv_control.tools.rig_model import base_in_mount
 
 
 def spheres(vertices, pitch):
@@ -54,6 +55,29 @@ def model(side, wrist, width, tcp_z):
                 test_q=q, test_fk=arm.fk(q).tolist())
 
 
+def level(spec, side, urdf):
+    """Root the model in the rig's mount frame, whose z axis is up, in place of the arm's own base
+    frame: on this rig the bases are tilted, and cuTAMP takes "up" to be its world's z. ``urdf`` is
+    written as the arm's URDF with its base placed in that frame."""
+    from scipy.spatial.transform import Rotation
+
+    base = base_in_mount(side)
+    text = DEFAULT_URDF.read_text()
+    start = text.index('<joint name="base_joint" type="fixed">')
+    old = '<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>'
+    at = text.index(old, start)
+    if at > text.index("</joint>", start):
+        raise SystemExit("the URDF's base joint is not where this script expects it")
+    rpy = Rotation.from_matrix(base[:3, :3]).as_euler("xyz")
+    new = '<origin rpy="{} {} {}" xyz="{} {} {}"/>'.format(*(repr(float(v)) for v in (*rpy, *base[:3, 3])))
+    urdf.write_text(text[:at] + new + text[at + len(old):])
+    kin = spec["robot_cfg"]["kinematics"]
+    kin["urdf_path"], kin["base_link"] = str(urdf), "world"
+    spec["world_from_base"] = base.tolist()
+    spec["test_fk"] = (base @ np.array(spec["test_fk"])).tolist()
+    return spec
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -61,7 +85,12 @@ if __name__ == "__main__":
     parser.add_argument("--wrist-camera", action="store_true")
     parser.add_argument("--width", type=float, default=.05, help="fixed GN01 jaw opening in metres")
     parser.add_argument("--tcp-z", type=float, required=True, help="cuTAMP grasp center along flange Z in m")
+    parser.add_argument("--level", action="store_true",
+                        help="root the model in the mount frame (z up), as cuTAMP needs; writes OUTPUT.urdf beside it")
     args = parser.parse_args()
     if not (0 < args.width <= .1 and 0 < args.tcp_z <= .3):
         parser.error("check jaw opening and grasp center")
-    args.output.write_text(json.dumps(model(args.side, args.wrist_camera, args.width, args.tcp_z), indent=2))
+    spec = model(args.side, args.wrist_camera, args.width, args.tcp_z)
+    if args.level:
+        spec = level(spec, args.side, args.output.with_suffix(".urdf").resolve())
+    args.output.write_text(json.dumps(spec, indent=2))
