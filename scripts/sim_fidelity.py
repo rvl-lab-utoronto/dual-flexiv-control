@@ -197,7 +197,7 @@ def main(argv=None) -> int:
     parser.add_argument("--datasets", type=Path, default=REPO / "datasets")
     parser.add_argument("--out", type=Path,
                         help="where each launch's folder goes (default: the runtime folder's agent/sim/fidelity, "
-                             "which the Agent Manager's Fidelity tab reads)")
+                             "which the Agent Manager's Sim tab plays back)")
     parser.add_argument("--rig", default="bimanual")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args(argv)
@@ -217,14 +217,23 @@ def main(argv=None) -> int:
         parser.error("give --launch, --task, --check or --check-start")
     jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
              "seconds": args.seconds, "sync": not args.no_sync, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
-    failed = 0
+    failed, measured = 0, []
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:
         for result in pool.map(one, jobs):
             if "error" in result:
                 failed += 1
                 print(f"{result['launch'][:8]}  not measured: {result['error']}", flush=True)
             else:
+                measured.append(result["launch"])
                 print("\n".join(result["lines"]), flush=True)
+    reports = [report for report in (fidelity_reports.read(args.runtime, launch) for launch in measured) if report] \
+        if args.out == fidelity_reports.folder(args.runtime) else []
+    if len(reports) > 1:
+        totals = fidelity_reports.totals(reports)
+        held, grasps, blocks, rest = (totals[key] for key in ("grasps_that_held", "grasps", "start_blocks", "starts_at_rest"))
+        print(f"{totals['rollouts']} rollouts: {held['same']} of {held['of']} grasps of a block end the same in the "
+              f"simulator ({grasps['same']} of {grasps['of']} with the empty ones), {blocks['placed']} of {blocks['of']} "
+              f"blocks placed at the start, {rest['rested']} of {rest['of']} simulated starts stayed at rest", flush=True)
     return 1 if failed else 0
 
 

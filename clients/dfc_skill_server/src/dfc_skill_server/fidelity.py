@@ -12,6 +12,7 @@ per launch:
     <out>/<launch>/start.png       the start picture with the blocks made out in it drawn on (red: wood no block accounts for)
     <out>/<launch>/looks/NN.png    each look at the table from above: real, simulated, where they differ
     <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
+    <out>/<launch>/bodies.npz      every simulated body's pose 30 times a second, for the simulator's viewer
 
 The simulator's depth here is its own, exact to the surface, against the rig's stereo depth: the
 table comparison only counts differences of half a block's thickness, which the stereo model's
@@ -34,6 +35,9 @@ from dual_flexiv_control.real2sim import fidelity
 # is the rate a simulated trial's skill commands it at.
 RATE_HZ = 100.
 DEPTH = "cam/static/depth"
+# How often the replay keeps every simulated body's pose, for the simulator's viewer to show it beside
+# the recording's video (which is 15 frames a second).
+BODIES_HZ = 30.
 
 
 def find(datasets, runtime, launch: str) -> dict:
@@ -138,6 +142,25 @@ def real_looks(streams, parameters: dict, start_ns: int, times) -> tuple[list, f
     return looks, worst
 
 
+def video(streams, start_ns: int) -> dict | None:
+    """The static camera's colour video of the recording: its file, and the second in it that the
+    trace's first sample falls on. Frames are evenly spaced in the file; ``uneven_s`` is the furthest
+    any was recorded from where that puts it."""
+    from .reflection_streams import _asset
+
+    camera = next((name for name in streams.catalog()["cameras"] if name.endswith("static_left")), None)
+    if camera is None:
+        return None
+    path = streams._file(_asset(streams.root, streams._info, streams._row, camera))
+    begins = float(streams._row[f"videos/{camera}/from_timestamp"])
+    ticks = np.array(streams._ticks, dtype=float)              # when each frame of the episode was recorded
+    even = ticks[0] + np.arange(len(ticks)) * 1e9 / streams.fps
+    return {"path": str(path), "camera": camera, "fps": streams.fps,
+            "at_trace_start_s": round(begins + (start_ns - ticks[0]) / 1e9, 3),
+            "seconds": round(len(ticks) / streams.fps, 3), "begins_s": round(begins, 3),
+            "uneven_s": round(float(np.abs(ticks - even).max()) / 1e9, 3)}
+
+
 def picture(parameters: dict, real, sim) -> np.ndarray:
     """One look from above, side by side: the real table, the simulated one, and where they differ."""
     import cv2
@@ -191,7 +214,7 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     with open(folder / "table.log", "wb") as log:
         sim = fidelity.replay(real, interface, parameters, count=int(blocks), start=real.looks[0], times=times,
                               looks=real.looks if sync else (), device=device, physics=physics,
-                              log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
+                              record=(folder / "bodies.npz", BODIES_HZ), log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
                               if done % 20000 == 0 else None)
     start = sim.start
     cv2.imwrite(str(folder / "start.png"),
@@ -210,7 +233,9 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
         "launch": launch, "task": where["episode"].get("task"), "profile": skill.get("profile"),
         "measured_at": time.time(),
         "recording": {"dataset": str(where["root"]), "episode": where["index"], "started": where["report"].get("started"),
-                      "seconds": round(real.n / RATE_HZ, 2), "depth_off_by_s": round(off, 3)},
+                      "seconds": round(real.n / RATE_HZ, 2), "depth_off_by_s": round(off, 3),
+                      "video": video(streams, start_ns)},
+        "replay": {"file": "bodies.npz", **sim.recorded},
         "sim": {**getattr(sim, "physics", {}), "sim_depth": "exact", "interface": interface["digest"],
                 "physics_replaced": physics or {}, **made_from},
         "start": start, "blocks_put_right": "at every look" if sync else "never: carried from the first look",

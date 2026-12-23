@@ -284,6 +284,25 @@ class World:
         self.sim.sync()
         return self.sim.state.body_q.numpy().copy()
 
+    @property
+    def body_labels(self) -> list:
+        """The name of every body, in the order :meth:`bodies` gives their poses. A world built from
+        another spec (a hand that does not open, another number of blocks) has other bodies."""
+        return [str(label) for label in self.sim.model.body_label]
+
+    def show_bodies(self, poses, into=None) -> None:
+        """Have the scene drawn with bodies where ``poses`` (one :meth:`bodies` row each) puts them:
+        all of them, or those at the indices ``into``. Only what is drawn changes. The physics keeps
+        its own state and the next :meth:`step` draws that again."""
+        pipeline = self.sim.pipeline
+        pipeline.sync()
+        body = pipeline.state_0.body_q.numpy()
+        if into is None:
+            body[:] = poses
+        else:
+            body[np.asarray(into, dtype=int)] = poses
+        pipeline.state_0.body_q.assign(body)
+
     def gap(self, side: str) -> float:
         """The gap between the pads of one arm's jaw, metres."""
         q = self.sim.state.joint_q.numpy()

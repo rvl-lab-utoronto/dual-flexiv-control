@@ -51,14 +51,37 @@ class Table:
         self.pictures: dict = {}
         self._width = np.array([self.world.gap(side) for side in self.world.jaws])
         self._moving = False
+        self._record_hz = None      # with a rate: every body's pose that often, for a viewer to show later
+        self._recorded: list = []   # (frame number, seconds, poses)
         self._remember()
 
     @property
     def t(self) -> float:
         return self.steps * self.world.dt
 
+    def record(self, hz: float) -> dict:
+        """From now on keep every body's pose ``hz`` times a second of table time (:meth:`save`)."""
+        self._record_hz, self._recorded = float(hz), []
+        self._remember()
+        return {"recording_hz": self._record_hz}
+
+    def save(self, path: str, since: float = 0.) -> dict:
+        """Write what :meth:`record` kept: ``t`` (seconds after ``since``), ``bodies`` (frame, body,
+        ``x y z qx qy qz qw`` in the simulator's frame) and ``labels`` (each body's name)."""
+        t = np.array([t for _, t, _ in self._recorded], dtype=np.float64) - float(since)
+        bodies = (np.stack([bodies for _, _, bodies in self._recorded]) if self._recorded
+                  else np.zeros((0, len(self.world.body_labels), 7), dtype=np.float32))
+        np.savez_compressed(path, t=t, bodies=bodies, labels=np.array(self.world.body_labels),
+                            hz=float(self._record_hz or 0.))
+        return {"frames": len(t), "bodies": int(bodies.shape[1])}
+
     def _remember(self) -> None:
         bodies = None
+        if self._record_hz:
+            frame = int(np.floor(self.t * self._record_hz + 1e-9))
+            if not self._recorded or self._recorded[-1][0] < frame:
+                bodies = self.world.bodies()
+                self._recorded.append((frame, self.t, bodies.astype(np.float32)))
         for rate, kept in self.moments.items():
             index = int(np.floor(self.t * rate + 1e-9))
             if kept and kept[-1][0] >= index:
@@ -127,6 +150,9 @@ class Table:
     def place(self, blocks) -> dict:
         self.world.set_blocks(blocks)
         bodies = self.world.bodies()
+        if self._recorded:   # as with the cameras: the newest frame is now, with the blocks where they were put
+            frame, t, _ = self._recorded[-1]
+            self._recorded[-1] = (frame, t, bodies.astype(np.float32))
         for rate, kept in self.moments.items():   # the newest moment is now, with the blocks where they were put
             if kept:
                 index, t, _ = kept[-1]
@@ -196,6 +222,10 @@ def main(argv=None) -> int:
                                      **table.state()})
                 elif op == "place":
                     wire.write(out, table.place(request["blocks"]))
+                elif op == "record":
+                    wire.write(out, table.record(float(request["hz"])))
+                elif op == "save":
+                    wire.write(out, table.save(str(request["path"]), float(request.get("since", 0.))))
                 elif op == "close":
                     wire.write(out, {"closed": True})
                     return 0

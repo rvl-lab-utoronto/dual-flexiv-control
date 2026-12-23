@@ -21,30 +21,51 @@ the folder and reads it): `report.json`,
 red the wood no block accounts for), `looks/NN.png` (the table from above at
 each look: real, simulated, and in red where they differ; `NN_put_right.png`
 after the simulated blocks were put right), `sim.npz` (the simulated arms and
-jaws, sample for sample) and `table.log`. Run it while no rollout is in
+jaws, sample for sample), `bodies.npz` (every simulated body's pose 30 times a
+second, which the player below shows) and `table.log`. Run it while no rollout is in
 progress: a launch takes one core for about as long as the rollout lasted.
 
 ## Where to see it
 
-Agent Manager → **Fidelity** (`dashboard/cap_fidelity.py`). Read-only; it shows
-whatever is in that folder and picks up a new measurement within a few seconds.
+Agent Manager → **Sim** (`dashboard/cap_sim.py`, player
+`dashboard/static/cap_replay.js`). The tab is a player for the measured
+rollouts of the chosen task; it shows whatever is in that folder and picks up
+a new measurement within a few seconds.
 
-- **The task's totals**: of the grasps in which the recording's jaw held a
-  block, how many ended the same in the simulator (an empty jaw closing on
-  nothing comes out the same in any simulator, so those are counted apart);
-  blocks placed from the start pictures; simulated starts that stayed at rest;
-  and real against simulated for arm lag and the jaw, each number the middle
-  one of the rollouts' own.
-- **Every measured rollout** in one list, newest first.
-- **One rollout span by span**: its start picture, a strip of its spans (width
-  is time; a grasp that came out differently is hatched) and, for the span
-  chosen, the real and the simulated numbers side by side with the table from
-  above as the span began and as it ended. A rollout opens on its first grasp
-  that differs.
+- **Real rollout** picks one, newest first; the arrows beside it go to the
+  rollout before and after.
+- **Side by side**: on the left the simulated table, showing the simulated
+  replay as it was measured, from where the static camera stands; on the right
+  the recording's own video from that camera. They show the same moment.
+- **The timeline under them** is the rollout's chunks: each grasp (green when
+  it came out the same in the simulator, hatched red when it did not) and each
+  move between two. Click anywhere on it to go to that moment. Play runs to the
+  end of the chunk and stops (untick *Stop at the end of each chunk* to play
+  on); the buttons beside it go to the previous and next chunk. The line under
+  the controls says in words what happened in the current chunk.
+- **Environment generator**, collapsed under the player, is what the Sim tab
+  showed before: the sim agent's generator, its axes and the real rollouts it
+  was grown from.
+
+How the two stay together: the video is the clock. The page tells the Agent
+Manager which moment it shows, the Agent Manager writes that into
+`runtime/agent/sim/replay/` (`dfc_sim_world.link.Replay`), and the simulated
+table's server (`dfc_sim_world.server --replay`) draws that moment of
+`bodies.npz` and holds its own physics still. What is drawn is the replay that
+was measured, blocks put right at each look included, not a new simulation.
+The table's own buttons still work: **Randomize scene** or **Simulate
+rollout** takes the table back until the player is moved again, a running
+rollout is never interrupted, and the table goes back to its own scene 3 s
+after the tab is left. The video is read straight from the dataset (its path
+and time offset are in the report under `recording.video`); nothing is copied.
+
+A rollout measured before replays were recorded has no `bodies.npz`: its video
+and timeline play, the simulated table does not follow, and the page says so.
+`fidelity_reports.totals` adds a task's rollouts up; a `--task` run prints the
+totals at its end.
 
 A measurement made with `--seconds`, `--no-sync` or a changed simulator
-replaces that launch's report like any other; the rollout's own section says
-when blocks were not put right or the simulator was changed on purpose.
+replaces that launch's report like any other.
 
 ## What is measured
 

@@ -455,6 +455,21 @@ class TableBackend:
         state, _ = self._call({"op": "place", "blocks": [list(map(float, block)) for block in blocks]})
         self._state = state
 
+    def record(self, hz: float, path) -> None:
+        """From now on have the table keep every body's pose ``hz`` times a second, for :meth:`save`
+        to write to ``path`` (a table of its own only). A viewer of the same scene can show the run
+        from that file (``dfc_sim_world.server --replay``)."""
+        if self._proc is None:
+            raise RuntimeError("a shared table does not record")
+        self._call({"op": "record", "hz": float(hz)})
+        self._recording = (str(path), float(self._state["t"]))
+
+    def save(self) -> dict:
+        """Write what :meth:`record` asked for, timed from the moment it was asked. How much was written."""
+        path, since = self._recording
+        written, _ = self._call({"op": "save", "path": path, "since": since})
+        return written
+
     def static_depth(self) -> tuple[np.ndarray, float]:
         """The table as the static camera's left eye has it at its newest moment: the simulator's own
         depth, exact to the surface (nan where a ray meets nothing), and the time of that moment. Not a

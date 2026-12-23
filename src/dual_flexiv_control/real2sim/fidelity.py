@@ -358,7 +358,7 @@ def look_times(trace: Trace, spans: list) -> list:
 
 def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, count: int | None = None,
            start: Look | None = None, times=(), looks=(), device: str = "cpu", physics: dict | None = None,
-           log=None, progress=None, pictures: bool = False) -> Trace:
+           log=None, progress=None, pictures: bool = False, record=None) -> Trace:
     """The simulated table under ``trace``'s commands: the same samples, and a look at each of ``times``.
 
     The table starts with ``blocks``, or without them with the ``count`` blocks a recording's
@@ -366,6 +366,8 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
     ``looks`` (a recording's, at those same times) the blocks are put right at each one
     (:func:`put_right`): the simulated look is taken first, as the span before it left the table.
     ``pictures`` keeps each simulated look's depth picture, for the result to stand in for a recording.
+    ``record`` (a file and a rate in Hz) writes every simulated body's pose that often, timed like the
+    trace, for the simulator's viewer to show the replay later; the result's ``recorded`` says how much.
 
     The arms start where the recording's did, with the jaws as wide. No workspace gate is asked:
     these are commands the rig already carried out. ``physics`` are values of the simulated world
@@ -423,6 +425,8 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
         if blocks is None:
             blocks, found = start_blocks(parameters, start, shot(0.), int(count))
         backend.place(blocks)
+        if record is not None:
+            backend.record(float(record[1]), record[0])
         keep(0, first)
         for index in range(1, n):
             targets = {side: trace.q_cmd[side][index - 1].tolist() for side in sides}
@@ -437,6 +441,7 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
         result = Trace(trace.rate_hz, trace.q_cmd, trace.grip_cmd, q, gripper, taken)
         result.physics = backend.physics
         result.start, result.blocks = found, [list(block) for block in blocks]
+        result.recorded = None if record is None else {"hz": float(record[1]), **backend.save()}
         return result
     finally:
         backend.close()

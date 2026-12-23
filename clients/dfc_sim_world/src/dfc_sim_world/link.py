@@ -10,6 +10,8 @@ interpreters. Everything between them is a small ``.npy`` array mapped by both:
 - ``blocks.jsonl``: ground-truth block poses, one line a second;
 - ``server.json``: who serves this folder, and where its page is.
 
+:class:`Replay` is a separate pair of files in a folder of its own, between a page and the server.
+
 Only standard library and numpy, so either side can import it.
 """
 
@@ -136,6 +138,51 @@ def reset_done(folder, token: str) -> float | None:
     except (OSError, ValueError):
         return None
     return float(done["frame"]) if done.get("token") == token else None
+
+
+class Replay:
+    """A page's standing request to a served table: show this moment of a recorded run instead of
+    your own state. In a folder of its own, written by the page's server and read by the table's:
+
+    - ``replay.json``: the recording's file (``t``, ``bodies``, ``labels`` as a measurement table saves them);
+    - ``replay.f64``: when the page last asked (wall clock), the moment it wants (seconds into the
+      recording), and a number that goes up each time ``replay.json`` changes.
+
+    The request lapses when the page stops asking: a page that is closed gives the table back."""
+
+    def __init__(self, folder, *, create: bool = False) -> None:
+        self.folder = Path(folder)
+        if create:
+            self.folder.mkdir(parents=True, exist_ok=True)
+        self._array = _array(self.folder / "replay.f64", np.float64, (3,), create)
+        self._path = None
+
+    def ask(self, path, t: float) -> None:
+        """Page side: show the recording at ``path`` as it was ``t`` seconds in."""
+        path = str(path)
+        if path != self._path:
+            draft = self.folder / "replay.tmp"
+            draft.write_text(json.dumps({"path": path}))
+            os.replace(draft, self.folder / "replay.json")
+            self._path = path
+            self._array[2] = (float(self._array[2]) if np.isfinite(self._array[2]) else 0.) + 1
+        self._array[1] = float(t)
+        self._array[0] = time.time()
+
+    def read(self, max_age_s: float = 3.):
+        """Table side: the recording's change number and the moment wanted, or None when no page
+        has asked lately."""
+        beat, t, serial = (float(value) for value in self._array)
+        if not np.isfinite([beat, t, serial]).all() or time.time() - beat > max_age_s:
+            return None
+        return int(serial), t
+
+    def path(self):
+        """Table side: the recording's file, or None while it cannot be read."""
+        try:
+            return str(json.loads((self.folder / "replay.json").read_text())["path"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
 
 def announce(folder, **facts) -> None:

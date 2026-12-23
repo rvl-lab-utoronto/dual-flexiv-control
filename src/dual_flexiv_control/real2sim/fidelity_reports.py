@@ -1,9 +1,9 @@
 """Where the fidelity measurements of real rollouts are kept, and what they add up to.
 
-``scripts/sim_fidelity.py`` writes one folder per measured launch (``report.json``, ``start.png``,
-``looks/NN.png``); this module is the one place that knows where those folders are and how to read
-them, for the page that shows them and for whatever reads them next. It needs neither the
-simulator nor a recording.
+``scripts/sim_fidelity.py`` writes one folder per measured launch (``report.json``, the simulated
+replay ``bodies.npz``, pictures); this module is the one place that knows where those folders are
+and how to read them, for the page that plays them back and for whatever reads them next. It needs
+neither the simulator nor a recording.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import statistics
 from pathlib import Path
 
 _LAUNCH = re.compile(r"[0-9A-Za-z_-]{1,64}")
-_PICTURE = re.compile(r"start\.png|looks/\d{2,4}(_put_right)?\.png")
 
 
 def folder(runtime) -> Path:
@@ -51,30 +50,29 @@ def read(runtime, launch: str) -> dict | None:
     return report
 
 
-def picture(runtime, launch: str, name: str) -> Path | None:
-    """The file of one of a launch's pictures (``start.png``, ``looks/07.png``), if it is there."""
-    if not _LAUNCH.fullmatch(launch) or not _PICTURE.fullmatch(name):
+def bodies(runtime, launch: str) -> Path | None:
+    """The file of a launch's simulated replay (every body's pose over time), if it was recorded."""
+    if not _LAUNCH.fullmatch(launch):
         return None
-    path = folder(runtime) / launch / name
+    path = folder(runtime) / launch / "bodies.npz"
     return path if path.is_file() else None
 
 
-def span_pictures(runtime, report: dict, row: dict) -> dict:
-    """The names of the pictures of the table as a span began and as it ended.
-
-    It began with the simulated blocks put right, where any had to be; it ended as the simulation
-    left them."""
-    looks = row.get("looks") or {}
-    names = {}
-    before, after = looks.get("before"), looks.get("after")
-    if before is not None:
-        for name in (f"looks/{before:02d}_put_right.png", f"looks/{before:02d}.png"):
-            if picture(runtime, report["launch"], name):
-                names["before"] = name
-                break
-    if after is not None and picture(runtime, report["launch"], f"looks/{after:02d}.png"):
-        names["after"] = f"looks/{after:02d}.png"
-    return names
+def video(report: dict) -> dict | None:
+    """The recording's own video of a measured launch: its file, and the second in it that the
+    report's time zero falls on. None where the report names none, or the file is no longer there."""
+    recording = report.get("recording") or {}
+    named = recording.get("video") or {}
+    try:
+        path, dataset = Path(named["path"]), Path(recording["dataset"])
+        at = float(named["at_trace_start_s"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    # Only a video inside the dataset the report itself was measured from.
+    if path.suffix != ".mp4" or not path.is_absolute() or ".." in path.parts \
+            or not path.is_relative_to(dataset / "videos") or not path.is_file():
+        return None
+    return {"path": path, "at_trace_start_s": at}
 
 
 def _middle(values):

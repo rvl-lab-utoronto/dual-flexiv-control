@@ -11,7 +11,6 @@ from pathlib import Path
 from nicegui import run, ui
 
 from . import skill_panel, stx
-from .cap_fidelity import FidelityView
 from .cap_conversation import ConversationView, _last_transcript, decision_cost, transcript_path
 from .cap_manual import ManualView
 from .cap_library import LibraryView, Selection, local_runtime, read_system_prompt, save_system_prompt
@@ -113,6 +112,8 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
     ui.add_head_html('<link rel="stylesheet" href="/_dfc/static/cap_memories.css">')
     summary_version = (Path(__file__).parent / "static/cap_summary.js").stat().st_mtime_ns
     ui.add_head_html(f'<script defer src="/_dfc/static/cap_summary.js?v={summary_version}"></script>')
+    replay_version = (Path(__file__).parent / "static/cap_replay.js").stat().st_mtime_ns
+    ui.add_head_html(f'<script defer src="/_dfc/static/cap_replay.js?v={replay_version}"></script>')
     with stx.el("main", "stApp cap"):
         with stx.el("header", "cap-header"):
             if dashboard:
@@ -130,7 +131,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
                 ui.tab("agent", "Agent", icon="forum")
                 ui.tab("reviewer", "Reviewer", icon="fact_check")
                 ui.tab("sim", "Sim", icon="view_in_ar")
-                ui.tab("fidelity", "Fidelity", icon="compare")
             revision = ui.label().classes("cap-revision")
             source = ui.button("View source", icon="code").props("flat dense no-caps")
             source.set_visibility(False)
@@ -162,9 +162,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
                 sim = SimView(base)
                 with sim.actions:
                     sim_prompt = SystemPromptView(base, sim=True)
-            with stx.el("section", "cap-card cap-reviews cap-fid") as fidelity_panel:
-                fidelity = FidelityView(base)
-            fidelity_panel.bind_visibility_from(tabs, "value", value="fidelity")
             sim_panel.bind_visibility_from(tabs, "value", value="sim")
             reviews_panel.bind_visibility_from(tabs, "value", value="reviewer")
             library_panel.bind_visibility_from(tabs, "value", value="library")
@@ -235,9 +232,6 @@ def build(base: str, skill: str, *, dashboard: str | None = None) -> None:
             elif tab == "sim":
                 source.set_visibility(False)
                 await sim.update(status)
-            elif tab == "fidelity":
-                source.set_visibility(False)
-                await fidelity.update(status)
             elif tab == "memories":
                 source.set_visibility(False)
                 await memories.update(status)

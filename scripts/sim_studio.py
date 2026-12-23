@@ -15,6 +15,10 @@ behind its buttons:
   skill library and in the one earlier simulated episodes refined (``--refined``).
   ``--list`` prints that list, which the page looks up again every so often.
 
+The Sim tab can also ask the table to show a measured real rollout's simulated
+replay at a moment of its choosing (``dfc_sim_world.link.Replay``, in the live
+runtime's ``agent/sim/replay``, which the tab writes and this only reads).
+
 Nothing here connects to an arm, a gripper or a camera, and the live runtime
 directory is only read.
 """
@@ -118,6 +122,7 @@ def main():
                "--minutes", args.minutes]
     command = [str(tower_world.sim_python()), "-m", "dfc_sim_world.server", "--world", str(folder),
                "--port", str(args.port), "--title", f"Simulated table · {args.task}",
+               "--replay", str(tower_world.replay_folder(live)),
                "--randomize", shlex.join(map(str, randomize)), "--rollouts", shlex.join(map(str, listing))]
     os.chdir(REPO)
     os.execve(command[0], command, tower_world.sim_env())

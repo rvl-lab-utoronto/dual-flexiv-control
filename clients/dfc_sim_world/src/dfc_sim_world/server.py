@@ -13,6 +13,12 @@ platform's business and happen under its interpreter:
   tabletop frame) on its last line. ``{seed}`` in it is replaced by the seed.
 - ``--rollout`` starts a session on this world, runs the skill and exits. Its
   output lines are shown as the status. It is stopped with SIGTERM.
+
+With ``--replay <folder>`` another page can ask for a recorded run to be shown
+instead (:class:`dfc_sim_world.link.Replay`): while it asks, and no session or
+rollout uses the table, the scene is drawn as the recording has it at the moment
+asked for, seen from the static camera, and the physics waits. Either button
+takes the table back until the page asks for another moment.
 """
 
 from __future__ import annotations
@@ -140,9 +146,30 @@ class Rollouts:
         return True
 
 
+class Recording:
+    """A recorded run of a measurement table (``dfc_sim_world.table``), matched to a world's bodies by name."""
+
+    def __init__(self, path: str, labels: list) -> None:
+        with np.load(path) as data:
+            self.t, bodies, names = data["t"], data["bodies"], [str(name) for name in data["labels"]]
+        if not len(self.t):
+            raise ValueError("the recording is empty")
+        ours = {name: index for index, name in enumerate(labels)}
+        theirs = [index for index, name in enumerate(names) if name in ours]
+        self.into = np.array([ours[names[index]] for index in theirs], dtype=int)
+        self.bodies = bodies[:, theirs]
+        self.unmatched = len(set(names) ^ set(labels))   # bodies only one of the two has: drawn where they are
+
+    def at(self, t: float) -> np.ndarray:
+        """Every matched body's pose at the newest recorded frame up to ``t``."""
+        return self.bodies[int(np.clip(np.searchsorted(self.t, t, side="right") - 1, 0, len(self.t) - 1))]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--world", type=Path, required=True, help="folder holding world.json")
+    parser.add_argument("--replay", type=Path, default=None,
+                        help="folder another page writes its replay requests into (dfc_sim_world.link.Replay)")
     parser.add_argument("--port", type=int, default=8506, help="where the page is served; 0 serves none")
     parser.add_argument("--randomize", default="", help="command that prints a layout; {seed} is replaced")
     parser.add_argument("--rollouts", default="", help="command that prints the rollouts on offer as JSON: "
@@ -174,7 +201,9 @@ def main(argv=None) -> int:
         from .world import TABLE_TOP
 
         viewer = rss.viewer(world.sim, port=args.port, label=args.title)
-        viewer.aim_camera((1.1, .9, TABLE_TOP + .9), (0., -.15, TABLE_TOP + .05))
+        # Where the page opens: (eye, look at), over the table from the front right.
+        opening = ((1.1, .9, TABLE_TOP + .9), (0., -.15, TABLE_TOP + .05))
+        viewer.aim_camera(*opening)
         gui = viewer.gui
         with gui.add_folder("Scene", order=-1.):  # above the simulator's own folders
             status = gui.add_markdown("Idle.")
@@ -235,6 +264,65 @@ def main(argv=None) -> int:
         spec["blocks"] = layout  # what a later reset returns to
         say(f"New scene from seed {int(seed_box.value) if seed_box is not None else '?'}: {len(layout)} objects.")
 
+    # A recorded run shown at a page's request (--replay).
+    replay = {"link": None, "serial": None, "recording": None, "t": None, "on": False, "dismissed": None}
+    camera = np.array(spec["camera_pose"], dtype=float)
+    fov = 2 * float(np.arctan(spec["parameters"]["image_size"][1] / 2 / np.array(spec["parameters"]["K"])[1][1]))
+
+    def static_view(client=None) -> None:
+        """Look at the scene as the static camera does: where the recording's video was taken from."""
+        from .world import TABLE_TOP
+
+        eye = camera[:3, 3] + [0., 0., TABLE_TOP]
+        along = camera[:3, 2]
+        reach = (eye[2] - TABLE_TOP) / -along[2] if along[2] < -1e-6 else 1.
+        viewer.aim_camera(tuple(eye), tuple(eye + reach * along))
+        for one in ([client] if client is not None else viewer.server.get_clients().values()):
+            one.camera.fov = fov
+
+    def home_view() -> None:
+        """Back to the view the page opens on, as wide as it opens."""
+        viewer.aim_camera(*opening)
+        for one in viewer.server.get_clients().values():
+            one.camera.fov = viewer.server.initial_camera.fov
+
+    if viewer is not None and args.replay is not None:
+        # A browser that opens the page while a recording is shown starts in the same view.
+        viewer.server.on_client_connect(lambda client: static_view(client) if replay["on"] else None)
+
+    def replaying(busy: bool) -> bool:
+        """Draw the moment a page asks for, if one does and the table is free. Whether it was drawn."""
+        if viewer is None or args.replay is None or busy:
+            return False
+        if replay["link"] is None:
+            if not (args.replay / "replay.f64").exists():
+                return False
+            replay["link"] = link.Replay(args.replay)
+        asked = replay["link"].read()
+        if asked is None or asked == replay["dismissed"]:
+            return False
+        serial, t = asked
+        if serial != replay["serial"]:
+            replay.update(serial=serial, recording=None, t=None)
+            path = replay["link"].path()
+            try:
+                replay["recording"] = Recording(path, world.body_labels)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                say(f"Cannot show the recorded rollout: {type(exc).__name__}: {exc}")
+        recording = replay["recording"]
+        if recording is None:
+            return False
+        if not replay["on"]:
+            static_view()
+            # The controls fold away so the table is seen whole beside the recording; opening them is one click.
+            viewer.server.gui.main_panel.minimize()
+            say("Showing a recorded rollout. Randomize scene or Simulate rollout takes the table back."
+                + (f" {recording.unmatched} of its bodies are not in this scene." if recording.unmatched else ""))
+        if t != replay["t"]:
+            world.show_bodies(recording.at(t), recording.into)
+            replay["t"] = t
+        return True
+
     period = world.dt
     due = time.perf_counter()
     step = shown = written = 0
@@ -242,6 +330,9 @@ def main(argv=None) -> int:
     log = (folder / "blocks.jsonl").open("a")
     try:
         while not wanted["quit"] and not wanted.get("restart"):
+            if (wanted["randomize"] or wanted["rollout"]) and replay["on"]:
+                # A button takes the table back from a recording, until the page asks for another moment.
+                replay["dismissed"] = replay["link"].read()
             if wanted["randomize"]:
                 wanted["randomize"] = False
                 if job.running:
@@ -279,8 +370,16 @@ def main(argv=None) -> int:
                 world.set_blocks(spec["blocks"])
                 link.finish_reset(folder, token)
                 say("Scene reset to its starting layout.")
-            if viewer is None or viewer.should_step():
-                q = joints.read()
+            q = joints.read()
+            was, replay["on"] = replay["on"], replaying(job.running or q is not None)
+            if was and not replay["on"]:
+                replay["t"] = None
+                viewer.server.gui.main_panel.expand()
+                home_view()
+                say("Idle.")
+            if replay["on"]:
+                pass   # the physics waits; what it holds is drawn again once the page stops asking
+            elif viewer is None or viewer.should_step():
                 grip = float(state[0])
                 world.step(q, None if np.isnan(grip) else grip)
                 step += 1

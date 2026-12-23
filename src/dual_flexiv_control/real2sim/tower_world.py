@@ -47,6 +47,11 @@ def link():
     return module
 
 
+def replay_folder(runtime) -> Path:
+    """Where a page leaves its request for the served table to show a recorded run (``link().Replay``)."""
+    return Path(runtime) / "agent" / "sim" / "replay"
+
+
 def sim_python() -> Path:
     """The interpreter that has RoboSimStudio."""
     path = Path(os.environ.get(PYTHON_ENV) or Path.home() / "dfc-sim" / ".venv" / "bin" / "python")
