@@ -254,8 +254,19 @@ class CuTAMPBackend:
             for suffix in ("_in_xy", "_support"):
                 placement[surface.name + suffix] = placement["goal" + suffix]
             weights[StablePlacement.type][surface.name + "_support"] = weights[StablePlacement.type]["goal_support"]
-        plan, count = run_cutamp(env, cfg, CostReducer(weights), ConstraintChecker(tolerances),
-                                 q_init=start.tolist())
+        try:
+            plan, count = run_cutamp(env, cfg, CostReducer(weights), ConstraintChecker(tolerances),
+                                     q_init=start.tolist())
+        except RuntimeError as exc:
+            if "Failed to plan" not in str(exc):
+                raise
+            # Placements and grasps were found but no motion joins them (fingers with no room beside
+            # a neighbour, say): that is "no plan", an answer, not a fault of the request.
+            return {"satisfying": 0, "reason": np.array(str(exc)[:200])}
+        except ValueError as exc:
+            if "Initial state in collision" not in str(exc):
+                raise
+            raise ToolError(f"cuTAMP: {str(exc)[:160]}: a movable box overlaps another box as given") from None
         result = {"satisfying": int(count)}
         if params["motion"] and count:
             parts, dt, ends, events = [], [], [0], []
