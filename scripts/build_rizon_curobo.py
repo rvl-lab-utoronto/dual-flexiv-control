@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import ConvexHull
 
 from dual_flexiv_control.tools.kinematics import DEFAULT_URDF, ArmKinematics
 from dual_flexiv_control.tools.mesh_collision import Tool, load_library, tool_parts
@@ -26,6 +27,41 @@ def spheres(vertices, pitch):
         yield dict(center=center.tolist(), radius=radius)
 
 
+def fitted(vertices, pitch, swell):
+    """Cover a convex hull with balls that stand out of it by about ``swell`` at most.
+
+    The jaw works among the things it grips: balls on the hull's bounding box (``spheres``) make a 9 mm
+    finger a 3 cm one, and a planner then finds no room beside a block whose neighbours lie a finger's
+    width away. Here the grid follows the hull's own axes, cells that lie outside it are dropped, and
+    each ball's middle is moved inside until the ball stands out by ``swell`` (a thin hull: until it
+    sits on the hull's middle)."""
+    hull = ConvexHull(vertices)
+    normals, offsets = hull.equations[:, :3], hull.equations[:, 3]
+    corners = vertices[hull.vertices]
+    middle = corners.mean(axis=0)
+    axes = np.linalg.svd(corners - middle)[2]
+    own = (corners - middle) @ axes.T
+    lo, hi = own.min(axis=0), own.max(axis=0)
+    counts = np.maximum(1, np.ceil((hi - lo) / pitch).astype(int))
+    step = (hi - lo) / counts
+    radius = float(np.linalg.norm(step) / 2)
+    depth = max(0., min(radius - swell, float((hi - lo).min()) / 2))
+    kept = []
+    for idx in product(*(range(n) for n in counts)):
+        center = middle + (lo + (np.array(idx) + .5) * step) @ axes
+        if (normals @ center + offsets).max() > radius:
+            continue  # the whole cell lies outside the hull
+        for _ in range(12):
+            out = normals @ center + offsets
+            worst = int(out.argmax())
+            if out[worst] <= -depth + 1e-6:
+                break
+            center = center - normals[worst] * (out[worst] + depth)
+        if all(np.linalg.norm(center - other) > pitch / 4 for other in kept):
+            kept.append(center)
+    return [dict(center=center.tolist(), radius=radius) for center in kept]
+
+
 def model(side, wrist, width, tcp_z):
     lib = load_library()
     arm = ArmKinematics()
@@ -34,8 +70,10 @@ def model(side, wrist, width, tcp_z):
     bodies = {name: [s for h in lib[name]["hulls"] for s in spheres(np.array(h["vertices"]), .065)]
               for name in names}
     parts = tool_parts(lib, Tool(gripper_width_m=width, wrist_camera=wrist), side)
+    # The jaw's moving parts are fitted closely (see ``fitted``); the rest keeps its coarse cover.
     bodies["flange"] = [s for name, hulls in parts for v in hulls
-                        for s in spheres(v, .02 if "bar" in name or "finger" in name else .04)]
+                        for s in (fitted(np.asarray(v), .02 if "bar" in name else .012 if "mount" in name else .008, .002)
+                                  if "bar" in name or "finger" in name else spheres(v, .04))]
     links = [*names, "flange", "attached_object"]
     ignore = {name: links[i + 1:i + 3] for i, name in enumerate(links)}
     # Tool bracket and cable stubs are rigidly mounted over the wrist.
