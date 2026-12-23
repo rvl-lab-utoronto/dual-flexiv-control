@@ -118,6 +118,13 @@ def rig_arms(rig="bimanual"):
     return {str(conf.arms[side].serial): {"side": side, "q": START_Q[side], "jaw": side == "right"} for side in START_Q}
 
 
+#: A wrist camera's second imager, as the world names it, and how far right of the first it sits. The
+#: rig's wrist cameras are D405s: 18 mm between the imagers by the datasheet. On the rig each camera
+#: reports its own focal length and baseline (``cam/<camera>/stereo``); the simulated one has these.
+WRIST_RIGHT_IMAGER = "_right_imager"
+WRIST_BASELINE_M = 0.018
+
+
 def wrist_camera(parameters, name, side, size):
     """One wrist camera as the world builds it: the rig's calibrated pose on the flange and its intrinsics."""
     calibrated = parameters["wrist_cameras"][name]
@@ -133,7 +140,7 @@ def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
 
     ``jaws`` names the arms whose hand opens and closes (None: the task's own arm only, as on the rig
     while its other gripper is stuck shut). ``wrists`` maps a wrist camera's name to its arm and picture
-    size, for the world to build it too.
+    size, for the world to build it too; with ``pair`` true its second imager is built beside it.
     """
     if arms is None:
         jaws = [parameters["side"]] if jaws is None else list(jaws)
@@ -146,6 +153,15 @@ def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
     if wrists:
         spec["wrist_cameras"] = {name: wrist_camera(parameters, name, wrist["side"], wrist["size"])
                                  for name, wrist in wrists.items()}
+        for name, wrist in wrists.items():
+            if not wrist.get("pair"):
+                continue
+            # The second imager of the pair the rig makes this camera's depth from: the same camera,
+            # one baseline along its own x axis.
+            right = dict(spec["wrist_cameras"][name])
+            pose = np.array(right["T_flange_camera"], dtype=float)
+            pose[:3, 3] += WRIST_BASELINE_M * pose[:3, 0]
+            spec["wrist_cameras"][name + WRIST_RIGHT_IMAGER] = {**right, "T_flange_camera": pose.tolist()}
     return spec
 
 

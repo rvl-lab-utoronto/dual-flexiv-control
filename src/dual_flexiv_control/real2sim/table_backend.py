@@ -110,16 +110,21 @@ class shared_tables:
         self._folder.cleanup()
 
 
-def world_options(interface: dict, cameras=(), jaws=None) -> dict:
+def world_options(interface: dict, cameras=(), jaws=None, pairs: bool = False) -> dict:
     """What a set's table is built with beyond the rig's stuck-shut default: ``jaws``, the arms whose
     hand opens (None: the task's own arm only), and the wrist cameras among ``cameras`` (stream names
-    as a launch lists them, ``cam/wrist_right/depth``), each on its arm at the rig's picture size."""
+    as a launch lists them, ``cam/wrist_right/depth``), each on its arm at the rig's picture size.
+
+    ``pairs``: each wrist camera is built with both imagers, for a set whose depth is made by the
+    stereo model as the rig makes it."""
     wrists = {}
     for name in sorted({str(camera).split("/")[-2] for camera in cameras}):
         camera = interface["cameras"].get(name)
         if camera is None or not str(camera["placement"]).startswith("wrist_"):
             continue
         wrists[name] = {"side": str(camera["placement"])[len("wrist_"):], "size": [camera["width"], camera["height"]]}
+        if pairs:
+            wrists[name]["pair"] = True
     return {"jaws": None if jaws is None else list(jaws), "wrists": wrists}
 
 
@@ -137,7 +142,8 @@ class TableBackend:
     def __init__(self, interface: dict, parameters: dict, blocks, *, sides, rate_hz: float,
                  workspace_file=None, device: str = "cpu", log=None, stereo=None, table=None, contact=False,
                  **world) -> None:
-        """``stereo``: a function of (left, right) pictures giving metric depth. With it the static
+        """``stereo``: a function of (left, right) pictures giving metric depth, for the static pair
+        unless ``focal_length_px`` and ``baseline_m`` say another camera's. With it the static
         camera's depth is computed from the drawn pair, as on the rig; without it the depth is the
         simulator's own, exact to the surface.
 
@@ -145,8 +151,8 @@ class TableBackend:
         one of those instead of starting a simulator of its own.
 
         ``world``: what :func:`world_options` gives (which hands open, which wrist cameras). A wrist
-        camera's depth is the simulator's own: with ``stereo`` it is left out, since the rig makes it
-        from the camera's two imagers and the table draws one.
+        camera's depth is the simulator's own; with ``stereo`` it is made from the camera's two imagers
+        as the rig makes it, and left out where the table draws only one of them.
 
         ``contact``: the wrench streams carry what the hand touches, estimated from how far the arm's
         position control is pushed off its target (see :meth:`_contact`). Without it they hold the
@@ -180,7 +186,7 @@ class TableBackend:
             width, height = (int(v) for v in placed["size"])
             for view, (_, channels, dtype) in WRIST_VIEWS.items():
                 name = f"cam/{wrist}/{view}"
-                if name not in declared or (view == "depth" and stereo is not None):
+                if name not in declared or (view == "depth" and stereo is not None and not placed.get("pair")):
                     continue
                 if declared[name]["shape"] != [height, width, *channels] or declared[name]["dtype"] != dtype:
                     raise InterfaceMismatch(f"{name}: the rig declares {declared[name]['dtype']} "
@@ -381,15 +387,35 @@ class TableBackend:
             if kept is None or kept[0] != head["index"]:
                 kept = self._frames[rate] = (head["index"], {})
             array = WRIST_VIEWS[view.split("/")[1]][0].format(wrist)
+            modelled = view.endswith("/depth") and self._stereo is not None
+            if modelled:
+                array = f"{wrist}_stereo_depth"
             if array not in kept[1]:
+                right = wrist + tower_world.WRIST_RIGHT_IMAGER
                 drawn, arrays = self._call({"op": "frames", "rate": rate, "count": int(count), "draw": True,
-                                            "views": [wrist]})
+                                            "views": [wrist, right] if modelled else [wrist]})
                 if drawn["index"] != head["index"]:
                     raise RuntimeError("the simulated table moved between two reads of one frame")
+                if modelled:
+                    # As the rig makes it: the stereo model on the two imagers' pictures, which have no
+                    # colour, with this camera's own focal length and baseline.
+                    grey = {eye: np.repeat(np.rint(np.asarray(arrays[eye]).mean(axis=-1, keepdims=True)), 3, axis=-1)
+                            .astype(np.uint8) for eye in (wrist, right)}
+                    focal = float(self.wrist_K(wrist)[0, 0])
+                    arrays[array] = np.stack([
+                        np.asarray(self._stereo(left, other, focal_length_px=focal,
+                                                baseline_m=tower_world.WRIST_BASELINE_M), dtype=np.float32)
+                        for left, other in zip(grey[wrist], grey[right])])
                 kept[1].update(arrays)
             data = kept[1][array]
             if view.endswith("/ir_left"):   # the imager the depth belongs to: the picture, without colour
                 data = np.ascontiguousarray(np.rint(data.mean(axis=-1)), dtype=np.uint8)
+            elif modelled:
+                low, high = ((self.interface["depth"].get(wrist) or {}).get(key, 0.) for key in ("min_depth_m", "max_depth_m"))
+                if low or high:  # outside the range the rig's depth keeps, as its producer marks it
+                    with np.errstate(invalid="ignore"):
+                        outside = (data < low) | ((data > high) if high else False)
+                    data = np.where(outside, np.float32(np.nan), data).astype(np.float32)
             elif view.endswith("/depth"):   # a ray that meets nothing is 0 in the drawing, no reading on the rig
                 data = np.where(data > 0, data, np.float32(np.nan)).astype(np.float32)
             reply["data"] = data.tobytes()

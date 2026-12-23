@@ -80,7 +80,8 @@ class Setup:
         from dual_flexiv_control.real2sim.table_backend import world_options
 
         cameras = [*self.job["cameras"], *self.job["depth"].values()] if self.sim_rig.get("wrist_cameras") else ()
-        return world_options(self.interface, cameras, self.sim_rig.get("jaws"))
+        return world_options(self.interface, cameras, self.sim_rig.get("jaws"),
+                             pairs=perception(self)["depth"] == "stereo")
 
 
 #: The rig's own model servers.
@@ -238,8 +239,9 @@ def launch(view, rig_name: str, entry, runtime, calibration_path, *, image: str,
 
 
 def _stereo(setup: Setup, parameters: dict):
-    """The static camera's depth as the rig makes it (``Setup.tools["depth"] == "stereo"``): the rig's stereo
-    model on the drawn pair, with the camera's own focal length and baseline. None for the simulator's exact depth."""
+    """Depth as the rig makes it (``Setup.tools["depth"] == "stereo"``): the rig's stereo model on a drawn
+    pair, with the static camera's focal length and baseline unless another camera's are given. None for
+    the simulator's exact depth."""
     if perception(setup)["depth"] != "stereo":
         return None
     from dual_flexiv_control.tools.perception import FastFoundationStereo, FoundationStereo
@@ -250,7 +252,8 @@ def _stereo(setup: Setup, parameters: dict):
     tool = (FoundationStereo if slow else FastFoundationStereo)(url, timeout_s=float(setup.tools.get("timeout_s", 120.)))
     tool._endpoint.busy_wait_s = TOOL_WAIT_S  # many trials share one server: wait a turn instead of failing
     focal, baseline = float(parameters["K"][0][0]), float(parameters["baseline_m"])
-    return lambda left, right: tool(left, right, focal_length_px=focal, baseline_m=baseline).depth_m
+    return lambda left, right, focal_length_px=focal, baseline_m=baseline: tool(
+        left, right, focal_length_px=focal_length_px, baseline_m=baseline_m).depth_m
 
 
 EXACT_MASK_PIXELS = 50  # a block showing fewer pixels than this is not reported

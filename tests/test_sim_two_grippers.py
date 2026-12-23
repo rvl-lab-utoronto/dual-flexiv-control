@@ -30,6 +30,22 @@ def test_a_wrist_camera_takes_its_pose_and_field_of_view_from_the_calibration():
     np.testing.assert_allclose(camera["K"], [[320., 0., 322.6], [0., 320., 237.2], [0., 0., 1.]])
 
 
+def test_a_set_with_stereo_depth_builds_each_wrist_cameras_second_imager_one_baseline_to_its_right():
+    options = world_options(INTERFACE, ["cam/wrist_right/depth"], ["right"], pairs=True)
+    assert options["wrists"] == {"wrist_right": {"side": "right", "size": [640, 480], "pair": True}}
+    pose = np.eye(4)
+    pose[:3, :3] = [[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]]     # the camera's x axis is the flange's y
+    pose[:3, 3] = [0.07, 0., 0.08]
+    parameters = {**_parameters(), "side": "right", "wrist_cameras": {"wrist_right": {
+        "T_flange_camera": pose.tolist(), "hfov_deg": 90., "principal_point": [322.6, 237.2]}}}
+    built = tower_world.world_spec(parameters, [], **options)["wrist_cameras"]
+    right = built["wrist_right" + tower_world.WRIST_RIGHT_IMAGER]
+    assert right["K"] == built["wrist_right"]["K"] and right["side"] == "right"
+    np.testing.assert_allclose(np.array(right["T_flange_camera"])[:3, 3], [0.07, tower_world.WRIST_BASELINE_M, 0.08])
+    without = tower_world.world_spec(parameters, [], **world_options(INTERFACE, ["cam/wrist_right/depth"], ["right"]))
+    assert list(without["wrist_cameras"]) == ["wrist_right"]
+
+
 def test_masks_for_another_camera_use_its_own_pose_and_intrinsics():
     lying = [(0.05, -0.03, 0.4)]
     depth = _depth(lying)
