@@ -1,6 +1,7 @@
 """The Sim tab's player reads measured rollouts from the runtime folder and tells the simulator's viewer what moment to show."""
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -185,6 +186,24 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             view._ask(SimpleNamespace(args={"launch": B, "t": 22.}))
             assert view._link.read() == (serial, 22.)
 
+            # Whoever asked last, an ask names its own recording: after another page has had the table for
+            # another rollout, this page's next ask brings its own back, and a rollout measured again is new.
+            write(tmp_path, "d" * 32, [("width", "width")], started=50.)
+            asyncio.run(other.update(status))
+            other._choose("d" * 32)
+            cap_sim._HOLDER["asked"] -= cap_sim.HOLD_S + .1
+            other._ask(SimpleNamespace(args={"launch": "d" * 32, "t": 1.}))
+            theirs = view._link.read()
+            assert theirs[1] == 1. and theirs[0] != serial and view._link.path().endswith("d" * 32 + "/bodies.npz")
+            cap_sim._HOLDER["asked"] -= cap_sim.HOLD_S + .1
+            view._ask(SimpleNamespace(args={"launch": B, "t": 22.}))
+            assert view._link.read() == (serial, 22.) and view._link.path() == str(fidelity_reports.bodies(tmp_path, B))
+            again = fidelity_reports.bodies(tmp_path, B)
+            os.utime(again, ns=(again.stat().st_atime_ns, again.stat().st_mtime_ns + 10 ** 9))
+            view._ask(SimpleNamespace(args={"launch": B, "t": 22.}))
+            assert view._link.read()[0] != serial
+            serial = view._link.read()[0]
+
             view._neighbour(1)
             shown = data()
             assert view.launch == view.rollout.value == A and not view.older.enabled and view.newer.enabled
@@ -201,7 +220,7 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             view._choose(A)
             write(tmp_path, "c" * 32, [("width", "width")], started=300.)
             asyncio.run(view.update(status))
-            assert list(view.rollout.options) == ["c" * 32, B, A] and view.launch == A and view.newer.enabled
+            assert list(view.rollout.options) == ["c" * 32, B, A, "d" * 32] and view.launch == A and view.newer.enabled
     finally:
         client.delete()
 

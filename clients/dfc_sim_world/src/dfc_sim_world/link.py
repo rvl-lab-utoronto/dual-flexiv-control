@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -146,7 +147,10 @@ class Replay:
 
     - ``replay.json``: the recording's file (``t``, ``bodies``, ``labels`` as a measurement table saves them);
     - ``replay.f64``: when the page last asked (wall clock), the moment it wants (seconds into the
-      recording), and a number that goes up each time ``replay.json`` changes.
+      recording), and a number that stands for the recording: its file and when that was written.
+
+    Any number of pages may ask. Each ask says which recording it means, so one page never gets
+    the recording another asked for, and a recording measured again is read again.
 
     The request lapses when the page stops asking: a page that is closed gives the table back."""
 
@@ -155,17 +159,16 @@ class Replay:
         if create:
             self.folder.mkdir(parents=True, exist_ok=True)
         self._array = _array(self.folder / "replay.f64", np.float64, (3,), create)
-        self._path = None
 
     def ask(self, path, t: float) -> None:
         """Page side: show the recording at ``path`` as it was ``t`` seconds in."""
         path = str(path)
-        if path != self._path:
-            draft = self.folder / "replay.tmp"
+        number = float(zlib.crc32(f"{path}\n{os.stat(path).st_mtime_ns}".encode()))
+        if self._array[2] != number:       # what the file says now, whoever wrote it last
+            draft = self.folder / f"replay.{os.getpid()}.tmp"
             draft.write_text(json.dumps({"path": path}))
             os.replace(draft, self.folder / "replay.json")
-            self._path = path
-            self._array[2] = (float(self._array[2]) if np.isfinite(self._array[2]) else 0.) + 1
+            self._array[2] = number
         self._array[1] = float(t)
         self._array[0] = time.time()
 
