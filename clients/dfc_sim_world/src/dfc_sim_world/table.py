@@ -18,6 +18,8 @@ One request at a time on stdin, one reply on stdout (:mod:`dfc_sim_world.wire`):
   it passes and drawn only if asked for.
 - ``settle``: drop ``blocks`` and wait for them to rest; replies with the
   resting poses and a report. ``close`` ends the program.
+- ``place``: put every block at the given pose, at rest, with the arms and
+  the clock as they are; the cameras' newest moment shows them there.
 
 A reply with ``error`` means the request was refused and nothing changed.
 """
@@ -122,6 +124,16 @@ class Table:
                  for name in {"left": ("left", "depth"), "right": ("right",)}.get(view, (view, f"{view}_depth"))]
         return head, {name: np.stack([picture[name] for picture in drawn]) for name in names}
 
+    def place(self, blocks) -> dict:
+        self.world.set_blocks(blocks)
+        bodies = self.world.bodies()
+        for rate, kept in self.moments.items():   # the newest moment is now, with the blocks where they were put
+            if kept:
+                index, t, _ = kept[-1]
+                kept[-1] = (index, t, bodies)
+                self.pictures.pop((rate, index), None)
+        return self.state()
+
     def settle(self, blocks, seconds: float) -> dict:
         before = self.world.step
         counted = [0]
@@ -182,6 +194,8 @@ def main(argv=None) -> int:
                 elif op == "settle":
                     wire.write(out, {**table.settle(request["blocks"], float(request.get("seconds", 6.))),
                                      **table.state()})
+                elif op == "place":
+                    wire.write(out, table.place(request["blocks"]))
                 elif op == "close":
                     wire.write(out, {"closed": True})
                     return 0

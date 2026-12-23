@@ -421,6 +421,23 @@ class TableBackend:
             reply["data"] = data.tobytes()
         return reply
 
+    def place(self, blocks) -> None:
+        """Put every block at the given pose, at rest, with the arms and the clock as they are (a table
+        of its own only: shared tables take their blocks when a trial attaches)."""
+        if self._proc is None:
+            raise RuntimeError("blocks cannot be placed on a shared table")
+        state, _ = self._call({"op": "place", "blocks": [list(map(float, block)) for block in blocks]})
+        self._state = state
+
+    def static_depth(self) -> tuple[np.ndarray, float]:
+        """The table as the static camera's left eye has it at its newest moment: the simulator's own
+        depth, exact to the surface (nan where a ray meets nothing), and the time of that moment. Not a
+        stream a skill reads: what a check compares a recording's depth with."""
+        _, rate = self._on_demand["cam/static/left"]
+        head, arrays = self._call({"op": "frames", "rate": rate, "count": 1, "draw": True, "views": ["left"]})
+        depth = np.asarray(arrays["depth"][-1], dtype=np.float32)
+        return np.where(depth > 0, depth, np.float32(np.nan)), float(head["t"][-1])
+
     def camera_pose(self, name: str) -> np.ndarray:
         """Where the camera of stream ``name`` was, on the tabletop, in that stream's frame last read."""
         view, rate = self._on_demand[name]

@@ -43,6 +43,10 @@ FINGER_KP = 2000.
 # on the face reads 45 to 46 mm: the reported width runs about 4 mm under the gap at full force.
 BLOCK_EDGE = .003
 WIDTH_GIVE = .004
+# What a spec may replace under ``physics``, with the values used without it. A fidelity check
+# (``dual_flexiv_control.real2sim.fidelity``) builds a world that is wrong on purpose with these, to see
+# that the measurement notices.
+PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "pad_friction": rss_robot.PAD_FRICTION}
 SIDES = rss_robot.SIDES
 _REGISTERED: set = set()
 
@@ -115,6 +119,10 @@ class World:
 
         parameters = spec["parameters"]
         self.parameters = parameters
+        unknown = sorted(set(spec.get("physics") or {}) - set(PHYSICS))
+        if unknown:
+            raise ValueError(f"the world has no physics value {unknown} (it has {sorted(PHYSICS)})")
+        self.physics = {**PHYSICS, **{name: float(value) for name, value in (spec.get("physics") or {}).items()}}
         self.opening = float(parameters["gripper_max_open_m"])
         width = float(np.clip(spec.get("width", self.opening), 0., self.opening))
         self.jaws = tuple(arm["side"] for arm in spec["arms"].values() if arm.get("jaw"))
@@ -144,7 +152,8 @@ class World:
         # The simulator reads the robot from a file. It is only needed while the scene is built.
         with tempfile.TemporaryDirectory(prefix="dfc-rss-") as folder:
             path = Path(folder) / "dual_rizon4s.xml"
-            path.write_text(rss_robot.mjcf(spec["assets"], parameters["T_flange_tcp"], self.opening, self.jaws))
+            path.write_text(rss_robot.mjcf(spec["assets"], parameters["T_flange_tcp"], self.opening, self.jaws,
+                                           pad_friction=self.physics["pad_friction"]))
             robot = rss.EmbodimentSpec(
                 name="rizon_pair", asset=rss.AssetSpec(path=str(path)), hull_colliders=True, gravcomp=True,
                 arms=tuple(rss.ArmSpec(
@@ -171,7 +180,8 @@ class World:
             for i, pose in enumerate(spec["blocks"]):
                 at, quat = _block(pose)
                 common = dict(name=f"block{i}", at=(at[0], at[1], at[2] - TABLE_TOP), quat=quat,
-                              mass=BLOCK_MASS, friction=WOOD_FRICTION, color=WOOD[i % 3])
+                              mass=self.physics["block_mass_kg"], friction=self.physics["wood_friction"],
+                              color=WOOD[i % 3])
                 self._refs.append(scene.add(
                     rss.body(asset=rss.AssetSpec(path=str(shape), approximate="convex_hull"), **common) if edge > 0
                     else rss.box(half=tuple(self.size / 2), **common)))

@@ -1,0 +1,249 @@
+"""Measure the simulated table against one recorded real rollout. No agent, no rig access.
+
+    scripts/sim_fidelity.py --launch <id>
+
+reads the launch's committed recording (what each arm and jaw was told at 200 Hz, what they did,
+the static camera's depth), places the blocks of its first depth picture on a simulated table,
+plays the recorded commands to it and writes, span by span, how the two differ
+(``dual_flexiv_control.real2sim.fidelity`` says what is compared and how). One folder per launch:
+
+    <out>/<launch>/report.json     the comparison, and what it was made from
+    <out>/<launch>/looks/NN.png    each look at the table from above: real, simulated, where they differ
+    <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
+
+The simulator's depth here is its own, exact to the surface, against the rig's stereo depth: the
+table comparison only counts differences of half a block's thickness, which the stereo model's
+error does not reach, and the report says ``"sim_depth": "exact"``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from dual_flexiv_control.real2sim import fidelity
+
+# The rate the recording is read and played back at. The rig records at 200 Hz; the simulated table on
+# a CPU steps its physics at 3 kHz in an even number of steps a command, which 200 Hz is not, and 100 Hz
+# is the rate a simulated trial's skill commands it at.
+RATE_HZ = 100.
+DEPTH = "cam/static/depth"
+
+
+def find(datasets, runtime, launch: str) -> dict:
+    """Where a launch's recording is, and what its run report says it ran with."""
+    from .reflection_worker import _find_episode
+
+    found = _find_episode(Path(datasets), launch)
+    if found is None:
+        raise FileNotFoundError(f"no recording of launch {launch} under {datasets}")
+    root, index = found
+    report = {}
+    path = Path(runtime) / "skill_runs" / launch / "report.json"
+    if path.is_file():
+        report = json.loads(path.read_text())
+    episode = json.loads((root / "meta" / "dfc.json").read_text())["episodes"][str(index)]
+    return {"launch": launch, "root": root, "index": index, "report": report, "episode": episode}
+
+
+def _parameters(runtime, where: dict) -> tuple[dict, dict]:
+    """The rig's calibration with the task's parameters as they are now, and whether that file is
+    still the one the launch ran with (the launch records its digest, not its contents)."""
+    from dual_flexiv_control.real2sim import tower_world
+
+    skill = where["episode"]["policy"]["server"]["skill"]
+    file = where["report"].get("parameters_file")
+    name = Path(file).name.removesuffix(".parameters.json") if file else "wooden_jenga_right"
+    parameters = tower_world.rig_parameters(runtime, name)
+    path = Path(runtime) / "calibrations" / f"{name}.parameters.json"
+    same = hashlib.sha256(path.read_bytes()).hexdigest() == skill.get("parameters_sha256")
+    return parameters, {"parameters": name, "parameters_as_run": bool(same)}
+
+
+def read(where: dict, parameters: dict):
+    """The recording as a trace without looks, and what reads its pictures."""
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+
+    from .reflection_streams import EpisodeStreams
+
+    streams = EpisodeStreams(where["root"], where["index"], where["launch"])
+    folder = where["root"] / "full_rate_proprio" / f"episode_{where['index']:06d}"
+    manifest = json.loads((folder / "manifest.json").read_text())
+    sides = [side for side in ("left", "right") if f"{side}/q" in manifest["streams"]]
+    names = [name.format(side) for side in sides
+             for name in ("{}/q", "command/{}/q_d", "cmd/{}/gripper", "{}/gripper")]
+    missing = [name for name in names if name not in manifest["streams"]]
+    if missing:
+        raise ValueError(f"the recording has no {missing}: it cannot be played back")
+    table = ds.dataset(folder / "samples.parquet").to_table(
+        columns=["stream", "timestamp_ns", "values"], filter=ds.field("stream").isin(names))
+    series = {}
+    for name in names:
+        part = table.filter(pc.equal(table["stream"], name))
+        stamps = part["timestamp_ns"].to_numpy()
+        order = np.argsort(stamps, kind="stable")
+        series[name] = (stamps[order], np.array(part["values"].to_pylist(), dtype=float)[order])
+    # One clock for everything: from the first moment both arms had a state and a target to the last.
+    start = max(series[name.format(side)][0][0] for side in sides for name in ("{}/q", "command/{}/q_d"))
+    stop = min(series[name.format(side)][0][-1] for side in sides for name in ("{}/q", "command/{}/q_d"))
+    grid = start + np.arange(int((stop - start) * RATE_HZ / 1e9) + 1) * (1e9 / RATE_HZ)
+
+    def held(name):
+        stamps, values = series[name]
+        at = np.searchsorted(stamps, grid, side="right") - 1
+        return np.where((at >= 0)[:, None], values[np.clip(at, 0, None)], np.nan)
+
+    trace = fidelity.Trace(
+        RATE_HZ,
+        q_cmd={side: held(f"command/{side}/q_d") for side in sides},
+        grip_cmd={side: held(f"cmd/{side}/gripper")[:, 0] for side in sides},
+        q={side: held(f"{side}/q") for side in sides},
+        gripper={side: np.nan_to_num(held(f"{side}/gripper"), nan=0.) for side in sides})
+    for side in sides:   # a jaw's state is published 20 times a second: before its first sample, that sample
+        first = series[f"{side}/gripper"][1][0]
+        trace.gripper[side][grid < series[f"{side}/gripper"][0][0]] = first
+    return trace, streams, int(start)
+
+
+def real_looks(streams, parameters: dict, start_ns: int, times) -> tuple[list, float]:
+    """The recorded depth picture nearest each of ``times``, from above, and the furthest any was off."""
+    rows = []
+    for page in range(0, streams.length, 200):
+        rows += streams.read(DEPTH, str(page), "200")["rows"]
+    rows = [row for row in rows if row["valid"]]
+    if not rows:
+        raise ValueError("the recording has no depth picture of the table")
+    stamps = np.array([row["timestamp_ns"] for row in rows], dtype=float)
+    looks, worst = [], 0.
+    for t in times:
+        at = int(np.abs(stamps - (start_ns + t * 1e9)).argmin())
+        worst = max(worst, abs(stamps[at] - (start_ns + t * 1e9)) / 1e9)
+        mm, _ = streams.depth_mm(DEPTH, rows[at]["frame_index"])
+        depth = np.where(mm > 0, mm / 1000., np.nan)
+        looks.append(fidelity.Look(float(t), fidelity.heights(parameters, depth)))
+    return looks, worst
+
+
+def picture(parameters: dict, real, sim) -> np.ndarray:
+    """One look from above, side by side: the real table, the simulated one, and where they differ."""
+    import cv2
+
+    def shade(look):
+        level = fidelity.table_level(look.heights)
+        tall = 2.5 * float(parameters["block_size_m"][2])
+        grey = np.clip((np.nan_to_num(look.heights, nan=level) - level) / tall, 0, 1) * 215 + 40
+        grey[~np.isfinite(look.heights)] = 0
+        return cv2.cvtColor(grey.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+    left, right = shade(real), shade(sim)
+    if sim.arm is not None:
+        right[sim.arm] = (150, 90, 40)
+    apart = fidelity.out_of_place(parameters, real, sim)
+    both = (left // 2 + right // 2)
+    both[apart["cells"]] = (40, 40, 235)
+    strip = np.concatenate([left, right, both], axis=0)
+    return np.ascontiguousarray(strip.transpose(1, 0, 2)[::-1])
+
+
+def measure(launch: str, *, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
+            physics: dict | None = None, seconds: float | None = None, sync: bool = True,
+            say=lambda text: None) -> dict:
+    """Measure one launch and write its folder. Returns the report.
+
+    ``sync`` false leaves the simulated blocks wherever the simulation takes them from the first
+    look on, instead of putting them right at every look."""
+    import cv2
+
+    from dual_flexiv_control import rig_interface
+
+    began = time.monotonic()
+    where = find(datasets, runtime, launch)
+    if where["episode"].get("rollout", {}).get("dry_run"):
+        raise ValueError("a dry run moved nothing: there is nothing to compare")
+    parameters, made_from = _parameters(runtime, where)
+    interface = rig_interface.load(where["report"].get("memory_scope", {}).get("rig") or rig, runtime)
+    real, streams, start_ns = read(where, parameters)
+    if seconds is not None:
+        real = head(real, round(seconds * RATE_HZ))
+    spans = fidelity.segments(real)
+    times = fidelity.look_times(real, spans)
+    real.looks, off = real_looks(streams, parameters, start_ns, times)
+    blocks, start = fidelity.find_blocks(parameters, real.looks[0].heights)
+    say(f"{launch[:8]}: {real.n / RATE_HZ:.0f} s, {sum(span['kind'] == 'grasp' for span in spans)} grasps, "
+        f"{start['blocks']} blocks placed ({start['wood_not_placed_blocks']} more not made out)")
+    folder = Path(out) / launch
+    (folder / "looks").mkdir(parents=True, exist_ok=True)
+    with open(folder / "table.log", "wb") as log:
+        sim = fidelity.replay(real, interface, parameters, blocks, times=times, looks=real.looks if sync else (),
+                              device=device, physics=physics,
+                              log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
+                              if done % 20000 == 0 else None)
+    result = fidelity.compare(parameters, real, sim, spans)
+    for index, (a, b) in enumerate(zip(real.looks, sim.looks)):
+        cv2.imwrite(str(folder / "looks" / f"{index:02d}.png"), picture(parameters, a, b))
+        if b.after is not None:
+            cv2.imwrite(str(folder / "looks" / f"{index:02d}_put_right.png"), picture(parameters, a, b.after))
+    np.savez_compressed(folder / "sim.npz", **{f"q_{side}": sim.q[side].astype(np.float32) for side in sim.sides},
+                        **{f"gripper_{side}": sim.gripper[side].astype(np.float32) for side in sim.sides},
+                        looks=np.array([look.t for look in sim.looks]),
+                        blocks=np.array([look.blocks for look in sim.looks], dtype=float))
+    skill = where["episode"]["policy"]["server"]["skill"]
+    report = {
+        "launch": launch, "task": where["episode"].get("task"), "profile": skill.get("profile"),
+        "recording": {"dataset": str(where["root"]), "episode": where["index"],
+                      "seconds": round(real.n / RATE_HZ, 2), "depth_off_by_s": round(off, 3)},
+        "sim": {**getattr(sim, "physics", {}), "sim_depth": "exact", "interface": interface["digest"],
+                "physics_replaced": physics or {}, **made_from},
+        "start": start, "blocks_put_right": "at every look" if sync else "never: carried from the first look",
+        **result, "wall_s": round(time.monotonic() - began, 1),
+    }
+    (folder / "report.json").write_text(json.dumps(report, indent=1))
+    return report
+
+
+def head(trace, n: int):
+    """The first ``n`` samples of a trace."""
+    n = max(2, min(int(n), trace.n))
+    cut = fidelity.Trace(trace.rate_hz, *({side: values[:n] for side, values in part.items()}
+                                          for part in (trace.q_cmd, trace.grip_cmd, trace.q, trace.gripper)))
+    cut.looks = [look for look in trace.looks if look.t <= (n - 1) / trace.rate_hz + 1e-9]
+    return cut
+
+
+def lines(report: dict) -> list:
+    """A report as a few lines a person reads in a terminal."""
+    s = report["summary"]
+    out = [f"{report['launch'][:8]}  {report['recording']['seconds']:.0f} s  "
+           f"grasps with the same outcome: {s['grasps_same_outcome']} of {s['grasps']}"]
+    if report["start"]["wood_not_placed_blocks"] >= .5:
+        out.append(f"  START NOT RECONSTRUCTED: {report['start']['blocks']} blocks placed, about "
+                   f"{report['start']['wood_not_placed_blocks']} more not made out (a heap, leaning blocks). The "
+                   f"simulated table lacks them, so grasp outcomes and the table numbers below say little here")
+    for side, arm in s["arm"].items():
+        behind = arm["behind_targets_ms"]
+        out.append(f"  {side} arm: tool point apart {arm['tool_apart_rms_mm']} mm (worst {arm['tool_apart_max_mm']}), "
+                   f"behind its targets real {behind['real']} ms, simulated {behind['sim']} ms")
+    jaw = s["jaw"]
+    out.append("  jaw: " + ", ".join(f"{name} real {jaw[key]['real']} sim {jaw[key]['sim']}" for key, name in
+                                     (("close_s", "closes in s"), ("open_s", "opens in s"),
+                                      ("width_mm", "stops at mm"), ("force_n", "holds with N"))))
+    apart, drift = s["table_apart_blocks"], s["blocks_drifted"]
+    out.append(f"  table apart: {apart['start']} blocks at the start, {apart['after_a_span']} after a span "
+               f"(worst {apart['worst_after_a_span']}); {drift['blocks']} blocks drifted over "
+               f"{drift['spans_with_any']} spans, the furthest {drift['furthest_mm']} mm")
+    for row in report["spans"]:
+        if row["kind"] != "grasp":
+            continue
+        real, sim = row["jaw"]["real"], row["jaw"]["sim"]
+        out.append(f"   {row['index']:3d} {row['t0']:7.1f}-{row['t1']:<7.1f} "
+                   f"real {real['gripped']:>9}/{real['kept']:<9} {real['width_mm']:5.1f} mm   "
+                   f"sim {sim['gripped']:>9}/{sim['kept']:<9} {sim['width_mm']:5.1f} mm   "
+                   f"table {row['table']['apart_before_blocks']} -> {row['table']['apart_after_blocks']}"
+                   f" drifted {(row['table']['drifted'] or {}).get('blocks')}"
+                   f"{'' if row['same_outcome'] else '   DIFFERS'}")
+    return out

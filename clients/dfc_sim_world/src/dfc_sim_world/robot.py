@@ -28,6 +28,7 @@ PAD_HALF = (.0045, .00725, .0175)
 PAD_SHORT = .008
 #: Contact faces a pad is divided into, across its width and along the tool.
 PAD_GRID = (2, 3)
+PAD_FRICTION = .6   # sliding, pad on wood
 
 
 def pad_reach(half_gap):
@@ -194,7 +195,7 @@ def _hand(flange, prefix: str, tool, opening: float, moving: bool) -> None:
                       pos=f"{sign * .002} 0 -.047", rgba=".2 .2 .22 1")
 
 
-def mjcf(assets, tool, opening: float, jaws=("right",)) -> str:
+def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PAD_FRICTION) -> str:
     """Both arms, each on its own base body at the origin. The scene says where each base stands.
 
     ``assets`` is the dashboard's robot asset folder, ``tool`` the flange-to-tool-centre
@@ -215,7 +216,7 @@ def mjcf(assets, tool, opening: float, jaws=("right",)) -> str:
     # as the hand changes speed (every carried block in a trial was, 2026-12-21; the rig's gripper held all
     # of them). Twisting and rolling friction give the points what the area has.
     ET.SubElement(ET.SubElement(default, "default", {"class": "pad"}), "geom",
-                  group="3", mass="0", friction=".6 .01 .005", condim="6", rgba=".12 .12 .13 1",
+                  group="3", mass="0", friction=f"{pad_friction:g} .01 .005", condim="6", rgba=".12 .12 .13 1",
                   priority="1", solref=".005 1", solimp=".999 .999 .001")
     asset = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
