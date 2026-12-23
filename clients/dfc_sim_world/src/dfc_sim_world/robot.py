@@ -1,8 +1,8 @@
 """The rig's two Rizon arms as one MuJoCo file for RoboSimStudio.
 
 Kinematics, masses and meshes come from the same URDFs the dashboard draws
-(``Rizon4s.urdf`` and ``grav_gn01.urdf``). The GN01 is a four-bar gripper. Here
-each jaw is one slide along the closing direction that carries the fingertip,
+(``Rizon4s.urdf`` and ``grav_gn01.urdf``), and the gripper is drawn with its
+own meshes. The GN01 is a four-bar gripper. Here each jaw is one slide along the closing direction that carries the fingertip,
 which keeps the pad faces parallel as the real linkage does and leaves out the
 few millimetres the tips travel along the tool axis as they close.
 
@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 ARM_URDF = Path("urdf") / "Rizon4s.urdf"
+HAND_URDF = Path("urdf") / "grav_gn01.urdf"
 SIDES = ("left", "right")
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
 #: Half of a fingertip pad, metres: thickness along the closing direction, width, length along the tool.
@@ -156,16 +157,47 @@ def _find(body, name):
     return next(b for b in body.iter("body") if b.get("name") == name)
 
 
-def _hand(flange, prefix: str, tool, opening: float, moving: bool) -> None:
-    """Two fingertip pads at the tool centre point, closing along the tool's x axis."""
+def _transform(at) -> np.ndarray:
+    xyz, rotation = at
+    out = np.eye(4)
+    out[:3, :3], out[:3, 3] = rotation, xyz
+    return out
+
+
+def _drawn(body, asset, model: _Arm, known: dict, link: str, pose: np.ndarray, color: str) -> None:
+    """Draw ``link`` of ``model`` on ``body`` with its frame at ``pose``. Drawn only: nothing touches it."""
+    for shape in model.links[link].findall("visual"):
+        mesh = shape.find("geometry/mesh")
+        geom = ET.SubElement(body, "geom", {"class": "visual"}, type="mesh", rgba=color,
+                             mesh=_mesh(asset, model, known, mesh.get("filename"), mesh.get("scale")))
+        at = pose @ _transform(_origin(shape))
+        _pose(geom, (at[:3, 3], at[:3, :3]))
+
+
+def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool, opening: float,
+          moving: bool) -> None:
+    """Two fingertip pads at the tool centre point, closing along the tool's x axis.
+
+    What touches is the pads and one capsule for the housing. What is drawn is the rig's own gripper
+    (``grav_gn01.urdf``): its housing and cable stubs on the hand, each finger's mount and tip on the
+    body that carries its pad, where the linkage puts them for that pad, and the two bars of each
+    finger. A bar of a hand that opens is a body of its own, next to weightless, that touches nothing
+    and is turned by the finger's slide to stay between the housing and the finger's mount.
+    """
     tool = np.asarray(tool, dtype=float)
     hand = ET.SubElement(flange, "body", name=prefix + "hand")
     _pose(hand, (tool[:3, 3], tool[:3, :3]))
     # The housing between flange and jaws, as one capsule a little slimmer than the real body.
     ET.SubElement(hand, "geom", {"class": "collision"}, type="capsule", size=".03",
                   fromto=f"0 0 {-tool[2, 3] + .02} 0 0 {-.075}")
-    ET.SubElement(hand, "geom", {"class": "visual"}, type="capsule", size=".03", rgba=".2 .2 .22 1",
-                  fromto=f"0 0 {-tool[2, 3] + .02} 0 0 {-.075}")
+    from_flange = np.linalg.inv(tool)                                  # the flange's frame, seen from the hand
+    housing = from_flange @ _transform(_origin(gripper.joints["grav_base_link"]))
+    dark, darker = ".2 .2 .22 1", ".12 .12 .13 1"
+    _drawn(hand, asset, gripper, known, "grav_base_link", housing, dark)
+    _drawn(hand, asset, gripper, known, "gripper_cable_stub",
+           housing @ _transform(_origin(gripper.joints["gripper_cable_stub"])), darker)
+    _drawn(hand, asset, gripper, known, "flange_cable_stub",
+           from_flange @ _transform(_origin(gripper.joints["flange_cable_stub"])), darker)
     travel = float(pad_reach(0.) - pad_reach(opening / 2))
     for sign, label in ((-1, "a"), (1, "b")):
         # Each finger slides sideways; its tip rides on it along the tool axis, tied to the sideways travel so
@@ -190,9 +222,43 @@ def _hand(flange, prefix: str, tool, opening: float, moving: bool) -> None:
                 ET.SubElement(tip, "geom", {"class": "pad"}, name=f"{prefix}pad_{label}_{i}{j}", type="box",
                               size=_numbers((PAD_HALF[0], across, along)),
                               pos=_numbers((0., (2 * i + 1) * across - PAD_HALF[1], (2 * j + 1) * along - PAD_HALF[2])))
-        # The bar that carries the pad, so a jaw is visible and cannot pass through a block from above.
-        ET.SubElement(tip, "geom", {"class": "visual"}, type="box", size=f"{PAD_HALF[0]} {PAD_HALF[1]} .03",
-                      pos=f"{sign * .002} 0 -.047", rgba=".2 .2 .22 1")
+        # The finger as the rig has it. The gripper's drawing puts a finger's own tool point on the pad's
+        # face at its far end, PAD_SHORT beyond where the rig's pads were found to end; its mount and
+        # tip follow from there, and stay parallel as the real ones do.
+        side = "left" if (housing[:3, :3] @ [0., 1., 0.])[0] * sign < 0 else "right"   # the drawing's finger on this side
+        turn = housing[:3, :3] @ _origin(gripper.joints[f"{side}_outer_bar"])[1]
+        step = lambda child: turn @ _origin(gripper.joints[child])[0]  # noqa: E731
+        at_tip = (np.array([-sign * PAD_HALF[0], 0., PAD_HALF[2] + PAD_SHORT]) - step(f"{side}_finger_tcp"))
+        at_mount = at_tip - step(f"{side}_finger_tip")
+        _drawn(tip, asset, gripper, known, f"{side}_finger_tip", _transform((at_tip, turn)), darker)
+        _drawn(tip, asset, gripper, known, f"{side}_finger_mount", _transform((at_mount, turn)), dark)
+        # The bars: each from its pivot on the housing to the mount, which the outer one carries.
+        outer = (housing @ [*_origin(gripper.joints[f"{side}_outer_bar"])[0], 1.])[:3]
+
+        def swing(half_gap):
+            """How far the bars lean for a gap, about the drawing's knuckle axis."""
+            mount = np.array([sign * (PAD_HALF[0] + half_gap), 0., float(pad_reach(half_gap))]) + at_mount
+            along = turn.T @ (mount - outer)
+            return float(np.arctan2(-along[1], along[2]))
+
+        shut = swing(0.)
+        halves = np.linspace(0., opening / 2, 200)
+        powers = np.stack([halves ** k for k in range(1, 5)], axis=1)
+        leans = np.linalg.lstsq(powers, np.array([swing(h) for h in halves]) - shut, rcond=None)[0]
+        for which in ("outer", "inner"):
+            pivot = (housing @ [*_origin(gripper.joints[f"{side}_{which}_bar"])[0], 1.])[:3]
+            at = _transform((pivot, turn @ _rotation((shut, 0., 0.))))
+            if not moving:
+                _drawn(hand, asset, gripper, known, f"{side}_{which}_bar", at, dark)
+                continue
+            bar = ET.SubElement(hand, "body", name=f"{prefix}{which}_bar_{label}")
+            _pose(bar, (at[:3, 3], at[:3, :3]))
+            ET.SubElement(bar, "inertial", pos="0 0 .029", mass=".002", diaginertia="1e-6 1e-6 1e-6")
+            ET.SubElement(bar, "joint", name=f"{prefix}{which}_bar_{label}", type="hinge", axis="1 0 0",
+                          damping=".01", armature=".0005")
+            _drawn(bar, asset, gripper, known, f"{side}_{which}_bar", np.eye(4), dark)
+            ET.SubElement(equality, "joint", joint1=f"{prefix}{which}_bar_{label}", joint2=f"{prefix}finger_{label}",
+                          polycoef=_numbers([0., *leans]), solref=".004 1")
 
 
 def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PAD_FRICTION) -> str:
@@ -202,7 +268,7 @@ def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PA
     transform of the rig, ``opening`` the widest gap between the pads in metres, and
     ``jaws`` the arms whose hand opens and closes.
     """
-    arm = _Arm(Path(assets) / ARM_URDF)
+    arm, gripper = _Arm(Path(assets) / ARM_URDF), _Arm(Path(assets) / HAND_URDF)
     root = ET.Element("mujoco", model="dual_rizon4s")
     ET.SubElement(root, "compiler", angle="radian", autolimits="true")
     default = ET.SubElement(root, "default")
@@ -226,7 +292,7 @@ def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PA
     for side in SIDES:
         prefix = f"{side}_"
         base = _link(world, asset, arm, known, prefix, "base_link", ".85 .85 .87 1")
-        _hand(_find(base, prefix + "flange"), prefix, tool, opening, side in jaws)
+        _hand(_find(base, prefix + "flange"), asset, equality, gripper, known, prefix, tool, opening, side in jaws)
         for name in JOINTS:
             ET.SubElement(actuator, "position", name=prefix + name, joint=prefix + name, kp="4000", kv="300")
         if side in jaws:
