@@ -33,6 +33,27 @@ def _placed(rows, world, shrink=(0., 0., 0.)):
     return rows
 
 
+def _square(rows):
+    """Surface rows (already in the level frame) with any quarter turn about the vertical taken out
+    of the pose and put into the sizes: cuTAMP reads a surface's extent off two opposite corners,
+    which is only right for a surface that is not turned. Another turn is refused."""
+    from scipy.spatial.transform import Rotation
+
+    rows = np.array(rows, dtype=float)
+    for row in rows:
+        turn = Rotation.from_quat(np.roll(row[3:7], -1))
+        matrix = turn.as_matrix()
+        yaw = np.arctan2(matrix[1, 0], matrix[0, 0])
+        quarter = int(np.rint(yaw / (np.pi / 2)))
+        if abs(yaw - quarter * np.pi / 2) > np.radians(2.):
+            raise ToolError("cuTAMP places only onto surfaces square to the mount frame's x and y "
+                            f"(this one is turned {np.degrees(yaw):.0f} degrees)")
+        row[3:7] = np.roll((turn * Rotation.from_euler("z", -quarter * np.pi / 2)).as_quat(), 1)
+        if quarter % 2:
+            row[7], row[8] = row[8], row[7]
+    return rows
+
+
 def _numpy(tensor):
     return tensor.detach().cpu().numpy().copy()
 
@@ -233,7 +254,7 @@ class CuTAMPBackend:
         start = _finite(arrays["start"], (7,))
         less = self.BALL + self.REST
         objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), world, (less, less, less)), "block", 6)
-        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), world, (less, less, 0.)), "surface", 6)
+        surfaces = _cuboids(_square(_placed(check_boxes(arrays["surfaces"], 6), world, (less, less, 0.))), "surface", 6)
         static = surfaces + _cuboids(_placed(check_boxes(arrays["obstacles"], 32), world), "obstacle", 32)
         goals = arrays["goals"]
         if (goals.ndim != 2 or goals.shape[1] != 2 or not 1 <= len(goals) <= len(objects)
