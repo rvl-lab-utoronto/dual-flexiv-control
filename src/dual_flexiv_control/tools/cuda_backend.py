@@ -17,8 +17,9 @@ def _cuboids(rows, prefix, maximum=64):
             for i, row in enumerate(check_boxes(rows, maximum))]
 
 
-def _placed(rows, world, shrink=0.):
-    """Box rows given in the arm's base frame, in the model's world frame, each side ``shrink`` smaller."""
+def _placed(rows, world, shrink=(0., 0., 0.)):
+    """Box rows given in the arm's base frame, in the model's world frame, each face moved in by
+    ``shrink`` (one distance for each of the box's own axes)."""
     from scipy.spatial.transform import Rotation
 
     rows = np.array(rows, dtype=float)
@@ -26,9 +27,9 @@ def _placed(rows, world, shrink=0.):
         turn = Rotation.from_matrix(world[:3, :3])
         rows[:, :3] = rows[:, :3] @ world[:3, :3].T + world[:3, 3]
         rows[:, 3:7] = np.roll((turn * Rotation.from_quat(np.roll(rows[:, 3:7], -1, axis=1))).as_quat(), 1, axis=1)
-        rows[:, 7:] -= 2 * shrink
+        rows[:, 7:] -= 2 * np.asarray(shrink, dtype=float)
         if np.any(rows[:, 7:] <= 0):
-            raise ToolError(f"a box thinner than {2e3 * shrink:.0f} mm cannot be planned with")
+            raise ToolError(f"a box thinner than {2e3 * max(shrink):.0f} mm cannot be planned with")
     return rows
 
 
@@ -176,6 +177,9 @@ class CuTAMPBackend:
     #: would reach that far past its own faces and count as colliding with whatever it rests on or
     #: touches. Each movable box is handed over smaller by the radius and a little more, which makes
     #: the balls' outside the box's own faces: blocks that lie on a table and against each other plan.
+    #: A surface is handed over smaller by the same in its own x and y, so that "the smaller box is
+    #: on the smaller surface" says what the request means: the box as given lies within the surface
+    #: as given. A surface no larger than the box it is for fixes where and how turned the box ends.
     BALL = 0.005
     REST = 0.0015
 
@@ -227,8 +231,9 @@ class CuTAMPBackend:
         self.spec = self.specs[params["side"]]
         world = np.array(self.spec["world_from_base"], dtype=float)
         start = _finite(arrays["start"], (7,))
-        objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), world, self.BALL + self.REST), "block", 6)
-        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), world), "surface", 6)
+        less = self.BALL + self.REST
+        objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), world, (less, less, less)), "block", 6)
+        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), world, (less, less, 0.)), "surface", 6)
         static = surfaces + _cuboids(_placed(check_boxes(arrays["obstacles"], 32), world), "obstacle", 32)
         goals = arrays["goals"]
         if (goals.ndim != 2 or goals.shape[1] != 2 or not 1 <= len(goals) <= len(objects)
