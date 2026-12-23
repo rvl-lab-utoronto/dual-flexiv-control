@@ -20,6 +20,12 @@ MAX_SAMPLE_AGE_S = 0.25
 _MAX_VELOCITY = 0.3
 _STATIONARY_RAD = 0.005
 _TRACKING_RAD = 0.05
+# The arm trails a moving joint target by about 0.2 s of travel under the eval joint
+# impedance (measured on the rig 2026-12-22: 0.11 to 0.24 s per joint), which at the
+# planned 0.3 rad/s is more than _TRACKING_RAD. The plan therefore waits for the arm:
+# the next sample is sent only once it is within _PACE_RAD of the measured joints.
+_PACE_RAD = 0.035
+_STALL_S = 2.0
 _SETTLE_RAD = 0.01
 
 
@@ -132,8 +138,10 @@ def move_home(side, source, command, registry, rate_hz, telemetry, stopped):
         source.reconfigure_control(command.control, coeffs, switch_mode=True)
         rate = RateLimiter(rate_hz)
         rate.reset()
-        deadline = time.monotonic() + len(rows) / rate_hz + 5.0
+        # Waiting for the arm stretches the plan; an arm that stops following ends it sooner.
+        deadline = time.monotonic() + 3.0 * len(rows) / rate_hz + 5.0
         index = 0
+        advanced = time.monotonic()
         while not stopped():
             rs, stationary = observe()
             if time.monotonic() > deadline:
@@ -148,6 +156,10 @@ def move_home(side, source, command, registry, rate_hz, telemetry, stopped):
                 return False
             source.send_control(command.control, coeffs, {"q_d": target}, rs,
                                 1.0 / rate_hz, planned=True, tolerance=_TRACKING_RAD)
-            index = min(index + 1, len(rows))
+            if index >= len(rows) - 1 or np.max(np.abs(rows[index + 1] - rs.q)) <= _PACE_RAD:
+                index = min(index + 1, len(rows))
+                advanced = time.monotonic()
+            elif time.monotonic() - advanced > _STALL_S:
+                raise SafetyHalt(f"the arm stopped following the planned home ({error:.3f} rad behind)")
             rate.sleep()
         return False

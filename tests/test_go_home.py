@@ -426,3 +426,60 @@ def test_real_session_queues_and_two_simulated_arms(tmp_path, workspace):
         assert daemon.run is None and daemon.state.run_seq == 0 and not daemon._sim_home.is_set()
     finally:
         daemon._teardown()
+
+
+def _trailing(src, fraction):
+    """The arm closes this fraction of the gap to its target each tick, as a soft joint impedance does."""
+    state = src._robot.states.return_value
+    leads = []
+
+    def follow(q, *_):
+        measured = np.asarray(state.q, dtype=float)
+        leads.append(float(np.max(np.abs(np.asarray(q) - measured))))
+        moved = measured + fraction * (np.asarray(q) - measured)
+        state.dq = (moved - measured) * 100.          # _node runs the arm at 100 Hz
+        state.q = moved.tolist()
+
+    src._robot.SendJointPosition.side_effect = follow
+    return leads
+
+
+@pytest.mark.parametrize("paced", [False, True])
+def test_plan_waits_for_an_arm_that_trails_its_target(monkeypatch, workspace, paced):
+    # 0.2 s behind a moving target, as measured on the rig: at the planned 0.3 rad/s that is 0.06 rad.
+    start = REST.copy()
+    start[1] = -0.6
+    src = FlexivSource("test")
+    node = _node(monkeypatch, src, start)
+    leads = _trailing(src, 0.05)
+    if not paced:
+        monkeypatch.setattr(home, "_PACE_RAD", np.inf)       # every sample on its tick, as before
+    parent, command = _command(workspace)
+    node._run_home_command(threading.Event(), command)
+    with parent:
+        assert parent.recv()[0] is False
+        done, result = parent.recv()
+    if not paced:
+        assert done and "L-inf joint error" in result        # what the rig reported
+    else:
+        assert (done, result) == (True, "right home reached")
+        assert max(leads) <= home._PACE_RAD + 0.01 < home._TRACKING_RAD
+        np.testing.assert_allclose(src._robot.states.return_value.q, REST, atol=home._SETTLE_RAD)
+    src.stop.assert_called_once()
+
+
+def test_an_arm_that_stops_following_ends_the_home(monkeypatch, workspace):
+    start = REST.copy()
+    start[1] = -0.6
+    src = FlexivSource("test")
+    node = _node(monkeypatch, src, start)
+    leads = _trailing(src, 0.0)                              # held in place: it never moves
+    monkeypatch.setattr(home, "_STALL_S", 0.2)
+    parent, command = _command(workspace)
+    node._run_home_command(threading.Event(), command)
+    with parent:
+        assert parent.recv()[0] is False
+        done, result = parent.recv()
+    assert done and "stopped following the planned home" in result
+    assert max(leads) <= home._PACE_RAD + 0.01 < home._TRACKING_RAD
+    src.stop.assert_called_once()
