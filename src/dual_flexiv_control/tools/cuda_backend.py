@@ -183,12 +183,16 @@ class CuTAMPBackend:
         from cutamp.robots import robot_to_fns
         from cutamp import tamp_world
 
-        self.spec = json.loads(Path(model).read_text())
-        if "world_from_base" not in self.spec:
+        # One model per arm, their paths joined by commas: a request names its arm.
+        specs = [json.loads(Path(path).read_text()) for path in str(model).split(",")]
+        self.specs = {spec["side"]: spec for spec in specs}
+        if len(self.specs) != len(specs):
+            raise ToolError("two cuTAMP models for one arm")
+        if any("world_from_base" not in spec for spec in specs):
             # cuTAMP takes "up" to be its world's z axis: grasps come straight down it and things are
             # set down level to it. An arm whose base is tilted needs a model rooted in a level frame.
             raise ToolError("cuTAMP needs a model rooted in a level frame: scripts/build_rizon_curobo.py --level")
-        self.world = np.array(self.spec["world_from_base"], dtype=float)
+        self.spec = specs[0]   # the arm of the request being answered: the server answers one at a time
         if not hasattr(tamp_world, "rizon_config"):
             raise ToolError("prepare the pinned cuTAMP checkout with scripts/enable_cutamp_rizon.py")
         robot_to_fns["rizon"] = {"container": self._container}
@@ -218,12 +222,14 @@ class CuTAMPBackend:
         from cutamp.scripts.utils import default_constraint_to_mult, default_constraint_to_tol
         from cutamp.tamp_domain import HandEmpty, On
 
-        if params["side"] != self.spec["side"] or type(params["motion"]) is not bool:
-            raise ToolError("wrong arm or invalid motion flag")
+        if params["side"] not in self.specs or type(params["motion"]) is not bool:
+            raise ToolError(f"no model for that arm (there is one for {sorted(self.specs)}) or invalid motion flag")
+        self.spec = self.specs[params["side"]]
+        world = np.array(self.spec["world_from_base"], dtype=float)
         start = _finite(arrays["start"], (7,))
-        objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), self.world, self.BALL + self.REST), "block", 6)
-        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), self.world), "surface", 6)
-        static = surfaces + _cuboids(_placed(check_boxes(arrays["obstacles"], 32), self.world), "obstacle", 32)
+        objects = _cuboids(_placed(check_boxes(arrays["objects"], 6), world, self.BALL + self.REST), "block", 6)
+        surfaces = _cuboids(_placed(check_boxes(arrays["surfaces"], 6), world), "surface", 6)
+        static = surfaces + _cuboids(_placed(check_boxes(arrays["obstacles"], 32), world), "obstacle", 32)
         goals = arrays["goals"]
         if (goals.ndim != 2 or goals.shape[1] != 2 or not 1 <= len(goals) <= len(objects)
                 or goals.dtype.kind not in "iu" or len(set(goals[:, 0])) != len(goals)
