@@ -14,13 +14,37 @@ scripts/sim_fidelity.py --blocks 9 --check-start 8                 # is the star
 `--blocks` is how many blocks the task has. No recording says, so it has no
 default.
 
-Each launch gets a folder under `outputs/sim-fidelity/<launch>/`: `report.json`,
+Each launch gets a folder under `runtime/agent/sim/fidelity/<launch>/` (`--out`
+puts it elsewhere; `real2sim/fidelity_reports.py` is the one place that knows
+the folder and reads it): `report.json`,
 `start.png` (the start picture with the blocks made out in it drawn on, and in
 red the wood no block accounts for), `looks/NN.png` (the table from above at
 each look: real, simulated, and in red where they differ; `NN_put_right.png`
 after the simulated blocks were put right), `sim.npz` (the simulated arms and
 jaws, sample for sample) and `table.log`. Run it while no rollout is in
 progress: a launch takes one core for about as long as the rollout lasted.
+
+## Where to see it
+
+Agent Manager → **Fidelity** (`dashboard/cap_fidelity.py`). Read-only; it shows
+whatever is in that folder and picks up a new measurement within a few seconds.
+
+- **The task's totals**: of the grasps in which the recording's jaw held a
+  block, how many ended the same in the simulator (an empty jaw closing on
+  nothing comes out the same in any simulator, so those are counted apart);
+  blocks placed from the start pictures; simulated starts that stayed at rest;
+  and real against simulated for arm lag and the jaw, each number the middle
+  one of the rollouts' own.
+- **Every measured rollout** in one list, newest first.
+- **One rollout span by span**: its start picture, a strip of its spans (width
+  is time; a grasp that came out differently is hatched) and, for the span
+  chosen, the real and the simulated numbers side by side with the table from
+  above as the span began and as it ended. A rollout opens on its first grasp
+  that differs.
+
+A measurement made with `--seconds`, `--no-sync` or a changed simulator
+replaces that launch's report like any other; the rollout's own section says
+when blocks were not put right or the simulator was changed on purpose.
 
 ## What is measured
 
@@ -38,6 +62,7 @@ grasps. For each span the report has:
 | `arm` | how far apart the two tool points are under the same targets (`tool_apart_mm`), and how far each arm runs behind its targets (`behind_targets_ms`) |
 | `jaw` (grasps) | time to close and to open, the width the jaw stops at, its force, and what that width says is between the pads when it stops (`gripped`) and just before it opens (`kept`): `nothing`, a block by its `thickness`, a block by its `width` |
 | `same_outcome` (grasps) | `gripped` and `kept` are the same in both |
+| `looks` | which of the report's `looks` (in order, with what putting right did at each) show the table as the span began and ended: `looks/NN.png` |
 | `table` | the area where the two tables' heights seen from above differ by more than half a block's thickness, in blocks: once the simulated blocks were put right at the span's start (`apart_before_blocks`) and as the simulation left them at its end (`apart_after_blocks`); and the blocks that had to be put right after it (`drifted`: how many, the furthest in mm, and how many could not be judged because an arm stood over them) |
 
 ## The start, and putting right

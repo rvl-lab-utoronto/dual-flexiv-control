@@ -208,7 +208,8 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     skill = where["episode"]["policy"]["server"]["skill"]
     report = {
         "launch": launch, "task": where["episode"].get("task"), "profile": skill.get("profile"),
-        "recording": {"dataset": str(where["root"]), "episode": where["index"],
+        "measured_at": time.time(),
+        "recording": {"dataset": str(where["root"]), "episode": where["index"], "started": where["report"].get("started"),
                       "seconds": round(real.n / RATE_HZ, 2), "depth_off_by_s": round(off, 3)},
         "sim": {**getattr(sim, "physics", {}), "sim_depth": "exact", "interface": interface["digest"],
                 "physics_replaced": physics or {}, **made_from},

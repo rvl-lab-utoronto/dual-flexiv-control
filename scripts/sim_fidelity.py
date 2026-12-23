@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the simulated table against recorded real rollouts, with no agent.
 
-    scripts/sim_fidelity.py --blocks 9 --launch <id> [<id> ...]      one report per launch under --out
+    scripts/sim_fidelity.py --blocks 9 --launch <id> [<id> ...]      one report per launch
     scripts/sim_fidelity.py --blocks 9 --task jenga_tower_bimanual   every recorded real launch of a task
     scripts/sim_fidelity.py --blocks 9 --check <id>                  is the measurement itself sound?
     scripts/sim_fidelity.py --blocks 9 --check-start 8               is the start reconstruction?
@@ -33,6 +33,8 @@ sys.path[:0] = [str(REPO / "src"), *(str(REPO / "clients" / name / "src")
                  for name in ("dfc_skill_server", "dfc_policy_client", "dfc_agent"))]
 for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(name, "1")   # one core a launch, however many run at once
+
+from dual_flexiv_control.real2sim import fidelity_reports  # noqa: E402
 
 
 def launches(runtime: Path, datasets: Path, task: str) -> list:
@@ -193,10 +195,14 @@ def main(argv=None) -> int:
                              "instead of putting them right at every look")
     parser.add_argument("--runtime", type=Path, default=REPO / "runtime")
     parser.add_argument("--datasets", type=Path, default=REPO / "datasets")
-    parser.add_argument("--out", type=Path, default=REPO / "outputs" / "sim-fidelity")
+    parser.add_argument("--out", type=Path,
+                        help="where each launch's folder goes (default: the runtime folder's agent/sim/fidelity, "
+                             "which the Agent Manager's Fidelity tab reads)")
     parser.add_argument("--rig", default="bimanual")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.out is None:
+        args.out = fidelity_reports.folder(args.runtime)
     if args.blocks is None:
         parser.error("give --blocks: how many blocks the task has")
     if args.check_start:

@@ -251,7 +251,15 @@ def test_a_replay_measured_against_itself_is_the_same_and_against_slippery_pads_
     assert fidelity._between(PARAMETERS, truth.gripper["right"][spans[1]["release"] - 1, 0]) == "width"
     spans = fidelity.segments(truth)
     again = fidelity.replay(asked, interface, PARAMETERS, [block], times=times, looks=truth.looks)
-    same = fidelity.compare(PARAMETERS, truth, again, spans)["summary"]
+    whole = fidelity.compare(PARAMETERS, truth, again, spans)
+    same = whole["summary"]
+    # A span says which looks show the table as it began and ended, wherever its table numbers are from one.
+    assert [look["t"] for look in whole["looks"]] == [round(t, 2) for t in times]
+    for row in whole["spans"]:
+        for look, number in (("before", "apart_before_blocks"), ("after", "apart_after_blocks")):
+            assert (row["looks"][look] is None) == (row["table"][number] is None)
+            assert row["looks"][look] is None or 0 <= row["looks"][look] < len(times)
+    assert any(row["looks"]["before"] is not None and row["looks"]["after"] is not None for row in whole["spans"])
     assert same["grasps_same_outcome"] == same["grasps"] == 1
     assert same["arm"]["right"]["tool_apart_max_mm"] == 0 and same["blocks_drifted"]["blocks"] == 0
     assert same["table_apart_blocks"]["worst_after_a_span"] == 0

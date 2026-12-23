@@ -55,9 +55,11 @@ def main(argv: list[str] | None = None) -> None:
     from nicegui import ui
 
     from . import cap
+    from . import cap_fidelity
     from . import skill_panel
 
     app.add_static_files("/_dfc/static", str(STATIC_DIR))
+    cap_fidelity.serve_pictures(app)
 
     @ui.page("/", title=TITLE)
     def index(skill: str = "") -> None:

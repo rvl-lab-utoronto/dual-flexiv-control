@@ -502,6 +502,13 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
         look = sim_looks[key]
         return out_of_place(parameters, real_looks[key], look.after if put_right and look.after else look)["blocks"]
 
+    order = [round(look.t, 4) for look in sim.looks]
+
+    def look(sample):
+        """Which look shows the table at a sample: its place in the report's ``looks``, or None."""
+        key = max(round(sample / rate, 4), opening)
+        return order.index(key) if key in order and key in real_looks else None
+
     def drifted(a, b):
         """The blocks put right at the looks after sample ``a`` up to ``b``: what drifted in between."""
         reports = [look.put_right for look in sim.looks if a / rate + 1e-9 < look.t <= b / rate + 1e-9 and look.put_right]
@@ -532,6 +539,7 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
         row["table"] = {"apart_before_blocks": before, "apart_after_blocks": after,
                         "added_blocks": None if before is None or after is None else round(after - before, 2),
                         "drifted": drifted(span["start"], span["end"])}
+        row["looks"] = {"before": look(span["start"]), "after": look(span["end"])}
         rows.append(row)
 
     grasps = [row for row in rows if row["kind"] == "grasp"]
@@ -567,4 +575,6 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
                            "blocks": sum(drift["blocks"] for drift in drifts),
                            "furthest_mm": max((drift["furthest_mm"] for drift in drifts), default=0.)},
     }
-    return {"summary": summary, "spans": rows}
+    return {"summary": summary, "spans": rows,
+            # Every look in order, with what putting right found and did there (None where nothing was put right).
+            "looks": [{"t": round(look.t, 2), "put_right": look.put_right} for look in sim.looks]}
