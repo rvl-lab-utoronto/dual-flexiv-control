@@ -7,9 +7,7 @@
 // to its own scene.
 (() => {
   'use strict';
-  // The curve's scale, the same for every rollout so that they compare: DISTS at the foot and the top of the track.
-  const LOW = 0.2, HIGH = 0.5;
-  const S = {error: null, drawn: '', data: null, key: '', span: -1, t: 0, playing: false, stopAt: null, last: null, sentAt: 0, sentT: null, frames: 0};
+  const S = {overlap: null, drawn: '', data: null, key: '', span: -1, t: 0, playing: false, stopAt: null, last: null, sentAt: 0, sentT: null, frames: 0};
   const $ = (selector) => document.querySelector(selector);
   const clamp = (t) => Math.min(Math.max(t, 0), S.data ? S.data.seconds : 0);
   const clock = (t) => {
@@ -124,11 +122,11 @@
     if (!track || !v) return;
     track.querySelectorAll('button').forEach((button) => button.remove());
     $('.cap-replay-real').classList.toggle('is-missing', !(S.data && S.data.video));
-    S.error = null;
+    S.overlap = null;
     if (!S.data) { v.removeAttribute('src'); v.load(); return; }
-    if (S.data.error) {
-      fetch(S.data.error).then((reply) => (reply.ok ? reply.json() : null))
-        .then((error) => { if (S.key === text) S.error = error; }).catch(() => {});
+    if (S.data.overlap) {
+      fetch(S.data.overlap).then((reply) => (reply.ok ? reply.json() : null))
+        .then((overlap) => { if (S.key === text) S.overlap = overlap; }).catch(() => {});
     }
     S.data.spans.forEach((span, i) => {
       const button = document.createElement('button');
@@ -147,22 +145,22 @@
     } else { v.removeAttribute('src'); v.load(); }
   }
 
-  // The error over the rollout: per pixel column, the range of the frames in it and their mean.
+  // The overlap over the rollout: per pixel column, the range of the frames in it and their mean.
   function curve() {
     const canvas = $('.cap-replay-track canvas');
     if (!canvas) return;
     const width = Math.round(canvas.clientWidth * devicePixelRatio), height = Math.round(canvas.clientHeight * devicePixelRatio);
-    const state = `${S.key.length}:${S.data.launch}:${S.error ? S.error.t.length : 0}:${width}:${height}`;
+    const state = `${S.key.length}:${S.data.launch}:${S.overlap ? S.overlap.t.length : 0}:${width}:${height}`;
     if (state === S.drawn || !width) return;
     S.drawn = state;
     canvas.width = width;
     canvas.height = height;
-    if (!S.error) return;
-    const pen = canvas.getContext('2d');
-    const y = (e) => height * (1 - (Math.min(Math.max(e, LOW), HIGH) - LOW) / (HIGH - LOW));
+    if (!S.overlap) return;
+    const pen = canvas.getContext('2d'), pad = 3 * devicePixelRatio;
+    const y = (e) => pad + (height - 2 * pad) * (1 - e);  // 1, every object in place, at the top
     const columns = [];
-    S.error.t.forEach((t, i) => {
-      const x = Math.min(width - 1, Math.floor(width * t / S.data.seconds)), e = S.error.dists[i];
+    S.overlap.t.forEach((t, i) => {
+      const x = Math.min(width - 1, Math.floor(width * t / S.data.seconds)), e = S.overlap.iou[i];
       const c = columns[x] || (columns[x] = {low: e, high: e, sum: 0, n: 0});
       c.low = Math.min(c.low, e); c.high = Math.max(c.high, e); c.sum += e; c.n += 1;
     });
@@ -175,17 +173,17 @@
     pen.stroke();
   }
 
-  function errorAt(t) {
-    if (!S.error) return null;
-    let low = 0, high = S.error.t.length - 1;
-    while (low < high) { const mid = (low + high + 1) >> 1; if (S.error.t[mid] <= t + 1e-3) low = mid; else high = mid - 1; }
-    return S.error.dists[low];
+  function overlapAt(t) {
+    if (!S.overlap) return null;
+    let low = 0, high = S.overlap.t.length - 1;
+    while (low < high) { const mid = (low + high + 1) >> 1; if (S.overlap.t[mid] <= t + 1e-3) low = mid; else high = mid - 1; }
+    return S.overlap.iou[low];
   }
 
   function draw(t) {
     curve();
-    const error = $('.cap-replay-error'), e = errorAt(t);
-    if (error) error.textContent = e === null ? '' : `DISTS ${e.toFixed(3)}`;
+    const shown = $('.cap-replay-overlap'), e = overlapAt(t);
+    if (shown) shown.textContent = e === null ? '' : `IoU ${e.toFixed(2)}`;
     const head = $('.cap-replay-head');
     if (head) head.style.left = `${100 * t / (S.data.seconds || 1)}%`;
     const time = $('.cap-replay-time');

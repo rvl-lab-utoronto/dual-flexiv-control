@@ -61,30 +61,30 @@ def bodies(runtime, launch: str) -> Path | None:
     return path if path.is_file() else None
 
 
-def errors_at(runtime, launch: str) -> int | None:
-    """When a launch's replay was scored frame by frame (ns), or None. A score older than the replay is of
-    an earlier one, and does not count."""
+def overlap_at(runtime, launch: str) -> int | None:
+    """When a launch's replay was scored against its video (ns), or None. A score older than the replay is
+    of an earlier one, and does not count."""
     replay = bodies(runtime, launch)
     if replay is None:
         return None
     try:
-        scored = replay.with_name("dists.npz").stat().st_mtime_ns
+        scored = replay.with_name("iou.npz").stat().st_mtime_ns
     except OSError:
         return None
     return scored if scored >= replay.stat().st_mtime_ns else None
 
 
-def errors(runtime, launch: str) -> dict | None:
-    """The per-frame error of a launch: ``t`` (seconds into the rollout) and ``dists`` (each frame of the
-    simulated replay against the video's, 0 identical), or None where it was not scored."""
-    if errors_at(runtime, launch) is None:
+def overlap(runtime, launch: str) -> dict | None:
+    """How far the task's objects overlap in the simulated and the real picture over a rollout: ``t`` (seconds
+    into it) and ``iou`` (1 is every object where it was), or None where it was not scored."""
+    if overlap_at(runtime, launch) is None:
         return None
     try:
-        with np.load(folder(runtime) / launch / "dists.npz") as scored:
-            t, dists = scored["t"], scored["dists"]
+        with np.load(folder(runtime) / launch / "iou.npz") as scored:
+            t, iou = scored["t"], scored["iou"]
     except (OSError, ValueError, KeyError, zipfile.BadZipFile):
         return None
-    return {"t": t, "dists": dists} if len(t) and len(t) == len(dists) else None
+    return {"t": t, "iou": iou} if len(t) and len(t) == len(iou) else None
 
 
 def video(report: dict) -> dict | None:

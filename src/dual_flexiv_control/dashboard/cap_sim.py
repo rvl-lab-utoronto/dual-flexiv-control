@@ -38,16 +38,16 @@ _STATUS = {"completed": "Analyzed", "analyzing": "Analyzing…", "failed": "Fail
            "no_prompt": "Waiting for a sim agent prompt"}
 _HOLDS = {"nothing": "nothing", "thickness": "a block by its thickness", "width": "a block by its width"}
 _TRANSPORT = """
-<div class="cap-replay-track" role="group" aria-label="Chunks of this rollout, with the error of each frame"><canvas aria-hidden="true"></canvas><div class="cap-replay-head"></div></div>
+<div class="cap-replay-track" role="group" aria-label="Chunks of this rollout, with how far the objects overlap"><canvas aria-hidden="true"></canvas><div class="cap-replay-head"></div></div>
 <div class="cap-replay-transport">
   <button type="button" data-act="prev" aria-label="Previous chunk" title="Previous chunk"><span class="material-icons" aria-hidden="true">skip_previous</span></button>
   <button type="button" data-act="play" aria-label="Play" title="Play"><span class="material-icons" aria-hidden="true">play_arrow</span></button>
   <button type="button" data-act="next" aria-label="Next chunk" title="Next chunk"><span class="material-icons" aria-hidden="true">skip_next</span></button>
   <span class="cap-replay-time">0:00 / 0:00</span>
-  <span class="cap-replay-error" title="DISTS between the simulated and the real picture of this frame: 0 is identical"></span>
+  <span class="cap-replay-overlap" title="How far the objects of the task overlap in the simulated and the real picture (IoU of their masks): 1 is every one in place"></span>
   <label><input type="checkbox" checked> Stop at the end of each chunk</label>
   <label>Speed <select aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-  <span class="cap-replay-key"><i class="is-error"></i>DISTS per frame <i class="is-grasp"></i>grasp <i class="is-move"></i>move</span>
+  <span class="cap-replay-key"><i class="is-overlap"></i>object overlap (IoU), 0 to 1 <i class="is-grasp"></i>grasp <i class="is-move"></i>move</span>
 </div>
 <p class="cap-replay-caption" aria-live="polite"></p>
 """
@@ -68,12 +68,12 @@ def serve_media(app) -> None:
             raise HTTPException(status_code=404)
         return FileResponse(found["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})
 
-    @app.get(MEDIA + "/{launch}/error.json")
-    def error(launch: str):
-        scored = fidelity_reports.errors(Path(_runtime_dir()), launch)
+    @app.get(MEDIA + "/{launch}/overlap.json")
+    def overlap(launch: str):
+        scored = fidelity_reports.overlap(Path(_runtime_dir()), launch)
         if scored is None:
             raise HTTPException(status_code=404)
-        return {key: scored[key].astype(float).round(4).tolist() for key in ("t", "dists")}
+        return {key: scored[key].astype(float).round(4).tolist() for key in ("t", "iou")}
 
 
 def _uri(jpeg: bytes) -> str:
@@ -113,10 +113,10 @@ def chunk(row: dict) -> dict:
 
 
 def rollout_label(report: dict) -> str:
-    """One measured rollout in the dropdown, with its mean error once its frames are scored."""
-    mean = report.get("mean_dists")
+    """One measured rollout in the dropdown, with its mean overlap once it is scored."""
+    mean = report.get("mean_iou")
     return (f"{_when(report['recording'].get('started') or report['measured_at'])} · {report['launch'][:8]} · "
-            f"{report['recording']['seconds'] / 60:.1f} min · " + ("not scored" if mean is None else f"mean DISTS {mean:.3f}"))
+            f"{report['recording']['seconds'] / 60:.1f} min · " + ("not scored" if mean is None else f"mean IoU {mean:.2f}"))
 
 
 def player_data(runtime: Path, report: dict) -> dict:
@@ -127,7 +127,7 @@ def player_data(runtime: Path, report: dict) -> dict:
     return {"launch": report["launch"], "seconds": report["recording"]["seconds"],
             "spans": [chunk(row) for row in report["spans"]],
             "sim": fidelity_reports.bodies(runtime, report["launch"]) is not None,
-            "error": None if report.get("mean_dists") is None else f"{MEDIA}/{report['launch']}/error.json?v={report['scored_at']}",
+            "overlap": None if report.get("mean_iou") is None else f"{MEDIA}/{report['launch']}/overlap.json?v={report['scored_at']}",
             "video": None if video is None else {
                 "src": f"{MEDIA}/{report['launch']}/real.mp4?v={int(report['measured_at'])}",
                 "offsets": video["offsets"]}}
@@ -137,16 +137,16 @@ def _replays(runtime: Path, cache: dict) -> list:
     """Every measured rollout, newest rollout first. ``cache`` keeps the reports already read."""
     from dual_flexiv_control.real2sim import fidelity_reports
 
-    # A report is read again when its launch is measured again or its frames are scored.
-    listing = [(*key, fidelity_reports.errors_at(runtime, key[0])) for key in fidelity_reports.index(runtime)]
+    # A report is read again when its launch is measured again or scored.
+    listing = [(*key, fidelity_reports.overlap_at(runtime, key[0])) for key in fidelity_reports.index(runtime)]
     for key in set(cache) - set(listing):
         del cache[key]
     for key in listing:
         if key not in cache:
             report = cache[key] = fidelity_reports.read(runtime, key[0])
-            scored = fidelity_reports.errors(runtime, key[0]) if report else None
+            scored = fidelity_reports.overlap(runtime, key[0]) if report else None
             if scored:
-                report.update(mean_dists=float(scored["dists"].mean()), scored_at=key[2])
+                report.update(mean_iou=float(scored["iou"].mean()), scored_at=key[2])
     reports = [cache[key] for key in listing if cache[key] is not None]
     return sorted(reports, key=lambda report: report["recording"].get("started") or report["measured_at"], reverse=True)
 

@@ -5,8 +5,8 @@ How closely the simulated table (`clients/dfc_sim_world`, behind
 rollouts. No agent takes part in the measurement.
 
 ```bash
-scripts/sim_fidelity.py --blocks 9 --launch <launch id>            # one rollout
-scripts/sim_fidelity.py --blocks 9 --task jenga_tower_bimanual     # every recorded real rollout of a task
+scripts/sim_fidelity.py --blocks 9 --objects "wooden block" --launch <launch id>            # one rollout
+scripts/sim_fidelity.py --blocks 9 --objects "wooden block" --task jenga_tower_bimanual     # every recorded real rollout of a task
 scripts/sim_fidelity.py --blocks 9 --check <launch id>             # is the measurement itself sound?
 scripts/sim_fidelity.py --blocks 9 --check-start 8                 # is the start reconstruction?
 ```
@@ -37,9 +37,9 @@ a new measurement within a few seconds.
 - **Side by side**: on the left the simulated table, showing the simulated
   replay as it was measured, from where the static camera stands; on the right
   the recording's own video from that camera. They show the same moment.
-- **The timeline under them** carries the error of every frame (DISTS, below) as
-  a curve, over the rollout's chunks: each grasp, and each move between two. The
-  curve's scale is 0.2 to 0.5 for every rollout, so rollouts compare. Click
+- **The timeline under them** carries how far the blocks overlap in the two
+  pictures (IoU, below; 0 at the foot, 1 at the top) as a curve, over the
+  rollout's chunks: each grasp, and each move between two. Click
   anywhere on it to go to that moment; the number for the frame shown stands
   beside the time. Play runs to the end of the chunk and stops (untick *Stop at
   the end of each chunk* to play on); the buttons beside it go to the previous
@@ -72,32 +72,34 @@ totals at its end.
 A measurement made with `--seconds`, `--no-sync` or a changed simulator
 replaces that launch's report like any other.
 
-## The error of every frame
+## How far the objects overlap
 
 `sim_fidelity.py` ends each measurement by filming the simulated replay from the
 static camera (`dfc_sim_world.film`, one frame for each of the recording's
-video, `sim.mp4`) and scoring each pair with DISTS (`scripts/frame_dists.py`,
-`dists.npz`). `--frames-only` does just this for replays already measured. 0 is
-identical, larger is further apart; pictures are scored at 256 pixels on the
-short side, as DISTS's authors do. It runs in an environment of its own,
-`~/dfc-sim/metrics/.venv` (torch, torchvision, av, `dists-pytorch`), holds at
-most 4 GB of the GPU a job, and `--jobs 3` leaves room for what else runs there.
+video, `sim.mp4`). SAM 3 then finds the objects `--objects` names (there is no
+default: "wooden block" for the tower) in the real picture and in the simulated
+one, and the score is the IoU of the two masks: every pixel of any such object
+in both, over every one in either (`scripts/frame_iou.py`, `iou.npz`). 1 is
+every object where it was. What the arm hides is left out on both sides. Every
+8th frame is scored, about two a second: SAM 3 does 14 pictures a second. It runs
+in the perception environment, one at a time, in 8 GB of the GPU.
 
-What the number responds to, tried on one rollout (0842cb59, 144 frames):
+`--frames-only` does just this for replays already measured. The real masks are
+kept (`masks_real.npz`) and used again, so a changed simulator costs half.
 
-| compared with the real frame | mean DISTS |
+What the number responds to, tried on one rollout (0842cb59, 806 frames):
+
+| compared with the real frame | mean IoU |
 |---|---|
-| the simulated frame of the same moment | 0.313 |
-| the same, slid 40 pixels sideways | 0.318 |
-| the simulated frame 3 s / 60 s / 180 s off | 0.322 / 0.331 / 0.338 |
-| the simulated first frame, always | 0.334 |
-| a real frame 3 s / 180 s later | 0.075 / 0.188 |
+| the simulated frame of the same moment | 0.70 |
+| the same, slid 40 of 1280 pixels sideways | 0.49 |
+| the simulated frame 3 s / 60 s / 180 s off | 0.67 / 0.54 / 0.40 |
+| a real frame 3 s / 180 s later | 0.92 / 0.42 |
 
-So nearly all of it is the constant gap in looks between the simulator and the
-camera (light, wood grain, the lettering, the room behind the table), and where
-the blocks are moves it by a few hundredths. Compare it within a rollout or
-between two simulators on the same rollout; do not read the level as how wrong
-the blocks are. A person's hands in the picture raise it too.
+It starts there at 0.94 and ends at 0.19, as the simulated table comes apart from
+the real one. Two things to know when reading it: it takes all the blocks as one
+shape, so two that have changed places score as in place; and a person's hands
+hide blocks on the real side only, which lowers it.
 
 ## What is measured
 

@@ -14,7 +14,8 @@ per launch:
     <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
     <out>/<launch>/bodies.npz      every simulated body's pose 30 times a second, for the simulator's viewer
     <out>/<launch>/sim.mp4         the replay filmed from the static camera, frame for frame with the video
-    <out>/<launch>/dists.npz       DISTS of each of those frames against the video's
+    <out>/<launch>/iou.npz         how much the task's objects overlap in the two, every 8th frame
+    <out>/<launch>/masks_*.npz     where SAM 3 found them, in the video (real) and in the film (sim)
 
 The simulator's depth here is its own, exact to the surface, against the rig's stereo depth: the
 table comparison only counts differences of half a block's thickness, which the stereo model's
@@ -23,8 +24,10 @@ error does not reach, and the report says ``"sim_depth": "exact"``.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import shutil
 import subprocess
 import tempfile
 import time
@@ -39,10 +42,11 @@ from dual_flexiv_control.real2sim import fidelity
 # is the rate a simulated trial's skill commands it at.
 RATE_HZ = 100.
 DEPTH = "cam/static/depth"
-# What scores a film of the replay against the recording's video. Its environment is its own: the rig's
-# is not to be added to, and the simulator's has no torch.
-METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
-SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_dists.py"
+# What scores a film of the replay against the recording's video, in the environment SAM 3 is in, and the
+# frames it scores: SAM 3 does 14 a second, and every one of all 21 rollouts would take it 8 hours.
+PERCEPTION_PYTHON = Path.home() / "dfc-perception" / "venv" / "bin" / "python"
+SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
+SCORE_EVERY = 8
 # How often the replay keeps every simulated body's pose, for the simulator's viewer to show it beside
 # the recording's video (which is 15 frames a second).
 BODIES_HZ = 30.
@@ -266,11 +270,12 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     return report
 
 
-def frame_error(launch: str, *, runtime, datasets, out) -> dict:
-    """Film a measured launch's simulated replay and score every frame against the recording's video.
+def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
+    """Film a measured launch's simulated replay and score it against the recording's video: the IoU of
+    the masks SAM 3 gives for ``objects`` (a phrase, "wooden block") in the two.
 
-    Writes ``sim.mp4`` (one frame for each of the video's, from the same camera) and ``dists.npz``
-    (``t``, seconds into the rollout, and ``dists``) beside the report. Returns what was scored."""
+    Writes ``sim.mp4`` (one frame for each of the video's, from the same camera) and ``iou.npz``
+    (``t``, seconds into the rollout, and ``iou``) beside the report. Returns what was scored."""
     from dual_flexiv_control.real2sim import fidelity_reports, tower_world
 
     folder = Path(out) / launch
@@ -294,22 +299,30 @@ def frame_error(launch: str, *, runtime, datasets, out) -> dict:
         raise ValueError("the video does not run through the rollout in one piece")
     t = t[inside].clip(0.)
     first = round(noted["begins_s"] * fps) + int(inside[0])
-    film, scores = folder / "sim.mp4", folder / "dists.npz"
+    film, scores = folder / "sim.mp4", folder / "iou.npz"
     with tempfile.TemporaryDirectory(prefix="dfc-film-") as work:
         work = Path(work)
-        (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
-        (work / "times.json").write_text(json.dumps({"fps": fps, "t": t.round(4).tolist()}))
-        _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
-              (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
-        _run([METRICS_PYTHON, SCORER, shown["path"], film.resolve(), work / "scored.npz", "--first", first], None)
-        with np.load(work / "scored.npz") as scored:
-            dists = scored["dists"]
-    if len(dists) != len(t):
-        raise RuntimeError(f"{len(t)} frames were filmed and {len(dists)} scored")
-    draft = folder / "dists.part.npz"
-    np.savez_compressed(draft, t=t.astype(np.float32), dists=dists)
+        if not film.is_file() or film.stat().st_mtime_ns < (folder / "bodies.npz").stat().st_mtime_ns:
+            (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
+            (work / "times.json").write_text(json.dumps({"fps": fps, "t": t.round(4).tolist()}))
+            _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
+                  (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
+        # The real masks are kept from one scoring to the next.
+        if (folder / "masks_real.npz").is_file():
+            shutil.copy(folder / "masks_real.npz", work)
+        # One SAM 3 at a time however many launches are measured at once: it takes 8 GB of a shared GPU.
+        with open(Path(out) / ".scoring.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
+                  "--first", first, "--frames", len(t), "--every", SCORE_EVERY], None)
+        with np.load(work / "iou.npz") as scored:
+            at, iou = t[scored["frame"]], scored["iou"]
+        for name in ("masks_real.npz", "masks_sim.npz"):
+            shutil.move(work / name, folder / name)
+    draft = folder / "iou.part.npz"
+    np.savez_compressed(draft, t=at.astype(np.float32), iou=iou, objects=objects)
     draft.replace(scores)
-    return {"frames": len(dists), "mean": round(float(dists.mean()), 4), "max": round(float(dists.max()), 4)}
+    return {"frames": len(iou), "mean": round(float(iou.mean()), 3), "min": round(float(iou.min()), 3)}
 
 
 def _run(command: list, env) -> None:
