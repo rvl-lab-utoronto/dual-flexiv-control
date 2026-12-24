@@ -9,7 +9,9 @@
 Each launch's commands are played to a simulated table that starts from the blocks made out in
 the recording's last picture before an arm moves, and the result is compared with the recording
 span by span (``dfc_skill_server.fidelity``). ``--blocks`` is how many blocks the task has: one
-the start picture does not show waits until a later look does. ``--check`` uses a launch's
+the start picture does not show is missing from the simulation. From there the simulation is left
+to itself, so its errors add up over the rollout; ``--resets`` puts its blocks back where the
+recording has them at every look, to judge each span on its own. ``--check`` uses a launch's
 commands only: a simulated rollout measured against the same simulation must come out the same in
 every span, and against a simulation with the wrong friction it must not. ``--check-start`` has
 the simulator make heaps, where every block's pose is known, and counts the blocks the
@@ -64,7 +66,7 @@ def one(job: dict) -> dict:
             return {"launch": job["launch"], "lines": [f"{job['launch'][:8]}  {frame_line(scored)}"]}
         report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
                                   datasets=job["datasets"], out=job["out"],
-                                  rig=job["rig"], seconds=job["seconds"], sync=job["sync"],
+                                  rig=job["rig"], seconds=job["seconds"], resets=job["resets"],
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
         scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"])
         return {"launch": job["launch"], "lines": [*fidelity.lines(report), "  " + frame_line(scored)]}
@@ -95,7 +97,7 @@ def check(args) -> int:
           f"{sum(span['kind'] == 'grasp' for span in spans)} grasps, {truth.start['blocks']} blocks", flush=True)
     worlds = [("as it is", None), *((f"with {name} = {value:g}", {name: value}) for name, value in args.wrong)]
     with ProcessPoolExecutor(max_workers=len(worlds)) as pool:
-        traces = list(pool.map(_replay, [(real, interface, parameters, truth.blocks, times, physics, truth.looks)
+        traces = list(pool.map(_replay, [(real, interface, parameters, truth.blocks, times, physics, truth.looks if args.resets else ())
                                          for _, physics in worlds]))
     ok = True
     for (name, physics), trace in zip(worlds, traces):
@@ -103,9 +105,8 @@ def check(args) -> int:
         worst = max(arm["tool_apart_max_mm"] for arm in s["arm"].values())
         drift, apart = s["blocks_drifted"], s["table_apart_blocks"]
         print(f"against the simulation {name}: {s['grasps_same_outcome']} of {s['grasps']} grasps the same, "
-              f"tool points apart at most {worst} mm, {drift['blocks']} blocks drifted (the furthest "
-              f"{drift['furthest_mm']} mm), table apart at worst {apart['worst_after_a_span']} blocks", flush=True)
-        same = (s["grasps_same_outcome"] == s["grasps"] and worst == 0 and drift["blocks"] == 0
+              f"tool points apart at most {worst} mm, table apart at worst {apart['worst_after_a_span']} blocks", flush=True)
+        same = (s["grasps_same_outcome"] == s["grasps"] and worst == 0 and not (drift or {}).get("blocks")
                 and not apart["worst_after_a_span"])
         if physics is None and not same:
             ok = False
@@ -198,9 +199,9 @@ def main(argv=None) -> int:
                              "where every block's pose is known")
     parser.add_argument("--blocks", type=int, help="how many blocks the task has (it is not in any recording)")
     parser.add_argument("--seconds", type=float, help="only the first part of each rollout")
-    parser.add_argument("--no-sync", action="store_true",
-                        help="leave the simulated blocks where the simulation takes them from the first look on, "
-                             "instead of putting them right at every look")
+    parser.add_argument("--resets", action="store_true",
+                        help="put the simulated blocks back where the recording has them at every look, to judge each "
+                             "span on its own (without it the simulation runs by itself and its errors add up)")
     parser.add_argument("--frames-only", action="store_true",
                         help="do not simulate again: film the replays already measured and score them against the video")
     parser.add_argument("--objects", help="what the task is about, as SAM 3 is told to find it in both pictures "
@@ -230,7 +231,7 @@ def main(argv=None) -> int:
     if not chosen:
         parser.error("give --launch, --task, --check or --check-start")
     jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
-             "seconds": args.seconds, "sync": not args.no_sync, "frames_only": args.frames_only, "objects": args.objects, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
+             "seconds": args.seconds, "resets": args.resets, "frames_only": args.frames_only, "objects": args.objects, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
     failed, measured = 0, []
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:
         for result in pool.map(one, jobs):

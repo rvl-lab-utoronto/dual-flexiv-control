@@ -217,12 +217,13 @@ def picture(parameters: dict, real, sim) -> np.ndarray:
 
 
 def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
-            physics: dict | None = None, seconds: float | None = None, sync: bool = True,
+            physics: dict | None = None, seconds: float | None = None, resets: bool = False,
             say=lambda text: None) -> dict:
     """Measure one launch and write its folder. Returns the report.
 
-    ``blocks`` is how many blocks the task has. ``sync`` false leaves the simulated blocks wherever
-    the simulation takes them from the first look on, instead of putting them right at every look."""
+    ``blocks`` is how many blocks the task has. The simulation is left to itself from the first
+    frame, so its errors add up as they would in a rollout; ``resets`` puts its blocks back where the
+    recording has them at every look instead, which judges each span on its own."""
     import cv2
 
     from dual_flexiv_control import rig_interface
@@ -247,7 +248,7 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
         stale.unlink()
     with open(folder / "table.log", "wb") as log:
         sim = fidelity.replay(real, interface, parameters, count=int(blocks), start=real.looks[0], times=times,
-                              looks=real.looks if sync else (), device=device, physics=physics,
+                              looks=real.looks if resets else (), device=device, physics=physics,
                               record=(folder / "bodies.npz", BODIES_HZ), log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
                               if done % 20000 == 0 else None)
     start = sim.start
@@ -272,7 +273,7 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
         "replay": {"file": "bodies.npz", **sim.recorded},
         "sim": {**getattr(sim, "physics", {}), "sim_depth": "exact", "interface": interface["digest"],
                 "physics_replaced": physics or {}, **made_from},
-        "start": start, "blocks_put_right": "at every look" if sync else "never: carried from the first look",
+        "start": start, "blocks_put_right": "at every look" if resets else "never",
         **result, "wall_s": round(time.monotonic() - began, 1),
     }
     (folder / "report.json").write_text(json.dumps(report, indent=1))
@@ -364,7 +365,8 @@ def lines(report: dict) -> list:
     out.append(f"  start: {start['blocks']} of {start['of']} blocks placed, {100 * start['wood_accounted_for']:.0f}% of "
                f"the wood in the picture accounted for"
                + ("" if start["blocks"] == start["of"] else
-                  f" (the other {start['of'] - start['blocks']} wait until a look shows them)"))
+                  f" (the other {start['of'] - start['blocks']} are "
+                  + ("missing from the simulation)" if s["blocks_drifted"] is None else "put in once a look shows them)")))
     rest = s.get("start_at_rest")
     if rest and rest["blocks_moved"]:
         out.append(f"  the start did not rest: in the {rest['after_s']:.0f} s before an arm moved, {rest['blocks_moved']} "
@@ -379,8 +381,10 @@ def lines(report: dict) -> list:
                                       ("width_mm", "stops at mm"), ("force_n", "holds with N"))))
     apart, drift = s["table_apart_blocks"], s["blocks_drifted"]
     out.append(f"  table apart: {apart['start']} blocks at the start, {apart['after_a_span']} after a span "
-               f"(worst {apart['worst_after_a_span']}); {drift['blocks']} blocks drifted over "
-               f"{drift['spans_with_any']} spans, the furthest {drift['furthest_mm']} mm")
+               f"(worst {apart['worst_after_a_span']}); " + (
+                   "the blocks were never put right" if drift is None else
+                   f"{drift['blocks']} blocks put right over {drift['spans_with_any']} spans, "
+                   f"the furthest {drift['furthest_mm']} mm"))
     for row in report["spans"]:
         if row["kind"] != "grasp":
             continue
@@ -389,6 +393,6 @@ def lines(report: dict) -> list:
                    f"real {real['gripped']:>9}/{real['kept']:<9} {real['width_mm']:5.1f} mm   "
                    f"sim {sim['gripped']:>9}/{sim['kept']:<9} {sim['width_mm']:5.1f} mm   "
                    f"table {row['table']['apart_before_blocks']} -> {row['table']['apart_after_blocks']}"
-                   f" drifted {(row['table']['drifted'] or {}).get('blocks')}"
+                   f"{'' if row['table']['drifted'] is None else ' put right ' + str(row['table']['drifted']['blocks'])}"
                    f"{'' if row['same_outcome'] else '   DIFFERS'}")
     return out

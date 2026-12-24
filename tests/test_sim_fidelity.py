@@ -263,6 +263,13 @@ def test_a_replay_measured_against_itself_is_the_same_and_against_slippery_pads_
     assert same["grasps_same_outcome"] == same["grasps"] == 1
     assert same["arm"]["right"]["tool_apart_max_mm"] == 0 and same["blocks_drifted"]["blocks"] == 0
     assert same["table_apart_blocks"]["worst_after_a_span"] == 0
+    # Left to itself, as a measurement is unless asked otherwise: the same world still comes out the same.
+    alone = fidelity.compare(PARAMETERS, truth, fidelity.replay(asked, interface, PARAMETERS, [block], times=times),
+                             spans)
+    assert alone["summary"]["blocks_drifted"] is None and all(look["put_right"] is None for look in alone["looks"])
+    assert alone["summary"]["start_at_rest"]["blocks_moved"] == 0
+    assert alone["summary"]["grasps_same_outcome"] == 1
+    assert alone["summary"]["table_apart_blocks"]["worst_after_a_span"] == 0
     slippery = fidelity.replay(asked, interface, PARAMETERS, [block], times=times, looks=truth.looks,
                                physics={"pad_friction": .01})
     report = fidelity.compare(PARAMETERS, truth, slippery, spans)

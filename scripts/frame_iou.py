@@ -105,20 +105,22 @@ def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.where(either > 0, both / np.maximum(either, 1), 1.).astype(np.float32)
 
 
-def load(path: Path, of: str):
-    """Kept masks, if they are of exactly what is asked for."""
+def load(path: Path, of: dict):
+    """Kept masks, if they are of what is asked for, or of the same and more frames."""
     try:
         with np.load(path) as kept:
-            if str(kept["of"]) == of:
-                return np.unpackbits(kept["masks"], axis=-1).astype(bool)
-    except (OSError, ValueError, KeyError):
+            had = json.loads(str(kept["of"]))
+            if had["frames"] >= of["frames"] and {**had, "frames": 0} == {**of, "frames": 0}:
+                count = len(range(0, of["frames"], of["every"]))
+                return np.unpackbits(kept["masks"][:count], axis=-1).astype(bool)
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
 
 
-def save(path: Path, masks: np.ndarray, of: str) -> None:
+def save(path: Path, masks: np.ndarray, of: dict) -> None:
     draft = path.with_suffix(".part.npz")
-    np.savez_compressed(draft, masks=np.packbits(masks, axis=-1), of=of)
+    np.savez_compressed(draft, masks=np.packbits(masks, axis=-1), of=json.dumps(of, sort_keys=True))
     draft.replace(path)
 
 
@@ -135,13 +137,13 @@ def main() -> int:
 
     began, finder = time.perf_counter(), Finder(args.objects)
     asked = {"objects": args.objects, "frames": args.frames, "every": args.every}
-    of = json.dumps({**asked, "video": args.real, "first": args.first}, sort_keys=True)
+    of = {**asked, "video": args.real, "first": args.first}
     real = load(args.folder / "masks_real.npz", of)
     if real is None:
         real = finder.video(args.real, args.first, args.frames, args.every)
         save(args.folder / "masks_real.npz", real, of)
     sim = finder.video(args.sim, 0, args.frames, args.every)
-    save(args.folder / "masks_sim.npz", sim, json.dumps(asked, sort_keys=True))
+    save(args.folder / "masks_sim.npz", sim, asked)
     scores = iou(real, sim)
     draft = args.folder / "iou.part.npz"
     np.savez_compressed(draft, frame=np.arange(0, args.frames, args.every), iou=scores)

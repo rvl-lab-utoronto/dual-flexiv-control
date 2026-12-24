@@ -20,9 +20,13 @@ def test_overlap_is_one_in_place_and_falls_as_the_object_moves():
     np.testing.assert_allclose(frame_iou.iou(real, sim), [1., 1 / 3, 0., 1.], atol=1e-6)   # gone; none in either
 
 
-def test_kept_masks_are_used_only_for_the_same_question(tmp_path):
+def test_kept_masks_are_used_for_the_same_question_and_fewer_frames(tmp_path):
     masks = np.random.default_rng(0).random((3, *frame_iou.MASK)) > .5
-    frame_iou.save(tmp_path / "masks_real.npz", masks, "wooden block")
-    np.testing.assert_array_equal(frame_iou.load(tmp_path / "masks_real.npz", "wooden block"), masks)
-    assert frame_iou.load(tmp_path / "masks_real.npz", "cup") is None
-    assert frame_iou.load(tmp_path / "none.npz", "cup") is None
+    asked = {"objects": "wooden block", "frames": 24, "every": 8}
+    path = tmp_path / "masks_real.npz"
+    frame_iou.save(path, masks, asked)
+    np.testing.assert_array_equal(frame_iou.load(path, asked), masks)
+    np.testing.assert_array_equal(frame_iou.load(path, {**asked, "frames": 9}), masks[:2])
+    assert frame_iou.load(path, {**asked, "frames": 32}) is None
+    assert frame_iou.load(path, {**asked, "objects": "cup"}) is None
+    assert frame_iou.load(tmp_path / "none.npz", asked) is None

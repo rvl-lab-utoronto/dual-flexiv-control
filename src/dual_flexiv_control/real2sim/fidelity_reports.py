@@ -144,6 +144,7 @@ def totals(reports: list) -> dict:
                       for name in ("real", "sim")} for key in ("close_s", "open_s", "width_mm", "force_n")},
         "table_apart_after_a_span": _middle(report["summary"]["table_apart_blocks"]["after_a_span"]
                                             for report in reports),
-        "blocks_drifted": {"blocks": sum(report["summary"]["blocks_drifted"]["blocks"] for report in reports),
+        "blocks_drifted": {"blocks": sum((report["summary"]["blocks_drifted"] or {"blocks": 0})["blocks"]
+                                         for report in reports),
                            "spans": sum(report["summary"]["spans"] for report in reports)},
     }

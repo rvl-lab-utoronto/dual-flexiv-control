@@ -20,7 +20,7 @@ the folder and reads it): `report.json`,
 `start.png` (the start picture with the blocks made out in it drawn on, and in
 red the wood no block accounts for), `looks/NN.png` (the table from above at
 each look: real, simulated, and in red where they differ; `NN_put_right.png`
-after the simulated blocks were put right), `sim.npz` (the simulated arms and
+after the simulated blocks were put right, with `--resets`), `sim.npz` (the simulated arms and
 jaws, sample for sample), `bodies.npz` (every simulated body's pose 30 times a
 second, which the player below shows) and `table.log`. Run it while no rollout is in
 progress: a launch takes one core for about as long as the rollout lasted.
@@ -53,7 +53,7 @@ Manager which moment it shows, the Agent Manager writes that into
 `runtime/agent/sim/replay/` (`dfc_sim_world.link.Replay`), and the simulated
 table's server (`dfc_sim_world.server --replay`) draws that moment of
 `bodies.npz` and holds its own physics still. What is drawn is the replay that
-was measured, blocks put right at each look included, not a new simulation.
+was measured, not a new simulation.
 The table's own buttons still work: **Randomize scene** or **Simulate
 rollout** takes the table back until the player is moved again, a running
 rollout is never interrupted, and the table goes back to its own scene 3 s
@@ -69,7 +69,7 @@ and timeline play, the simulated table does not follow, and the page says so.
 `fidelity_reports.totals` adds a task's rollouts up; a `--task` run prints the
 totals at its end.
 
-A measurement made with `--seconds`, `--no-sync` or a changed simulator
+A measurement made with `--seconds`, `--resets` or a changed simulator
 replaces that launch's report like any other.
 
 ## How far the objects overlap
@@ -120,7 +120,7 @@ grasps. For each span the report has:
 | `jaw` (grasps) | time to close and to open, the width the jaw stops at, its force, and what that width says is between the pads when it stops (`gripped`) and just before it opens (`kept`): `nothing`, a block by its `thickness`, a block by its `width` |
 | `same_outcome` (grasps) | `gripped` and `kept` are the same in both |
 | `looks` | which of the report's `looks` (in order, with what putting right did at each) show the table as the span began and ended: `looks/NN.png` |
-| `table` | the area where the two tables' heights seen from above differ by more than half a block's thickness, in blocks: once the simulated blocks were put right at the span's start (`apart_before_blocks`) and as the simulation left them at its end (`apart_after_blocks`); and the blocks that had to be put right after it (`drifted`: how many, the furthest in mm, and how many could not be judged because an arm stood over them) |
+| `table` | the area where the two tables' heights seen from above differ by more than half a block's thickness, in blocks, at the span's start (`apart_before_blocks`; with `--resets`, once the blocks were put right) and at its end (`apart_after_blocks`); and with `--resets` the blocks that had to be put right after it (`drifted`: how many, the furthest in mm, and how many could not be judged because an arm stood over them) |
 
 ## The start, and putting right
 
@@ -137,35 +137,40 @@ many of `--blocks` were placed, how much of the wood in the picture they
 account for, and for each block how much of it was seen and how well it fits.
 A block the picture does not show (wholly behind others) waits flat at a far
 corner of the simulated table, past the camera's picture and the arms' reach,
-until a later look shows it (`came_to_light`).
+and is missing from the simulation.
 
-**Putting right.** So that one span's difference does not spoil the next, at
-every look (where each span starts and ends, and halfway through each move)
+**Left to itself.** From there on nothing corrects the simulation: a block that
+ends up elsewhere stays there, and what follows starts from it. So the errors of
+the simulated dynamics add up over the rollout, and IoU, grasp outcomes and the
+table numbers all show them adding up. A grasp late in a rollout can differ
+because of something that happened long before it.
+
+**With `--resets`** (`measure(resets=True)`) each span is judged on its own
+instead. At every look (where each span starts and ends, and halfway through each move)
 the real picture is read knowing where the simulation has each block. A block
 the picture still shows there stays; what else it shows is paired with the
 simulated blocks it does not show where they are. A simulated block more than
 5 mm or 3° from where the picture has it is moved there, and how far it had
 drifted since the last look is the span's `drifted`. A simulated block behind
-something, or with an arm over it, stays. `--no-sync` (`measure(sync=False)`)
-leaves the blocks to the simulation from the first look on. In the player the
+something, or with an arm over it, stays, and a block missing from the start is
+put in once a look shows it (`came_to_light`). In the player the
 moves show as blocks jumping at chunk borders and halfway through moves. Known
 fault: a block set down leaning is often thrown by the simulator in the next
 frames (155 times over the 21 rollouts), so the span after starts disturbed.
 
-`summary.start_at_rest` is the first look's own drift: how many simulated
+`summary.start_at_rest` says how much of the start stayed put: how many simulated
 blocks moved, and how far, in the seconds before any arm did.
 
 ## What it cannot see
 
 - **A reconstructed heap does not always rest.** Real blocks leaning on each
   other stay put; placed in the simulation where the picture shows them, some
-  slide or tip within seconds, are put right at the next look, and slide
-  again. Raising the wood's friction does not stop it (tried at 0.6 and 1.0
+  slide or tip within seconds. Raising the wood's friction does not stop it (tried at 0.6 and 1.0
   against the simulator's 0.3 on four heaps), so it is the reconstruction: a
   leaning block placed a millimetre or two off its support, or resting on a
-  block that was not seen. `start_at_rest` says how much, and in such a
-  rollout the spans' `drifted` counts that settling too.
-- **Blocks behind others** are not placed until a look shows them, and
+  block that was not seen. `start_at_rest` says how much. Such a
+  rollout is wrong before the first grasp, and stays so.
+- **Blocks behind others** in the start picture are missing from the simulation, and
   **blocks flush in one slab** can be read running the other way where the
   colour picture shows no seam (always so in the simulator's own pictures).
 - **Contact at the wrist.** On the CPU engine the simulated wrench holds the

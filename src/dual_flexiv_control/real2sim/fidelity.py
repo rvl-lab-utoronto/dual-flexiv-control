@@ -485,6 +485,8 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
     """Span by span, how the simulated trace differs from the real one."""
     from ..tools.kinematics import ArmKinematics
 
+    from .blocks_from_depth import turned
+
     spans = segments(real) if spans is None else spans
     kin, tool = ArmKinematics(), np.array(parameters["T_flange_tcp"], dtype=float)
     rate = real.rate_hz
@@ -556,12 +558,16 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
         return None if not values else round(float(np.median(values)), 2)
 
     # The first look is before any arm moves: what the simulated blocks did until then they did on
-    # their own, from where the start picture put them.
-    settled = sim.looks[0].put_right if sim.looks and sim.looks[0].put_right else None
+    # their own, from where the start put them.
+    settled = None
+    if sim.looks and sim.looks[0].blocks and sim.blocks:
+        settled = [round(1000 * float(np.linalg.norm(np.subtract(now[:3], put[:3]))), 1)
+                   for now, put in zip(sim.looks[0].blocks, sim.blocks)
+                   if np.linalg.norm(np.subtract(now[:3], put[:3])) > OFF_M or turned(now, put) > TURN_RAD]
     summary = {
         "spans": len(rows), "grasps": len(grasps),
         "start_at_rest": None if settled is None else {
-            "blocks_moved": len(settled["off_mm"]), "furthest_mm": max(settled["off_mm"], default=0.),
+            "blocks_moved": len(settled), "furthest_mm": max(settled, default=0.),
             "after_s": round(sim.looks[0].t, 1)},
         "grasps_same_outcome": sum(row["same_outcome"] for row in grasps),
         "grasps_that_held": len(held),   # in the recording: the jaw numbers below are of these
@@ -576,7 +582,8 @@ def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None
                                "after_a_span": middle(row["table"]["apart_after_blocks"] for row in rows),
                                "worst_after_a_span": max((row["table"]["apart_after_blocks"] for row in rows
                                                           if row["table"]["apart_after_blocks"] is not None), default=None)},
-        "blocks_drifted": {"spans_with_any": sum(bool(drift["blocks"]) for drift in drifts),
+        # Only where the blocks were put right along the way: None in a simulation left to itself.
+        "blocks_drifted": None if not drifts else {"spans_with_any": sum(bool(drift["blocks"]) for drift in drifts),
                            "blocks": sum(drift["blocks"] for drift in drifts),
                            "furthest_mm": max((drift["furthest_mm"] for drift in drifts), default=0.)},
     }
