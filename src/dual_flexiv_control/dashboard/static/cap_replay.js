@@ -174,7 +174,9 @@
   }
 
   function overlapAt(t) {
-    if (!S.overlap) return null;
+    // Scored to the end of the skill: nothing after it (two scored frames' grace for the last one).
+    const T = S.overlap && S.overlap.t, end = T && T[T.length - 1];
+    if (!T || t > end + (T.length > 1 ? 2 * (end - T[T.length - 2]) : 0)) return null;
     let low = 0, high = S.overlap.t.length - 1;
     while (low < high) { const mid = (low + high + 1) >> 1; if (S.overlap.t[mid] <= t + 1e-3) low = mid; else high = mid - 1; }
     return S.overlap.iou[low];

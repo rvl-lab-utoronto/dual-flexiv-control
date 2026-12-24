@@ -80,7 +80,9 @@ video, `sim.mp4`). SAM 3 then finds the objects `--objects` names (there is no
 default: "wooden block" for the tower) in the real picture and in the simulated
 one, and the score is the IoU of the two masks: every pixel of any such object
 in both, over every one in either (`scripts/frame_iou.py`, `iou.npz`). 1 is
-every object where it was. What the arm hides is left out on both sides. Every
+every object where it was. What the arm hides is left out on both sides. It
+is scored from the start of the recording to the end of the last skill (`ended`
+in the run report), not while people clear the table after it. Every
 8th frame is scored, about two a second: SAM 3 does 14 pictures a second. It runs
 in the perception environment, one at a time, in 8 GB of the GPU.
 
@@ -96,7 +98,7 @@ What the number responds to, tried on one rollout (0842cb59, 806 frames):
 | the simulated frame 3 s / 60 s / 180 s off | 0.67 / 0.54 / 0.40 |
 | a real frame 3 s / 180 s later | 0.92 / 0.42 |
 
-It starts there at 0.94 and ends at 0.19, as the simulated table comes apart from
+Over that whole recording it starts at 0.94 and ends at 0.19, as the simulated table comes apart from
 the real one. Two things to know when reading it: it takes all the blocks as one
 shape, so two that have changed places score as in place; and a person's hands
 hide blocks on the real side only, which lowers it.
@@ -145,7 +147,10 @@ simulated blocks it does not show where they are. A simulated block more than
 5 mm or 3° from where the picture has it is moved there, and how far it had
 drifted since the last look is the span's `drifted`. A simulated block behind
 something, or with an arm over it, stays. `--no-sync` (`measure(sync=False)`)
-leaves the blocks to the simulation from the first look on.
+leaves the blocks to the simulation from the first look on. In the player the
+moves show as blocks jumping at chunk borders and halfway through moves. Known
+fault: a block set down leaning is often thrown by the simulator in the next
+frames (155 times over the 21 rollouts), so the span after starts disturbed.
 
 `summary.start_at_rest` is the first look's own drift: how many simulated
 blocks moved, and how far, in the seconds before any arm did.

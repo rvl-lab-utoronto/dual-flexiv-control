@@ -70,6 +70,15 @@ def find(datasets, runtime, launch: str) -> dict:
     return {"launch": launch, "root": root, "index": index, "report": report, "episode": episode}
 
 
+def skill_end(where: dict) -> float:
+    """When a launch's last skill ended, as wall time (s). The recording runs on until the operator stops
+    it, with people clearing the table."""
+    ended = [attempt["ended"] for attempt in where["report"].get("attempts") or [] if attempt.get("ended")]
+    if not ended:
+        raise ValueError(f"the run report of launch {where['launch']} does not say when its skill ended")
+    return float(max(ended))
+
+
 def _parameters(runtime, where: dict) -> tuple[dict, dict]:
     """The rig's calibration with the task's parameters as they are now, and whether that file is
     still the one the launch ran with (the launch records its digest, not its contents)."""
@@ -274,7 +283,8 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     """Film a measured launch's simulated replay and score it against the recording's video: the IoU of
     the masks SAM 3 gives for ``objects`` (a phrase, "wooden block") in the two.
 
-    Writes ``sim.mp4`` (one frame for each of the video's, from the same camera) and ``iou.npz``
+    Scored from the start of the recording to the end of its last skill. Writes ``sim.mp4`` (one frame
+    for each of the video's, from the same camera, to the recording's end) and ``iou.npz``
     (``t``, seconds into the rollout, and ``iou``) beside the report. Returns what was scored."""
     from dual_flexiv_control.real2sim import fidelity_reports, tower_world
 
@@ -284,7 +294,8 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     if shown is None:
         raise ValueError("the recording's video is not there")
     noted = report["recording"]["video"]
-    parameters, _ = _parameters(runtime, find(datasets, runtime, launch))
+    where = find(datasets, runtime, launch)
+    parameters, _ = _parameters(runtime, where)
     with np.load(folder / "bodies.npz") as recorded:
         names = [str(name).rsplit("/", 1)[-1] for name in recorded["labels"]]
     blocks = [fidelity.parking(parameters, i) for i in range(sum(name.startswith("block") for name in names))]
@@ -299,6 +310,9 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
         raise ValueError("the video does not run through the rollout in one piece")
     t = t[inside].clip(0.)
     first = round(noted["begins_s"] * fps) + int(inside[0])
+    until = int(np.sum(t <= skill_end(where) - report["recording"]["started"]))
+    if not until:
+        raise ValueError("the skill ended before the recording's first frame")
     film, scores = folder / "sim.mp4", folder / "iou.npz"
     with tempfile.TemporaryDirectory(prefix="dfc-film-") as work:
         work = Path(work)
@@ -314,7 +328,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
         with open(Path(out) / ".scoring.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
-                  "--first", first, "--frames", len(t), "--every", SCORE_EVERY], None)
+                  "--first", first, "--frames", until, "--every", SCORE_EVERY], None)
         with np.load(work / "iou.npz") as scored:
             at, iou = t[scored["frame"]], scored["iou"]
         for name in ("masks_real.npz", "masks_sim.npz"):

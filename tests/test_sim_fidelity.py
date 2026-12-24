@@ -293,3 +293,12 @@ def test_a_block_put_somewhere_shows_there_at_once_in_the_picture_and_when_read_
             assert len(found) == 1 and off(found, block)[0] < .003
     finally:
         backend.close()
+
+
+def test_a_rollout_is_scored_until_its_last_skill_ended():
+    from dfc_skill_server.fidelity import skill_end
+
+    where = {"launch": "a", "report": {"attempts": [{"ended": 10.}, {"ended": 25.5}, {"started": 26.}]}}
+    assert skill_end(where) == 25.5
+    with pytest.raises(ValueError, match="does not say"):
+        skill_end({"launch": "a", "report": {}})

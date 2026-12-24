@@ -47,7 +47,7 @@ _TRANSPORT = """
   <span class="cap-replay-overlap" title="How far the objects of the task overlap in the simulated and the real picture (IoU of their masks): 1 is every one in place"></span>
   <label><input type="checkbox" checked> Stop at the end of each chunk</label>
   <label>Speed <select aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-  <span class="cap-replay-key"><i class="is-overlap"></i>object overlap (IoU), 0 to 1 <i class="is-grasp"></i>grasp <i class="is-move"></i>move</span>
+  <span class="cap-replay-key"><i class="is-overlap"></i>object overlap (IoU), 0 to 1, until the skill ends <i class="is-grasp"></i>grasp <i class="is-move"></i>move</span>
 </div>
 <p class="cap-replay-caption" aria-live="polite"></p>
 """

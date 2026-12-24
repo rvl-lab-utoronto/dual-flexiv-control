@@ -129,7 +129,7 @@ def main() -> int:
     parser.add_argument("folder", type=Path)
     parser.add_argument("--objects", required=True, help="what to find, as SAM 3 is told it")
     parser.add_argument("--first", type=int, required=True, help="the video's frame that the film starts on")
-    parser.add_argument("--frames", type=int, required=True, help="how many frames the film has")
+    parser.add_argument("--frames", type=int, required=True, help="how many frames to score")
     parser.add_argument("--every", type=int, required=True)
     args = parser.parse_args()
 
