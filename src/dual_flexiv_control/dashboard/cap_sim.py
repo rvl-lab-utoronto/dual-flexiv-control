@@ -38,15 +38,16 @@ _STATUS = {"completed": "Analyzed", "analyzing": "Analyzing…", "failed": "Fail
            "no_prompt": "Waiting for a sim agent prompt"}
 _HOLDS = {"nothing": "nothing", "thickness": "a block by its thickness", "width": "a block by its width"}
 _TRANSPORT = """
-<div class="cap-replay-track" role="group" aria-label="Chunks of this rollout"><div class="cap-replay-head"></div></div>
+<div class="cap-replay-track" role="group" aria-label="Chunks of this rollout, with the error of each frame"><canvas aria-hidden="true"></canvas><div class="cap-replay-head"></div></div>
 <div class="cap-replay-transport">
   <button type="button" data-act="prev" aria-label="Previous chunk" title="Previous chunk"><span class="material-icons" aria-hidden="true">skip_previous</span></button>
   <button type="button" data-act="play" aria-label="Play" title="Play"><span class="material-icons" aria-hidden="true">play_arrow</span></button>
   <button type="button" data-act="next" aria-label="Next chunk" title="Next chunk"><span class="material-icons" aria-hidden="true">skip_next</span></button>
   <span class="cap-replay-time">0:00 / 0:00</span>
+  <span class="cap-replay-error" title="DISTS between the simulated and the real picture of this frame: 0 is identical"></span>
   <label><input type="checkbox" checked> Stop at the end of each chunk</label>
   <label>Speed <select aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-  <span class="cap-replay-key"><i class="is-same"></i>grasp, same outcome <i class="is-differs"></i>grasp, outcome differs <i class="is-move"></i>move</span>
+  <span class="cap-replay-key"><i class="is-error"></i>DISTS per frame <i class="is-grasp"></i>grasp <i class="is-move"></i>move</span>
 </div>
 <p class="cap-replay-caption" aria-live="polite"></p>
 """
@@ -66,6 +67,13 @@ def serve_media(app) -> None:
         if found is None:
             raise HTTPException(status_code=404)
         return FileResponse(found["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get(MEDIA + "/{launch}/error.json")
+    def error(launch: str):
+        scored = fidelity_reports.errors(Path(_runtime_dir()), launch)
+        if scored is None:
+            raise HTTPException(status_code=404)
+        return {key: scored[key].astype(float).round(4).tolist() for key in ("t", "dists")}
 
 
 def _uri(jpeg: bytes) -> str:
@@ -94,22 +102,21 @@ def chunk(row: dict) -> dict:
                 "note": "The arms move between two grasps." + put}
     real, sim = row["jaw"]["real"], row["jaw"]["sim"]
     held = lambda jaw, key: _HOLDS.get(jaw[key], jaw[key])  # noqa: E731
-    label += f", {row['side']} hand, " + ("same outcome" if row["same_outcome"] else "outcome differs")
+    label += f", {row['side']} hand"
     if row["same_outcome"]:
         note = f"Both jaws close on {held(real, 'gripped')} and have {held(real, 'kept')} when they open."
     else:
         note = (f"The real jaw closes on {held(real, 'gripped')} and has {held(real, 'kept')} when it opens; "
                 f"the simulated one closes on {held(sim, 'gripped')} and has {held(sim, 'kept')}.")
-    return {"t0": row["t0"], "t1": row["t1"], "kind": "is-same" if row["same_outcome"] else "is-differs",
+    return {"t0": row["t0"], "t1": row["t1"], "kind": "is-grasp",
             "label": label, "note": note + put}
 
 
 def rollout_label(report: dict) -> str:
-    """One measured rollout in the dropdown."""
-    summary = report["summary"]
+    """One measured rollout in the dropdown, with its mean error once its frames are scored."""
+    mean = report.get("mean_dists")
     return (f"{_when(report['recording'].get('started') or report['measured_at'])} · {report['launch'][:8]} · "
-            f"{report['recording']['seconds'] / 60:.1f} min · {summary['grasps_same_outcome']} of {summary['grasps']} "
-            "grasps the same")
+            f"{report['recording']['seconds'] / 60:.1f} min · " + ("not scored" if mean is None else f"mean DISTS {mean:.3f}"))
 
 
 def player_data(runtime: Path, report: dict) -> dict:
@@ -120,6 +127,7 @@ def player_data(runtime: Path, report: dict) -> dict:
     return {"launch": report["launch"], "seconds": report["recording"]["seconds"],
             "spans": [chunk(row) for row in report["spans"]],
             "sim": fidelity_reports.bodies(runtime, report["launch"]) is not None,
+            "error": None if report.get("mean_dists") is None else f"{MEDIA}/{report['launch']}/error.json?v={report['scored_at']}",
             "video": None if video is None else {
                 "src": f"{MEDIA}/{report['launch']}/real.mp4?v={int(report['measured_at'])}",
                 "offsets": video["offsets"]}}
@@ -129,12 +137,16 @@ def _replays(runtime: Path, cache: dict) -> list:
     """Every measured rollout, newest rollout first. ``cache`` keeps the reports already read."""
     from dual_flexiv_control.real2sim import fidelity_reports
 
-    listing = fidelity_reports.index(runtime)
+    # A report is read again when its launch is measured again or its frames are scored.
+    listing = [(*key, fidelity_reports.errors_at(runtime, key[0])) for key in fidelity_reports.index(runtime)]
     for key in set(cache) - set(listing):
         del cache[key]
     for key in listing:
         if key not in cache:
-            cache[key] = fidelity_reports.read(runtime, key[0])
+            report = cache[key] = fidelity_reports.read(runtime, key[0])
+            scored = fidelity_reports.errors(runtime, key[0]) if report else None
+            if scored:
+                report.update(mean_dists=float(scored["dists"].mean()), scored_at=key[2])
     reports = [cache[key] for key in listing if cache[key] is not None]
     return sorted(reports, key=lambda report: report["recording"].get("started") or report["measured_at"], reverse=True)
 
@@ -174,7 +186,7 @@ def _snapshot(runtime: Path, task: str | None, cache: dict | None = None) -> dic
     return {"task": task, "tasks": tasks, "generator": current, "rollouts": rows, "replays": replays,
             "signature": hashlib.sha256(json.dumps(key).encode()).hexdigest(),
             "replay_signature": hashlib.sha256(json.dumps(
-                [task, [(report["launch"], report["measured_at"]) for report in replays]]).encode()).hexdigest()}
+                [task, [(report["launch"], report["measured_at"], report.get("scored_at")) for report in replays]]).encode()).hexdigest()}
 
 
 def _pictures(runtime: Path, snapshot: dict) -> dict:

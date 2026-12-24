@@ -27,7 +27,7 @@ def move(index, t0):
             "table": {"apart_before_blocks": .1, "apart_after_blocks": .1, "added_blocks": 0., "drifted": None}}
 
 
-def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=True):
+def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=True, dists=None):
     spans, t = [], 0.
     for real, sim in outcomes:
         spans.append(move(len(spans), t))
@@ -56,6 +56,8 @@ def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=Tru
     (folder / "report.json").write_text(json.dumps(report))
     if bodies:
         (folder / "bodies.npz").write_bytes(b"recorded")
+    if dists is not None:
+        np.savez(folder / "dists.npz", t=np.arange(len(dists)) / 15., dists=np.array(dists, dtype=np.float32))
     if video:
         clip.parent.mkdir(parents=True, exist_ok=True)
         clip.write_bytes(b"0123456789")
@@ -102,14 +104,51 @@ def test_a_chunk_says_in_a_few_words_what_happened_in_it():
 
     same, differs, between = (cap_sim.chunk(row) for row in (
         grasp(1, "width", "width", 20.), grasp(3, "thickness", "nothing", 48.), move(0, 0.)))
-    assert same["kind"] == "is-same" and same["label"] == "Chunk 2: grasp, right hand, same outcome"
+    assert same["kind"] == "is-grasp" and same["label"] == "Chunk 2: grasp, right hand"
     assert same["note"].startswith("Both jaws close on a block by its width and have a block by its width when they open.")
-    assert differs["kind"] == "is-differs" and (differs["t0"], differs["t1"]) == (48., 56.)
+    assert differs["kind"] == "is-grasp" and (differs["t0"], differs["t1"]) == (48., 56.)
     assert "The real jaw closes on a block by its thickness" in differs["note"]
     assert "the simulated one closes on nothing and has nothing" in differs["note"]
     assert differs["note"].endswith("2 simulated blocks had to be put right after it.")
     assert between == {"t0": 0., "t1": 20., "kind": "is-move", "label": "Chunk 1: move",
                        "note": "The arms move between two grasps."}
+
+
+def shown_error(data):
+    return data["error"]
+
+
+def test_the_error_of_every_frame_is_read_and_served_until_the_launch_is_measured_again(tmp_path, monkeypatch):
+    pytest.importorskip("nicegui")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dual_flexiv_control.dashboard import cap_sim
+
+    monkeypatch.setattr(cap_sim, "_runtime_dir", lambda: str(tmp_path))
+    write(tmp_path, A, [("width", "width")], started=100.)
+    cache = {}
+    (report,) = cap_sim._replays(tmp_path, cache)
+    assert "mean_dists" not in report and "not scored" in cap_sim.rollout_label(report)
+    (tmp_path / "agent").chmod(0o700)
+    (tmp_path / "agent" / "sim").chmod(0o700)
+    before = cap_sim._snapshot(tmp_path, None, cache)["replay_signature"]
+    write(tmp_path, A, [("width", "width")], started=100., dists=[.3, .4, .5])
+    (report,) = cap_sim._replays(tmp_path, cache)
+    assert "mean DISTS 0.400" in cap_sim.rollout_label(report)
+    assert cap_sim._snapshot(tmp_path, None, cache)["replay_signature"] != before       # the page picks it up
+    app = FastAPI()
+    cap_sim.serve_media(app)
+    with TestClient(app) as client:
+        reply = client.get(cap_sim.player_data(tmp_path, report)["error"]).json()
+        assert reply["t"] == [0., .0667, .1333] and reply["dists"] == [.3, .4, .5]
+        assert client.get(f"{cap_sim.MEDIA}/{B}/error.json").status_code == 404
+        # Measured again: the scores are of the replay before, and are not shown for this one.
+        replay = fidelity_reports.bodies(tmp_path, A)
+        later = replay.with_name("dists.npz").stat().st_mtime_ns + 10 ** 9
+        os.utime(replay, ns=(later, later))
+        assert client.get(f"{cap_sim.MEDIA}/{A}/error.json").status_code == 404
+    assert "not scored" in cap_sim.rollout_label(cap_sim._replays(tmp_path, cache)[0])
 
 
 def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_shown(tmp_path, monkeypatch):
@@ -146,12 +185,12 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             assert view.real.visible and view.rollout.visible and view.transport.visible
             # The newest rollout is chosen: there is none after it, and one before.
             assert list(view.rollout.options) == [B, A] and view.launch == view.rollout.value == B
-            assert "bbbbbbbb · 0.5 min · 1 of 1 grasps the same" in view.rollout.options[B]
+            assert "bbbbbbbb · 0.5 min · not scored" in view.rollout.options[B] and shown_error(data()) is None
             assert view.older.enabled and not view.newer.enabled and view.replay_note.text == ""
             shown = data()
             assert shown["launch"] == B and shown["seconds"] == 28. and shown["sim"] is True
             assert shown["video"]["src"].startswith(f"{cap_sim.MEDIA}/{B}/real.mp4?v=") and shown["video"]["offsets"] == [[12., 12.5], [40., 12.28]]
-            assert [span["kind"] for span in shown["spans"]] == ["is-move", "is-same"]
+            assert [span["kind"] for span in shown["spans"]] == ["is-move", "is-grasp"]
 
             # The player tells of the moment it shows; the viewer's side reads which recording and when.
             link = tower_world.link().Replay(tower_world.replay_folder(tmp_path), create=True)
@@ -208,7 +247,7 @@ def test_sim_tab_plays_measured_rollouts_and_asks_the_viewer_for_the_moment_show
             shown = data()
             assert view.launch == view.rollout.value == A and not view.older.enabled and view.newer.enabled
             assert shown["video"] is None and shown["sim"] is False and "measured before replays were recorded" in view.replay_note.text
-            assert [span["kind"] for span in shown["spans"]] == ["is-move", "is-same", "is-move", "is-differs"]
+            assert [span["kind"] for span in shown["spans"]] == ["is-move", "is-grasp", "is-move", "is-grasp"]
             view._ask(SimpleNamespace(args={"launch": A, "t": 1.}))       # nothing recorded to show
             assert view._link.read() == (serial, 22.)
             view._neighbour(1)

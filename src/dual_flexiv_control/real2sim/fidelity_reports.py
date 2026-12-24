@@ -11,7 +11,10 @@ from __future__ import annotations
 import json
 import re
 import statistics
+import zipfile
 from pathlib import Path
+
+import numpy as np
 
 _LAUNCH = re.compile(r"[0-9A-Za-z_-]{1,64}")
 
@@ -56,6 +59,32 @@ def bodies(runtime, launch: str) -> Path | None:
         return None
     path = folder(runtime) / launch / "bodies.npz"
     return path if path.is_file() else None
+
+
+def errors_at(runtime, launch: str) -> int | None:
+    """When a launch's replay was scored frame by frame (ns), or None. A score older than the replay is of
+    an earlier one, and does not count."""
+    replay = bodies(runtime, launch)
+    if replay is None:
+        return None
+    try:
+        scored = replay.with_name("dists.npz").stat().st_mtime_ns
+    except OSError:
+        return None
+    return scored if scored >= replay.stat().st_mtime_ns else None
+
+
+def errors(runtime, launch: str) -> dict | None:
+    """The per-frame error of a launch: ``t`` (seconds into the rollout) and ``dists`` (each frame of the
+    simulated replay against the video's, 0 identical), or None where it was not scored."""
+    if errors_at(runtime, launch) is None:
+        return None
+    try:
+        with np.load(folder(runtime) / launch / "dists.npz") as scored:
+            t, dists = scored["t"], scored["dists"]
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None
+    return {"t": t, "dists": dists} if len(t) and len(t) == len(dists) else None
 
 
 def video(report: dict) -> dict | None:

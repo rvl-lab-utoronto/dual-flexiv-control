@@ -51,15 +51,23 @@ def launches(runtime: Path, datasets: Path, task: str) -> list:
     return list(dict.fromkeys(found))
 
 
+def frame_line(scored: dict) -> str:
+    return f"DISTS against the video: mean {scored['mean']}, worst {scored['max']} over {scored['frames']} frames"
+
+
 def one(job: dict) -> dict:
     from dfc_skill_server import fidelity
 
     try:
+        if job["frames_only"]:
+            scored = fidelity.frame_error(job["launch"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"])
+            return {"launch": job["launch"], "lines": [f"{job['launch'][:8]}  {frame_line(scored)}"]}
         report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
                                   datasets=job["datasets"], out=job["out"],
                                   rig=job["rig"], seconds=job["seconds"], sync=job["sync"],
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
-        return {"launch": job["launch"], "lines": fidelity.lines(report)}
+        scored = fidelity.frame_error(job["launch"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"])
+        return {"launch": job["launch"], "lines": [*fidelity.lines(report), "  " + frame_line(scored)]}
     except Exception as exc:  # noqa: BLE001 - one launch's fault is that launch's result
         return {"launch": job["launch"], "error": f"{type(exc).__name__}: {exc}"}
 
@@ -193,6 +201,9 @@ def main(argv=None) -> int:
     parser.add_argument("--no-sync", action="store_true",
                         help="leave the simulated blocks where the simulation takes them from the first look on, "
                              "instead of putting them right at every look")
+    parser.add_argument("--frames-only", action="store_true",
+                        help="do not simulate again: film the replays already measured and score each frame "
+                             "against the video (DISTS)")
     parser.add_argument("--runtime", type=Path, default=REPO / "runtime")
     parser.add_argument("--datasets", type=Path, default=REPO / "datasets")
     parser.add_argument("--out", type=Path,
@@ -203,7 +214,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.out is None:
         args.out = fidelity_reports.folder(args.runtime)
-    if args.blocks is None:
+    if args.blocks is None and not args.frames_only:
         parser.error("give --blocks: how many blocks the task has")
     if args.check_start:
         return check_start(args)
@@ -216,7 +227,7 @@ def main(argv=None) -> int:
     if not chosen:
         parser.error("give --launch, --task, --check or --check-start")
     jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
-             "seconds": args.seconds, "sync": not args.no_sync, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
+             "seconds": args.seconds, "sync": not args.no_sync, "frames_only": args.frames_only, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
     failed, measured = 0, []
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:
         for result in pool.map(one, jobs):

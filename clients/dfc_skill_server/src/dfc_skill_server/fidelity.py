@@ -13,6 +13,8 @@ per launch:
     <out>/<launch>/looks/NN.png    each look at the table from above: real, simulated, where they differ
     <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
     <out>/<launch>/bodies.npz      every simulated body's pose 30 times a second, for the simulator's viewer
+    <out>/<launch>/sim.mp4         the replay filmed from the static camera, frame for frame with the video
+    <out>/<launch>/dists.npz       DISTS of each of those frames against the video's
 
 The simulator's depth here is its own, exact to the surface, against the rig's stereo depth: the
 table comparison only counts differences of half a block's thickness, which the stereo model's
@@ -23,6 +25,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -35,6 +39,10 @@ from dual_flexiv_control.real2sim import fidelity
 # is the rate a simulated trial's skill commands it at.
 RATE_HZ = 100.
 DEPTH = "cam/static/depth"
+# What scores a film of the replay against the recording's video. Its environment is its own: the rig's
+# is not to be added to, and the simulator's has no torch.
+METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
+SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_dists.py"
 # How often the replay keeps every simulated body's pose, for the simulator's viewer to show it beside
 # the recording's video (which is 15 frames a second).
 BODIES_HZ = 30.
@@ -256,6 +264,59 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     }
     (folder / "report.json").write_text(json.dumps(report, indent=1))
     return report
+
+
+def frame_error(launch: str, *, runtime, datasets, out) -> dict:
+    """Film a measured launch's simulated replay and score every frame against the recording's video.
+
+    Writes ``sim.mp4`` (one frame for each of the video's, from the same camera) and ``dists.npz``
+    (``t``, seconds into the rollout, and ``dists``) beside the report. Returns what was scored."""
+    from dual_flexiv_control.real2sim import fidelity_reports, tower_world
+
+    folder = Path(out) / launch
+    report = json.loads((folder / "report.json").read_text())
+    shown = fidelity_reports.video(report)
+    if shown is None:
+        raise ValueError("the recording's video is not there")
+    noted = report["recording"]["video"]
+    parameters, _ = _parameters(runtime, find(datasets, runtime, launch))
+    with np.load(folder / "bodies.npz") as recorded:
+        names = [str(name).rsplit("/", 1)[-1] for name in recorded["labels"]]
+    blocks = [fidelity.parking(parameters, i) for i in range(sum(name.startswith("block") for name in names))]
+    jaws = [side for side in ("left", "right") if f"{side}_tip_a" in names]
+    # Every frame of the video that falls inside the rollout, at the rollout's own time.
+    fps = float(noted["fps"])
+    in_file = noted["begins_s"] + np.arange(round(noted["seconds"] * fps)) / fps
+    offsets = np.array(shown["offsets"])
+    t = in_file - offsets[np.clip(np.searchsorted(offsets[:, 0], in_file + 1e-6, side="right") - 1, 0, None), 1]
+    inside = np.flatnonzero((t >= -.5 / fps) & (t <= report["recording"]["seconds"]))
+    if not len(inside) or np.any(np.diff(inside) != 1):
+        raise ValueError("the video does not run through the rollout in one piece")
+    t = t[inside].clip(0.)
+    first = round(noted["begins_s"] * fps) + int(inside[0])
+    film, scores = folder / "sim.mp4", folder / "dists.npz"
+    with tempfile.TemporaryDirectory(prefix="dfc-film-") as work:
+        work = Path(work)
+        (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
+        (work / "times.json").write_text(json.dumps({"fps": fps, "t": t.round(4).tolist()}))
+        _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
+              (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
+        _run([METRICS_PYTHON, SCORER, shown["path"], film.resolve(), work / "scored.npz", "--first", first], None)
+        with np.load(work / "scored.npz") as scored:
+            dists = scored["dists"]
+    if len(dists) != len(t):
+        raise RuntimeError(f"{len(t)} frames were filmed and {len(dists)} scored")
+    draft = folder / "dists.part.npz"
+    np.savez_compressed(draft, t=t.astype(np.float32), dists=dists)
+    draft.replace(scores)
+    return {"frames": len(dists), "mean": round(float(dists.mean()), 4), "max": round(float(dists.max()), 4)}
+
+
+def _run(command: list, env) -> None:
+    done = subprocess.run([str(part) for part in command], env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"{Path(str(command[2])).name} failed: {(done.stderr or done.stdout).strip()[-500:]}")
 
 
 def head(trace, n: int):

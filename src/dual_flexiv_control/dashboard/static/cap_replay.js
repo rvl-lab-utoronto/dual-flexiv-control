@@ -7,7 +7,9 @@
 // to its own scene.
 (() => {
   'use strict';
-  const S = {data: null, key: '', span: -1, t: 0, playing: false, stopAt: null, last: null, sentAt: 0, sentT: null, frames: 0};
+  // The curve's scale, the same for every rollout so that they compare: DISTS at the foot and the top of the track.
+  const LOW = 0.2, HIGH = 0.5;
+  const S = {error: null, drawn: '', data: null, key: '', span: -1, t: 0, playing: false, stopAt: null, last: null, sentAt: 0, sentT: null, frames: 0};
   const $ = (selector) => document.querySelector(selector);
   const clamp = (t) => Math.min(Math.max(t, 0), S.data ? S.data.seconds : 0);
   const clock = (t) => {
@@ -122,7 +124,12 @@
     if (!track || !v) return;
     track.querySelectorAll('button').forEach((button) => button.remove());
     $('.cap-replay-real').classList.toggle('is-missing', !(S.data && S.data.video));
+    S.error = null;
     if (!S.data) { v.removeAttribute('src'); v.load(); return; }
+    if (S.data.error) {
+      fetch(S.data.error).then((reply) => (reply.ok ? reply.json() : null))
+        .then((error) => { if (S.key === text) S.error = error; }).catch(() => {});
+    }
     S.data.spans.forEach((span, i) => {
       const button = document.createElement('button');
       button.type = 'button';
@@ -132,7 +139,7 @@
       button.setAttribute('aria-label', span.label);
       button.style.left = `${100 * span.t0 / S.data.seconds}%`;
       button.style.width = `${100 * Math.max(span.t1 - span.t0, 0) / S.data.seconds}%`;
-      track.insertBefore(button, track.querySelector('.cap-replay-head'));
+      track.insertBefore(button, track.querySelector('canvas'));
     });
     if (S.data.video) {
       if (v.getAttribute('src') !== S.data.video.src) { v.src = S.data.video.src; v.load(); }
@@ -140,7 +147,45 @@
     } else { v.removeAttribute('src'); v.load(); }
   }
 
+  // The error over the rollout: per pixel column, the range of the frames in it and their mean.
+  function curve() {
+    const canvas = $('.cap-replay-track canvas');
+    if (!canvas) return;
+    const width = Math.round(canvas.clientWidth * devicePixelRatio), height = Math.round(canvas.clientHeight * devicePixelRatio);
+    const state = `${S.key.length}:${S.data.launch}:${S.error ? S.error.t.length : 0}:${width}:${height}`;
+    if (state === S.drawn || !width) return;
+    S.drawn = state;
+    canvas.width = width;
+    canvas.height = height;
+    if (!S.error) return;
+    const pen = canvas.getContext('2d');
+    const y = (e) => height * (1 - (Math.min(Math.max(e, LOW), HIGH) - LOW) / (HIGH - LOW));
+    const columns = [];
+    S.error.t.forEach((t, i) => {
+      const x = Math.min(width - 1, Math.floor(width * t / S.data.seconds)), e = S.error.dists[i];
+      const c = columns[x] || (columns[x] = {low: e, high: e, sum: 0, n: 0});
+      c.low = Math.min(c.low, e); c.high = Math.max(c.high, e); c.sum += e; c.n += 1;
+    });
+    pen.fillStyle = 'rgba(255, 190, 92, 0.35)';
+    columns.forEach((c, x) => pen.fillRect(x, y(c.high), 1, Math.max(1, y(c.low) - y(c.high))));
+    pen.strokeStyle = '#ffbe5c';
+    pen.lineWidth = 1.5 * devicePixelRatio;
+    pen.beginPath();
+    columns.forEach((c, x) => pen.lineTo(x + 0.5, y(c.sum / c.n)));
+    pen.stroke();
+  }
+
+  function errorAt(t) {
+    if (!S.error) return null;
+    let low = 0, high = S.error.t.length - 1;
+    while (low < high) { const mid = (low + high + 1) >> 1; if (S.error.t[mid] <= t + 1e-3) low = mid; else high = mid - 1; }
+    return S.error.dists[low];
+  }
+
   function draw(t) {
+    curve();
+    const error = $('.cap-replay-error'), e = errorAt(t);
+    if (error) error.textContent = e === null ? '' : `DISTS ${e.toFixed(3)}`;
     const head = $('.cap-replay-head');
     if (head) head.style.left = `${100 * t / (S.data.seconds || 1)}%`;
     const time = $('.cap-replay-time');

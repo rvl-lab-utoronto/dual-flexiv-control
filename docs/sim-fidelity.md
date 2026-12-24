@@ -37,12 +37,13 @@ a new measurement within a few seconds.
 - **Side by side**: on the left the simulated table, showing the simulated
   replay as it was measured, from where the static camera stands; on the right
   the recording's own video from that camera. They show the same moment.
-- **The timeline under them** is the rollout's chunks: each grasp (green when
-  it came out the same in the simulator, hatched red when it did not) and each
-  move between two. Click anywhere on it to go to that moment. Play runs to the
-  end of the chunk and stops (untick *Stop at the end of each chunk* to play
-  on); the buttons beside it go to the previous and next chunk. The line under
-  the controls says in words what happened in the current chunk.
+- **The timeline under them** carries the error of every frame (DISTS, below) as
+  a curve, over the rollout's chunks: each grasp, and each move between two. The
+  curve's scale is 0.2 to 0.5 for every rollout, so rollouts compare. Click
+  anywhere on it to go to that moment; the number for the frame shown stands
+  beside the time. Play runs to the end of the chunk and stops (untick *Stop at
+  the end of each chunk* to play on); the buttons beside it go to the previous
+  and next chunk.
 - **Environment generator**, collapsed under the player, is what the Sim tab
   showed before: the sim agent's generator, its axes and the real rollouts it
   was grown from.
@@ -70,6 +71,33 @@ totals at its end.
 
 A measurement made with `--seconds`, `--no-sync` or a changed simulator
 replaces that launch's report like any other.
+
+## The error of every frame
+
+`sim_fidelity.py` ends each measurement by filming the simulated replay from the
+static camera (`dfc_sim_world.film`, one frame for each of the recording's
+video, `sim.mp4`) and scoring each pair with DISTS (`scripts/frame_dists.py`,
+`dists.npz`). `--frames-only` does just this for replays already measured. 0 is
+identical, larger is further apart; pictures are scored at 256 pixels on the
+short side, as DISTS's authors do. It runs in an environment of its own,
+`~/dfc-sim/metrics/.venv` (torch, torchvision, av, `dists-pytorch`), holds at
+most 4 GB of the GPU a job, and `--jobs 3` leaves room for what else runs there.
+
+What the number responds to, tried on one rollout (0842cb59, 144 frames):
+
+| compared with the real frame | mean DISTS |
+|---|---|
+| the simulated frame of the same moment | 0.313 |
+| the same, slid 40 pixels sideways | 0.318 |
+| the simulated frame 3 s / 60 s / 180 s off | 0.322 / 0.331 / 0.338 |
+| the simulated first frame, always | 0.334 |
+| a real frame 3 s / 180 s later | 0.075 / 0.188 |
+
+So nearly all of it is the constant gap in looks between the simulator and the
+camera (light, wood grain, the lettering, the room behind the table), and where
+the blocks are moves it by a few hundredths. Compare it within a rollout or
+between two simulators on the same rollout; do not read the level as how wrong
+the blocks are. A person's hands in the picture raise it too.
 
 ## What is measured
 
