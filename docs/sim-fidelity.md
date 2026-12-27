@@ -83,7 +83,7 @@ in both, over every one in either (`scripts/frame_iou.py`, `iou.npz`). 1 is
 every object where it was. What the arm hides is left out on both sides. It
 is scored from the start of the recording to the end of the last skill (`ended`
 in the run report), not while people clear the table after it. Every
-8th frame is scored, about two a second: SAM 3 does 14 pictures a second. It runs
+32nd frame is scored, one in about two seconds: SAM 3 does 14 pictures a second. It runs
 in the perception environment, one at a time, in 8 GB of the GPU.
 
 `--frames-only` does just this for replays already measured. The real masks are
@@ -175,10 +175,38 @@ What each step did over the same 21 rollouts (2026-12-27, no resets, to the skil
 | wood friction .5 | .668 | .532 | 103 | 20 | |
 | arms and jaws as the rig's, photographs | .678 | .544 | 112 | 20 | .169 |
 
-Of the 112 grasps that still end differently, 108 are the simulated jaw closing on
-nothing. Blocks nobody had touched before an early grasp lay 1 to 3 mm from the
-real jaw's middle; those it missed were mostly 10 to 80 mm off already, in heaps
-the arm had pushed about.
+## Where the hand meets the blocks
+
+With the four steps above, 108 of the 112 grasps that ended differently were the
+simulated jaw closing on nothing. The blocks were not where the hand was, for
+three reasons, each measured on the recordings and none fitted to the overlap:
+
+* **The static camera's pose is 6.8 mm off along the table's y** (away from the
+  arms' pedestal). A block a jaw lets go of lies centred between the pads; over
+  60 releases the camera saw it within 1 mm of there when the jaws closed along
+  x, and 5 to 9 mm nearer the pedestal when they closed along y, in every rollout
+  alike. The outline of the hand in the video says the same. A replay moves the
+  camera by that (`CAMERA_FOUND_OFF` in `dfc_skill_server/fidelity.py`), only
+  while the rig has the very pose it was measured for. **The rig's own file is
+  not changed**: skills on the real arm still see blocks 6.8 mm off.
+* **The fingers end 3.5 mm past the tool centre point**, not at it.
+* **An arm gives when it touches something**: 2000, 2010, 1360, 1445, 540, 505
+  and 565 N m/rad by joint, from the rig's own torque over deflection. The
+  simulated one had 4000 on every joint. A free arm follows as before.
+
+The table also has a friction of its own now (.4; it had the simulator's default
+of 1, which wins over the wood's), and the fingers and their bars are solid, not
+only their pads. Neither changes the scores by more than they vary by themselves;
+they are there because the rig's are so. `--physics arm_kp=4000`,
+`table_friction=1` and `finger_shells=0` bring back the earlier values.
+
+A jaw holds something only if it presses with 5 N and has stopped. Nine closings
+the skill turned around on halfway used to count as holds of whatever width the
+jaw was passing.
+
+What is left: starts of tangled heaps whose lowest blocks are 5 to 10 mm off, a
+tenth block in 2578b985 that the hand hid at the start, and how far a block moves
+or turns when closed fingertips push it.
 
 ## The start, and putting right
 

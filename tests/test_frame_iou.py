@@ -27,6 +27,8 @@ def test_kept_masks_are_used_for_the_same_question_and_fewer_frames(tmp_path):
     frame_iou.save(path, masks, asked)
     np.testing.assert_array_equal(frame_iou.load(path, asked), masks)
     np.testing.assert_array_equal(frame_iou.load(path, {**asked, "frames": 9}), masks[:2])
+    np.testing.assert_array_equal(frame_iou.load(path, {**asked, "every": 2 * asked["every"]}), masks[::2])      # fewer of them
+    assert frame_iou.load(path, {**asked, "every": asked["every"] + 1}) is None
     assert frame_iou.load(path, {**asked, "frames": 32}) is None
     assert frame_iou.load(path, {**asked, "objects": "cup"}) is None
     assert frame_iou.load(tmp_path / "none.npz", asked) is None

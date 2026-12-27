@@ -14,7 +14,7 @@ per launch:
     <out>/<launch>/sim.npz         the simulated arms and jaws, sample for sample
     <out>/<launch>/bodies.npz      every simulated body's pose 30 times a second, for the simulator's viewer
     <out>/<launch>/sim.mp4         the replay filmed from the static camera, frame for frame with the video
-    <out>/<launch>/iou.npz         how much the task's objects overlap in the two, every 8th frame
+    <out>/<launch>/iou.npz         how much the task's objects overlap in the two, every 32nd frame
     <out>/<launch>/masks_*.npz     where SAM 3 found them, in the video (real) and in the film (sim)
 
 The simulator's depth here is its own, exact to the surface, against the rig's stereo depth: the
@@ -43,10 +43,11 @@ from dual_flexiv_control.real2sim import fidelity
 RATE_HZ = 100.
 DEPTH = "cam/static/depth"
 # What scores a film of the replay against the recording's video, in the environment SAM 3 is in, and the
-# frames it scores: SAM 3 does 14 a second, and every one of all 21 rollouts would take it 8 hours.
+# frames it scores, one in about two seconds. SAM 3 does 14 a second. Against every 8th frame, over 21
+# rollouts, this moves a rollout's mean IoU by .004 at most and its DISTS by .001; all of them together by .0006.
 PERCEPTION_PYTHON = Path.home() / "dfc-perception" / "venv" / "bin" / "python"
 SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
-SCORE_EVERY = 8
+SCORE_EVERY = 32
 # DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
 METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
 LIKENESS = SCORER.with_name("frame_dists.py")

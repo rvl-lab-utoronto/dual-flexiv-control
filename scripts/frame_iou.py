@@ -106,13 +106,14 @@ def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def load(path: Path, of: dict):
-    """Kept masks, if they are of what is asked for, or of the same and more frames."""
+    """Kept masks, if they are of what is asked for, or of the same and more or closer frames."""
     try:
         with np.load(path) as kept:
             had = json.loads(str(kept["of"]))
-            if had["frames"] >= of["frames"] and {**had, "frames": 0} == {**of, "frames": 0}:
+            same = {**had, "frames": 0, "every": 0} == {**of, "frames": 0, "every": 0}
+            if same and had["frames"] >= of["frames"] and of["every"] % had["every"] == 0:
                 count = len(range(0, of["frames"], of["every"]))
-                return np.unpackbits(kept["masks"][:count], axis=-1).astype(bool)
+                return np.unpackbits(kept["masks"][::of["every"] // had["every"]][:count], axis=-1).astype(bool)
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
