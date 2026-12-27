@@ -30,12 +30,12 @@ SHORT_SIDE = 256
 MEMORY_GB = 4.      # the GPU is shared with the perception servers and the simulator's viewer
 
 
-def frames(path: str, first: int = 0):
-    """RGB pictures of a video from its ``first`` frame on."""
+def frames(path: str, first: int = 0, every: int = 1):
+    """Every ``every``-th RGB picture of a video from its ``first`` frame on."""
     with av.open(path) as file:
         stream = file.streams.video[0]
         stream.thread_type = "AUTO"
-        for frame in itertools.islice(file.decode(stream), first, None):
+        for frame in itertools.islice(file.decode(stream), first, None, every):
             yield frame.to_ndarray(format="rgb24")
 
 
@@ -47,6 +47,7 @@ def main() -> int:
     parser.add_argument("--first", type=int, required=True, help="the video's frame that the film starts on")
     parser.add_argument("--frames", type=int, help="how many of the film's frames to go through (default: all)")
     parser.add_argument("--every", type=int, default=1, help="score every n-th of them")
+    parser.add_argument("--sparse", action="store_true", help="the film holds only the frames to be scored")
     parser.add_argument("--shift", type=int, default=0)
     parser.add_argument("--batch", type=int, default=16)
     args = parser.parse_args()
@@ -62,7 +63,9 @@ def main() -> int:
                              antialias=True, align_corners=False)
 
     began, scores = time.perf_counter(), []
-    pairs = itertools.islice(zip(frames(args.sim), frames(args.real, args.first + args.shift)), 0, args.frames, args.every)
+    count = None if args.frames is None else len(range(0, args.frames, args.every))
+    pairs = itertools.islice(zip(frames(args.sim, 0, 1 if args.sparse else args.every),
+                                 frames(args.real, args.first + args.shift, args.every)), count)
     with torch.no_grad():
         while batch := list(itertools.islice(pairs, args.batch)):
             sim, real = zip(*batch)

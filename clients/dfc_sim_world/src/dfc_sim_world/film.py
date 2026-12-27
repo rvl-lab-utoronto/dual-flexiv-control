@@ -14,6 +14,10 @@ import subprocess
 import time
 from pathlib import Path
 
+import numpy as np
+
+STILL = 5e-5        # metres, and quaternion parts: a twentieth of a pixel
+
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -34,11 +38,15 @@ def main(argv=None) -> int:
         ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
          "-r", str(times["fps"]), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-threads", "4",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(draft)], stdin=subprocess.PIPE)
-    began = time.perf_counter()
+    began, drawn = time.perf_counter(), 0
     try:
+        shown, picture = None, None
         for t in times["t"]:
             bodies[recording.into] = recording.at(t)
-            encoder.stdin.write(world.render(noise=False, bodies=bodies)["left"].tobytes())
+            if shown is None or np.abs(bodies - shown).max() > STILL:     # else the picture before still holds
+                shown, picture = bodies.copy(), world.render(noise=False, bodies=bodies)["left"].tobytes()
+                drawn += 1
+            encoder.stdin.write(picture)
     finally:
         encoder.stdin.close()
         failed = encoder.wait()
@@ -46,7 +54,7 @@ def main(argv=None) -> int:
     if failed:
         raise RuntimeError(f"ffmpeg ended with {failed}")
     draft.replace(args.out)
-    print(json.dumps({"frames": len(times["t"]), "unmatched": recording.unmatched,
+    print(json.dumps({"frames": len(times["t"]), "drawn": drawn, "unmatched": recording.unmatched,
                       "frames_a_second": round(len(times["t"]) / (time.perf_counter() - began), 1)}))
     return 0
 

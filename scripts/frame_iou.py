@@ -134,6 +134,7 @@ def main() -> int:
     parser.add_argument("--first", type=int, required=True, help="the video's frame that the film starts on")
     parser.add_argument("--frames", type=int, required=True, help="how many frames to score")
     parser.add_argument("--every", type=int, required=True)
+    parser.add_argument("--sparse", action="store_true", help="the film holds only the frames to be scored")
     args = parser.parse_args()
 
     began, finder = time.perf_counter(), Finder(args.objects)
@@ -143,7 +144,8 @@ def main() -> int:
     if real is None:
         real = finder.video(args.real, args.first, args.frames, args.every)
         save(args.folder / "masks_real.npz", real, of)
-    sim = finder.video(args.sim, 0, args.frames, args.every)
+    sim = (finder.video(args.sim, 0, len(range(0, args.frames, args.every)), 1) if args.sparse
+           else finder.video(args.sim, 0, args.frames, args.every))
     save(args.folder / "masks_sim.npz", sim, asked)
     scores = iou(real, sim)
     draft = args.folder / "iou.part.npz"

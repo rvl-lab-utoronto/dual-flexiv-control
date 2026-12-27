@@ -24,6 +24,7 @@ error does not reach, and the report says ``"sim_depth": "exact"``.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -48,6 +49,7 @@ DEPTH = "cam/static/depth"
 PERCEPTION_PYTHON = Path.home() / "dfc-perception" / "venv" / "bin" / "python"
 SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
 SCORE_EVERY = 32
+FILMS = 4       # rendered at the same time
 # DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
 METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
 LIKENESS = SCORER.with_name("frame_dists.py")
@@ -304,13 +306,14 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     return report
 
 
-def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
+def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all: bool) -> dict:
     """Film a measured launch's simulated replay and score it against the recording's video: the IoU of
     the masks SAM 3 gives for ``objects`` (a phrase, "wooden block") in the two.
 
-    Scored from the start of the recording to the end of its last skill. Writes ``sim.mp4`` (one frame
-    for each of the video's, from the same camera, to the recording's end) and ``iou.npz``
-    (``t``, seconds into the rollout, and ``iou``) beside the report. Returns what was scored."""
+    Scored from the start of the recording to the end of its last skill. Writes ``iou.npz`` (``t``,
+    seconds into the rollout, and ``iou``) beside the report. Only the frames it scores are rendered,
+    unless ``film_all``: then ``sim.mp4`` has one for each of the video's, from the same camera, to the
+    recording's end, for people to watch. Returns what was scored."""
     from dual_flexiv_control.real2sim import fidelity_reports, tower_world
 
     folder = Path(out) / launch
@@ -327,35 +330,43 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     jaws = [side for side in ("left", "right") if f"{side}_tip_a" in names]
     # Every frame of the video that falls inside the rollout, at the rollout's own time.
     fps = float(noted["fps"])
-    filmed = fidelity_reports.video_frames(report)
-    if filmed is None:
+    frames = fidelity_reports.video_frames(report)
+    if frames is None:
         raise ValueError("the video does not run through the rollout in one piece")
-    first, t = filmed
+    first, t = frames
     until = int(np.sum(t <= skill_end(where) - report["recording"]["started"]))
     if until <= 0:
         raise ValueError("the skill ended before the recording's first frame")
     film, scores = folder / "sim.mp4", folder / "iou.npz"
+    filmed = film.is_file() and film.stat().st_mtime_ns >= (folder / "bodies.npz").stat().st_mtime_ns
+    sparse = not (film_all or filmed)
     with tempfile.TemporaryDirectory(prefix="dfc-film-") as work:
         work = Path(work)
-        if not film.is_file() or film.stat().st_mtime_ns < (folder / "bodies.npz").stat().st_mtime_ns:
+        if sparse:
+            film.unlink(missing_ok=True)        # of a replay that is no more
+            film, t_drawn = work / "sim.mp4", t[:until:SCORE_EVERY]
+        else:
+            t_drawn = t
+        if not filmed:
             (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
-            (work / "times.json").write_text(json.dumps({"fps": fps, "t": t.round(4).tolist()}))
-            # One film at a time too: twenty launches filming at once fill the GPU's memory.
-            with open(Path(out) / ".filming.lock", "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            (work / "times.json").write_text(json.dumps({"fps": fps, "t": t_drawn.round(4).tolist()}))
+            # A film takes a core and 1 GB of the GPU: twenty launches filming at once fill its memory.
+            with _one_of(FILMS, Path(out) / ".filming"):
                 _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
                       (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
-        # The real masks are kept from one scoring to the next.
-        if (folder / "masks_real.npz").is_file():
-            shutil.copy(folder / "masks_real.npz", work)
+        # The real masks are kept from one scoring to the next, and from one simulator's to another's.
+        for kept in (folder, fidelity_reports.folder(runtime) / launch):
+            if (kept / "masks_real.npz").is_file():
+                shutil.copy(kept / "masks_real.npz", work)
+                break
         # One SAM 3 at a time however many launches are measured at once: it takes 8 GB of a shared GPU.
         with open(Path(out) / ".scoring.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
-                  "--first", first, "--frames", until, "--every", SCORE_EVERY], None)
+                  "--first", first, "--frames", until, "--every", SCORE_EVERY, *(["--sparse"] if sparse else [])], None)
             if METRICS_PYTHON.is_file():
                 _run([METRICS_PYTHON, LIKENESS, shown["path"], film.resolve(), work / "dists.npz",
-                      "--first", first, "--frames", until, "--every", SCORE_EVERY], None)
+                      "--first", first, "--frames", until, "--every", SCORE_EVERY, *(["--sparse"] if sparse else [])], None)
         with np.load(work / "iou.npz") as scored:
             at, iou = t[scored["frame"]], scored["iou"]
         dists = None
@@ -370,6 +381,21 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     draft.replace(scores)
     return {"frames": len(iou), "mean": round(float(iou.mean()), 3), "min": round(float(iou.min()), 3),
             "dists": None if dists is None else round(float(dists.mean()), 3)}
+
+
+@contextlib.contextmanager
+def _one_of(places: int, path: Path):
+    """Wait for one of ``places`` that every process measuring into this folder shares."""
+    while True:
+        for place in range(places):
+            with open(f"{path}-{place}.lock", "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+        time.sleep(.5)
 
 
 def _run(command: list, env) -> None:

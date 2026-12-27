@@ -63,13 +63,15 @@ def one(job: dict) -> dict:
 
     try:
         if job["frames_only"]:
-            scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"])
+            scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"],
+                                            film_all=job["film"])
             return {"launch": job["launch"], "lines": [f"{job['launch'][:8]}  {frame_line(scored)}"]}
         report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
                                   datasets=job["datasets"], out=job["out"],
                                   rig=job["rig"], seconds=job["seconds"], resets=job["resets"], physics=job["physics"] or None,
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
-        scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"])
+        scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"],
+                                        film_all=job["film"])
         return {"launch": job["launch"], "lines": [*fidelity.lines(report), "  " + frame_line(scored)]}
     except Exception as exc:  # noqa: BLE001 - one launch's fault is that launch's result
         return {"launch": job["launch"], "error": f"{type(exc).__name__}: {exc}"}
@@ -214,6 +216,9 @@ def main(argv=None) -> int:
                              "span on its own (without it the simulation runs by itself and its errors add up)")
     parser.add_argument("--frames-only", action="store_true",
                         help="do not simulate again: film the replays already measured and score them against the video")
+    parser.add_argument("--film", action="store_true",
+                        help="render the whole replay (sim.mp4), not only the frames that are scored; always "
+                             "done for the results the Sim tab shows")
     parser.add_argument("--objects", help="what the task is about, as SAM 3 is told to find it in both pictures "
                                           "(\"wooden block\"); a replay is scored by how far these overlap")
     parser.add_argument("--runtime", type=Path, default=REPO / "runtime")
@@ -226,6 +231,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.out is None:
         args.out = fidelity_reports.folder(args.runtime)
+    args.film = args.film or args.out == fidelity_reports.folder(args.runtime)
     if args.blocks is None and not args.frames_only:
         parser.error("give --blocks: how many blocks the task has")
     if args.check_start:
@@ -243,7 +249,7 @@ def main(argv=None) -> int:
     if not chosen:
         parser.error("give --launch, --task, --check or --check-start")
     jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
-             "seconds": args.seconds, "resets": args.resets, "physics": dict(args.physics), "frames_only": args.frames_only, "objects": args.objects, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
+             "seconds": args.seconds, "resets": args.resets, "physics": dict(args.physics), "frames_only": args.frames_only, "film": args.film, "objects": args.objects, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
     failed, measured = 0, []
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:
         for result in pool.map(one, jobs):
