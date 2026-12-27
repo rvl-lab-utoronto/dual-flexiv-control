@@ -24,6 +24,7 @@ from .drive import ARM_ACC, JAW_SPEED, JAW_WAIT_S, Drive
 TABLE_TOP = .75
 BLOCK_MASS = .12
 WOOD_FRICTION = .5
+TABLE_FRICTION = 1.  # anything on the table top, whatever its own friction
 # Surface colours under the lights below: a lit top face of a block reads about 225 of 255 in the camera
 # and the table about 76, which is what the skills' picture checks were written against.
 WOOD = ((.74, .65, .48), (.78, .69, .51), (.71, .62, .45))
@@ -47,7 +48,8 @@ WIDTH_GIVE = .004
 # What a spec may replace under ``physics``, with the values used without it. A fidelity check
 # (``dual_flexiv_control.real2sim.fidelity``) builds a world that is wrong on purpose with these, to see
 # that the measurement notices.
-PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "pad_friction": rss_robot.PAD_FRICTION,
+PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "table_friction": TABLE_FRICTION, "finger_shells": 1.,
+           "pad_friction": rss_robot.PAD_FRICTION,
            "arm_acc": ARM_ACC, "jaw_wait_s": JAW_WAIT_S, "jaw_speed_mps": JAW_SPEED}
 SIDES = rss_robot.SIDES
 _REGISTERED: set = set()
@@ -155,7 +157,8 @@ class World:
         with tempfile.TemporaryDirectory(prefix="dfc-rss-") as folder:
             path = Path(folder) / "dual_rizon4s.xml"
             path.write_text(rss_robot.mjcf(spec["assets"], parameters["T_flange_tcp"], self.opening, self.jaws,
-                                           pad_friction=self.physics["pad_friction"]))
+                                           pad_friction=self.physics["pad_friction"],
+                                           shells=Path(folder) if self.physics["finger_shells"] else None))
             robot = rss.EmbodimentSpec(
                 name="rizon_pair", asset=rss.AssetSpec(path=str(path)), hull_colliders=True, gravcomp=True,
                 arms=tuple(rss.ArmSpec(
@@ -220,6 +223,7 @@ class World:
             self.sim = scene.build(control_mode="joint_position", device=device, num_worlds=int(num_worlds))
 
         sim = self.sim
+        self._table_friction(self.physics["table_friction"])
         self.dt = 1. / float(sim.request.physics.control_hz)
         self.n = len(self._refs)
         model = sim.model
@@ -261,6 +265,24 @@ class World:
 
             self._look = Look(spec["look"], model, self._bodies, self.size, TABLE_TOP, spec.get("light"))
         self._rng = np.random.default_rng(0)
+
+    def _table_friction(self, friction: float) -> None:
+        """What slides on the table slides with ``friction``. The engine takes the higher of two surfaces'
+        own values unless one of them has priority, and the simulator's table comes with 1."""
+        import mujoco
+
+        solver = self.sim.pipeline.solver
+        names = [mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(solver.mj_model.ngeom)]
+        table = [i for i, name in enumerate(names) if name.rsplit("/", 1)[-1].startswith("table_")]
+        if not table:
+            raise RuntimeError("the simulated table top is not among the engine's shapes")
+        solver.mj_model.geom_friction[table, 0], solver.mj_model.geom_priority[table] = friction, 1
+        warp = solver.mjw_model
+        if warp is not None:
+            sliding, priority = warp.geom_friction.numpy(), warp.geom_priority.numpy()
+            sliding[..., table, 0], priority[..., table] = friction, 1
+            warp.geom_friction.assign(sliding)
+            warp.geom_priority.assign(priority)
 
     def new_drive(self, arms, gaps) -> Drive:
         """How the arms and jaws of this world follow their commands, from where they are."""

@@ -30,6 +30,11 @@ PAD_SHORT = .008
 #: Contact faces a pad is divided into, across its width and along the tool.
 PAD_GRID = (2, 3)
 PAD_FRICTION = .6   # sliding, pad on wood
+#: What of a finger is not pad: how far it keeps from the pad's face and end (metres), its sliding friction on
+#: wood where the wood's own is not higher, and the most corners each part's shape is given.
+SHELL_CLEAR = .001
+SHELL_FRICTION = .3
+SHELL_CORNERS = 48
 
 
 def pad_reach(half_gap):
@@ -174,8 +179,49 @@ def _drawn(body, asset, model: _Arm, known: dict, link: str, pose: np.ndarray, c
         _pose(geom, (at[:3, 3], at[:3, :3]))
 
 
+def _solid(body, asset, model: _Arm, folder: Path, name: str, link: str, pose: np.ndarray, within=()) -> None:
+    """Make ``link`` of ``model`` touch things: the convex hull of its drawing, with its frame at ``pose``.
+
+    ``within`` cuts it back: planes ``(a, b, c, d)`` it stays behind, ``a x + b y + c z <= d`` in the body's frame."""
+    from scipy.spatial import ConvexHull, HalfspaceIntersection
+
+    points = []
+    for shape in model.links[link].findall("visual"):
+        mesh = shape.find("geometry/mesh")
+        scale = np.array((mesh.get("scale") or "1 1 1").split(), dtype=float)
+        at = pose @ _transform(_origin(shape))
+        points.append(_vertices((model.folder / mesh.get("filename")).resolve()) * scale @ at[:3, :3].T + at[:3, 3])
+    points = np.concatenate(points)
+    planes = np.vstack([ConvexHull(points).equations, *([[a, b, c, -d]] for a, b, c, d in within)])
+    inside = points.mean(axis=0)
+    for a, b, c, d in within:       # a point well inside what is left
+        inside = inside - np.array([a, b, c]) * max(0., float(np.dot([a, b, c], inside)) - d + .001)
+    corners = ConvexHull(HalfspaceIntersection(planes, inside).intersections)
+    vertices = corners.points[corners.vertices]
+    if len(vertices) > SHELL_CORNERS:       # as few corners as keep its shape: contact is found faster
+        turns = np.arange(SHELL_CORNERS) + .5
+        lean, round_ = np.arccos(1 - 2 * turns / SHELL_CORNERS), np.pi * (1 + 5 ** .5) * turns
+        ways = np.stack([np.cos(round_) * np.sin(lean), np.sin(round_) * np.sin(lean), np.cos(lean)], axis=1)
+        vertices = vertices[np.unique((ways @ vertices.T).argmax(axis=1))]
+    hull = ConvexHull(vertices)
+    lines = [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in vertices]
+    for face, plane in zip(hull.simplices, hull.equations):
+        a, b, c = vertices[face]
+        lines.append("f " + " ".join(str(i + 1) for i in (face if np.dot(np.cross(b - a, c - a), plane[:3]) > 0 else face[::-1])))
+    path = folder / f"{name}.obj"
+    path.write_text("\n".join(lines) + "\n")
+    ET.SubElement(asset, "mesh", name=name, file=str(path))
+    ET.SubElement(body, "geom", {"class": "shell"}, name=f"{name}_geom", type="mesh", mesh=name)
+
+
+def _vertices(path: Path) -> np.ndarray:
+    import trimesh
+
+    return np.asarray(trimesh.load(str(path), force="mesh").vertices, dtype=float)
+
+
 def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool, opening: float,
-          moving: bool) -> None:
+          moving: bool, shells: Path | None = None) -> None:
     """Two fingertip pads at the tool centre point, closing along the tool's x axis.
 
     What touches is the pads and one capsule for the housing. What is drawn is the rig's own gripper
@@ -232,6 +278,14 @@ def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool
         at_mount = at_tip - step(f"{side}_finger_tip")
         _drawn(tip, asset, gripper, known, f"{side}_finger_tip", _transform((at_tip, turn)), darker)
         _drawn(tip, asset, gripper, known, f"{side}_finger_mount", _transform((at_mount, turn)), dark)
+        if shells is not None:
+            # What is behind the pad pushes blocks aside too. It stays clear of the pad's own face and end,
+            # so that a block between the pads, and the table under them, meet the pads alone.
+            behind = (-sign, 0., 0., PAD_HALF[0] - SHELL_CLEAR)
+            _solid(tip, asset, gripper, shells, f"{prefix}shell_tip_{label}", f"{side}_finger_tip",
+                   _transform((at_tip, turn)), (behind, (0., 0., 1., PAD_HALF[2] - SHELL_CLEAR)))
+            _solid(tip, asset, gripper, shells, f"{prefix}shell_mount_{label}", f"{side}_finger_mount",
+                   _transform((at_mount, turn)), (behind,))
         # The bars: each from its pivot on the housing to the mount, which the outer one carries.
         outer = (housing @ [*_origin(gripper.joints[f"{side}_outer_bar"])[0], 1.])[:3]
 
@@ -250,6 +304,8 @@ def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool
             at = _transform((pivot, turn @ _rotation((shut, 0., 0.))))
             if not moving:
                 _drawn(hand, asset, gripper, known, f"{side}_{which}_bar", at, dark)
+                if shells is not None:
+                    _solid(hand, asset, gripper, shells, f"{prefix}shell_{which}_{label}", f"{side}_{which}_bar", at)
                 continue
             bar = ET.SubElement(hand, "body", name=f"{prefix}{which}_bar_{label}")
             _pose(bar, (at[:3, 3], at[:3, :3]))
@@ -257,16 +313,20 @@ def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool
             ET.SubElement(bar, "joint", name=f"{prefix}{which}_bar_{label}", type="hinge", axis="1 0 0",
                           damping=".01", armature=".0005")
             _drawn(bar, asset, gripper, known, f"{side}_{which}_bar", np.eye(4), dark)
+            if shells is not None:
+                _solid(bar, asset, gripper, shells, f"{prefix}shell_{which}_{label}", f"{side}_{which}_bar", np.eye(4))
             ET.SubElement(equality, "joint", joint1=f"{prefix}{which}_bar_{label}", joint2=f"{prefix}finger_{label}",
                           polycoef=_numbers([0., *leans]), solref=".004 1")
 
 
-def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PAD_FRICTION) -> str:
+def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PAD_FRICTION,
+         shells: Path | None = None) -> str:
     """Both arms, each on its own base body at the origin. The scene says where each base stands.
 
     ``assets`` is the dashboard's robot asset folder, ``tool`` the flange-to-tool-centre
     transform of the rig, ``opening`` the widest gap between the pads in metres, and
-    ``jaws`` the arms whose hand opens and closes.
+    ``jaws`` the arms whose hand opens and closes. With ``shells``, a folder to write their shapes
+    in, the fingers and their bars are solid; without it only the pads touch things.
     """
     arm, gripper = _Arm(Path(assets) / ARM_URDF), _Arm(Path(assets) / HAND_URDF)
     root = ET.Element("mujoco", model="dual_rizon4s")
@@ -284,6 +344,8 @@ def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PA
     ET.SubElement(ET.SubElement(default, "default", {"class": "pad"}), "geom",
                   group="3", mass="0", friction=f"{pad_friction:g} .01 .005", condim="6", rgba=".12 .12 .13 1",
                   priority="1", solref=".005 1", solimp=".999 .999 .001")
+    ET.SubElement(ET.SubElement(default, "default", {"class": "shell"}), "geom",
+                  group="3", mass="0", friction=f"{SHELL_FRICTION:g} .005 .0001", rgba=".5 .5 .5 .3")
     asset = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
     actuator = ET.SubElement(root, "actuator")
@@ -292,7 +354,7 @@ def mjcf(assets, tool, opening: float, jaws=("right",), pad_friction: float = PA
     for side in SIDES:
         prefix = f"{side}_"
         base = _link(world, asset, arm, known, prefix, "base_link", ".85 .85 .87 1")
-        _hand(_find(base, prefix + "flange"), asset, equality, gripper, known, prefix, tool, opening, side in jaws)
+        _hand(_find(base, prefix + "flange"), asset, equality, gripper, known, prefix, tool, opening, side in jaws, shells)
         for name in JOINTS:
             ET.SubElement(actuator, "position", name=prefix + name, joint=prefix + name, kp="4000", kv="300")
         if side in jaws:
