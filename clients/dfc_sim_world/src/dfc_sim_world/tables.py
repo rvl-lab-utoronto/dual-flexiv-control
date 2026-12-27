@@ -83,8 +83,10 @@ class Tables:
         self.targets = sim.control.joint_target_q.numpy().reshape(self.count, self.nq).copy()
         self._sent = None
         self.steps = np.zeros(self.count, dtype=np.int64)
-        # Per jaw, a row a table: what it was last sent, the gap that asks for, and whether it is moving.
+        # Per jaw, a row a table: the gap it was last sent to, and whether it is moving.
         self.goal = np.array([[self.world.gap(side)] * self.count for side in self.jaws]).reshape(len(self.jaws), -1)
+        self.drive = self.world.new_drive(np.stack([self.targets[:, self._q[side]] for side in self.sides], axis=1),
+                                          self.goal.T)
         self.moving = np.zeros((len(self.jaws), self.count), dtype=bool)
         self.moments = [{float(rate): deque(maxlen=KEEP) for rate in rates} for _ in range(self.count)]
         self.pictures = [{} for _ in range(self.count)]
@@ -156,10 +158,7 @@ class Tables:
                 value = grip.get(side) if isinstance(grip, dict) else grip
                 if value is None:
                     continue
-                value = float(np.clip(value, 0., 1.))
-                self.goal[jaw, world] = (1 - value) * self.opening
-                # The fingers' targets, as the single table's gripper writes them.
-                self.targets[world, self._fingers[side]] = (1 - value) * self.opening / 2
+                self.goal[jaw, world] = (1 - float(np.clip(value, 0., 1.))) * self.opening
 
     def state(self, world: int) -> dict:
         blocks = np.empty((len(self._blocks), 7))
@@ -171,7 +170,7 @@ class Tables:
         jaws = {}
         for jaw, side in enumerate(self.jaws):
             gap = float(self._width[jaw, world])
-            press = float(np.clip(self._kp * (gap - self.goal[jaw, world]) / 2, 0., self._force))
+            press = float(np.clip(self._kp * (gap - self.drive.gaps[world, jaw]) / 2, 0., self._force))
             jaws[side] = {"width": reported_width(gap, press), "force": press,
                           "moving": bool(self.moving[jaw, world])}
         first = jaws[self.jaws[0]] if self.jaws else {"width": 0., "force": 0., "moving": False}
@@ -218,9 +217,16 @@ class Tables:
         moving = np.asarray(sorted(moving), dtype=int)
         held = np.ones(self.count, dtype=np.int32)
         held[moving] = 0
-        if self._sent is None or not np.array_equal(self._sent, self.targets):
-            self.sim.control.joint_target_q.assign(self.targets.ravel())
-            self._sent = self.targets.copy()
+        # What the motors are told: the commands as the rig's arms and jaws would be following them by now.
+        self.drive.step(np.stack([self.targets[:, self._q[side]] for side in self.sides], axis=1), self.goal.T, moving)
+        told = self.targets.copy()
+        for arm, side in enumerate(self.sides):
+            told[:, self._q[side]] = self.drive.arms[:, arm]
+        for jaw, side in enumerate(self.jaws):
+            told[:, self._fingers[side]] = self.drive.gaps[:, jaw, None] / 2
+        if self._sent is None or not np.array_equal(self._sent, told):
+            self.sim.control.joint_target_q.assign(told.ravel())
+            self._sent = told
         holding = bool(held.any())
         if holding:
             self._held.assign(held)

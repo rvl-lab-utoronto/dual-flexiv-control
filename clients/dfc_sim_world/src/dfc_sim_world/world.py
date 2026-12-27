@@ -19,10 +19,11 @@ from pathlib import Path
 import numpy as np
 
 from . import robot as rss_robot
+from .drive import ARM_ACC, JAW_SPEED, JAW_WAIT_S, Drive
 
 TABLE_TOP = .75
 BLOCK_MASS = .12
-WOOD_FRICTION = .3
+WOOD_FRICTION = .5
 # Surface colours under the lights below: a lit top face of a block reads about 225 of 255 in the camera
 # and the table about 76, which is what the skills' picture checks were written against.
 WOOD = ((.74, .65, .48), (.78, .69, .51), (.71, .62, .45))
@@ -46,7 +47,8 @@ WIDTH_GIVE = .004
 # What a spec may replace under ``physics``, with the values used without it. A fidelity check
 # (``dual_flexiv_control.real2sim.fidelity``) builds a world that is wrong on purpose with these, to see
 # that the measurement notices.
-PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "pad_friction": rss_robot.PAD_FRICTION}
+PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "pad_friction": rss_robot.PAD_FRICTION,
+           "arm_acc": ARM_ACC, "jaw_wait_s": JAW_WAIT_S, "jaw_speed_mps": JAW_SPEED}
 SIDES = rss_robot.SIDES
 _REGISTERED: set = set()
 
@@ -235,7 +237,10 @@ class World:
         if len(self._action) != 8 * len(SIDES):
             raise RuntimeError("unexpected action layout: expected seven joints and a grip value per arm")
         self._slot = {side: 8 * i for i, side in enumerate(SIDES)}
-        self.goals = {side: self.gap(side) for side in self.jaws}
+        # What each arm and jaw was last sent, and what its motors are told of it by now (``drive``).
+        self._sent_q = np.array([self._action[self._slot[side]:self._slot[side] + 7] for side in SIDES])
+        self._sent_gap = np.array([self.gap(side) for side in self.jaws])
+        self.drive = self.new_drive(self._sent_q[None], self._sent_gap[None])
         # Each camera as the simulator bound it: a wrist camera with the body it rides on.
         self._bound = {camera.name: camera for camera in sim._resolve_cameras()} if self._cameras else {}
         self._renderer = None
@@ -250,6 +255,16 @@ class World:
             self._renderer = self._renderers[self.views] = sim.make_renderer(
                 "tiled", channels=("rgb", "depth"), render=self._lights)
         self._rng = np.random.default_rng(0)
+
+    def new_drive(self, arms, gaps) -> Drive:
+        """How the arms and jaws of this world follow their commands, from where they are."""
+        return Drive(arms, gaps, self.dt, arm_acc=self.physics["arm_acc"], jaw_wait=self.physics["jaw_wait_s"],
+                     jaw_speed=self.physics["jaw_speed_mps"])
+
+    @property
+    def goals(self) -> dict:
+        """The gap each jaw's motors are told to make now."""
+        return dict(zip(self.jaws, self.drive.gaps[0].tolist()))
 
     # State ---------------------------------------------------------------
 
@@ -370,24 +385,25 @@ class World:
         """One control period. ``q`` maps a side to seven joint targets. ``grip`` is 0 open to 1 closed:
         one number for every jaw, or a side to its number."""
         for side, target in (q or {}).items():
-            slot = self._slot[side]
-            self._action[slot:slot + 7] = target
+            self._sent_q[SIDES.index(side)] = target
         if grip is not None:
-            for side in self.jaws:
+            for jaw, side in enumerate(self.jaws):
                 value = grip.get(side) if isinstance(grip, dict) else grip
                 if value is None:
                     continue
-                value = float(np.clip(value, 0., 1.))
-                self.goals[side] = (1 - value) * self.opening
-                self._action[self._slot[side] + 7] = value
+                self._sent_gap[jaw] = (1 - float(np.clip(value, 0., 1.))) * self.opening
+        self.drive.step(self._sent_q[None], self._sent_gap[None])
+        for i, side in enumerate(SIDES):
+            self._action[self._slot[side]:self._slot[side] + 7] = self.drive.arms[0, i]
+        for side, gap in self.goals.items():
+            self._action[self._slot[side] + 7] = 1 - gap / self.opening
         self.sim.apply_action(self._action, "joint_position")
         self.sim.step_teleop()
 
     def hold(self) -> None:
         """Send both arms back to where the scene started them."""
         for side in SIDES:
-            slot = self._slot[side]
-            self._action[slot:slot + 7] = self.start_q[side]
+            self._sent_q[SIDES.index(side)] = self.start_q[side]
 
     def settle(self, poses, seconds: float = 6.) -> tuple[list, dict]:
         """Drop a layout and wait for it to rest. Returns the resting poses and what happened."""
