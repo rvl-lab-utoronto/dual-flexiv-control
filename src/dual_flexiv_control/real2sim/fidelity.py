@@ -20,12 +20,11 @@ again, and the moves are what lies between. What is compared in each:
   its end, real against simulated, as the area where the two disagree by more
   than half a block's thickness, counted in blocks.
 
-The simulated table starts from the blocks made out in the recording's first
-look, the last picture before an arm moves (``blocks_from_depth.reconstruct``:
-blocks lying apart, flush against each other, or leaning in a heap). A block
-that picture does not show (wholly behind others) waits at a far corner of the
-table (:func:`parking`) until a later look shows it. So that one span's
-difference does not spoil the next, at every look after that (where each span
+The simulated table starts from the blocks of the recording's first look, the
+last picture before an arm moves, as a layout that rests (``start_layout.find``,
+which also takes from later looks what is hidden in the first). A block that no
+look places waits at a far corner of the table (:func:`parking`). The simulation
+then runs by itself, or with ``looks``, so that one span's difference does not spoil the next, at every look after that (where each span
 starts and ends, and halfway through each move) the blocks are put where the
 recording shows them (:func:`put_right`), and how far each had drifted since
 the last look is part of the span's report. A block the camera could not make
@@ -174,29 +173,11 @@ def _around(parameters: dict, pixels, depth) -> np.ndarray:
     """The pixels within ARM_MARGIN_M of some marked ones, at the depth those are seen at."""
     import cv2
 
-    if pixels is None or not pixels.any():
-        return np.zeros(np.shape(depth), dtype=bool)
+    if pixels is None or not (pixels & np.isfinite(depth)).any():
+        return np.zeros(np.shape(depth), dtype=bool) if pixels is None else np.array(pixels, dtype=bool)
     nearest = float(np.nanmin(np.where(pixels, depth, np.nan)))
     reach = int(np.ceil(ARM_MARGIN_M * float(parameters["K"][0][0]) / max(.2, nearest)))
     return cv2.dilate(pixels.astype(np.uint8), np.ones((2 * reach + 1,) * 2, np.uint8)).astype(bool)
-
-
-def start_blocks(parameters: dict, real: Look, sim: Look, count: int) -> tuple[list, dict]:
-    """Every block's place at the start: where the recording's first look shows it, or waiting.
-
-    ``sim`` is the simulated table at that moment with the arms alone, which says where in the
-    picture an arm is. The report is the reconstruction's, with how many of ``count`` it placed.
-    """
-    from .blocks_from_depth import reconstruct
-
-    depth, colour = real.picture()
-    found, report = reconstruct(parameters, depth, ignore=_around(parameters, sim.arm_pixels, depth),
-                                colour=colour, count=count)
-    blocks = found + [parking(parameters, index) for index in range(len(found), count)]
-    return blocks, {"blocks": len(found), "of": int(count),
-                    **{key: report[key] for key in ("table_level_mm", "wood_accounted_for",
-                                                    "wood_not_placed_blocks", "each")},
-                    "poses": [[round(float(v), 5) for v in block] for block in found]}
 
 
 def out_of_place(parameters: dict, real: Look, sim: Look) -> dict:
@@ -356,14 +337,36 @@ def look_times(trace: Trace, spans: list) -> list:
 
 # The simulated side ----------------------------------------------------------------------------
 
-def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, count: int | None = None,
-           start: Look | None = None, times=(), looks=(), device: str = "cpu", physics: dict | None = None,
-           log=None, progress=None, pictures: bool = False, record=None) -> Trace:
+def world_of(trace: Trace, physics: dict | None = None) -> dict:
+    """How the simulated table is built for a trace: the arms where they were at its start, its jaws as wide."""
+    jaws = trace.jaws()
+    world = {"arms": {side: {"side": side, "q": [float(v) for v in trace.q[side][0]], "jaw": side in jaws}
+                      for side in trace.sides}, "wrists": {}}
+    if jaws:
+        world["width"] = float(trace.gripper[jaws[0]][0, 0])
+    if physics:
+        world["physics"] = dict(physics)
+    return world
+
+
+def simulated_look(parameters: dict, backend, t: float, pictures: bool = False) -> Look:
+    """The simulated table from above as it is now. ``pictures`` keeps its depth picture."""
+    from .tower_world import block_masks
+
+    depth, _ = backend.static_depth()
+    placed = [list(block) for block in backend.blocks]
+    arm = np.isfinite(depth) & (points(parameters, np.where(np.isfinite(depth), depth, 1.))[..., 2] > .004)
+    if placed:
+        arm &= ~block_masks(parameters, placed, depth, margin_m=.004).any(axis=0)
+    return Look(t, heights(parameters, depth), heights(parameters, depth, mask=arm), placed, arm_pixels=arm,
+                picture=Kept(depth) if pictures else None)
+
+
+def replay(trace: Trace, interface: dict, parameters: dict, blocks, *, times=(), looks=(), device: str = "cpu",
+           physics: dict | None = None, log=None, progress=None, pictures: bool = False, record=None) -> Trace:
     """The simulated table under ``trace``'s commands: the same samples, and a look at each of ``times``.
 
-    The table starts with ``blocks``, or without them with the ``count`` blocks a recording's
-    ``start`` look shows (:func:`start_blocks`; the result's ``start`` is its report). With
-    ``looks`` (a recording's, at those same times) the blocks are put right at each one
+    The table starts with ``blocks`` (``start_layout.find`` finds a recording's). With ``looks`` (a recording's, at those same times) the blocks are put right at each one
     (:func:`put_right`): the simulated look is taken first, as the span before it left the table.
     ``pictures`` keeps each simulated look's depth picture, for the result to stand in for a recording.
     ``record`` (a file and a rate in Hz) writes every simulated body's pose that often, timed like the
@@ -374,21 +377,12 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
     to use in place of its own (see ``dfc_sim_world.world.PHYSICS``).
     """
     from .table_backend import TableBackend
-    from .tower_world import block_masks
 
     sides, jaws = trace.sides, trace.jaws()
-    arms = {side: {"side": side, "q": [float(v) for v in trace.q[side][0]], "jaw": side in jaws} for side in sides}
-    world = {"arms": arms, "wrists": {}}
-    if jaws:
-        world["width"] = float(trace.gripper[jaws[0]][0, 0])
-    if physics:
-        world["physics"] = dict(physics)
-    found = None
-    if blocks is None and (count is None or start is None):
-        raise ValueError("without blocks a replay needs how many there are and the look that shows them")
-    # The table is built with every block waiting and the blocks are then put in place, whichever
-    # way they are known: two replays of the same blocks are then the same to the last digit.
-    waiting = [parking(parameters, index) for index in range(len(blocks) if blocks is not None else int(count))]
+    world = world_of(trace, physics)
+    # The table is built with every block waiting and the blocks are then put in place: two replays of
+    # the same blocks are then the same to the last digit.
+    waiting = [parking(parameters, index) for index in range(len(blocks))]
     backend = TableBackend(interface, parameters, waiting, sides=sides, rate_hz=trace.rate_hz, device=device,
                            log=log, **world)
     try:
@@ -399,13 +393,7 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
         shown = {round(look.t, 4): look for look in looks}
 
         def shot(t):
-            depth, _ = backend.static_depth()
-            placed = [list(block) for block in backend.blocks]
-            arm = np.isfinite(depth) & (points(parameters, np.where(np.isfinite(depth), depth, 1.))[..., 2] > .004)
-            if placed:
-                arm &= ~block_masks(parameters, placed, depth, margin_m=.004).any(axis=0)
-            return Look(t, heights(parameters, depth), heights(parameters, depth, mask=arm), placed, arm_pixels=arm,
-                        picture=Kept(depth) if pictures else None)
+            return simulated_look(parameters, backend, t, pictures)
 
         def keep(index, streams):
             for side in sides:
@@ -422,8 +410,6 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
                 taken.append(look)
 
         first = backend.serve({"op": "start"})["streams"]
-        if blocks is None:
-            blocks, found = start_blocks(parameters, start, shot(0.), int(count))
         backend.place(blocks)
         if record is not None:
             backend.record(float(record[1]), record[0])
@@ -440,7 +426,7 @@ def replay(trace: Trace, interface: dict, parameters: dict, blocks=None, *, coun
                 progress(index, n)
         result = Trace(trace.rate_hz, trace.q_cmd, trace.grip_cmd, q, gripper, taken)
         result.physics = backend.physics
-        result.start, result.blocks = found, [list(block) for block in blocks]
+        result.blocks = [list(block) for block in blocks]
         result.recorded = None if record is None else {"hz": float(record[1]), **backend.save()}
         return result
     finally:

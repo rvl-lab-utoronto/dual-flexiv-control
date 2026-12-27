@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from dual_flexiv_control import rig_interface
-from dual_flexiv_control.real2sim import blocks_from_depth, fidelity, tower_world
+from dual_flexiv_control.real2sim import blocks_from_depth, fidelity, start_layout, tower_world
 from dual_flexiv_control.real2sim.fidelity import CELL_M, Look, Trace
 
 try:
@@ -146,6 +146,61 @@ def test_blocks_lying_flush_are_told_apart_by_the_seams_the_colour_picture_shows
     found, report = blocks_from_depth.reconstruct(PARAMETERS, depth, expected=slab + [flat(.3, .1, 0.)])
     assert [row["was"] for row in report["each"]] == [0, 1, 2]
     assert all(off(found, block)[0] < .004 and off(found, block)[1] < np.radians(3.) for block in slab)
+
+
+def test_a_start_read_wrongly_is_put_right_by_holding_all_its_blocks_against_the_picture_at_once():
+    heap = [flat(-.05, .0, 0.), flat(-.05, -.05, 0.), flat(-.05, -.025, np.pi / 2, layer=1)]
+    layout = start_layout.Layout(PARAMETERS, depth_picture(heap))
+    crossed = [start_layout._box(block) for block in (flat(-.1, -.025, np.pi / 2), flat(-.05, -.025, np.pi / 2, layer=1))]
+    start_layout.fit(layout, 3, readings=[crossed])
+    found = layout.apart(3)
+    layout.boxes = [start_layout._box(block) for block in heap]
+    assert found <= layout.apart(3) + 20            # as near the picture as the heap itself
+
+
+def test_a_block_with_no_depth_is_found_by_its_colour():
+    shown, unseen = flat(.1, .0, .4), flat(-.2, -.05, .9)
+    depth = depth_picture([shown, unseen])
+    view = blocks_from_depth.View(PARAMETERS, depth, stride=1)
+    colour = np.full((*depth.shape, 3), 60, dtype=np.uint8) + np.random.default_rng(0).integers(0, 8, (*depth.shape, 1), dtype=np.uint8)
+    colour[view.wood] += np.array([150, 130, 90], dtype=np.uint8)
+    depth[:, :500] = np.nan                         # the strip the stereo pair does not share
+    assert np.isnan(depth[view.wood]).sum() > 2000
+    layout = start_layout.Layout(PARAMETERS, depth, colour=colour)
+    start_layout.fit(layout, 2)
+    found = [start_layout._pose(box) for box in layout.boxes]
+    assert len(found) == 2 and off(found, shown)[0] < .004
+    assert off(found, unseen)[0] < .015             # its outline alone says where, less exactly
+
+
+def test_a_block_behind_others_is_taken_from_a_later_look_and_one_put_there_later_is_not():
+    bottom, top = flat(.0, -.05, 0.), [flat(.0, -.05 + .05 * row, 0., layer=1) for row in (-1, 0, 1)]
+    layout = start_layout.Layout(PARAMETERS, depth_picture([bottom, *top]))
+    layout.boxes = [start_layout._box(block) for block in top]
+    hidden = flat(.0, -.052, 0.)
+    placed_later = flat(.3, .0, 0.)                 # the start picture shows bare table there
+    assert start_layout.add_hidden(layout, 5, [{"pose": placed_later, "looks": 9, "t": 5.},
+                                               {"pose": hidden, "looks": 1, "t": 9.}]) == 1
+    assert off([start_layout._pose(layout.boxes[-1])], bottom)[0] < .006
+
+
+def test_a_block_that_would_fall_gets_one_nobody_saw_put_under_it():
+    held = flat(.0, -.05, 0., layer=1)
+    depth = depth_picture([held, flat(.0, -.05, 0.)])
+    alone = depth_picture([held])
+    # Something stands in front of the lower one, so the picture cannot say whether it is there.
+    layout = start_layout.Layout(PARAMETERS, depth, ignore=np.nan_to_num(np.abs(depth - alone)) > 1e-4)
+    layout.boxes = [start_layout._box(held)]
+
+    def drop(poses):                                # a table on which what has nothing under it falls down
+        def rests(pose):
+            return pose[2] < .02 or any(other[2] < .02 and np.hypot(other[0] - pose[0], other[1] - pose[1]) < .03 for other in poses)
+        return [pose if rests(pose) else [*pose[:2], .015, *pose[3:]] for pose in poses]
+
+    assert start_layout.add_supports(layout, 1, drop) == 0      # every block is accounted for: none to spare
+    assert start_layout.add_supports(layout, 2, drop) == 1
+    under = layout.boxes[-1][0]
+    assert under[2] == pytest.approx(.015) and np.linalg.norm(under[:2] - [.0, -.05]) < .03
 
 
 def test_a_block_somewhere_else_counts_as_one_block_out_of_place_and_an_arm_hides_what_is_under_it():

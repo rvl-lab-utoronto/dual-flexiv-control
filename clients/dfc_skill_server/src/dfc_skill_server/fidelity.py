@@ -227,7 +227,7 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     import cv2
 
     from dual_flexiv_control import rig_interface
-    from dual_flexiv_control.real2sim import blocks_from_depth
+    from dual_flexiv_control.real2sim import blocks_from_depth, start_layout
 
     began = time.monotonic()
     where = find(datasets, runtime, launch)
@@ -247,11 +247,12 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     for stale in (folder / "looks").glob("*.png"):
         stale.unlink()
     with open(folder / "table.log", "wb") as log:
-        sim = fidelity.replay(real, interface, parameters, count=int(blocks), start=real.looks[0], times=times,
+        at, start = start_layout.find(parameters, interface, real, int(blocks), device=device, physics=physics, log=log)
+        say(f"  start: {start['blocks']} of {start['of']} blocks placed")
+        sim = fidelity.replay(real, interface, parameters, at, times=times,
                               looks=real.looks if resets else (), device=device, physics=physics,
                               record=(folder / "bodies.npz", BODIES_HZ), log=log, progress=lambda done, total: say(f"  {done / RATE_HZ:.0f} of {total / RATE_HZ:.0f} s")
                               if done % 20000 == 0 else None)
-    start = sim.start
     cv2.imwrite(str(folder / "start.png"),
                 blocks_from_depth.picture(parameters, real.looks[0].picture()[0], start["poses"]))
     result = fidelity.compare(parameters, real, sim, spans)
