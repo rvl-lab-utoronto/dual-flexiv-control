@@ -20,6 +20,34 @@
     return S.data && S.data.video && v && !v.error && v.readyState > 0 ? v : null;
   }
 
+  const free = () => { try { return localStorage.getItem('cap-replay-view') === 'free'; } catch { return false; } };
+
+  // The left side: the simulated camera's film of the replay, or the simulator's own viewer.
+  function drawView() {
+    const pane = $('.cap-sim-studio');
+    if (!pane) return;
+    pane.classList.toggle('has-film', !!(S.data && S.data.film));
+    pane.classList.toggle('shows-film', !free());
+    pane.querySelectorAll('.cap-replay-switch button').forEach((button) =>
+      button.setAttribute('aria-pressed', String((button.dataset.view === 'free') === free())));
+  }
+
+  // The film has a frame for each of the video's: it follows the video, and is put right where it strays.
+  function follow() {
+    const film = $('.cap-replay-film'), v = video();
+    if (!film || !v || !S.data.film || free()) { if (film && !film.paused) film.pause(); return; }
+    if (film.readyState < 1) return;
+    const want = Math.min(Math.max(v.currentTime - S.data.film.behind, 0), film.duration || 0), off = Math.abs(film.currentTime - want);
+    if (S.playing && !v.paused && want < film.duration) {
+      film.playbackRate = v.playbackRate;
+      if (film.paused) film.play().catch(() => {});
+      if (off > 0.12 && !film.seeking) film.currentTime = want;
+    } else {
+      if (!film.paused) film.pause();
+      if (off > 0.01 && !film.seeking) film.currentTime = want;
+    }
+  }
+
   // The video's seconds are ahead of the rollout's by an offset that steps where the recorder stalled:
   // `offsets` is [from this second of the video, by this much], in order.
   function rolloutTime(videoTime) {
@@ -123,6 +151,12 @@
     track.querySelectorAll('button').forEach((button) => button.remove());
     $('.cap-replay-real').classList.toggle('is-missing', !(S.data && S.data.video));
     S.overlap = null;
+    const film = $('.cap-replay-film'), source = S.data && S.data.film ? S.data.film.src : null;
+    if (film && film.getAttribute('src') !== source) {
+      if (source) film.src = source; else film.removeAttribute('src');
+      film.load();
+    }
+    drawView();
     if (!S.data) { v.removeAttribute('src'); v.load(); return; }
     if (S.data.overlap) {
       fetch(S.data.overlap).then((reply) => (reply.ok ? reply.json() : null))
@@ -232,6 +266,7 @@
     if (S.playing && S.stopAt !== null && t >= S.stopAt - 0.02) { const end = S.stopAt - 0.02; pause(); seek(end); t = end; }
     else if (S.playing && t >= S.data.seconds) pause();
     draw(t);
+    follow();
     tell(t, stamp);
   }
 
@@ -242,7 +277,9 @@
       else step(act.dataset.act === 'next' ? 1 : -1);
       return;
     }
-    if (event.target.closest('.cap-replay-real video')) { if (S.playing) pause(); else play(); return; }
+    const view = event.target.closest('.cap-replay-switch button');
+    if (view) { try { localStorage.setItem('cap-replay-view', view.dataset.view); } catch { /* not kept */ } drawView(); return; }
+    if (event.target.closest('.cap-replay-real video, .cap-replay-film')) { if (S.playing) pause(); else play(); return; }
     const track = event.target.closest('.cap-replay-track');
     if (!track || !S.data) return;
     const region = event.target.closest('button');

@@ -320,3 +320,18 @@ def test_a_shared_file_is_cleared_without_ever_being_shorter_than_the_other_side
     assert (tmp_path / "replay.f64").stat().st_ino == node and first.tolist() == again.tolist() == [0., 0., 0.]
     other = link._array(tmp_path / "replay.f64", np.float64, (5,), True)     # another shape: a file of its own
     assert other.shape == (5,) and first.tolist() == [0., 0., 0.] and len(list(tmp_path.iterdir())) == 1
+
+
+def test_the_film_of_a_replay_is_lined_up_with_the_recordings_video_and_never_of_an_earlier_replay(tmp_path):
+    report = write(tmp_path, A, [("width", "width")], started=100.)
+    replay = fidelity_reports.bodies(tmp_path, A)
+    # 30 s of the file from its 10th second on; the rollout starts 2.5 s into that, and the recorder stalled once.
+    report["recording"]["video"].update(fps=10., begins_s=10., seconds=30., offsets=[[10., 12.5], [20., 12.3]])
+    first, t = fidelity_reports.video_frames(report)
+    assert first == 125 and t[0] == 0. and t[1] == pytest.approx(.1) and t[75] == pytest.approx(7.7)
+    assert fidelity_reports.film(tmp_path, report) is None
+    replay.with_name("sim.mp4").write_bytes(b"film")
+    assert fidelity_reports.film(tmp_path, report) == {"path": replay.with_name("sim.mp4"), "behind": 12.5}
+    later = replay.with_name("sim.mp4").stat().st_mtime_ns + 10 ** 9
+    os.utime(replay, ns=(later, later))
+    assert fidelity_reports.film(tmp_path, report) is None

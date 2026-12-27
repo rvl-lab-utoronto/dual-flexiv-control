@@ -69,6 +69,14 @@ def serve_media(app) -> None:
             raise HTTPException(status_code=404)
         return FileResponse(found["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})
 
+    @app.get(MEDIA + "/{launch}/sim.mp4")
+    def film(launch: str):
+        report = fidelity_reports.read(Path(_runtime_dir()), launch)
+        found = fidelity_reports.film(Path(_runtime_dir()), report) if report else None
+        if found is None:
+            raise HTTPException(status_code=404)
+        return FileResponse(found["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})
+
     @app.get(MEDIA + "/{launch}/overlap.json")
     def overlap(launch: str):
         scored = fidelity_reports.overlap(Path(_runtime_dir()), launch)
@@ -126,10 +134,13 @@ def player_data(runtime: Path, report: dict) -> dict:
     from dual_flexiv_control.real2sim import fidelity_reports
 
     video = fidelity_reports.video(report)
+    film = None if video is None else fidelity_reports.film(runtime, report)
     return {"launch": report["launch"], "seconds": report["recording"]["seconds"],
             "spans": [chunk(row) for row in report["spans"]],
             "sim": fidelity_reports.bodies(runtime, report["launch"]) is not None,
             "overlap": None if report.get("mean_iou") is None else f"{MEDIA}/{report['launch']}/overlap.json?v={report['scored_at']}",
+            "film": None if film is None else {
+                "src": f"{MEDIA}/{report['launch']}/sim.mp4?v={film['path'].stat().st_mtime_ns}", "behind": film["behind"]},
             "video": None if video is None else {
                 "src": f"{MEDIA}/{report['launch']}/real.mp4?v={int(report['measured_at'])}",
                 "offsets": video["offsets"]}}
@@ -245,6 +256,12 @@ class SimView:
                 with stx.el("div", "cap-sim-studio") as self.studio:
                     stx.raw(f'<iframe title="Simulated table" src="{esc(skill_panel.sibling_url(studio_port()))}" '
                             'allow="fullscreen"></iframe>')
+                    # The same replay as the simulator's camera draws it, which is what the scores are of.
+                    stx.raw('<video class="cap-replay-film" playsinline muted preload="auto" aria-label="The simulated '
+                            'replay, seen by the simulated static camera"></video>'
+                            '<div class="cap-replay-switch" role="group" aria-label="How the simulation is shown">'
+                            '<button type="button" data-view="film">Camera</button>'
+                            '<button type="button" data-view="free">3D viewer</button></div>')
                 with stx.el("div", "cap-replay-real") as self.real:
                     stx.raw('<video playsinline muted preload="metadata" aria-label="The real rollout, recorded by '
                             'the static camera"></video><p>The recording\'s video is not available here.</p>')

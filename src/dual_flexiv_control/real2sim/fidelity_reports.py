@@ -112,6 +112,41 @@ def video(report: dict) -> dict | None:
     return {"path": path, "offsets": offsets}
 
 
+def video_frames(report: dict) -> tuple | None:
+    """The frames of the recording's video that fall inside the rollout: the number of the first one in the
+    file, and the rollout's time (s) at each. None where they are not one piece."""
+    noted = (report.get("recording") or {}).get("video") or {}
+    try:
+        fps, begins, seconds = (float(noted[name]) for name in ("fps", "begins_s", "seconds"))
+        offsets = np.array(noted.get("offsets") or [[0., noted["at_trace_start_s"]]], dtype=float)
+        until = float(report["recording"]["seconds"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    in_file = begins + np.arange(round(seconds * fps)) / fps
+    t = in_file - offsets[np.clip(np.searchsorted(offsets[:, 0], in_file + 1e-6, side="right") - 1, 0, None), 1]
+    inside = np.flatnonzero((t >= -.5 / fps) & (t <= until))
+    if not len(inside) or np.any(np.diff(inside) != 1):
+        return None
+    return round(begins * fps) + int(inside[0]), t[inside].clip(0.)
+
+
+def film(runtime, report: dict) -> dict | None:
+    """The replay as the simulator's static camera films it, one frame for each of the recording's video:
+    its file, and ``behind``, the second of that video its first frame belongs to. None where there is no
+    film, or it is of an earlier replay."""
+    replay = bodies(runtime, report["launch"])
+    frames = video_frames(report)
+    if replay is None or frames is None:
+        return None
+    path = replay.with_name("sim.mp4")
+    try:
+        if path.stat().st_mtime_ns < replay.stat().st_mtime_ns:
+            return None
+    except OSError:
+        return None
+    return {"path": path, "behind": round(frames[0] / float(report["recording"]["video"]["fps"]), 4)}
+
+
 def _middle(values):
     values = [value for value in values if value is not None]
     return None if not values else round(float(statistics.median(values)), 2)

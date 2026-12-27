@@ -307,14 +307,10 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     jaws = [side for side in ("left", "right") if f"{side}_tip_a" in names]
     # Every frame of the video that falls inside the rollout, at the rollout's own time.
     fps = float(noted["fps"])
-    in_file = noted["begins_s"] + np.arange(round(noted["seconds"] * fps)) / fps
-    offsets = np.array(shown["offsets"])
-    t = in_file - offsets[np.clip(np.searchsorted(offsets[:, 0], in_file + 1e-6, side="right") - 1, 0, None), 1]
-    inside = np.flatnonzero((t >= -.5 / fps) & (t <= report["recording"]["seconds"]))
-    if not len(inside) or np.any(np.diff(inside) != 1):
+    filmed = fidelity_reports.video_frames(report)
+    if filmed is None:
         raise ValueError("the video does not run through the rollout in one piece")
-    t = t[inside].clip(0.)
-    first = round(noted["begins_s"] * fps) + int(inside[0])
+    first, t = filmed
     until = int(np.sum(t <= skill_end(where) - report["recording"]["started"]))
     if until <= 0:
         raise ValueError("the skill ended before the recording's first frame")
