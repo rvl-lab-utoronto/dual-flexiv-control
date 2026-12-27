@@ -24,7 +24,8 @@ from .drive import ARM_ACC, JAW_SPEED, JAW_WAIT_S, Drive
 TABLE_TOP = .75
 BLOCK_MASS = .12
 WOOD_FRICTION = .5
-TABLE_FRICTION = 1.  # anything on the table top, whatever its own friction
+TABLE_FRICTION = .4   # anything on the table top, whatever its own friction. A guess at wood on the rig's
+                      # matte top: replayed rollouts come out alike from .3 to 1 (2026-12-27)
 # Surface colours under the lights below: a lit top face of a block reads about 225 of 255 in the camera
 # and the table about 76, which is what the skills' picture checks were written against.
 WOOD = ((.74, .65, .48), (.78, .69, .51), (.71, .62, .45))
@@ -45,10 +46,16 @@ FINGER_KP = 2000.
 # on the face reads 45 to 46 mm: the reported width runs about 4 mm under the gap at full force.
 BLOCK_EDGE = .003
 WIDTH_GIVE = .004
+# How far each arm joint gives under a load, N m/rad: the rig's own torque over deflection, held still in
+# contact (15 rollouts, 2026-12-27; joints 1 to 4 to about 2 %, the wrist's to about 10 %). The damping
+# goes with it, so a free arm keeps the lag ``drive`` was fitted with.
+ARM_KP = (2000., 2010., 1360., 1445., 540., 505., 565.)
+ARM_LAG_S = .075
 # What a spec may replace under ``physics``, with the values used without it. A fidelity check
 # (``dual_flexiv_control.real2sim.fidelity``) builds a world that is wrong on purpose with these, to see
 # that the measurement notices.
 PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "table_friction": TABLE_FRICTION, "finger_shells": 1.,
+           "arm_kp": 0.,        # one stiffness for every arm joint; 0: each its own, ARM_KP
            "pad_friction": rss_robot.PAD_FRICTION,
            "arm_acc": ARM_ACC, "jaw_wait_s": JAW_WAIT_S, "jaw_speed_mps": JAW_SPEED}
 SIDES = rss_robot.SIDES
@@ -159,6 +166,7 @@ class World:
             path.write_text(rss_robot.mjcf(spec["assets"], parameters["T_flange_tcp"], self.opening, self.jaws,
                                            pad_friction=self.physics["pad_friction"],
                                            shells=Path(folder) if self.physics["finger_shells"] else None))
+            arm_kp = (self.physics["arm_kp"],) * 7 if self.physics["arm_kp"] else ARM_KP
             robot = rss.EmbodimentSpec(
                 name="rizon_pair", asset=rss.AssetSpec(path=str(path)), hull_colliders=True, gravcomp=True,
                 arms=tuple(rss.ArmSpec(
@@ -167,7 +175,9 @@ class World:
                     gripper=f"dfc_gn01_{side}" if side in self.jaws else "", home_q=self.start_q[side],
                     home_gripper_q=(width / 2,) * 2 if side in self.jaws else ())
                     for side in SIDES),
-                arm_actuation=rss.ActuationSpec(target_ke=4000., target_kd=300.))
+                arm_actuation=rss.ActuationSpec(target_ke=arm_kp[0], target_kd=arm_kp[0] * ARM_LAG_S,
+                                                target_ke_per_dof=arm_kp,
+                                                target_kd_per_dof=tuple(kp * ARM_LAG_S for kp in arm_kp)))
             # The preset a hand can lift a rigid body in, with two changes. A longer line search: at the
             # preset's 20 the solver reports running out while a jaw squeezes a block. And targets taken 250
             # times a second instead of 50, at the same 500 Hz of physics: at 50 a block held off its middle

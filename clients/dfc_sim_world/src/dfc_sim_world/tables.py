@@ -179,6 +179,7 @@ class Tables:
             "substeps": self.world.substeps,
             "q": {side: self._jq[world, self._q[side]].tolist() for side in self.sides},
             "dq": {side: self._jqd[world, self._qd[side]].tolist() for side in self.sides},
+            "told": {side: self.drive.arms[world, i].tolist() for i, side in enumerate(self.sides)},
             "width": first["width"], "moving": first["moving"], "force": first["force"], "jaws": jaws,
             "blocks": blocks.tolist(),
             "block_speed": float(np.abs(self._bqd[world, self._blocks]).max()) if len(self._blocks) else 0.,

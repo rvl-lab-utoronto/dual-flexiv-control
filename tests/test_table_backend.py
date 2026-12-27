@@ -5,6 +5,7 @@ Needs RoboSimStudio (``~/dfc-sim/.venv``); nothing else runs: no session, no wor
 
 import copy
 import json
+import shutil
 
 import numpy as np
 import pytest
@@ -163,3 +164,17 @@ def test_a_row_the_gate_refuses_moves_nothing_and_the_same_rows_give_the_same_ta
         finally:
             backend.close()
     assert finals[0] == finals[1]  # no clock and no chance in it: the same rows give the same table
+
+
+@needs_simulator
+@pytest.mark.skipif(shutil.which("nvidia-smi") is None, reason="the contact estimate runs on the GPU engine")
+def test_an_arm_on_its_way_through_the_air_reads_next_to_no_contact(interface):
+    backend = table(interface, device="cuda", contact=True)
+    read, whole = [], backend.arms["right"].contact
+    backend.arms["right"].contact = lambda *a: read.append(whole(*a)) or read[-1]
+    try:
+        backend.serve({"op": "start"})
+        rows(backend, 60)
+    finally:
+        backend.close()
+    assert max(np.linalg.norm(load[:3]) for load in read) < 5.

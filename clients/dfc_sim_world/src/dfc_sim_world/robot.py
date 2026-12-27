@@ -22,11 +22,11 @@ SIDES = ("left", "right")
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
 #: Half of a fingertip pad, metres: thickness along the closing direction, width, length along the tool.
 PAD_HALF = (.0045, .00725, .0175)
-#: How far short of the drawing's place the pads end on the rig, metres. By the linkage alone they would end
-#: 8 mm beyond the tool centre point when they hold a 50 mm block. On the rig (2026-12-21) a hand closed with
-#: its tool centre point 1 mm below the top of a block lying flat met only the block's eased edge (it read
-#: 41.5 mm on 49), and the grasps that held all had it 9 mm below the top: the pads end at the tool centre point.
-PAD_SHORT = .008
+#: How far short of the linkage's place the pads end on the rig, metres: by the linkage alone they would end
+#: 8 mm beyond the tool centre point when they hold a 50 mm block. In 688 still pictures of the right hand
+#: (2026-12-27) the fingers end about 3 mm beyond it, and replayed rollouts close on what the rig closed on most
+#: often with them there (94 of 127 firm grasps, against 87 with the pads ending at the tool centre point).
+PAD_SHORT = .0045
 #: Contact faces a pad is divided into, across its width and along the tool.
 PAD_GRID = (2, 3)
 PAD_FRICTION = .6   # sliding, pad on wood
@@ -269,12 +269,11 @@ def _hand(flange, asset, equality, gripper: _Arm, known: dict, prefix: str, tool
                               size=_numbers((PAD_HALF[0], across, along)),
                               pos=_numbers((0., (2 * i + 1) * across - PAD_HALF[1], (2 * j + 1) * along - PAD_HALF[2])))
         # The finger as the rig has it. The gripper's drawing puts a finger's own tool point on the pad's
-        # face at its far end, PAD_SHORT beyond where the rig's pads were found to end; its mount and
-        # tip follow from there, and stay parallel as the real ones do.
+        # face at its far end; its mount and tip follow from there, and stay parallel as the real ones do.
         side = "left" if (housing[:3, :3] @ [0., 1., 0.])[0] * sign < 0 else "right"   # the drawing's finger on this side
         turn = housing[:3, :3] @ _origin(gripper.joints[f"{side}_outer_bar"])[1]
         step = lambda child: turn @ _origin(gripper.joints[child])[0]  # noqa: E731
-        at_tip = (np.array([-sign * PAD_HALF[0], 0., PAD_HALF[2] + PAD_SHORT]) - step(f"{side}_finger_tcp"))
+        at_tip = (np.array([-sign * PAD_HALF[0], 0., PAD_HALF[2]]) - step(f"{side}_finger_tcp"))
         at_mount = at_tip - step(f"{side}_finger_tip")
         _drawn(tip, asset, gripper, known, f"{side}_finger_tip", _transform((at_tip, turn)), darker)
         _drawn(tip, asset, gripper, known, f"{side}_finger_mount", _transform((at_mount, turn)), dark)

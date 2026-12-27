@@ -99,6 +99,7 @@ class Table:
             "t": self.t, "steps": self.steps, "dt": world.dt, "substeps": world.substeps,
             "q": {side: world.joints(side).tolist() for side in world.start_q},
             "dq": {side: world.joint_speeds(side).tolist() for side in world.start_q},
+            "told": {side: world.drive.arms[0, i].tolist() for i, side in enumerate(world.start_q)},
             "width": reported_width(world.width, world.grip_force), "force": world.grip_force, "moving": self._moving,
             "jaws": {side: {"width": reported_width(world.gap(side), world.press(side)), "force": world.press(side),
                             "moving": self._moving} for side in world.jaws},

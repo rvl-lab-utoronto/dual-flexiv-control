@@ -48,6 +48,9 @@ REST_M = .0005
 # What stands above the table and is not a block is an arm. The real arm is where the simulated
 # one is to within its tracking error, so the comparison leaves out this much around it.
 ARM_MARGIN_M = .012
+# A jaw that holds something presses at least this hard, this long after it stopped. Of 136 closings the rig
+# stopped or turned around on, 127 pressed with over 15 N and 9 with under 3.
+PRESS_N, PRESSES_S = 5., .3
 # ``blocks_from_depth.reconstruct`` places a block it sees well to about two millimetres. A simulated block nearer than this to
 # where the recording shows it, and turned less than TURN_RAD from it, is where it should be.
 OFF_M = .005
@@ -452,6 +455,14 @@ def _lag(q_cmd: np.ndarray, q: np.ndarray, rate_hz: float):
     return float(((q_cmd - q) * speed).sum() / power)
 
 
+def _held(parameters: dict, width, force, k: int) -> str:
+    """What a jaw holds at row ``k``: nothing unless it presses and has stopped. A jaw sent open again on
+    its way shut passes every width a block could have."""
+    if force[k] < PRESS_N or np.ptp(width[max(0, k - 5):k + 1]) > .0015:
+        return "nothing"
+    return _between(parameters, float(width[k]))
+
+
 def _jaw(parameters: dict, trace: Trace, span: dict) -> dict:
     """One trace's side of a grasp, cut at the span's own commands."""
     width, force = trace.gripper[span["side"]][:, 0], trace.gripper[span["side"]][:, 1]
@@ -463,8 +474,8 @@ def _jaw(parameters: dict, trace: Trace, span: dict) -> dict:
             "open_s": None if span.get("open_ended") else round((end - release) / trace.rate_hz, 3),
             "width_mm": round(1000 * float(np.median(held)), 1),
             "force_n": round(float(force[max(grip, release - 1)]), 1),
-            "gripped": _between(parameters, float(width[grip])),
-            "kept": _between(parameters, float(width[max(grip, release - 1)]))}
+            "gripped": _held(parameters, width, force, min(grip + round(PRESSES_S * trace.rate_hz), max(grip, release - 1))),
+            "kept": _held(parameters, width, force, max(grip, release - 1))}
 
 
 def compare(parameters: dict, real: Trace, sim: Trace, spans: list | None = None) -> dict:

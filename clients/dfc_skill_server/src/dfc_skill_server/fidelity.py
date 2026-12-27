@@ -82,6 +82,25 @@ def skill_end(where: dict) -> float:
     return float(max(ended))
 
 
+#: What the rig's static camera pose was found to be off by, for the one pose it was found for: the last
+#: column of that ``T_base_camera``, and the way from it to the camera on the tabletop, metres. When a jaw lets
+#: go of a block the block is centred between the pads, yet the camera saw it 6.8 mm nearer the arms' pedestal,
+#: and within 1 mm the other way (60 releases, 18 to 22 December 2026, the same in every rollout). A replay
+#: needs the blocks where the arm met them. The rig keeps its own pose until it is calibrated again; a pose
+#: other than this one is taken as it is.
+CAMERA_FOUND_OFF = ((.1394, .3448792692820515, -.05223189903231354), (0., .0068, 0.))
+
+
+def _camera_where_the_arm_met_things(parameters: dict) -> dict:
+    """``parameters`` with the static camera moved by ``CAMERA_FOUND_OFF``, if it is the pose that was for."""
+    pose = np.array(parameters["T_base_camera"], dtype=float)
+    found, off = CAMERA_FOUND_OFF
+    if not np.allclose(pose[:3, 3], found, atol=1e-6):
+        return parameters
+    pose[:3, 3] += np.array(parameters["table"]["pose"], dtype=float)[:3, :3] @ off
+    return {**parameters, "T_base_camera": pose.tolist()}
+
+
 def _parameters(runtime, where: dict) -> tuple[dict, dict]:
     """The rig's calibration with the task's parameters as they are now, and whether that file is
     still the one the launch ran with (the launch records its digest, not its contents)."""
@@ -90,7 +109,7 @@ def _parameters(runtime, where: dict) -> tuple[dict, dict]:
     skill = where["episode"]["policy"]["server"]["skill"]
     file = where["report"].get("parameters_file")
     name = Path(file).name.removesuffix(".parameters.json") if file else "wooden_jenga_right"
-    parameters = tower_world.rig_parameters(runtime, name)
+    parameters = _camera_where_the_arm_met_things(tower_world.rig_parameters(runtime, name))
     path = Path(runtime) / "calibrations" / f"{name}.parameters.json"
     same = hashlib.sha256(path.read_bytes()).hexdigest() == skill.get("parameters_sha256")
     return parameters, {"parameters": name, "parameters_as_run": bool(same)}

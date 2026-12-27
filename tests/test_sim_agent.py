@@ -147,15 +147,15 @@ def test_the_link_passes_joints_and_only_unseen_camera_frames(tmp_path):
     assert link.server(tmp_path)["port"] == 1
 
 
-def test_the_fingertips_end_at_the_tool_centre_on_a_block_and_reach_further_as_the_hand_closes():
+def test_the_fingertips_end_just_past_the_tool_centre_on_a_block_and_reach_further_as_the_hand_closes():
     import sys
 
     sys.path.insert(0, str(tower_world.CLIENT))
     from dfc_sim_world import robot
 
     shut, block, wide = (float(robot.pad_reach(gap / 2) + robot.PAD_HALF[2]) for gap in (0., .05, .1))
-    # On a 50 mm block the pads end at the tool centre point, as measured on the rig (robot.PAD_SHORT).
-    assert shut == pytest.approx(.0013, abs=5e-4) and block == pytest.approx(0., abs=5e-4) and wide < -.013
+    # On a 50 mm block the pads end 3.5 mm past the tool centre point, as measured on the rig (robot.PAD_SHORT).
+    assert shut == pytest.approx(.0048, abs=5e-4) and block == pytest.approx(.0035, abs=5e-4) and wide < -.0095
     fitted = np.polyval([*robot._reach_polynomial(.1)[::-1], 0.], np.linspace(0., .05, 50))
     assert np.abs(fitted - (robot.pad_reach(np.linspace(0., .05, 50)) - robot.pad_reach(0.))).max() < 1e-4
 

@@ -129,10 +129,11 @@ def world_options(interface: dict, cameras=(), jaws=None, pairs: bool = False) -
 
 
 #: The table's arm position control (``dfc_sim_world.world``: stiffness and damping of every arm joint).
-ARM_KP, ARM_KD = 4000., 300.
+ARM_KP = np.array([2000., 2010., 1360., 1445., 540., 505., 565.])
+ARM_KD = ARM_KP * .075
 
-#: Per engine, what the contact estimate takes off the arm's damping (see ``TableBackend._contact``).
-CONTACT_LAG = {"cuda": 2.7}
+#: The engines the contact estimate has been checked on (see ``TableBackend._contact``).
+CONTACT_ENGINES = ("cuda",)
 
 #: A wrist camera's streams, and which of the table's arrays each is made from.
 WRIST_VIEWS = {"color": ("{}", [3], "uint8"), "ir_left": ("{}", [], "uint8"), "depth": ("{}_depth", [], "float32")}
@@ -239,10 +240,9 @@ class TableBackend:
                                            wrench_frame=interface["arms"][side]["wrench_frame"],
                                            world_from_base=controller_world_from_base(side))
                          for side in self.sides}
-            self._dq, self._q, self._t = {}, {}, 0.
-            if self._contact_on and device not in CONTACT_LAG:
+            self._dq, self._q, self._told, self._t = {}, {}, {}, 0.
+            if self._contact_on and device not in CONTACT_ENGINES:
                 raise ValueError(f"the contact estimate has not been measured on the {device} engine")
-            self._lag = CONTACT_LAG.get(device, 0.)
             self._target = {side: np.array(ready["q"][side], dtype=float) for side in self.sides}
             self._gripper, self._force = {}, {}
             self._streams = self._arm_streams(ready)
@@ -292,8 +292,9 @@ class TableBackend:
                 ddq = (dq - self._dq[side]) / (state["t"] - self._t)
             self._dq[side] = dq
             flange = self._kin.fk(q)
-            contact = self._contact(side, q, dq, ddq, flange, state["t"]) if self._contact_on else np.zeros(6)
-            self._q[side] = q
+            told = np.array(state["told"][side], dtype=float)
+            contact = self._contact(side, q, dq, ddq, flange, told, state["t"]) if self._contact_on else np.zeros(6)
+            self._q[side], self._told[side] = q, told
             sample = self.arms[side].sample(q, dq, ddq, flange, contact)
             jaw = (state.get("jaws") or {}).get(side) if side in self._jaws else None
             if jaw is None and side in self._jaws:  # a table that reports its one jaw alone
@@ -305,7 +306,7 @@ class TableBackend:
         self._t = state["t"]
         return streams
 
-    def _contact(self, side: str, q, dq, ddq, flange, t: float) -> np.ndarray:
+    def _contact(self, side: str, q, dq, ddq, flange, told, t: float) -> np.ndarray:
         """What the hand touches, as the load at the grasp point in the table's frame.
 
         The table's arms are position controlled with gravity compensated, so the torque their control
@@ -313,17 +314,15 @@ class TableBackend:
         not spend on moving the arm, something outside the arm takes. The rig's own wrench is an
         estimate of the same kind (joint torques against a model), not a reading of the contact.
 
-        The torque is the mean over the row, since the acceleration it is set against is: the target
-        moves in steps, a row at a time, so the torque at the end of a row is the low point of a
-        sawtooth (at 0.5 rad/s the two differ by about 10 N m, which read as 15 to 40 N of contact on
-        an arm touching nothing). ``CONTACT_LAG`` is what a free arm still showed after that, per unit
-        of joint speed, the same on every joint (measured 2026-12-22, GPU engine: 2.6 to 2.9 N m s/rad;
-        with it a free arm at full speed reads under 0.75 N m on any joint, and a held block its weight)."""
+        The torque is the mean over the row, since the acceleration it is set against is. The target is
+        what the motors were told, not what the arm was sent: they follow it along a speed profile, and
+        against the sent target a free arm on its way read 27 N of contact. Against its own it reads
+        about 1 N (measured 2026-12-27, GPU engine)."""
         before, span = self._q.get(side), t - self._t
         if before is None or not 0 < span < 2.5 / self.rate_hz:   # the first row, or after a long hold
-            motor = ARM_KP * (self._target[side] - q) - ARM_KD * dq
+            motor = ARM_KP * (told - q) - ARM_KD * dq
         else:
-            motor = ARM_KP * (self._target[side] - (before + q) / 2) - (ARM_KD - self._lag) * (q - before) / span
+            motor = ARM_KP * (self._told[side] + told - before - q) / 2 - ARM_KD * (q - before) / span
         return self.arms[side].contact(q, dq, ddq, flange, motor)
 
     @property

@@ -74,14 +74,16 @@ def trace(seconds=4., grip=()):
     """Both arms still; the right jaw told ``grip`` as (second, command, width it comes to rest at)."""
     n = round(seconds * RATE)
     q = {side: np.tile(tower_world.START_Q[side], (n, 1)) for side in ("left", "right")}
-    command, width = np.full(n, np.nan), np.full(n, .1)
+    command, width, force = np.full(n, np.nan), np.full(n, .1), np.zeros(n)
     for at, value, rest in grip:
         start = round(at * RATE)
         command[start:] = value
         ramp = np.linspace(width[start - 1], rest, 30)       # 0.3 s to get there
         width[start:start + 30] = ramp[:n - start]
         width[start + 30:] = rest
-    gripper = {"left": np.zeros((n, 3)), "right": np.stack([width, np.zeros(n), np.zeros(n)], axis=1)}
+        force[start:] = 0.
+        force[start + 30:] = 25. * (value > .5 and rest > 0)    # on something, it presses
+    gripper = {"left": np.zeros((n, 3)), "right": np.stack([width, force, np.zeros(n)], axis=1)}
     return Trace(RATE, {side: q[side].copy() for side in q}, {"left": np.full(n, np.nan), "right": command}, q, gripper)
 
 
@@ -236,6 +238,26 @@ def test_putting_right_moves_the_block_that_drifted_brings_one_to_light_and_leav
 def test_what_a_jaw_holds_is_read_from_the_width_it_stops_at():
     assert [fidelity._between(PARAMETERS, width) for width in (.0002, .026, .0455, .0415)] == \
         ["nothing", "thickness", "width", "width"]
+
+
+def test_a_jaw_turned_around_on_its_way_shut_held_nothing():
+    width, force = np.full(100, .0345), np.zeros(100)
+    assert fidelity._held(PARAMETERS, width, force + .8, 99) == "nothing"           # barely touched
+    assert fidelity._held(PARAMETERS, np.linspace(.1, .03, 100), force + 20., 99) == "nothing"      # still closing
+    assert fidelity._held(PARAMETERS, width - .009, force + 25., 99) == "thickness"
+
+
+def test_a_replay_has_the_camera_where_the_arm_met_things_for_the_one_pose_that_was_found_off():
+    from dfc_skill_server import fidelity as measured
+
+    found, off = measured.CAMERA_FOUND_OFF
+    pose = np.array(PARAMETERS["T_base_camera"], dtype=float)
+    assert measured._camera_where_the_arm_met_things(PARAMETERS) is PARAMETERS       # some other pose
+    pose[:3, 3] = found
+    asked = {**PARAMETERS, "T_base_camera": pose.tolist()}
+    moved = measured._camera_where_the_arm_met_things(asked)
+    np.testing.assert_allclose(fidelity.camera_on_table(moved)[:3, 3] - fidelity.camera_on_table(asked)[:3, 3], off, atol=1e-9)
+    np.testing.assert_allclose(asked["T_base_camera"], pose)                         # the rig's own is not touched
 
 
 def test_an_arm_that_runs_behind_its_targets_is_measured_as_that_delay():
