@@ -33,10 +33,23 @@ FRAME = 2
 
 
 def _array(path: Path, dtype, shape, create: bool):
+    if create and path.exists():
+        # Cleared where it is: made anew, the file is for a moment shorter than what the other side has
+        # mapped of it, and reading it then kills that process (bus error).
+        try:
+            array = np.load(path, mmap_mode="r+")
+            if array.dtype == np.dtype(dtype) and array.shape == tuple(shape):
+                array[...] = 0
+                array.flush()
+                return array
+        except (OSError, ValueError):
+            pass
     if create or not path.exists():
-        array = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=tuple(shape))
+        draft = path.with_name(f"{path.name}.{os.getpid()}.new")
+        array = np.lib.format.open_memmap(draft, mode="w+", dtype=dtype, shape=tuple(shape))
         array.flush()
-        os.chmod(path, 0o600)
+        os.chmod(draft, 0o600)
+        os.replace(draft, path)
     return np.load(path, mmap_mode="r+")
 
 

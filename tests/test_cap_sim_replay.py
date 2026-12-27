@@ -27,7 +27,7 @@ def move(index, t0):
             "table": {"apart_before_blocks": .1, "apart_after_blocks": .1, "added_blocks": 0., "drifted": None}}
 
 
-def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=True, iou=None):
+def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=True, iou=None, dists=None):
     spans, t = [], 0.
     for real, sim in outcomes:
         spans.append(move(len(spans), t))
@@ -57,7 +57,8 @@ def write(runtime, launch, outcomes, *, started, moved=0, bodies=True, video=Tru
     if bodies:
         (folder / "bodies.npz").write_bytes(b"recorded")
     if iou is not None:
-        np.savez(folder / "iou.npz", t=np.arange(len(iou)) / 15., iou=np.array(iou, dtype=np.float32))
+        np.savez(folder / "iou.npz", t=np.arange(len(iou)) / 15., iou=np.array(iou, dtype=np.float32),
+                 **({} if dists is None else {"dists": np.array(dists, dtype=np.float32)}))
     if video:
         clip.parent.mkdir(parents=True, exist_ok=True)
         clip.write_bytes(b"0123456789")
@@ -134,14 +135,19 @@ def test_the_overlap_over_a_rollout_is_read_and_served_until_the_launch_is_measu
     (tmp_path / "agent" / "sim").chmod(0o700)
     before = cap_sim._snapshot(tmp_path, None, cache)["replay_signature"]
     write(tmp_path, A, [("width", "width")], started=100., iou=[.3, .4, .5])
+    (report,) = cap_sim._replays(tmp_path, {})
+    assert "mean IoU 0.40" in cap_sim.rollout_label(report) and "DISTS" not in cap_sim.rollout_label(report)
+    assert "dists" not in fidelity_reports.overlap(tmp_path, A)
+    write(tmp_path, A, [("width", "width")], started=100., iou=[.3, .4, .5], dists=[.1, .2, .3])
     (report,) = cap_sim._replays(tmp_path, cache)
-    assert "mean IoU 0.40" in cap_sim.rollout_label(report)
+    assert cap_sim.rollout_label(report).endswith("mean IoU 0.40 · DISTS 0.20")
     assert cap_sim._snapshot(tmp_path, None, cache)["replay_signature"] != before       # the page picks it up
     app = FastAPI()
     cap_sim.serve_media(app)
     with TestClient(app) as client:
         reply = client.get(cap_sim.player_data(tmp_path, report)["overlap"]).json()
         assert reply["t"] == [0., .0667, .1333] and reply["iou"] == [.3, .4, .5]
+        assert reply["dists"] == [.1, .2, .3]
         assert client.get(f"{cap_sim.MEDIA}/{B}/overlap.json").status_code == 404
         # Measured again: the scores are of the replay before, and are not shown for this one.
         replay = fidelity_reports.bodies(tmp_path, A)
@@ -303,3 +309,14 @@ def test_a_recorded_run_is_matched_to_a_scene_by_body_name(tmp_path):
     np.savez_compressed(tmp_path / "empty.npz", t=np.zeros(0), bodies=poses[:0], labels=np.array(["arm"]), hz=30.)
     with pytest.raises(ValueError, match="empty"):
         server.Recording(str(tmp_path / "empty.npz"), ["arm"])
+
+
+def test_a_shared_file_is_cleared_without_ever_being_shorter_than_the_other_side_has_it_mapped(tmp_path):
+    link = tower_world.link()
+    first = link._array(tmp_path / "replay.f64", np.float64, (3,), True)
+    first[:] = [1., 2., 3.]
+    node = (tmp_path / "replay.f64").stat().st_ino
+    again = link._array(tmp_path / "replay.f64", np.float64, (3,), True)
+    assert (tmp_path / "replay.f64").stat().st_ino == node and first.tolist() == again.tolist() == [0., 0., 0.]
+    other = link._array(tmp_path / "replay.f64", np.float64, (5,), True)     # another shape: a file of its own
+    assert other.shape == (5,) and first.tolist() == [0., 0., 0.] and len(list(tmp_path.iterdir())) == 1

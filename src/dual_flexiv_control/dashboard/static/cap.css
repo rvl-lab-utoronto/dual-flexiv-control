@@ -534,7 +534,7 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 
 
 /* Sim tab player: the simulator's viewer beside the real rollout's video, and the rollout's chunks under them. */
-.cap-sim { --grasp: #35608f; --move: #2a3443; --overlap: #ffbe5c; }
+.cap-sim { --grasp: #35608f; --move: #2a3443; --overlap: #ffbe5c; --dists: #7fe0c3; }
 .cap-sim .cap-review-picker { max-width: none; margin-bottom: 1rem; flex-wrap: wrap; }
 .cap-sim .cap-review-picker > .q-select:first-child { flex: 0 1 17rem; }
 .cap-sim .cap-replay-rollout { flex: 1 1 22rem; max-width: 34rem; }
@@ -552,6 +552,7 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 .cap-replay-track button { position: absolute; top: 0; bottom: 0; min-width: 2px; padding: 0; border: 0; border-right: 1px solid #141922; cursor: pointer; background: var(--move); opacity: 0.8; }
 .cap-replay-track button.is-grasp, .cap-replay-key .is-grasp { background: var(--grasp); }
 .cap-replay-key i.is-overlap { background: var(--overlap); height: 0.2rem; vertical-align: 0.2rem; }
+.cap-replay-key i.is-dists { background: var(--dists); height: 0.2rem; vertical-align: 0.2rem; }
 .cap-replay-track button:hover, .cap-replay-track button.is-current { opacity: 1; }
 .cap-replay-track button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; z-index: 1; }
 .cap-replay-head { position: absolute; top: -0.25rem; bottom: -0.25rem; left: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px #0d1117; pointer-events: none; z-index: 2; }
@@ -562,6 +563,7 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 .cap-replay-transport label { display: inline-flex; align-items: center; gap: 0.4rem; }
 .cap-replay-transport select { background: #19212d; color: inherit; border: 1px solid var(--line); border-radius: 0.3rem; padding: 0.15rem 0.3rem; }
 .cap-replay-overlap { font-family: var(--mono); color: var(--overlap); font-variant-numeric: tabular-nums; }
+.cap-replay-dists { font-family: var(--mono); color: var(--dists); font-variant-numeric: tabular-nums; }
 .cap-replay-time { font-family: var(--mono); color: #e8f1fb; font-variant-numeric: tabular-nums; }
 .cap-replay-key { margin-left: auto; }
 .cap-replay-key i { display: inline-block; width: 0.85rem; height: 0.85rem; border-radius: 2px; margin: 0 0.35rem 0 0.8rem; vertical-align: -0.1rem; background: var(--move); }

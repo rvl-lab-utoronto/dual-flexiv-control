@@ -76,15 +76,19 @@ def overlap_at(runtime, launch: str) -> int | None:
 
 def overlap(runtime, launch: str) -> dict | None:
     """How far the task's objects overlap in the simulated and the real picture over a rollout: ``t`` (seconds
-    into it) and ``iou`` (1 is every object where it was), or None where it was not scored."""
+    into it) and ``iou`` (1 is every object where it was), or None where it was not scored. ``dists`` is how
+    different the same two pictures look (DISTS, 0 is identical), where that was scored too."""
     if overlap_at(runtime, launch) is None:
         return None
     try:
         with np.load(folder(runtime) / launch / "iou.npz") as scored:
             t, iou = scored["t"], scored["iou"]
+            dists = scored["dists"] if "dists" in scored else None
     except (OSError, ValueError, KeyError, zipfile.BadZipFile):
         return None
-    return {"t": t, "iou": iou} if len(t) and len(t) == len(iou) else None
+    if not len(t) or len(t) != len(iou):
+        return None
+    return {"t": t, "iou": iou, **({"dists": dists} if dists is not None and len(dists) == len(t) else {})}
 
 
 def video(report: dict) -> dict | None:

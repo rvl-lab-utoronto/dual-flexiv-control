@@ -145,7 +145,7 @@
     } else { v.removeAttribute('src'); v.load(); }
   }
 
-  // The overlap over the rollout: per pixel column, the range of the frames in it and their mean.
+  // The scores over the rollout, both on one scale of 0 to 1: per pixel column, the range of the frames in it and their mean.
   function curve() {
     const canvas = $('.cap-replay-track canvas');
     if (!canvas) return;
@@ -157,35 +157,43 @@
     canvas.height = height;
     if (!S.overlap) return;
     const pen = canvas.getContext('2d'), pad = 3 * devicePixelRatio;
-    const y = (e) => pad + (height - 2 * pad) * (1 - e);  // 1, every object in place, at the top
-    const columns = [];
-    S.overlap.t.forEach((t, i) => {
-      const x = Math.min(width - 1, Math.floor(width * t / S.data.seconds)), e = S.overlap.iou[i];
-      const c = columns[x] || (columns[x] = {low: e, high: e, sum: 0, n: 0});
-      c.low = Math.min(c.low, e); c.high = Math.max(c.high, e); c.sum += e; c.n += 1;
-    });
-    pen.fillStyle = 'rgba(255, 190, 92, 0.35)';
-    columns.forEach((c, x) => pen.fillRect(x, y(c.high), 1, Math.max(1, y(c.low) - y(c.high))));
-    pen.strokeStyle = '#ffbe5c';
-    pen.lineWidth = 1.5 * devicePixelRatio;
-    pen.beginPath();
-    columns.forEach((c, x) => pen.lineTo(x + 0.5, y(c.sum / c.n)));
-    pen.stroke();
+    const y = (e) => pad + (height - 2 * pad) * (1 - e);  // 1 at the top: every object in place, or pictures nothing alike
+    const line = (values, ink, shade) => {
+      const columns = [];
+      S.overlap.t.forEach((t, i) => {
+        const x = Math.min(width - 1, Math.floor(width * t / S.data.seconds)), e = values[i];
+        const c = columns[x] || (columns[x] = {low: e, high: e, sum: 0, n: 0});
+        c.low = Math.min(c.low, e); c.high = Math.max(c.high, e); c.sum += e; c.n += 1;
+      });
+      pen.fillStyle = shade;
+      columns.forEach((c, x) => pen.fillRect(x, y(c.high), 1, Math.max(1, y(c.low) - y(c.high))));
+      pen.strokeStyle = ink;
+      pen.lineWidth = 1.5 * devicePixelRatio;
+      pen.beginPath();
+      columns.forEach((c, x) => pen.lineTo(x + 0.5, y(c.sum / c.n)));
+      pen.stroke();
+    };
+    if (S.overlap.dists) line(S.overlap.dists, '#7fe0c3', 'rgba(127, 224, 195, 0.3)');
+    line(S.overlap.iou, '#ffbe5c', 'rgba(255, 190, 92, 0.35)');
   }
 
-  function overlapAt(t) {
+  // Which scored frame shows a moment, or -1.
+  function scoredAt(t) {
     // Scored to the end of the skill: nothing after it (two scored frames' grace for the last one).
     const T = S.overlap && S.overlap.t, end = T && T[T.length - 1];
-    if (!T || t > end + (T.length > 1 ? 2 * (end - T[T.length - 2]) : 0)) return null;
+    if (!T || t > end + (T.length > 1 ? 2 * (end - T[T.length - 2]) : 0)) return -1;
     let low = 0, high = S.overlap.t.length - 1;
     while (low < high) { const mid = (low + high + 1) >> 1; if (S.overlap.t[mid] <= t + 1e-3) low = mid; else high = mid - 1; }
-    return S.overlap.iou[low];
+    return low;
   }
 
   function draw(t) {
     curve();
-    const shown = $('.cap-replay-overlap'), e = overlapAt(t);
-    if (shown) shown.textContent = e === null ? '' : `IoU ${e.toFixed(2)}`;
+    const scored = scoredAt(t);
+    for (const [where, name, values] of [['.cap-replay-overlap', 'IoU', S.overlap && S.overlap.iou], ['.cap-replay-dists', 'DISTS', S.overlap && S.overlap.dists]]) {
+      const shown = $(where);
+      if (shown) shown.textContent = scored < 0 || !values ? '' : `${name} ${values[scored].toFixed(2)}`;
+    }
     const head = $('.cap-replay-head');
     if (head) head.style.left = `${100 * t / (S.data.seconds || 1)}%`;
     const time = $('.cap-replay-time');
