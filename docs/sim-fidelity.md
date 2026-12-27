@@ -103,6 +103,39 @@ the real one. Two things to know when reading it: it takes all the blocks as one
 shape, so two that have changed places score as in place; and a person's hands
 hide blocks on the real side only, which lowers it.
 
+## How alike the pictures look
+
+Beside the overlap, `iou.npz` keeps DISTS of the same frames (`dists`, by
+`scripts/frame_dists.py`), and the script's last line of a launch gives its mean.
+0 is identical, larger is further apart; pictures are scored at 256 pixels on
+the short side, as DISTS's authors do. It runs in `~/dfc-sim/metrics/.venv`
+(torch 2.8 for CUDA 12.8, torchvision, av, `dists-pytorch`) and is left out
+where that is missing. Nearly all of it is looks, not where things are: of one
+rollout, two real frames 3 s apart score .075, 180 s apart .188.
+
+The simulator's pictures are drawn with photographs of the rig
+(`dfc_sim_world.look`): the blocks wear the real ones' faces, the table and the
+room are the empty rig through the static camera, and the light is a patch of
+ceiling with soft shadows, fitted to how bright real block faces are by the way
+they point. `scripts/sim_look.py --launch <id> ...` makes the photographs from
+measured rollouts into `runtime/agent/sim/look/` (never into the repository:
+they show the room), and every simulated world on a GPU uses them from then on.
+Make them anew when the camera, the table or the lights change. On a CPU the
+pictures stay plain shapes: a photographed one takes 17 s there and .03 on the
+GPU. `DFC_SIM_LOOK=` (empty) turns them off, a file name replaces them.
+
+On 2026-12-27, made from 8 rollouts and judged at moments when the simulated
+blocks were where the real ones are (IoU above .86):
+
+| | the 8 rollouts | 4 others |
+|---|---|---|
+| plain shapes | .327 | .328 |
+| photographs | .133 | .140 |
+
+What is still off: which face each block shows (its number, its grain) is not
+the real block's, the arms are one flat black, and three rollouts of 2026-12-18
+have the table elsewhere than the photograph does.
+
 ## What is measured
 
 The recording's commands (`command/<side>/q_d`, `cmd/<side>/gripper`) are read
@@ -121,6 +154,17 @@ grasps. For each span the report has:
 | `same_outcome` (grasps) | `gripped` and `kept` are the same in both |
 | `looks` | which of the report's `looks` (in order, with what putting right did at each) show the table as the span began and ended: `looks/NN.png` |
 | `table` | the area where the two tables' heights seen from above differ by more than half a block's thickness, in blocks, at the span's start (`apart_before_blocks`; with `--resets`, once the blocks were put right) and at its end (`apart_after_blocks`); and with `--resets` the blocks that had to be put right after it (`drifted`: how many, the furthest in mm, and how many could not be judged because an arm stood over them) |
+
+## How the simulator follows a command
+
+`dfc_sim_world.drive` stands between a command and the simulated motors, fitted
+to the 21 recordings (half held out). An arm runs its seven joints on one speed
+profile within 2.1 rad/s² (skills run under a limit of 2.0): the joints are then
+4.4 mrad from the recorded ones while moving, against 28 before. A jaw waits
+.33 s and runs at .17 m/s. Wood friction is .5: real heaps that stood still slid
+in the simulation at the earlier .3 and stay put from .4 on (1a1f0305: 11 mm
+against 2; 29a9a6fb: 13 against 2). `--physics arm_acc=0`, `jaw_speed_mps=0` and
+`wood_friction=0.3` bring back the simulator of before.
 
 ## The start, and putting right
 
@@ -184,9 +228,6 @@ blocks moved, and how far, in the seconds before any arm did.
   heap that is never seen from above, and a few heaps (820ca632, ffc00d49,
   0c2d0ae5, 521668a3) settle visibly away from their picture. `settled` and
   `wood_accounted_for` say so for each launch.
-- **The simulator's wood is slippery.** With every block in place, real heaps
-  that stood still slide in the simulation at its wood friction of 0.3 and stay
-  put from 0.4 on (1a1f0305: 11 mm against 2; 29a9a6fb: 13 against 2).
 - **Blocks flush in one slab** can be read running the other way where the
   colour picture shows no seam (always so in the simulator's own pictures).
 - **Contact at the wrist.** On the CPU engine the simulated wrench holds the

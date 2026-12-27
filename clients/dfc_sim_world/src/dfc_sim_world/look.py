@@ -168,7 +168,7 @@ def _shade(light: wp.array2d(dtype=wp.float32), depth: wp.array4d(dtype=wp.float
            bodies: wp.array(dtype=wp.transformf), things: float, open_table: float, half: wp.vec3f,
            top: wp.array3d(dtype=wp.vec3f), side: wp.array3d(dtype=wp.vec3f), end: wp.array3d(dtype=wp.vec3f),
            plate: wp.array2d(dtype=wp.vec3f), table: wp.array2d(dtype=wp.float32), into: wp.mat44f, plate_lens: wp.vec4f,
-           bare: wp.vec3f, room: wp.vec3f, out: wp.array2d(dtype=wp.vec3f)):
+           bare: wp.vec3f, room: wp.vec3f, edge: float, out: wp.array2d(dtype=wp.vec3f)):
     y, x = wp.tid()
     z = depth[0, camera, y, x]
     hit = shape[0, camera, y, x]
@@ -210,7 +210,12 @@ def _shade(light: wp.array2d(dtype=wp.float32), depth: wp.array4d(dtype=wp.float
     elif kind[s] == -1:         # the table
         q = wp.transform_point(into, at)
         px, py = plate_lens[0] * q[0] / q[2] + plate_lens[2], plate_lens[1] * q[1] / q[2] + plate_lens[3]
-        if q[2] > 0. and px >= 0. and py >= 0. and px < float(plate.shape[1]) and py < float(plate.shape[0]):
+        if q[2] > .05:
+            # Past the photograph's sides the table goes on as it was there; a wrist camera sees no room on it.
+            px = wp.clamp(px, 3., float(plate.shape[1]) - 3.)
+            py = wp.clamp(py, 0., float(plate.shape[0]) - 3.)
+            if fixed == 0:
+                py = wp.max(py, edge)
             c = _sample(plate, px, py)
             if table[int(py), int(px)] > 0.:
                 c = c * wp.min(1., arrives / open_table)
@@ -261,6 +266,7 @@ class Look:
         self.table = wp.array(table, dtype=wp.float32, device=self.device)
         self.bare = wp.vec3f(*[float(v) for v in np.median(plate[table > 0], axis=0)])
         self.room = wp.vec3f(*[float(v) for v in np.median(plate[table == 0], axis=0)])
+        self.edge = float(np.argmax(table > 0, axis=0).max()) + 4.      # the first row that is table all along
         camera = np.array(photos["camera"], dtype=float)
         camera[2, 3] += table_top
         self.into = wp.mat44f(np.linalg.inv(camera).astype(np.float32))
@@ -361,7 +367,7 @@ class Look:
                 wp.launch(_shade, dim=size, device=self.device, inputs=[
                     image["light"], *seen, int(camera.parent_body < 0), model.shape_color, self.kind, model.shape_body,
                     state.body_q, self.things, 1. + self.ambient, self.half,
-                    *self.faces, self.plate, self.table, self.into, self.plate_lens, self.bare, self.room], outputs=[image["a"]])
+                    *self.faces, self.plate, self.table, self.into, self.plate_lens, self.bare, self.room, self.edge], outputs=[image["a"]])
                 wp.launch(_soften, dim=image["a"].shape, device=self.device, inputs=[image["a"], 1, self.weights], outputs=[image["b"]])
                 wp.launch(_soften, dim=image["a"].shape, device=self.device, inputs=[image["b"], 0, self.weights], outputs=[image["a"]])
                 wp.launch(_bytes, dim=image["a"].shape, device=self.device, inputs=[image["a"]], outputs=[image["bytes"]])
