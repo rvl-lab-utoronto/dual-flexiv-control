@@ -54,7 +54,11 @@ ARM_LAG_S = .075
 # What a spec may replace under ``physics``, with the values used without it. A fidelity check
 # (``dual_flexiv_control.real2sim.fidelity``) builds a world that is wrong on purpose with these, to see
 # that the measurement notices.
-PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "table_friction": TABLE_FRICTION, "finger_shells": 1.,
+# How much lower a block's large face lies at its rim (``eased_block``), metres: the least that carries a
+# resting block on the middle in each engine. A spun block then stops as an evenly loaded one would: as if
+# its weight stood 41.7 mm (CPU) or 43.4 mm (GPU) from the middle. It is 41.6; on the bare corners it was 74.
+CROWN = {"cpu": .0001, "cuda": .0004}
+PHYSICS = {"block_mass_kg": BLOCK_MASS, "wood_friction": WOOD_FRICTION, "table_friction": TABLE_FRICTION, "finger_shells": 1., "block_crown": 1.,
            "arm_kp": 0.,        # one stiffness for every arm joint; 0: each its own, ARM_KP
            "pad_friction": rss_robot.PAD_FRICTION,
            "arm_acc": ARM_ACC, "jaw_wait_s": JAW_WAIT_S, "jaw_speed_mps": JAW_SPEED}
@@ -69,13 +73,24 @@ def _xyzw(matrix, lift: float = 0.) -> tuple[float, ...]:
     return (float(m[0, 3]), float(m[1, 3]), float(m[2, 3] + lift), float(x), float(y), float(z), float(w))
 
 
-def eased_block(size, edge: float) -> str:
-    """A block with every edge cut back by ``edge``, as the text of a Wavefront file."""
+def eased_block(size, edge: float, crown: float = 0.) -> str:
+    """A block with every edge cut back by ``edge``, as the text of a Wavefront file. The rim of
+    its two large faces lies ``crown`` lower than the rectangle inside it whose corners are as far from
+    the middle as an evenly loaded face is on average.
+
+    The engine carries a face on its corners alone. That is right for a push straight ahead, but a corner
+    is twice as far out as the face is on average, so a block took nearly twice the torque to turn."""
     from scipy.spatial import ConvexHull
 
     h = np.asarray(size, dtype=float) / 2
     points = np.array([[sx * (h[0] - edge * (axis != 0)), sy * (h[1] - edge * (axis != 1)), sz * (h[2] - edge * (axis != 2))]
                        for axis in range(3) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+    if crown > 0:
+        points[16:, 2] -= np.sign(points[16:, 2]) * crown
+        x, y = np.meshgrid(np.linspace(-h[0], h[0], 401), np.linspace(-h[1], h[1], 401))
+        inner = h[:2] * np.hypot(x, y).mean() / np.hypot(h[0], h[1])
+        points = np.vstack([points, [[sx * inner[0], sy * inner[1], sz * h[2]]
+                                     for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]])
     hull = ConvexHull(points)
     lines = [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in points]
     for face, plane in zip(hull.simplices, hull.equations):
@@ -191,7 +206,7 @@ class World:
             edge = float(spec.get("block_edge_m", BLOCK_EDGE))
             if edge > 0:
                 shape = Path(folder) / "block.obj"
-                shape.write_text(eased_block(self.size, edge))
+                shape.write_text(eased_block(self.size, edge, CROWN[engine] * self.physics["block_crown"]))
             for i, pose in enumerate(spec["blocks"]):
                 at, quat = _block(pose)
                 common = dict(name=f"block{i}", at=(at[0], at[1], at[2] - TABLE_TOP), quat=quat,
