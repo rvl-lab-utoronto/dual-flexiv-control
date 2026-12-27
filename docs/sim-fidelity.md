@@ -8,7 +8,7 @@ rollouts. No agent takes part in the measurement.
 scripts/sim_fidelity.py --blocks 9 --objects "wooden block" --launch <launch id>            # one rollout
 scripts/sim_fidelity.py --blocks 9 --objects "wooden block" --task jenga_tower_bimanual     # every recorded real rollout of a task
 scripts/sim_fidelity.py --blocks 9 --check <launch id>             # is the measurement itself sound?
-scripts/sim_fidelity.py --blocks 9 --check-start 8                 # is the start reconstruction?
+scripts/sim_fidelity.py --blocks 9 --check-start 8                 # does it find the start layout?
 ```
 
 `--blocks` is how many blocks the task has. No recording says, so it has no
@@ -125,19 +125,35 @@ grasps. For each span the report has:
 ## The start, and putting right
 
 **The start** is the last picture before an arm first moves (until then people
-may still be setting blocks out). `real2sim/blocks_from_depth.py` makes the
-blocks out in it whatever way up they lie: it cuts the depth picture into flat
-faces, lets every face propose the boxes it could be a face of, and takes
-boxes one at a time, each the one that accounts for the most of the picture
-not yet accounted for. A box may not stand where the camera saw something
-further away through it, nor inside the table or another box. Blocks lying
-flush against each other show the depth one face: the colour picture's thin
-dark lines between them (seams) tell them apart. The report's `start` says how
-many of `--blocks` were placed, how much of the wood in the picture they
-account for, and for each block how much of it was seen and how well it fits.
-A block the picture does not show (wholly behind others) waits flat at a far
-corner of the simulated table, past the camera's picture and the arms' reach,
-and is missing from the simulation.
+may still be setting blocks out). `real2sim/start_layout.py` finds every block's
+place in it:
+
+1. **All blocks at once.** A layout is judged by the picture it would give,
+   against the depth picture the camera took. Blocks are added, taken out and
+   replaced as long as that brings the two closer, so one block read wrongly
+   does not spoil the rest. Blocks lying flush show the depth one face; the
+   colour picture's thin dark lines between them (seams) tell them apart. Along
+   the left of the picture the stereo pair has no depth: there the colour says
+   what is wood.
+2. **Hidden blocks, from later looks.** A pose a later look shows a block in is
+   tried at the start too. If the start picture could not have shown it there,
+   it was there all along.
+3. **Supports.** A block that falls in the simulator was held up by one nobody
+   saw; one still missing is put under it where the picture could not have
+   shown it.
+4. **At rest.** The layout settles in the simulator, is moved to fit the picture
+   again, and so on; the settled layout nearest the picture is the start.
+
+The report's `start` says how many of `--blocks` were placed, how many of them
+came from later looks (`from_later_looks`) or as supports (`as_supports`), how
+much of the wood in the picture they account for, and how far the layout moved
+as it settled (`settled`). This takes three to five minutes a launch. A block
+nothing places (outside the picture, or never seen) waits flat at a far corner
+of the simulated table, past the camera's picture and the arms' reach, and is
+missing from the simulation.
+
+`--physics name=value` measures a simulated world with another physics value,
+to try it before it becomes the simulator's; it needs its own `--out`.
 
 **Left to itself.** From there on nothing corrects the simulation: a block that
 ends up elsewhere stays there, and what follows starts from it. So the errors of
@@ -163,15 +179,15 @@ blocks moved, and how far, in the seconds before any arm did.
 
 ## What it cannot see
 
-- **A reconstructed heap does not always rest.** Real blocks leaning on each
-  other stay put; placed in the simulation where the picture shows them, some
-  slide or tip within seconds. Raising the wood's friction does not stop it (tried at 0.6 and 1.0
-  against the simulator's 0.3 on four heaps), so it is the reconstruction: a
-  leaning block placed a millimetre or two off its support, or resting on a
-  block that was not seen. `start_at_rest` says how much. Such a
-  rollout is wrong before the first grasp, and stays so.
-- **Blocks behind others** in the start picture are missing from the simulation, and
-  **blocks flush in one slab** can be read running the other way where the
+- **Some starts are still wrong.** On 2026-12-26, 180 of the 189 blocks of 21
+  rollouts were placed. The missing ones lie outside the picture or under a
+  heap that is never seen from above, and a few heaps (820ca632, ffc00d49,
+  0c2d0ae5, 521668a3) settle visibly away from their picture. `settled` and
+  `wood_accounted_for` say so for each launch.
+- **The simulator's wood is slippery.** With every block in place, real heaps
+  that stood still slide in the simulation at its wood friction of 0.3 and stay
+  put from 0.4 on (1a1f0305: 11 mm against 2; 29a9a6fb: 13 against 2).
+- **Blocks flush in one slab** can be read running the other way where the
   colour picture shows no seam (always so in the simulator's own pictures).
 - **Contact at the wrist.** On the CPU engine the simulated wrench holds the
   arm's own dynamics only, so forces are compared at the jaw alone.
@@ -199,8 +215,7 @@ pick-and-set-down.
 
 `--check-start N` has the simulator knock over N towers, so that every block's
 pose is known, reads each heap's depth picture and counts the blocks placed
-within 5 mm and 3° of where they are, then leaves the reconstructed heap alone
-for 3 s to see whether it rests. On 2026-12-23: 61 of 72 blocks on 8 heaps.
-The misses are blocks of a flush slab read running the other way (the
-simulator's picture has no seams) and blocks mostly behind others; the five
-heaps placed in full all rested (nothing moved more than 5 mm).
+within 5 mm and 3° of where they are. On 2026-12-26: 95 of 108 blocks on 12
+heaps (reading one block at a time: 88). Twelve of the misses are blocks of a
+flush slab read running the other way, since the simulator's picture has no
+seams; the last is 6 mm off.
