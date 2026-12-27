@@ -47,6 +47,9 @@ DEPTH = "cam/static/depth"
 PERCEPTION_PYTHON = Path.home() / "dfc-perception" / "venv" / "bin" / "python"
 SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
 SCORE_EVERY = 8
+# DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
+METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
+LIKENESS = SCORER.with_name("frame_dists.py")
 # How often the replay keeps every simulated body's pose, for the simulator's viewer to show it beside
 # the recording's video (which is 15 frames a second).
 BODIES_HZ = 30.
@@ -313,7 +316,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
     t = t[inside].clip(0.)
     first = round(noted["begins_s"] * fps) + int(inside[0])
     until = int(np.sum(t <= skill_end(where) - report["recording"]["started"]))
-    if not until:
+    if until <= 0:
         raise ValueError("the skill ended before the recording's first frame")
     film, scores = folder / "sim.mp4", folder / "iou.npz"
     with tempfile.TemporaryDirectory(prefix="dfc-film-") as work:
@@ -331,14 +334,23 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
                   "--first", first, "--frames", until, "--every", SCORE_EVERY], None)
+            if METRICS_PYTHON.is_file():
+                _run([METRICS_PYTHON, LIKENESS, shown["path"], film.resolve(), work / "dists.npz",
+                      "--first", first, "--frames", until, "--every", SCORE_EVERY], None)
         with np.load(work / "iou.npz") as scored:
             at, iou = t[scored["frame"]], scored["iou"]
+        dists = None
+        if (work / "dists.npz").is_file():
+            with np.load(work / "dists.npz") as scored:
+                dists = scored["dists"]
         for name in ("masks_real.npz", "masks_sim.npz"):
             shutil.move(work / name, folder / name)
     draft = folder / "iou.part.npz"
-    np.savez_compressed(draft, t=at.astype(np.float32), iou=iou, objects=objects)
+    np.savez_compressed(draft, t=at.astype(np.float32), iou=iou, objects=objects,
+                        **({} if dists is None else {"dists": dists}))
     draft.replace(scores)
-    return {"frames": len(iou), "mean": round(float(iou.mean()), 3), "min": round(float(iou.min()), 3)}
+    return {"frames": len(iou), "mean": round(float(iou.mean()), 3), "min": round(float(iou.min()), 3),
+            "dists": None if dists is None else round(float(dists.mean()), 3)}
 
 
 def _run(command: list, env) -> None:

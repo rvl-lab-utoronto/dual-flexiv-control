@@ -54,7 +54,8 @@ def launches(runtime: Path, datasets: Path, task: str) -> list:
 
 
 def frame_line(scored: dict) -> str:
-    return f"objects overlap the video's: mean IoU {scored['mean']}, lowest {scored['min']} over {scored['frames']} frames"
+    return f"objects overlap the video's: mean IoU {scored['mean']}, lowest {scored['min']} over {scored['frames']} frames"\
+        + ("" if scored.get("dists") is None else f"; pictures apart (DISTS) {scored['dists']}")
 
 
 def one(job: dict) -> dict:

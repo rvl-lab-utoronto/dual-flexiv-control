@@ -140,6 +140,16 @@ def wrist_camera(parameters, name, side, size):
             "K": [[focal, 0., cx], [0., focal, cy], [0., 0., 1.]]}
 
 
+def look() -> Path | None:
+    """The photographs the simulator's pictures are drawn with, when ``scripts/sim_look.py`` has made
+    them. ``DFC_SIM_LOOK`` names another file, or none at all (empty)."""
+    from .look import LOOK
+
+    named = os.environ.get("DFC_SIM_LOOK")
+    path = Path(named) if named else None if named == "" else REPO / "runtime" / LOOK
+    return path.resolve() if path is not None and path.is_file() else None
+
+
 def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
     """Everything the world server builds a table from. ``arms`` maps a serial to side, start joints and jaw.
 
@@ -152,6 +162,8 @@ def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
         arms = {side: {"side": side, "q": START_Q[side], "jaw": side in jaws} for side in START_Q}
     frames = bases(parameters)
     camera = frames[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float)
+    if (photographs := look()) is not None:
+        extra.setdefault("look", str(photographs))
     spec = {"camera": "static", "parameters": parameters, "width": 0., "arms": arms, "blocks": blocks,
             "bases": {side: pose.tolist() for side, pose in frames.items()}, "camera_pose": camera.tolist(),
             "assets": str(ASSETS), **extra}

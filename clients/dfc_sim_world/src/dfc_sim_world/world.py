@@ -254,6 +254,12 @@ class World:
             self._lights = RenderSpec(shadows=True, light_direction=(0., 0., -1.), fill_lights=((view, 1.),))
             self._renderer = self._renderers[self.views] = sim.make_renderer(
                 "tiled", channels=("rgb", "depth"), render=self._lights)
+        # With photographs of the rig (``look``) the pictures look like its cameras'; without them, or on a CPU, they are plain shapes.
+        self._look = None
+        if self.views and spec.get("look") and not on_cpu:
+            from .look import Look
+
+            self._look = Look(spec["look"], model, self._bodies, self.size, TABLE_TOP, spec.get("light"))
         self._rng = np.random.default_rng(0)
 
     def new_drive(self, arms, gaps) -> Drive:
@@ -443,15 +449,16 @@ class World:
                 "tiled", channels=("rgb", "depth"), render=self._lights,
                 cameras=[self._bound[self._cameras[view].name] for view in views])
         renderer = self._renderers[views]
+        draw = renderer.render if self._look is None else (lambda state: self._look.render(renderer, state))
         state = self.sim.state
         if bodies is None:
-            frames = renderer.render(state)
+            frames = draw(state)
         else:
             self.sim.sync()
             now = state.body_q.numpy().copy()
             state.body_q.assign(bodies)
             try:
-                frames = renderer.render(state)
+                frames = draw(state)
             finally:
                 state.body_q.assign(now)
         out = {}
