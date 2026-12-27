@@ -246,8 +246,8 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
             say=lambda text: None) -> dict:
     """Measure one launch and write its folder. Returns the report.
 
-    ``blocks`` is how many blocks the task has. The simulation is left to itself from the first
-    frame, so its errors add up as they would in a rollout; ``resets`` puts its blocks back where the
+    ``blocks`` is how many blocks the task has. The simulation runs to the end of the
+    launch's last skill and is left to itself from the first frame, so its errors add up as they would in a rollout; ``resets`` puts its blocks back where the
     recording has them at every look instead, which judges each span on its own."""
     import cv2
 
@@ -261,8 +261,9 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     parameters, made_from = _parameters(runtime, where)
     interface = rig_interface.load(where["report"].get("memory_scope", {}).get("rig") or rig, runtime)
     real, streams, start_ns = read(where, parameters)
-    if seconds is not None:
-        real = head(real, round(seconds * RATE_HZ))
+    # What came after the skill is people clearing up: up to half an hour of it, and none of it is scored.
+    until = skill_end(where) - where["report"]["started"] + 2.
+    real = head(real, round(min(until, until if seconds is None else seconds) * RATE_HZ))
     spans = fidelity.segments(real)
     times = fidelity.look_times(real, spans)
     real.looks, off = real_looks(streams, parameters, start_ns, times)

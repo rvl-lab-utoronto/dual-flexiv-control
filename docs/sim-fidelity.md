@@ -86,7 +86,7 @@ in the run report), not while people clear the table after it. Every
 32nd frame is scored, one in about two seconds: SAM 3 does 14 pictures a second. It runs
 in the perception environment, one at a time, in 8 GB of the GPU.
 
-Only the frames that are scored are rendered. The whole film (`sim.mp4`, for the
+The replay stops 2 s after the last skill ends. Only the frames that are scored are rendered. The whole film (`sim.mp4`, for the
 Sim tab) is made for the results that tab shows, or with `--film`; a frame in which
 nothing moved is the one before it again.
 
