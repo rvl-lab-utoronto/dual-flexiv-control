@@ -178,6 +178,12 @@ What each step did over the same 21 rollouts (2026-12-27, no resets, to the skil
 | starts by `start_layout.py` | .660 | .541 | 100 | 16 | .352 |
 | wood friction .5 | .668 | .532 | 103 | 20 | |
 | arms and jaws as the rig's, photographs | .678 | .544 | 112 | 20 | .169 |
+| the hand where the blocks are (next section) | .711 | .604 | 117 of 211 firm ones (103 before) | 20 | .164 |
+
+The last row gains .033 ± .013 over the one above it, and 15 of the 21 rollouts are
+better. Three are clearly worse: a3c670a4 (-.10), 190c6063 (-.06) and 7725d6f4
+(-.04). Its grasps are counted by the stricter rule below, with the row above
+recounted the same way. Both rows are scored at the same frames, one in two seconds.
 
 ## Where the hand meets the blocks
 
