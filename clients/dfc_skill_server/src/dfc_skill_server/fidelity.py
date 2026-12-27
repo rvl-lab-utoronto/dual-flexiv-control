@@ -324,8 +324,11 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out) -> dict:
         if not film.is_file() or film.stat().st_mtime_ns < (folder / "bodies.npz").stat().st_mtime_ns:
             (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
             (work / "times.json").write_text(json.dumps({"fps": fps, "t": t.round(4).tolist()}))
-            _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
-                  (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
+            # One film at a time too: twenty launches filming at once fill the GPU's memory.
+            with open(Path(out) / ".filming.lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
+                      (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
         # The real masks are kept from one scoring to the next.
         if (folder / "masks_real.npz").is_file():
             shutil.copy(folder / "masks_real.npz", work)
