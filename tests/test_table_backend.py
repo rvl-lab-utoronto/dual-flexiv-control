@@ -96,7 +96,8 @@ def test_rows_move_the_arm_on_the_tables_own_time_and_streams_are_the_declared_o
         assert backend.serve({"op": "metrics"})["seconds"] == pytest.approx(.6)
         # The arm follows its target with the lag of a driven joint, and the other arm stays put.
         moved = np.array(streams["right/q"])
-        assert moved[3] < q0[3] - .08 and abs(moved[3] - target["right"][3]) < .02
+        # Behind its target by what the rig's arm would be, and no more.
+        assert moved[3] < q0[3] - .08 and .01 < abs(moved[3] - target["right"][3]) < .04
         assert np.allclose(streams["left/q"], start["streams"]["left/q"], atol=2e-3)
         assert streams["right/dq"][3] < -.1 and np.isfinite(streams["right/tau"]).all()
         assert streams["left/gripper"] == [0., 0., 0.]  # this rig's left arm has no jaw on the table
@@ -104,7 +105,8 @@ def test_rows_move_the_arm_on_the_tables_own_time_and_streams_are_the_declared_o
         # The jaw stays as the table had it until a row commands it, then opens toward the command.
         assert streams["right/gripper"][0] == pytest.approx(0., abs=1e-3) and backend.held()["gripper"] is None
         _, reply = rows(backend, 40, step=0., gripper={"right": 0.})
-        assert reply["streams"]["right/gripper"][0] > .02 and backend.held()["gripper"] == {"right": 0.}
+        # .4 s on: a third of a second of waiting, as the rig's jaw does, and the first millimetres.
+        assert .003 < reply["streams"]["right/gripper"][0] < .02 and backend.held()["gripper"] == {"right": 0.}
 
         # Cameras: frames are due at their rates on the table's clock, and drawn only when read.
         stamps = backend.serve({"op": "samples", "name": "cam/static/left", "count": 3, "payload": False})
