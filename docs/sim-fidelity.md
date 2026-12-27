@@ -166,6 +166,20 @@ in the simulation at the earlier .3 and stay put from .4 on (1a1f0305: 11 mm
 against 2; 29a9a6fb: 13 against 2). `--physics arm_acc=0`, `jaw_speed_mps=0` and
 `wood_friction=0.3` bring back the simulator of before.
 
+What each step did over the same 21 rollouts (2026-12-27, no resets, to the skill's end):
+
+| | mean IoU | IoU at the end | block grasps that end the same | starts at rest | DISTS |
+|---|---|---|---|---|---|
+| blocks read one at a time | .629 | .524 | 87 of 224 | 6 | |
+| starts by `start_layout.py` | .660 | .541 | 100 | 16 | .352 |
+| wood friction .5 | .668 | .532 | 103 | 20 | |
+| arms and jaws as the rig's, photographs | .678 | .544 | 112 | 20 | .169 |
+
+Of the 112 grasps that still end differently, 108 are the simulated jaw closing on
+nothing. Blocks nobody had touched before an early grasp lay 1 to 3 mm from the
+real jaw's middle; those it missed were mostly 10 to 80 mm off already, in heaps
+the arm had pushed about.
+
 ## The start, and putting right
 
 **The start** is the last picture before an arm first moves (until then people
