@@ -51,6 +51,7 @@ SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
 BLOCK_MASKS = Path(__file__).resolve().parents[4] / "scripts" / "block_masks.py"
 SCORE_EVERY = 32
 FILMS = 4       # rendered at the same time
+SCORERS = 2     # SAM 3 takes 8 GB of a GPU of 32 that the rig's cameras need too
 NUDGE_M = .0005
 # DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
 METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
@@ -338,8 +339,7 @@ def _block_masks(picture, objects: str, locks: Path):
         return None
     with tempfile.TemporaryDirectory(prefix="dfc-masks-") as work:
         cv2.imwrite(f"{work}/start.png", cv2.cvtColor(np.asarray(picture)[..., :3], cv2.COLOR_RGB2BGR))
-        with open(locks / ".scoring.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with _one_of(SCORERS, locks / ".scoring"):
             _run([PERCEPTION_PYTHON, BLOCK_MASKS, f"{work}/start.png", f"{work}/masks.npz", "--objects", objects], None)
         with np.load(f"{work}/masks.npz") as found:
             return found["masks"], found["score"]
@@ -398,9 +398,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all
             if (kept / "masks_real.npz").is_file():
                 shutil.copy(kept / "masks_real.npz", work)
                 break
-        # One SAM 3 at a time however many launches are measured at once: it takes 8 GB of a shared GPU.
-        with open(_locks(runtime) / ".scoring.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with _one_of(SCORERS, _locks(runtime) / ".scoring"):
             _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
                   "--first", first, "--frames", until, "--every", SCORE_EVERY, *(["--sparse"] if sparse else [])], None)
             if METRICS_PYTHON.is_file():
