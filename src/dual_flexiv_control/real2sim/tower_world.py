@@ -150,6 +150,17 @@ def look() -> Path | None:
     return path.resolve() if path is not None and path.is_file() else None
 
 
+#: Names a file with a simulator variant's numbers (``variants``): what every world of this process and its
+#: children is built with. Without it the simulator is as its code has it.
+SETTINGS_ENV = "DFC_SIM_SETTINGS"
+
+
+def settings() -> dict:
+    """The variant's numbers this process builds its worlds with: ``physics`` and ``light``."""
+    named = os.environ.get(SETTINGS_ENV)
+    return json.loads(Path(named).read_text())["settings"] if named else {}
+
+
 def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
     """Everything the world server builds a table from. ``arms`` maps a serial to side, start joints and jaw.
 
@@ -164,6 +175,11 @@ def world_spec(parameters, blocks, arms=None, jaws=None, wrists=None, **extra):
     camera = frames[parameters["side"]] @ np.array(parameters["T_base_camera"], dtype=float)
     if (photographs := look()) is not None:
         extra.setdefault("look", str(photographs))
+    chosen = settings()
+    if physics := {**chosen.get("physics", {}), **(extra.get("physics") or {})}:
+        extra["physics"] = physics
+    if light := chosen.get("light"):
+        extra.setdefault("light", light)
     spec = {"camera": "static", "parameters": parameters, "width": 0., "arms": arms, "blocks": blocks,
             "bases": {side: pose.tolist() for side, pose in frames.items()}, "camera_pose": camera.tolist(),
             "assets": str(ASSETS), **extra}

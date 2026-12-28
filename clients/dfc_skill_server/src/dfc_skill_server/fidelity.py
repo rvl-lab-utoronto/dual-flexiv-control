@@ -51,6 +51,7 @@ SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
 BLOCK_MASKS = Path(__file__).resolve().parents[4] / "scripts" / "block_masks.py"
 SCORE_EVERY = 32
 FILMS = 4       # rendered at the same time
+NUDGE_M = .0005
 # DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
 METRICS_PYTHON = Path.home() / "dfc-sim" / "metrics" / ".venv" / "bin" / "python"
 LIKENESS = SCORER.with_name("frame_dists.py")
@@ -244,17 +245,20 @@ def picture(parameters: dict, real, sim) -> np.ndarray:
 
 def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
             physics: dict | None = None, objects: str | None = None, seconds: float | None = None, resets: bool = False,
+            start: dict | None = None, nudge: int = 0,
             say=lambda text: None) -> dict:
     """Measure one launch and write its folder. Returns the report.
 
     ``blocks`` is how many blocks the task has and ``objects`` what SAM 3 is to call them ("wooden block"):
     with it, each block of the start is placed on its own pixels. The simulation runs to the end of the
     launch's last skill and is left to itself from the first frame, so its errors add up as they would in a rollout; ``resets`` puts its blocks back where the
-    recording has them at every look instead, which judges each span on its own."""
+    recording has them at every look instead, which judges each span on its own. ``start`` is an earlier
+    report's, to start from the same blocks without looking for them again; ``nudge`` other than 0 moves each of
+    its blocks by about half a millimetre, differently for each number: how much a replay's score is chance."""
     import cv2
 
     from dual_flexiv_control import rig_interface
-    from dual_flexiv_control.real2sim import blocks_from_depth, start_layout
+    from dual_flexiv_control.real2sim import blocks_from_depth, start_layout, tower_world, variants
 
     began = time.monotonic()
     where = find(datasets, runtime, launch)
@@ -274,10 +278,17 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     (folder / "looks").mkdir(parents=True, exist_ok=True)
     for stale in (folder / "looks").glob("*.png"):
         stale.unlink()
-    masks = None if objects is None else _block_masks(real.looks[0].picture()[1], objects, Path(out))
+    masks = None if objects is None or start else _block_masks(real.looks[0].picture()[1], objects, _locks(runtime))
     with open(folder / "table.log", "wb") as log:
-        at, start = start_layout.find(parameters, interface, real, int(blocks), device=device, physics=physics, log=log,
-                                       masks=masks)
+        if start:
+            at = [list(pose) for pose in start["poses"]]
+            at += [fidelity.parking(parameters, index) for index in range(len(at), int(start["of"]))]
+        else:
+            at, start = start_layout.find(parameters, interface, real, int(blocks), device=device, physics=physics,
+                                          log=log, masks=masks)
+        if nudge:
+            by = np.random.default_rng(nudge).normal(0., NUDGE_M, (len(at), 2))
+            at = [[pose[0] + x, pose[1] + y, *pose[2:]] for pose, (x, y) in zip(at, by.tolist())]
         say(f"  start: {start['blocks']} of {start['of']} blocks placed")
         sim = fidelity.replay(real, interface, parameters, at, times=times,
                               looks=real.looks if resets else (), device=device, physics=physics,
@@ -303,7 +314,8 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
                       "video": video(streams, start_ns)},
         "replay": {"file": "bodies.npz", **sim.recorded},
         "sim": {**getattr(sim, "physics", {}), "sim_depth": "exact", "interface": interface["digest"],
-                "physics_replaced": physics or {}, **made_from},
+                "physics_replaced": physics or {}, "settings": tower_world.settings(), "nudge": int(nudge),
+                "basis": variants.basis(start["poses"]), **made_from},
         "start": start, "blocks_put_right": "at every look" if resets else "never",
         **result, "wall_s": round(time.monotonic() - began, 1),
     }
@@ -311,7 +323,14 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     return report
 
 
-def _block_masks(picture, objects: str, out: Path):
+def _locks(runtime) -> Path:
+    """Where the locks on the GPU are, the same for every folder that is measured into."""
+    folder = Path(runtime) / "agent" / "sim"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _block_masks(picture, objects: str, locks: Path):
     """A mask for each object SAM 3 finds in the start picture, and how sure it is of each."""
     import cv2
 
@@ -319,7 +338,7 @@ def _block_masks(picture, objects: str, out: Path):
         return None
     with tempfile.TemporaryDirectory(prefix="dfc-masks-") as work:
         cv2.imwrite(f"{work}/start.png", cv2.cvtColor(np.asarray(picture)[..., :3], cv2.COLOR_RGB2BGR))
-        with open(out / ".scoring.lock", "w") as lock:
+        with open(locks / ".scoring.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run([PERCEPTION_PYTHON, BLOCK_MASKS, f"{work}/start.png", f"{work}/masks.npz", "--objects", objects], None)
         with np.load(f"{work}/masks.npz") as found:
@@ -371,7 +390,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all
             (work / "world.json").write_text(json.dumps(tower_world.world_spec(parameters, blocks, jaws=jaws)))
             (work / "times.json").write_text(json.dumps({"fps": fps, "t": t_drawn.round(4).tolist()}))
             # A film takes a core and 1 GB of the GPU: twenty launches filming at once fill its memory.
-            with _one_of(FILMS, Path(out) / ".filming"):
+            with _one_of(FILMS, _locks(runtime) / ".filming"):
                 _run([tower_world.sim_python(), "-m", "dfc_sim_world.film", work / "world.json",
                       (folder / "bodies.npz").resolve(), work / "times.json", film.resolve()], tower_world.sim_env())
         # The real masks are kept from one scoring to the next, and from one simulator's to another's.
@@ -380,7 +399,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all
                 shutil.copy(kept / "masks_real.npz", work)
                 break
         # One SAM 3 at a time however many launches are measured at once: it takes 8 GB of a shared GPU.
-        with open(Path(out) / ".scoring.lock", "w") as lock:
+        with open(_locks(runtime) / ".scoring.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run([PERCEPTION_PYTHON, SCORER, shown["path"], film.resolve(), work, "--objects", objects,
                   "--first", first, "--frames", until, "--every", SCORE_EVERY, *(["--sparse"] if sparse else [])], None)
@@ -405,7 +424,7 @@ def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all
 
 @contextlib.contextmanager
 def _one_of(places: int, path: Path):
-    """Wait for one of ``places`` that every process measuring into this folder shares."""
+    """Wait for one of ``places`` that every process measuring on this machine shares."""
     while True:
         for place in range(places):
             with open(f"{path}-{place}.lock", "w") as lock:

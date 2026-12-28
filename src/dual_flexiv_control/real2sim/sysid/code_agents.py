@@ -64,10 +64,28 @@ def _fable(server, budget_usd, tools, instruction):
     ]
 
 
-def _review_output(proc, timeout_s, on_event):
+def _codex_said(event):
+    """The finished messages and reasoning summaries in one line of Codex's JSONL."""
+    item = event.get("item") if event.get("type") == "item.completed" else None
+    if isinstance(item, dict) and item.get("type") in ("agent_message", "reasoning"):
+        yield item["type"], item.get("text")
+
+
+def _claude_said(event):
+    """The messages in one line of Claude Code's stream. Its last line, the result, is passed on whole."""
+    if event.get("type") == "result":
+        yield "result", json.dumps(event)
+    message = event.get("message") if event.get("type") == "assistant" else None
+    content = message.get("content") if isinstance(message, dict) else None
+    for part in content if isinstance(content, list) else ():
+        if isinstance(part, dict) and part.get("type") == "text":
+            yield "agent_message", part.get("text")
+
+
+def _review_output(proc, timeout_s, on_event, said=_codex_said):
     """Drain JSONL during a review. Never persist the CLI stream or MCP payloads."""
     deadline = time.monotonic() + timeout_s
-    last_message = ""
+    last_message = result = ""
     pending = bytearray()
     while True:
         remaining = deadline - time.monotonic()
@@ -83,34 +101,34 @@ def _review_output(proc, timeout_s, on_event):
                 event = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(event, dict) or event.get("type") != "item.completed":
+            if not isinstance(event, dict):
                 continue
-            item = event.get("item")
-            if not isinstance(item, dict) or item.get("type") not in ("agent_message", "reasoning"):
-                continue
-            text = item.get("text")
-            if isinstance(text, str) and text.strip():
-                if item["type"] == "agent_message":
-                    last_message = text
-                on_event({"type": item["type"], "text": text})
+            for kind, text in said(event):
+                if kind == "result":
+                    result = text
+                elif isinstance(text, str) and text.strip():
+                    if kind == "agent_message":
+                        last_message = text
+                    on_event({"type": kind, "text": text})
         if not chunk:
             break
         pending.extend(parts[-1])
     proc.wait(timeout=max(0, deadline - time.monotonic()))
-    return last_message
+    return result or last_message
 
 
-def _invoke(command, prompt, timeout_s, *, on_event=None):
+def _invoke(command, prompt, timeout_s, *, on_event=None, said=_codex_said, env=None):
     # Keep CLI diagnostics (which can include source code) out of the session directory.
     with (tempfile.TemporaryDirectory(prefix="dfc-code-") as cwd,
           tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err):
         source.write(prompt.encode())
         source.seek(0)
         with subprocess.Popen(command, cwd=cwd, start_new_session=True, stdin=source,
+                              env={**os.environ, **env} if env else None,
                               stdout=subprocess.PIPE if on_event else out, stderr=err) as proc:
             try:
                 if on_event:
-                    summary = _review_output(proc, timeout_s, on_event)
+                    summary = _review_output(proc, timeout_s, on_event, said)
                 else:
                     proc.wait(timeout=timeout_s)
                     out.seek(0)
@@ -172,8 +190,8 @@ def drive(
         raise ValueError("invalid model override")
     custom, tools, instruction = instruction, TOOLS, _INSTRUCTION
     if review_tools is not None:
-        if agent != "codex" or project:
-            raise ValueError("expected a standalone Codex review")
+        if project:
+            raise ValueError("expected a standalone review")
         tools = tuple(tool["name"] for tool in review_tools)
         # Another read-only role (the sim agent) brings its own tools and developer instruction.
         instruction = custom or (
@@ -193,11 +211,21 @@ def drive(
                else _fable(server, budget_usd, tools, instruction))
     if on_event is not None:
         if review_tools is None:
-            raise ValueError("event collection requires a Codex review")
-        command[-1:-1] = ["--json", "-c", 'model_reasoning_summary="detailed"',
-                          "-c", "show_raw_agent_reasoning=false"]
+            raise ValueError("event collection requires a review")
+        if agent == "codex":
+            command[-1:-1] = ["--json", "-c", 'model_reasoning_summary="detailed"',
+                              "-c", "show_raw_agent_reasoning=false"]
+        else:
+            command[command.index("--output-format") + 1] = "stream-json"
+            command.insert(2, "--verbose")      # what streaming needs in print mode
     try:
-        status, stdout, stderr = _invoke(command, prompt, timeout_s, **({"on_event": on_event} if on_event else {}))
+        extra = {"on_event": on_event} if on_event else {}
+        if agent == "fable" and review_tools is not None:
+            # A tool may take as long as the session: a replay lasts as long as its rollout did.
+            extra["env"] = {"MCP_TOOL_TIMEOUT": str(timeout_s * 1000)}
+            if on_event:
+                extra["said"] = _claude_said
+        status, stdout, stderr = _invoke(command, prompt, timeout_s, **extra)
     except subprocess.TimeoutExpired:
         raise AgentError(f"{agent} timed out after {timeout_s}s") from None
     except OSError:

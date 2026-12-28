@@ -48,7 +48,13 @@ if exe.name == "codex":
     else:
         print("summary" if text != "long" else "x" * 9000)
 else:
-    print(json.dumps({"subtype": "error_max_budget_usd" if text == "budget" else "success",
+    if "stream-json" in sys.argv:
+        exe.with_suffix(".wait").write_text(os.environ["MCP_TOOL_TIMEOUT"])
+        for part in ({"type": "thinking", "thinking": "private"}, {"type": "text", "text": "Checking"},
+                     {"type": "tool_use", "input": {"x": "private"}}):
+            print(json.dumps({"type": "assistant", "message": {"content": [part]}}))
+        print(json.dumps({"type": "user", "message": {"content": "private"}}))
+    print(json.dumps({"type": "result", "subtype": "error_max_budget_usd" if text == "budget" else "success",
         "total_cost_usd": 0.48, "modelUsage": {"claude-fable-5-2": {}, "private": {}},
         "result": "summary", "private": "private credentials"}))
 """
@@ -115,6 +121,19 @@ def test_fable_uses_only_explicit_mcp_tools(tmp_path):
     assert mcp == {"sysid": {"type": "stdio", "command": SERVER[0], "args": SERVER[1:]}}
     allowed = args[args.index("--allowed-tools") + 1:args.index("--strict-mcp-config")]
     assert set(allowed) == {"mcp__sysid__" + name for name in code_agents.TOOLS}
+
+
+def test_a_fable_role_with_its_own_tools_streams_only_what_it_says(tmp_path):
+    events = []
+    result = code_agents.drive("fable", "private brief", SERVER, review_tools=[{"name": "finish"}], on_event=events.append,
+                               instruction="Work.", budget_usd=2., timeout_s=100)
+    assert result == {"summary": "summary", "usage": {"models": ["claude-fable-5-2"], "cost_usd": 0.48}}
+    assert events == [{"type": "agent_message", "text": "Checking"}]
+    args = _arguments(tmp_path, "claude")
+    assert args[args.index("--allowed-tools") + 1:args.index("--strict-mcp-config")] == ["mcp__sysid__finish"]
+    assert "--verbose" in args and (tmp_path / "claude.wait").read_text() == "100000"
+    with pytest.raises(code_agents.AgentError, match="budget"):
+        code_agents.drive("fable", "budget", SERVER, review_tools=[{"name": "finish"}], on_event=events.append)
 
 
 def test_untrusted_outputs(tmp_path):

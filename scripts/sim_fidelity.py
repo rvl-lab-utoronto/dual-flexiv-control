@@ -66,7 +66,10 @@ def one(job: dict) -> dict:
             scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"],
                                             film_all=job["film"])
             return {"launch": job["launch"], "lines": [f"{job['launch'][:8]}  {frame_line(scored)}"]}
-        report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
+        start = None
+        if job["starts_from"]:
+            start = json.loads((job["starts_from"] / job["launch"] / "report.json").read_text())["start"]
+        report = fidelity.measure(job["launch"], blocks=job["blocks"], start=start, nudge=job["nudge"], runtime=job["runtime"],
                                   datasets=job["datasets"], out=job["out"],
                                   rig=job["rig"], seconds=job["seconds"], resets=job["resets"], physics=job["physics"] or None, objects=job["objects"],
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
@@ -211,6 +214,14 @@ def main(argv=None) -> int:
                         help="measure a simulated world with this physics value in place of its own (repeatable; "
                              "wood_friction=0.5), to try it before it becomes the simulator's. Give --out too: the "
                              "Sim tab shows the simulator as it is")
+    parser.add_argument("--settings", type=Path, metavar="FILE",
+                        help="measure a variant of the simulator (real2sim/variants.py). Give --out too, as with --physics")
+    parser.add_argument("--starts-from", type=Path, metavar="FOLDER",
+                        help="start each launch from the blocks an earlier measurement in this folder found, "
+                             "without looking for them again")
+    parser.add_argument("--nudge", type=int, default=0,
+                        help="with --starts-from: move the blocks by about half a millimetre, differently for each "
+                             "number, to see how much of a score is chance")
     parser.add_argument("--resets", action="store_true",
                         help="put the simulated blocks back where the recording has them at every look, to judge each "
                              "span on its own (without it the simulation runs by itself and its errors add up)")
@@ -229,10 +240,14 @@ def main(argv=None) -> int:
     parser.add_argument("--rig", default="bimanual")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.settings and args.out is None:
+        parser.error("--settings measures another simulator: give --out")
     if args.out is None:
         args.out = fidelity_reports.folder(args.runtime)
     args.film = args.film or args.out == fidelity_reports.folder(args.runtime)
-    if args.blocks is None and not args.frames_only:
+    if args.settings:
+        os.environ["DFC_SIM_SETTINGS"] = str(args.settings.resolve())    # every world of this run is built with it
+    if args.blocks is None and not args.frames_only and not args.starts_from:
         parser.error("give --blocks: how many blocks the task has")
     if args.check_start:
         return check_start(args)
@@ -249,7 +264,7 @@ def main(argv=None) -> int:
     if not chosen:
         parser.error("give --launch, --task, --check or --check-start")
     jobs = [{"launch": launch, "blocks": args.blocks, "runtime": args.runtime, "datasets": args.datasets, "out": args.out, "rig": args.rig,
-             "seconds": args.seconds, "resets": args.resets, "physics": dict(args.physics), "frames_only": args.frames_only, "film": args.film, "objects": args.objects, "loud": len(chosen) == 1} for launch in dict.fromkeys(chosen)]
+             "seconds": args.seconds, "resets": args.resets, "physics": dict(args.physics), "frames_only": args.frames_only, "film": args.film, "objects": args.objects, "loud": len(chosen) == 1, "starts_from": args.starts_from, "nudge": args.nudge} for launch in dict.fromkeys(chosen)]
     failed, measured = 0, []
     with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(jobs)))) as pool:
         for result in pool.map(one, jobs):
