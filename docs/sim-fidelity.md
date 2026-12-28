@@ -186,8 +186,9 @@ better. Three are clearly worse: a3c670a4 (-.10), 190c6063 (-.06) and 7725d6f4
 (-.04). Grasps are counted by the stricter rule below, with the row above
 recounted the same way. These rows are scored at the same frames, one in two seconds.
 
-The new starts gain .040 ± .021 more (.027 ± .015 on the 11 rollouts nothing was
-tried on), most of it where the start was wrong: 820ca632 .37 to .74, 190c6063
+The new starts gain .040 ± .021 more, most of it where the start was wrong. The
+fit was worked out on the worst of these same starts, so rollouts to come may
+gain less: 820ca632 .37 to .74, 190c6063
 .58 to .77, a3c670a4 .49 to .61. Two are worse, ae35efec and b6aaee02, by .07.
 2578b985 is measured with its ten blocks.
 
