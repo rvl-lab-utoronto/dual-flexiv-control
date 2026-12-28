@@ -12,6 +12,7 @@ import argparse
 import fcntl
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -161,22 +162,22 @@ class VariantWorkspace:
         report = fidelity_reports.read(self.runs.runtime, launch)
         if report is not None:
             path, (first, at) = fidelity_reports.video(report)["path"], fidelity_reports.video_frames(report)
-            wanted = [first + int(np.abs(at - t).argmin()) for t in times]
+            wanted, fps = [first + int(np.abs(at - t).argmin()) for t in times], float(report["recording"]["video"]["fps"])
         else:
             # Before it is measured, by the recording's own clock: good to a moment, which a look needs no better.
             where = fidelity.find(self.runs.datasets, self.runs.runtime, launch)
             parameters, _ = fidelity._parameters(self.runs.runtime, where)
             _, streams, start_ns = fidelity.read(where, parameters)
             shown = fidelity.video(streams, start_ns)
-            path, wanted = shown["path"], [round((t + shown["at_trace_start_s"]) * shown["fps"]) for t in times]
-        film, out = cv2.VideoCapture(str(path)), []
-        for frame in wanted:
-            film.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame))
-            ok, picture = film.read()
-            if not ok:
+            path, fps = shown["path"], float(shown["fps"])
+            wanted = [round((t + shown["at_trace_start_s"]) * fps) for t in times]
+        out = []
+        for frame in wanted:        # OpenCV does not read the recorder's AV1 on every machine
+            done = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0., (frame - .25) / fps):.4f}", "-i", str(path), "-frames:v", "1",
+                                   "-f", "image2pipe", "-c:v", "bmp", "-"], stdin=subprocess.DEVNULL, capture_output=True)
+            if done.returncode or not done.stdout:
                 raise ValueError("the recording has no picture at that time")
-            out.append(picture)
-        film.release()
+            out.append(cv2.imdecode(np.frombuffer(done.stdout, np.uint8), cv2.IMREAD_COLOR))
         return out
 
     def _frames(self, times, launch=None, variant=None):
