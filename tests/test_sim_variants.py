@@ -180,3 +180,37 @@ def test_a_rollout_waits_for_its_session_until_there_is_one(population, tmp_path
     assert sessions.pending(10.)                        # the service was restarted in the middle of it
     sessions.write("b" * 32, status="completed")
     assert not sessions.pending(10.)
+
+
+def test_a_session_whose_model_never_came_is_tried_again(population, tmp_path, monkeypatch):
+    from dfc_skill_server import fidelity
+
+    (tmp_path / "agent" / "profiles.json").write_text(json.dumps({"profiles": {"claude": {"agent": "fable"}}}))
+    monkeypatch.setattr(fidelity, "find", lambda *_: {"episode": {}})
+    monkeypatch.setattr(variant_agent, "known", lambda: KNOWN)
+
+    def drive(*_, on_event, **__):
+        on_event({"type": "agent_message", "text": "Credit balance is too low"})
+        raise variant_agent.code_agents.AgentError("Claude Code session failed")
+
+    options = SimpleNamespace(runtime=tmp_path, datasets=tmp_path, profile="claude", budget_usd=2., hours=1.)
+    row = variant_agent.process(options, {"launch_id": LAUNCHES[0], "task": "tower"}, drive=drive, runs=FakeRuns(population))
+    assert row["status"] == "waiting" and "Credit balance" in row["reason"]
+    from dual_flexiv_control.dashboard import cap_variants
+
+    assert "will try again" in cap_variants.findings(row)
+
+
+def test_the_page_shows_the_family_and_takes_a_finding_to_its_moment(population):
+    from dual_flexiv_control.dashboard import cap_variants
+
+    child = population.branch(0, "slides <more>", {"physics": {"wood_friction": .3}}, KNOWN, None)["id"]
+    score(population, child, [.8, .8])
+    population.prune(child, "worse elsewhere", None)
+    population.publish()
+    shown = cap_variants.family(cap_variants.read(population.runtime, None)["population"])
+    assert "Variant 0 · leads" in shown and "Variant 1 · pruned" in shown and "slides &lt;more&gt;" in shown
+    assert "on 2 of 4 rollouts" in shown and "+0.100 IoU against 0" in shown and "wood friction 0.3" in shown
+    found = cap_variants.findings({"status": "completed", "summary": "s", "leader_before": 0, "leader_after": 1,
+                                   "findings": [{"t": 83.5, "saw": "<b>slid", "cause": "friction"}]})
+    assert 'data-seek="83.50"' in found and "1:23" in found and "&lt;b&gt;slid" in found and "took the lead" in found

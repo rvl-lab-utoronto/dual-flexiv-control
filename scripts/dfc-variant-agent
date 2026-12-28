@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# The variant agent works on the simulator after each real rollout. Claude runs with ANTHROPIC_API_KEY, Codex with its own login.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+export PYTHONPATH="$root/src:$root/clients/dfc_policy_client/src:$root/clients/dfc_skill_server/src:$root/clients/dfc_agent/src"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+exec "$root/.venv/bin/python" -m dfc_skill_server.variant_agent "$@"

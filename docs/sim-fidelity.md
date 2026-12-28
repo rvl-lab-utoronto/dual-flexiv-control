@@ -296,6 +296,39 @@ frames (155 times over the 21 rollouts), so the span after starts disturbed.
 `summary.start_at_rest` says how much of the start stayed put: how many simulated
 blocks moved, and how far, in the seconds before any arm did.
 
+## The agent that improves the simulator
+
+After every real rollout `dfc-variant-agent.service` (`dfc_skill_server/variant_agent.py`)
+gives a model one session. It looks at the rollout's first frame, says how many objects there are and what
+they are called, has the rollout measured, and goes through its interactions and
+pictures to find where simulation and recording part and why. Then it works on
+the simulator as an evolutionary strategy would.
+
+* **Variants** (`real2sim/variants.py`). A variant is a set of numbers in place of
+  the simulator's own: the world's `PHYSICS` and the pictures' `LIGHT`. Each has a
+  parent and the idea it was made for. Variant 0 is the code as it is.
+* **The agent decides** which variants to branch from, how many lines to pursue, on
+  which rollouts to test, what to prune and when to try something else. No
+  rule keeps or drops a variant, and nobody approves one.
+* **The leader** is the best scorer, and what the Sim tab shows: the highest mean
+  IoU among the variants tested on every rollout and not pruned; of those behind it by no more than
+  one standard error, the lowest DISTS. Its films replace the Sim tab's when it changes.
+* **A score holds** for one simulator code, one start and one variant. After a change to
+  `clients/dfc_sim_world` or to a start, it has to be measured again.
+
+It cannot touch the scoring, the recordings, the code or the rig. Skill trials
+(`scripts/sim_trials.py`) use the simulator as its code has it, unless
+`DFC_SIM_SETTINGS` names a variant's file.
+
+A replay lasts about as long as its rollout and takes a core; up to 40 run at
+once. The moment a rollout starts they are all stopped, and started again once the
+rig has been idle for a minute. A model that cannot be reached is tried again
+every 15 minutes. `--budget-usd` and `--hours` bound a session, `--profile` says whose
+model works (the Agent Manager's profiles).
+
+    scripts/dfc-variant-agent --launch <id> --profile claude --budget-usd 5 --hours 8
+    scripts/sim_fidelity.py --settings runtime/agent/sim/variants/3.json --starts-from runtime/agent/sim/fidelity ...
+
 ## What it cannot see
 
 - **Some starts are still wrong.** On 2026-12-26, 180 of the 189 blocks of 21

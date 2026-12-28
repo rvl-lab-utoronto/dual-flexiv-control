@@ -21,7 +21,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from . import skill_panel, stx
+from . import cap_variants, skill_panel, stx
 from .cap_library import local_runtime
 from .session import _runtime_dir
 from .stx import esc
@@ -239,6 +239,7 @@ class SimView:
         self.launch: str | None = None
         self._link = None
         self._asked = None
+        self._said = None
         with stx.el("div", "cap-review-picker") as self.actions:
             self.picker = ui.select({}, label="Task").props('outlined dense aria-label="Task"')
             self.picker.on_value_change(self._forget)
@@ -270,6 +271,10 @@ class SimView:
         self.studio.set_visibility(False)
         self.studio_note = ui.label().classes("cap-sim-note")
         self.replay_note = ui.label().classes("cap-sim-note")
+        self.found = stx.raw("", "cap-review-content cap-variant-findings")
+        self.found.set_visibility(False)
+        with ui.expansion("Simulator variants", icon="account_tree", value=False).classes("cap-sim-generator"):
+            self.family = stx.raw("", "cap-review-content")
         with ui.expansion("Environment generator", icon="tune", value=False).classes("cap-sim-generator"):
             self.note = ui.label().classes("cap-sim-note")
             self.body = stx.el("div", "cap-sim-body")
@@ -325,6 +330,16 @@ class SimView:
             _HOLDER["moved"] = now
         _HOLDER.update(view=self, asked=now)
         return True
+
+    async def _agent(self, runtime: Path) -> None:
+        """What the variant agent made of the rollout shown, and its variants."""
+        now = await run.io_bound(cap_variants.read, runtime, self.launch)
+        found, family = cap_variants.findings(now["session"]), cap_variants.family(now["population"])
+        if (found, family) != self._said:
+            self._said = (found, family)
+            self.found.set_content(found)
+            self.found.set_visibility(bool(found))
+            self.family.set_content(family)
 
     def _neighbour(self, by: int) -> None:
         launches = [report["launch"] for report in self.replays]
@@ -388,6 +403,7 @@ class SimView:
                     snapshot["replays"] or up):
                 self.replay_signature = snapshot["replay_signature"]
                 self._replay(snapshot, up)
+            await self._agent(runtime)
             if snapshot["signature"] == self.signature:
                 return
             pictures = await run.io_bound(_pictures, runtime, snapshot)

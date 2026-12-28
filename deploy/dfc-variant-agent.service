@@ -1,0 +1,17 @@
+[Unit]
+Description=DFC variant agent (improves the simulator after each real rollout)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dual-flexiv-control
+ExecStart=%h/dual-flexiv-control/scripts/dfc-variant-agent --watch --profile claude --budget-usd 5 --hours 8
+UMask=0077
+Nice=12
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=20
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -11,6 +11,7 @@ Everything is under ``<runtime>/agent/sim/variants``:
 
 - ``<id>.json``: a variant, never changed once written; ``0.json`` is the simulator as its code has it;
 - ``state.json``: which are pruned and why, the leader, and the agent's notes;
+- ``summary.json``: all of it with the scores, as the Sim tab shows it;
 - ``runs/<id>/<repeat>/<launch>/``: one replay of one real rollout, as ``scripts/sim_fidelity.py`` writes it.
 """
 
@@ -236,6 +237,10 @@ class Population:
     def lead(self, number: int) -> None:
         with self._state() as state:
             state["leader"] = int(number)
+
+    def publish(self) -> None:
+        """Write the population down for the page, which has no time to read every replay's scores."""
+        _write(self.root / "summary.json", {"variants": self.summary(), "notes": self.state()["notes"], "at": time.time()})
 
     def summary(self) -> list[dict]:
         """Every variant with its scores and how it compares with its parent, for the agent and the page."""

@@ -292,6 +292,15 @@
     seek(t);
     if (playing) play();
   });
+  // A finding of the agent's goes to its moment.
+  document.addEventListener('click', (event) => {
+    const finding = event.target.closest && event.target.closest('[data-seek]');
+    if (!finding || !S.data) return;
+    pause();
+    seek(Number(finding.dataset.seek));
+    const views = $('.cap-replay-views');
+    if (views) views.scrollIntoView({block: 'nearest'});
+  });
   document.addEventListener('change', (event) => {
     if (!event.target.closest('.cap-replay-transport')) return;
     const v = video();

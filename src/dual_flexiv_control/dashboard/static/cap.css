@@ -577,6 +577,18 @@ button.cap-task-count:focus-visible { outline: 2px solid var(--accent); outline-
 .cap-replay-caption { min-height: 1.5em; margin: 0.5rem 0 0; line-height: 1.5; }
 .cap-sim-generator { margin-top: 1.2rem; border-top: 1px solid var(--line); }
 .cap-sim-generator .q-item { padding-left: 0; }
+.cap-variant-findings { margin-top: 1.2rem; }
+.cap-variant-finding { display: grid; grid-template-columns: 3.2rem minmax(0, 1fr); gap: 0.6rem; width: 100%; padding: 0.6rem 0; border: 0; border-top: 1px solid var(--line); background: none; color: inherit; font: inherit; line-height: 1.5; text-align: left; cursor: pointer; }
+.cap-variant-finding b { font-family: var(--mono); color: var(--accent); font-variant-numeric: tabular-nums; }
+.cap-variant-finding small, .cap-variant small { display: block; color: var(--muted); font-size: 0.9rem; }
+.cap-variant-finding:hover, .cap-variant-finding:focus-visible { background: #19212d; outline: none; }
+.cap-variants ul { list-style: none; margin: 0; padding: 0; }
+.cap-variants ul ul { margin-left: 0.6rem; padding-left: 1.1rem; border-left: 1px solid var(--line); }
+.cap-variant { padding: 0.6rem 0; line-height: 1.5; }
+.cap-variant > span { margin-left: 0.7rem; font-family: var(--mono); font-size: 0.88rem; color: var(--muted); }
+.cap-variant p { margin: 0.2rem 0 0; }
+.cap-variant.is-leader strong { color: var(--overlap); }
+.cap-variant.is-pruned { opacity: 0.6; }
 
 /* Skill bank: the live bank of one task and its saved snapshots. */
 .cap-detail .cap-bank { flex: 1; min-height: 0; overflow-y: auto; padding: 0.4rem 1.3rem 1.3rem; }
