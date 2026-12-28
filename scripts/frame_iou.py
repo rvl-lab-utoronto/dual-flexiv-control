@@ -50,6 +50,14 @@ def frames(path: str, first: int, count: int, every: int):
         reader.wait()
 
 
+def _at(raw, size) -> np.ndarray:
+    """The model's raw masks at a picture's size."""
+    if not len(raw):
+        return np.zeros((0, *size), dtype=bool)
+    with torch.inference_mode():
+        return (torch.nn.functional.interpolate(raw.float()[None], size=tuple(size), mode="bilinear")[0] > 0).cpu().numpy()
+
+
 class Finder:
     """SAM 3 with one phrase, on several pictures at a time."""
 
@@ -64,8 +72,8 @@ class Finder:
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             self.words = self.model.backbone.forward_text([words], device="cuda")
 
-    def __call__(self, pictures: list) -> np.ndarray:
-        """For each picture, the pixels that belong to any object found."""
+    def _found(self, pictures: list) -> tuple:
+        """What the model finds in each picture, and how sure it is of each: ``(raw masks, scores)``."""
         n = len(pictures)
         resize = torch.nn.functional.interpolate
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -78,14 +86,23 @@ class Finder:
                     input_boxes=None, input_boxes_mask=None, input_boxes_label=None, input_points=None,
                     input_points_mask=None),
                 geometric_prompt=self.model._get_dummy_prompt(n), find_target=None)
-            sure = (found["pred_logits"].sigmoid().squeeze(-1)
-                    * found["presence_logit_dec"].sigmoid().reshape(n, 1)) > CONFIDENCE
-            out = np.zeros((n, *MASK), dtype=bool)
-            for i in range(n):
-                if sure[i].any():
-                    masks = resize(found["pred_masks"][i][sure[i]].float()[None], size=MASK, mode="bilinear")[0]
-                    out[i] = (masks > 0).any(0).cpu().numpy()
+            return found["pred_masks"], (found["pred_logits"].sigmoid().squeeze(-1)
+                                         * found["presence_logit_dec"].sigmoid().reshape(n, 1))
+
+    def __call__(self, pictures: list) -> np.ndarray:
+        """For each picture, the pixels that belong to any object found."""
+        out = np.zeros((len(pictures), *MASK), dtype=bool)
+        raw, score = self._found(pictures)
+        for i in range(len(pictures)):
+            if (sure := score[i] > CONFIDENCE).any():
+                out[i] = _at(raw[i][sure], MASK).any(0)
         return out
+
+    def each(self, picture: np.ndarray, least: float) -> tuple:
+        """Every object found in one picture with a score of ``least`` or more: masks of the picture's size, scores."""
+        raw, score = self._found([picture])
+        sure = score[0] >= least
+        return _at(raw[0][sure], picture.shape[:2]), score[0][sure].float().cpu().numpy()
 
     def video(self, path: str, first: int, count: int, every: int) -> np.ndarray:
         out, batch = [], []

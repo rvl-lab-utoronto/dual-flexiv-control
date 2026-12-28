@@ -68,7 +68,7 @@ def one(job: dict) -> dict:
             return {"launch": job["launch"], "lines": [f"{job['launch'][:8]}  {frame_line(scored)}"]}
         report = fidelity.measure(job["launch"], blocks=job["blocks"], runtime=job["runtime"],
                                   datasets=job["datasets"], out=job["out"],
-                                  rig=job["rig"], seconds=job["seconds"], resets=job["resets"], physics=job["physics"] or None,
+                                  rig=job["rig"], seconds=job["seconds"], resets=job["resets"], physics=job["physics"] or None, objects=job["objects"],
                                   say=(lambda text: print(text, flush=True)) if job["loud"] else (lambda text: None))
         scored = fidelity.frame_overlap(job["launch"], objects=job["objects"], runtime=job["runtime"], datasets=job["datasets"], out=job["out"],
                                         film_all=job["film"])

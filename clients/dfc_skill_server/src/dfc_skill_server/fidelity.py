@@ -48,6 +48,7 @@ DEPTH = "cam/static/depth"
 # rollouts, this moves a rollout's mean IoU by .004 at most and its DISTS by .001; all of them together by .0006.
 PERCEPTION_PYTHON = Path.home() / "dfc-perception" / "venv" / "bin" / "python"
 SCORER = Path(__file__).resolve().parents[4] / "scripts" / "frame_iou.py"
+BLOCK_MASKS = Path(__file__).resolve().parents[4] / "scripts" / "block_masks.py"
 SCORE_EVERY = 32
 FILMS = 4       # rendered at the same time
 # DISTS, how alike the two pictures look, has an environment of its own (docs/sim-fidelity.md).
@@ -242,11 +243,12 @@ def picture(parameters: dict, real, sim) -> np.ndarray:
 
 
 def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bimanual", device: str = "cpu",
-            physics: dict | None = None, seconds: float | None = None, resets: bool = False,
+            physics: dict | None = None, objects: str | None = None, seconds: float | None = None, resets: bool = False,
             say=lambda text: None) -> dict:
     """Measure one launch and write its folder. Returns the report.
 
-    ``blocks`` is how many blocks the task has. The simulation runs to the end of the
+    ``blocks`` is how many blocks the task has and ``objects`` what SAM 3 is to call them ("wooden block"):
+    with it, each block of the start is placed on its own pixels. The simulation runs to the end of the
     launch's last skill and is left to itself from the first frame, so its errors add up as they would in a rollout; ``resets`` puts its blocks back where the
     recording has them at every look instead, which judges each span on its own."""
     import cv2
@@ -272,8 +274,10 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     (folder / "looks").mkdir(parents=True, exist_ok=True)
     for stale in (folder / "looks").glob("*.png"):
         stale.unlink()
+    masks = None if objects is None else _block_masks(real.looks[0].picture()[1], objects, Path(out))
     with open(folder / "table.log", "wb") as log:
-        at, start = start_layout.find(parameters, interface, real, int(blocks), device=device, physics=physics, log=log)
+        at, start = start_layout.find(parameters, interface, real, int(blocks), device=device, physics=physics, log=log,
+                                       masks=masks)
         say(f"  start: {start['blocks']} of {start['of']} blocks placed")
         sim = fidelity.replay(real, interface, parameters, at, times=times,
                               looks=real.looks if resets else (), device=device, physics=physics,
@@ -305,6 +309,21 @@ def measure(launch: str, *, blocks: int, runtime, datasets, out, rig: str = "bim
     }
     (folder / "report.json").write_text(json.dumps(report, indent=1))
     return report
+
+
+def _block_masks(picture, objects: str, out: Path):
+    """A mask for each object SAM 3 finds in the start picture, and how sure it is of each."""
+    import cv2
+
+    if picture is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="dfc-masks-") as work:
+        cv2.imwrite(f"{work}/start.png", cv2.cvtColor(np.asarray(picture)[..., :3], cv2.COLOR_RGB2BGR))
+        with open(out / ".scoring.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _run([PERCEPTION_PYTHON, BLOCK_MASKS, f"{work}/start.png", f"{work}/masks.npz", "--objects", objects], None)
+        with np.load(f"{work}/masks.npz") as found:
+            return found["masks"], found["score"]
 
 
 def frame_overlap(launch: str, *, objects: str, runtime, datasets, out, film_all: bool) -> dict:

@@ -19,6 +19,10 @@ than its first picture:
    picture again, and so on. Of the settled layouts the one nearest the picture is the start
    (:func:`settle`).
 
+With a mask for each block (SAM 3's, ``blocks_from_masks``) the first step places every block by itself on
+its own pixels, and the last one puts it back there. That needs no depth, tells flush blocks apart, and
+is what a measurement does; step 1 as above is for when there are none, or none to believe.
+
 How far two pictures are apart is counted in pixels of the worked picture that are wrong.
 """
 
@@ -479,12 +483,13 @@ def settle(layout: Layout, count: int, drop, *, proposed=()) -> dict:
 
 
 def find(parameters: dict, interface: dict, trace, count: int, *, device: str = "cpu", physics: dict | None = None,
-         log=None) -> tuple[list, dict]:
+         log=None, masks=None) -> tuple[list, dict]:
     """Every block's place at the start of a recorded ``trace``, and a report.
 
     ``trace.looks`` are the recording's, the first one the start. A block that neither the start
     nor a later look places waits at a far corner of the table (``fidelity.parking``) and is missing
-    from the simulation. The simulator is asked where in the start picture the arms are, and what
+    from the simulation. ``masks`` (each block's own pixels in the start picture, and how sure each is)
+    places every block by itself (``blocks_from_masks``). The simulator is asked where in the start picture the arms are, and what
     the layout does when it is left alone with the arms where they were."""
     from .table_backend import TableBackend
 
@@ -510,10 +515,19 @@ def find(parameters: dict, interface: dict, trace, count: int, *, device: str = 
         later = later_poses(parameters, trace.looks[1:], count)
         proposed = [_box(one["pose"]) for one in later]
         layout = Layout(parameters, depth, ignore=ignore, colour=colour)
-        fit(layout, count, readings=[[_box(block) for block in first]], later=proposed)
+        by_masks = False
+        if masks is not None:
+            from . import blocks_from_masks
+
+            seen_by = blocks_from_masks.fit(layout, blocks_from_masks.labels(*masks, layout.view.depth.shape), count,
+                                            proposed=[*proposed, *(_box(block) for block in first)], ignore=ignore)
+            by_masks = blocks_from_masks.believable(layout)
+        if not by_masks:
+            fit(layout, count, readings=[[_box(block) for block in first]], later=proposed)
         hidden = add_hidden(layout, count, later)
         supports = add_supports(layout, count, drop)
-        settled = settle(layout, count, drop, proposed=proposed)
+        settled = (settle(layout, count, drop, proposed=proposed) if not by_masks
+                   else blocks_from_masks.settle(layout, seen_by, drop))
     finally:
         backend.close()
     poses = [_pose(box) for box in layout.boxes]
@@ -529,5 +543,5 @@ def find(parameters: dict, interface: dict, trace, count: int, *, device: str = 
                      round(float((shown[1] <= picture[shown[0]] + .0005)[on].mean()), 2)})
     report = {"blocks": len(poses), "of": int(count), "from_later_looks": hidden, "as_supports": supports,
               "table_level_mm": round(1000 * view.level, 1), "wood_accounted_for": round(1. - float(left.sum()) / wood, 3),
-              "settled": settled, "each": each, "poses": [[round(v, 5) for v in pose] for pose in poses]}
+              "by_masks": by_masks, "settled": settled, "each": each, "poses": [[round(v, 5) for v in pose] for pose in poses]}
     return poses + waiting[len(poses):], report
