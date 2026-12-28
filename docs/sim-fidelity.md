@@ -179,11 +179,17 @@ What each step did over the same 21 rollouts (2026-12-27, no resets, to the skil
 | wood friction .5 | .668 | .532 | 103 | 20 | |
 | arms and jaws as the rig's, photographs | .678 | .544 | 112 | 20 | .169 |
 | the hand where the blocks are (next section) | .711 | .604 | 117 of 211 firm ones (103 before) | 20 | .164 |
+| every start block on its own pixels, faces that carry evenly | .751 | .660 | 133 of 211 firm ones | 19 | .159 |
 
-The last row gains .033 ± .013 over the one above it, and 15 of the 21 rollouts are
+The camera, fingers and arms gain .033 ± .013 over the row above, and 15 of the 21 rollouts are
 better. Three are clearly worse: a3c670a4 (-.10), 190c6063 (-.06) and 7725d6f4
-(-.04). Its grasps are counted by the stricter rule below, with the row above
-recounted the same way. Both rows are scored at the same frames, one in two seconds.
+(-.04). Grasps are counted by the stricter rule below, with the row above
+recounted the same way. These rows are scored at the same frames, one in two seconds.
+
+The new starts gain .040 ± .021 more (.027 ± .015 on the 11 rollouts nothing was
+tried on), most of it where the start was wrong: 820ca632 .37 to .74, 190c6063
+.58 to .77, a3c670a4 .49 to .61. Two are worse, ae35efec and b6aaee02, by .07.
+2578b985 is measured with its ten blocks.
 
 ## Where the hand meets the blocks
 
@@ -214,9 +220,16 @@ A jaw holds something only if it presses with 5 N and has stopped. Nine closings
 the skill turned around on halfway used to count as holds of whatever width the
 jaw was passing.
 
-What is left: starts of tangled heaps whose lowest blocks are 5 to 10 mm off, a
-tenth block in 2578b985 that the hand hid at the start, and how far a block moves
-or turns when closed fingertips push it.
+**A block lies on its whole face.** The engine holds a flat block at its four
+corners, which stand 1.9 times as far out as the face does on average, so a push
+turned it too little: 39 and 19 degrees in two pushes of 7725d6f4 where the real
+blocks turned about 90 and 35. The rim of the large faces now lies .1 mm lower
+(.4 on a GPU, whose contacts are softer): 64 and 32 degrees. Over all rollouts
+this changes no score; it is there because blocks are so. `--physics
+block_crown=0` brings the corners back.
+
+What is left: errors that add up. With the blocks put right before each one, 186
+of 211 firm grasps end as on the rig.
 
 ## The start, and putting right
 
@@ -224,21 +237,30 @@ or turns when closed fingertips push it.
 may still be setting blocks out). `real2sim/start_layout.py` finds every block's
 place in it:
 
-1. **All blocks at once.** A layout is judged by the picture it would give,
-   against the depth picture the camera took. Blocks are added, taken out and
-   replaced as long as that brings the two closer, so one block read wrongly
-   does not spoil the rest. Blocks lying flush show the depth one face; the
-   colour picture's thin dark lines between them (seams) tell them apart. Along
-   the left of the picture the stereo pair has no depth: there the colour says
-   what is wood.
+1. **Each block on its own pixels** (`real2sim/blocks_from_masks.py`). SAM 3 gives
+   a mask for every one of `--objects` in the start picture
+   (`scripts/block_masks.py`). A block has to cover its mask and show nowhere
+   else, may be behind another block's pixels but not in front of them, and has
+   to be as far away as the depth says where there is one. Two masks one block
+   explains, left and right of something on top of it, are joined. If the
+   blocks then stand more than 10 mm in one another the masks were not one for
+   each block (SAM 3 cuts across slats lying flush), and the layout is read from
+   the depth alone: blocks are added, taken out and replaced as long as that
+   brings the picture they would give closer to the camera's.
 2. **Hidden blocks, from later looks.** A pose a later look shows a block in is
    tried at the start too. If the start picture could not have shown it there,
    it was there all along.
 3. **Supports.** A block that falls in the simulator was held up by one nobody
    saw; one still missing is put under it where the picture could not have
    shown it.
-4. **At rest.** The layout settles in the simulator, is moved to fit the picture
-   again, and so on; the settled layout nearest the picture is the start.
+4. **At rest.** The layout settles in the simulator, every block is put back on
+   its own pixels, and so on; the settled layout nearest the picture is the
+   start. A block that falls is tried in the other poses its mask allows.
+
+On 13 heaps the simulator made, 115 of 117 blocks come out within 5 mm of where
+they are, against 93 from the depth alone. The masks there are cut from the true
+poses, so this checks the fit and not SAM 3. On the 21 recorded starts, a block's
+pixels and its mask overlap .90 on average (IoU), .85 before.
 
 The report's `start` says how many of `--blocks` were placed, how many of them
 came from later looks (`from_later_looks`) or as supports (`as_supports`), how
